@@ -184,6 +184,19 @@ void test_error_codes() {
             default_error.message.empty(), "default error remains a bad request");
     require(api_error_name(static_cast<ApiErrorCode>(-1)) == "invalid_error_code",
             "unknown error code keeps its diagnostic name");
+
+    const auto escaped = router_detail::encode_error(
+        ApiError{ApiErrorCode::kBusinessError, "quote:\" slash:\\ newline:\n tab:\t", 422});
+    require(escaped.has_value(), "encode_error escapes JSON special characters via stack ErrorEnvelope");
+    const auto escaped_body = json::parse(*escaped);
+    require(escaped_body && escaped_body->is_object() && escaped_body->size() == 2 &&
+            escaped_body->at("code").as_string() == std::string_view{"business_error"} &&
+            escaped_body->at("message").as_string() == std::string_view{"quote:\" slash:\\ newline:\n tab:\t"},
+            "ErrorEnvelope preserves exact code and escaped message");
+    const auto bad_utf8 = router_detail::encode_error(
+        ApiError{ApiErrorCode::kBadRequest, std::string("bad\xffutf8", 8), 400});
+    require(!bad_utf8 && bad_utf8.error().code == ApiErrorCode::kEncodingError,
+            "encode_error rejects invalid UTF-8 with kEncodingError");
 }
 
 Task<ApiResult<fixture::Output>> get(ApiContext&, fixture::GetInput input) {

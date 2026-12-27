@@ -57,9 +57,7 @@ public:
         , m_large_file_threshold(1024 * 1024)      // 1MB
         , m_chunk_size(64 * 1024)                  // 64KB
         , m_sendfile_chunk_size(10 * 1024 * 1024) // 10MB
-        , m_max_cache_size(100 * 1024 * 1024)     // 100MB
         , m_transfer_mode(FileTransferMode::AUTO)
-        , m_enable_cache(false)
         , m_enable_etag(true)
     {
     }
@@ -125,7 +123,7 @@ public:
      * @return 无返回值
      */
     void set_chunk_size(size_t size) {
-        m_chunk_size = size;
+        m_chunk_size = size > 0 ? size : 1;
     }
 
     /**
@@ -133,7 +131,7 @@ public:
      * @return Chunk 大小（字节）
      */
     size_t get_chunk_size() const {
-        return m_chunk_size;
+        return m_chunk_size > 0 ? m_chunk_size : 1;
     }
 
     /**
@@ -142,7 +140,7 @@ public:
      * @return 无返回值
      */
     void set_send_file_chunk_size(const size_t size) {
-        m_sendfile_chunk_size = size;
+        m_sendfile_chunk_size = size > 0 ? size : 1;
     }
 
     /**
@@ -150,25 +148,7 @@ public:
      * @return 块大小（字节）
      */
     size_t get_send_file_chunk_size() const {
-        return m_sendfile_chunk_size;
-    }
-
-    /**
-     * @brief 设置是否启用文件缓存
-     * @param enable 是否启用
-     * @return 无返回值
-     * @note 仅对 mount_hardly() 有效
-     */
-    void set_enable_cache(bool enable) {
-        m_enable_cache = enable;
-    }
-
-    /**
-     * @brief 获取是否启用文件缓存
-     * @return 是否启用
-     */
-    bool is_enable_cache() const {
-        return m_enable_cache;
+        return m_sendfile_chunk_size > 0 ? m_sendfile_chunk_size : 1;
     }
 
     /**
@@ -187,23 +167,6 @@ public:
      */
     bool is_enable_e_tag() const {
         return m_enable_etag;
-    }
-
-    /**
-     * @brief 设置最大缓存大小
-     * @param size 最大缓存大小（字节）
-     * @return 无返回值
-     */
-    void set_max_cache_size(const size_t size) {
-        m_max_cache_size = size;
-    }
-
-    /**
-     * @brief 获取最大缓存大小
-     * @return 最大缓存大小（字节）
-     */
-    size_t get_max_cache_size() const {
-        return m_max_cache_size;
     }
 
     /**
@@ -231,9 +194,7 @@ private:
     size_t m_large_file_threshold;       ///< 大文件阈值（字节）
     size_t m_chunk_size;                 ///< Chunk 大小（字节）
     size_t m_sendfile_chunk_size;        ///< SendFile 块大小（字节）
-    size_t m_max_cache_size;             ///< 最大缓存大小（字节）
     FileTransferMode m_transfer_mode;    ///< 文件传输模式
-    bool m_enable_cache;                 ///< 是否启用缓存
     bool m_enable_etag;                  ///< 是否启用 ETag 条件请求
 };
 

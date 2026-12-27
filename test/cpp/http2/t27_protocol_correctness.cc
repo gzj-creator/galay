@@ -3,8 +3,11 @@
  * @brief HTTP/2 protocol boundary regressions for flow control and frame sizes
  */
 
+#include "../common/test_socket.h"
 #include <array>
 #include <cassert>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <thread>
@@ -16,6 +19,12 @@
 #define private public
 #include <galay/cpp/galay-http2/kernel/stream_manager.h>
 #undef private
+#include <galay/cpp/galay-http2/client/h2c_client.h>
+#include <galay/cpp/galay-http2/server/http2_server.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 using namespace galay::http2;
 using namespace galay::async;
@@ -192,17 +201,31 @@ void test_outbound_data_waits_for_connection_window()
 void test_pending_data_waiter_notified_on_close()
 {
     auto stream = Http2Stream::create(3);
-    std::vector<Http2OutgoingFrame> send_queue;
-    stream->attach_io(&send_queue, nullptr, nullptr);
+    auto send_channel = std::make_shared<galay::mpsc::UnboundedChannel<Http2OutgoingFrame>>();
+    stream->attach_io(send_channel, nullptr, nullptr);
     stream->set_state(Http2StreamState::Open);
     stream->adjust_send_window(-stream->send_window());
 
     auto wait = stream->reply_data(std::string("blocked"), true);
     assert(!wait.m_waiter->is_ready());
-    assert(send_queue.empty());
+    assert(send_channel->empty());
 
     stream->close_frame_queue();
     assert(wait.m_waiter->is_ready());
+
+    // R1-66: send_static_file_fast_lookup takes H2StaticFileFastLookup&& and moves encoded_headers
+    Http2Conn conn{AsyncTcpSocket(GHandle::invalid())};
+    Http2StreamManager manager(conn);
+    H2StaticFileFastLookup fast_lookup;
+    fast_lookup.encoded_headers = std::make_shared<const std::string>("\x88");
+    fast_lookup.body = std::make_shared<const std::string>("ok");
+    fast_lookup.content_length = 2;
+    require(fast_lookup.encoded_headers.use_count() == 1,
+            "fast_lookup.encoded_headers initial refcount must be 1");
+    require(manager.send_static_file_fast_lookup(1, "GET", std::move(fast_lookup)),
+            "send_static_file_fast_lookup must succeed on cached fast lookup");
+    require(fast_lookup.encoded_headers == nullptr,
+            "R1-66: send_static_file_fast_lookup must move encoded_headers out of H2StaticFileFastLookup&&");
 }
 
 void test_reader_closes_send_channel_without_receiving()
@@ -638,6 +661,348 @@ void test_padded_data_frame_counts_padding_in_flow_control()
             "stream recv window must debit full DATA payload including padding");
 }
 
+void test_h2c_server_ipv6_listener()
+{
+    // R1-25: H2cServer must bind and accept IPv6 connections on "::1" / "[::1]"
+    const int probe = ::socket(AF_INET6, SOCK_STREAM, 0);
+    if (probe < 0) {
+        return;
+    }
+    sockaddr_in6 addr{};
+    addr.sin6_family = AF_INET6;
+    addr.sin6_port = 0;
+    (void)::inet_pton(AF_INET6, "::1", &addr.sin6_addr);
+    if (::bind(probe, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        ::close(probe);
+        return;
+    }
+    socklen_t len = sizeof(addr);
+    require(::getsockname(probe, reinterpret_cast<sockaddr*>(&addr), &len) == 0,
+            "R1-25 H2cServer IPv6 probe getsockname failed");
+    const uint16_t port = ntohs(addr.sin6_port);
+    ::close(probe);
+
+    H2cServer server(H2cServerBuilder<>()
+        .host("[::1]")
+        .port(port)
+        .io_scheduler_count(1)
+        .parallel_scheduler_count(0)
+        .ping_enabled(false)
+        .stream_handler([](Http2Stream::ptr stream) -> galay::kernel::Task<void> {
+            while (!stream->is_request_completed() && !stream->is_frame_queue_closed()) {
+                auto f = co_await stream->get_frame();
+                if (!f) break;
+            }
+            (void)co_await stream->reply_header({{":status", "200"}}, false);
+            (void)co_await stream->reply_data("h2c-ipv6-ok", true);
+            co_return;
+        })
+        .build_config());
+
+    require(server.start().has_value(), "R1-25 H2cServer failed to start on [::1]");
+
+    galay::kernel::Runtime rt = galay::kernel::RuntimeBuilder()
+        .io_scheduler_count(1)
+        .parallel_scheduler_count(0)
+        .build();
+    require(rt.start().has_value(), "R1-25 H2cClient runtime start failed");
+
+    auto ok = rt.block_on_io([port]() -> galay::kernel::Task<bool> {
+        H2cClient client(H2cClientBuilder().build());
+        auto c = co_await client.connect("::1", port, true);
+        if (!c || !*c) {
+            co_return false;
+        }
+        auto s1 = client.get("/ipv6");
+        if (!s1) {
+            (void)co_await client.shutdown();
+            co_return false;
+        }
+        auto done = co_await s1->wait_response_complete();
+        const bool match = done.has_value() &&
+                           s1->response().status == 200 &&
+                           s1->response().body == "h2c-ipv6-ok";
+        (void)co_await client.shutdown();
+        co_return match;
+    }());
+
+    rt.stop();
+    server.stop();
+    require(ok.has_value() && *ok, "R1-25 H2cClient must round-trip against H2cServer on [::1]");
+}
+
+void test_r1_28_async_static_mid_read_rst_and_settings_window_reduction()
+{
+    namespace fs = std::filesystem;
+    const auto base = fs::temp_directory_path() /
+        ("galay-r1-28-midread-" + std::to_string(::getpid()));
+    std::error_code ec;
+    fs::remove_all(base, ec);
+    fs::create_directories(base, ec);
+    {
+        std::ofstream(base / "data16k.bin") << std::string(16384, 'W');
+    }
+
+    galay::kernel::Runtime rt = galay::kernel::RuntimeBuilder()
+        .io_scheduler_count(1)
+        .parallel_scheduler_count(0)
+        .build();
+    require(rt.start().has_value(), "R1-28 runtime start failed");
+
+    // 1. Mid-read RST_STREAM: stream is tracked in m_streams without pre-debiting conn_send_window,
+    //    and RST_STREAM arriving before finish_static_file_read suppresses all HEADERS/DATA frames.
+    auto rst_ok = rt.block_on_io([&base]() -> galay::kernel::Task<bool> {
+        Http2Conn conn{AsyncTcpSocket(GHandle::invalid())};
+        Http2StreamManager mgr(conn);
+        mgr.m_io_owner = galay::kernel::detail::current_scheduler();
+        const int32_t initial_conn_win = conn.conn_send_window();
+
+        H2StaticFileCache cache(H2StaticFileConfig{.root = base, .small_file_threshold = 64 * 1024});
+        auto lookup = cache.lookup(H2StaticFileRequest{.path = "/data16k.bin"});
+        if (lookup.status != 200 || lookup.body != nullptr) {
+            co_return false;
+        }
+
+        if (!mgr.send_static_file_lookup(1, "GET", lookup)) {
+            co_return false;
+        }
+        // Before finish_static_file_read runs on this single IO thread:
+        // stream 1 MUST be tracked in m_streams and conn_send_window MUST NOT be pre-debited!
+        if (conn.get_stream(1) == nullptr || conn.conn_send_window() != initial_conn_win) {
+            co_return false;
+        }
+
+        // Inject peer RST_STREAM(1, kCancel) while disk read is in flight
+        auto rst = std::make_unique<Http2RstStreamFrame>();
+        rst->header().stream_id = 1;
+        rst->set_error_code(Http2ErrorCode::kCancel);
+        mgr.handle_rst_stream_frame(std::move(rst), 1);
+        mgr.drain_retired_streams();
+
+        // Wait for finish_static_file_read to complete on IO owner
+        for (int i = 0; i < 100 && mgr.m_active_handlers.load(std::memory_order_acquire) > 0; ++i) {
+            co_await galay::kernel::sleep(std::chrono::milliseconds(5));
+        }
+        co_return mgr.m_active_handlers.load(std::memory_order_acquire) == 0 &&
+                  mgr.m_send_channel.empty() &&
+                  conn.stream_count() == 0 &&
+                  conn.conn_send_window() == initial_conn_win;
+    }());
+    require(rst_ok.has_value() && *rst_ok,
+            "R1-28 mid-read RST_STREAM must suppress outbound frames and keep conn_send_window intact");
+
+    // 2. Mid-read SETTINGS_INITIAL_WINDOW_SIZE reduction: reducing window to 4096 before finish_static_file_read
+    //    must cap initial DATA to 4096 bytes and flush remaining 12288 bytes only after WINDOW_UPDATE.
+    auto win_ok = rt.block_on_io([&base]() -> galay::kernel::Task<bool> {
+        Http2Conn conn{AsyncTcpSocket(GHandle::invalid())};
+        Http2StreamManager mgr(conn);
+        mgr.m_io_owner = galay::kernel::detail::current_scheduler();
+
+        H2StaticFileCache cache(H2StaticFileConfig{.root = base, .small_file_threshold = 0});
+        auto lookup = cache.lookup(H2StaticFileRequest{.path = "/data16k.bin"});
+        if (lookup.status != 200 || lookup.body != nullptr) {
+            co_return false;
+        }
+        if (!mgr.send_static_file_lookup(3, "GET", lookup)) {
+            co_return false;
+        }
+
+        // Peer reduces INITIAL_WINDOW_SIZE from 65535 -> 4096 while disk read is in flight
+        Http2SettingsFrame reduce;
+        reduce.add_setting(Http2SettingsId::InitialWindowSize, 4096);
+        mgr.handle_connection_frame(std::make_unique<Http2SettingsFrame>(reduce.clone()));
+
+        for (int i = 0; i < 100 && mgr.m_active_handlers.load(std::memory_order_acquire) > 0; ++i) {
+            co_await galay::kernel::sleep(std::chrono::milliseconds(5));
+        }
+
+        size_t data_bytes_before_wu = 0;
+        bool saw_headers = false;
+        bool saw_end_stream = false;
+        while (auto item = mgr.m_send_channel.try_recv()) {
+            const std::string raw = item->flatten();
+            const auto fh = Http2FrameHeader::deserialize(reinterpret_cast<const uint8_t*>(raw.data()));
+            if (fh.stream_id == 3 && fh.type == Http2FrameType::Headers) {
+                saw_headers = true;
+            } else if (fh.stream_id == 3 && fh.type == Http2FrameType::Data) {
+                data_bytes_before_wu += fh.length;
+                if ((fh.flags & Http2FrameFlags::kEndStream) != 0) {
+                    saw_end_stream = true;
+                }
+            }
+        }
+        if (!saw_headers || data_bytes_before_wu != 4096 || saw_end_stream || conn.get_stream(3) == nullptr) {
+            co_return false;
+        }
+
+        // Grant remaining 12288 bytes via stream WINDOW_UPDATE -> remaining DATA + END_STREAM must flush & retire
+        mgr.handle_window_update_frame(
+            std::make_unique<Http2WindowUpdateFrame>(make_window_update(3, 12288)), 3);
+        mgr.drain_retired_streams();
+
+        size_t data_bytes_after_wu = 0;
+        while (auto item = mgr.m_send_channel.try_recv()) {
+            const std::string raw = item->flatten();
+            const auto fh = Http2FrameHeader::deserialize(reinterpret_cast<const uint8_t*>(raw.data()));
+            if (fh.stream_id == 3 && fh.type == Http2FrameType::Data) {
+                data_bytes_after_wu += fh.length;
+                if ((fh.flags & Http2FrameFlags::kEndStream) != 0) {
+                    saw_end_stream = true;
+                }
+            }
+        }
+        co_return data_bytes_after_wu == 12288 && saw_end_stream && conn.stream_count() == 0;
+    }());
+    rt.stop();
+    fs::remove_all(base, ec);
+    require(win_ok.has_value() && *win_ok,
+            "R1-28 mid-read SETTINGS_INITIAL_WINDOW_SIZE reduction must bound emitted DATA to reduced window");
+}
+
+void test_r1_29_shutdown_rst_waiter_flush_and_r1_31_stream_table_bounds()
+{
+    // 1. R1-31: FlatStreamTable kEmptyKey guard & create_stream 31-bit bounds & initial peer max_concurrent_streams
+    {
+        galay::http2::detail::FlatStreamTable table;
+        auto [bad_entry, bad_inserted] =
+            table.try_emplace(galay::http2::detail::FlatStreamTable::kEmptyKey);
+        require(bad_entry == nullptr && !bad_inserted && table.empty(),
+                "R1-31 FlatStreamTable::try_emplace(UINT32_MAX) must fail cleanly without corruption");
+
+        Http2Conn conn{AsyncTcpSocket(GHandle::invalid())};
+        require(conn.peer_settings().max_concurrent_streams == std::numeric_limits<uint32_t>::max(),
+                "R1-31 initial peer_settings().max_concurrent_streams must be UINT32_MAX per RFC 9113 §6.5.2");
+        require(conn.create_stream(0) == nullptr &&
+                conn.create_stream(kMaxStreamId + 1u) == nullptr &&
+                conn.create_stream(std::numeric_limits<uint32_t>::max()) == nullptr,
+                "R1-31 create_stream must reject stream_id 0 and > 0x7FFFFFFF");
+
+        // Client 31-bit stream ID saturation at kMaxStreamId (0x7FFFFFFF)
+        conn.set_is_client(true);
+        Http2StreamManager client_mgr(conn);
+        client_mgr.set_next_local_stream_id(kMaxStreamId);
+        auto last_odd = client_mgr.allocate_stream();
+        require(last_odd != nullptr && last_odd->stream_id() == kMaxStreamId,
+                "R1-31 client must allocate final valid odd stream ID 0x7FFFFFFF");
+        require(client_mgr.next_local_stream_id_value() == kMaxStreamId + 1u &&
+                client_mgr.allocate_stream() == nullptr &&
+                client_mgr.next_local_stream_id_value() == kMaxStreamId + 1u,
+                "R1-31 client stream ID must saturate at kMaxStreamId + 1 and reject wraparound");
+
+        // Server 31-bit stream ID saturation at kMaxStreamId - 1 (0x7FFFFFFE)
+        Http2Conn srv_conn{AsyncTcpSocket(GHandle::invalid())};
+        Http2StreamManager srv_mgr(srv_conn);
+        srv_mgr.set_next_local_stream_id(kMaxStreamId - 1u);
+        auto last_even = srv_mgr.allocate_stream();
+        require(last_even != nullptr && last_even->stream_id() == kMaxStreamId - 1u,
+                "R1-31 server must allocate final valid even stream ID 0x7FFFFFFE");
+        require(srv_mgr.next_local_stream_id_value() == kMaxStreamId + 1u &&
+                srv_mgr.allocate_stream() == nullptr,
+                "R1-31 server stream ID must saturate at kMaxStreamId + 1 and reject wraparound");
+    }
+
+    // 2. R1-31: peer_settings().max_concurrent_streams and GOAWAY / draining enforcement
+    {
+        Http2Conn conn{AsyncTcpSocket(GHandle::invalid())};
+        conn.set_is_client(true);
+        Http2SettingsFrame peer_cap;
+        peer_cap.add_setting(Http2SettingsId::MaxConcurrentStreams, 2);
+        require(conn.apply_peer_settings(peer_cap) == Http2ErrorCode::kNoError,
+                "R1-31 apply_peer_settings(MaxConcurrentStreams=2) failed");
+        Http2StreamManager mgr(conn);
+        auto s1 = mgr.allocate_stream();
+        auto s3 = mgr.allocate_stream();
+        auto s5_blocked = mgr.allocate_stream();
+        require(s1 != nullptr && s1->stream_id() == 1 &&
+                s3 != nullptr && s3->stream_id() == 3 &&
+                s5_blocked == nullptr,
+                "R1-31 allocate_stream must enforce peer_settings().max_concurrent_streams=2");
+
+        // Closing s1 frees one slot immediately so s5 succeeds with stream ID 5
+        s1->set_state(Http2StreamState::Closed);
+        conn.remove_stream(1);
+        auto s5 = mgr.allocate_stream();
+        require(s5 != nullptr && s5->stream_id() == 5,
+                "R1-31 retiring a closed stream must free a concurrent stream slot without skipping ID 5");
+
+        // Receiving GOAWAY must block all new outbound stream allocations
+        conn.mark_goaway_received(3, Http2ErrorCode::kNoError);
+        require(mgr.allocate_stream() == nullptr,
+                "R1-31 allocate_stream must refuse new streams after GOAWAY");
+    }
+
+    // 3. R1-29: shutdown() flushes batch RST_STREAM via Waiter before closing transport
+    {
+        galay::kernel::Runtime rt = galay::kernel::RuntimeBuilder()
+            .io_scheduler_count(1)
+            .parallel_scheduler_count(0)
+            .build();
+        require(rt.start().has_value(), "R1-29 runtime start failed");
+
+        auto ok = rt.block_on_io([]() -> galay::kernel::Task<bool> {
+            int fds[2]{-1, -1};
+            if (test_socket_pair(fds) != 0) {
+                co_return false;
+            }
+            Http2Conn conn((AsyncTcpSocket(GHandle{fds[0]})));
+            conn.runtime_config().graceful_shutdown_rtt = std::chrono::milliseconds(0);
+            conn.runtime_config().graceful_shutdown_timeout = std::chrono::milliseconds(15);
+            conn.init_stream_manager();
+            auto* mgr = conn.stream_manager();
+
+            auto open_s1 = conn.create_stream(1);
+            open_s1->set_state(Http2StreamState::Open);
+
+            auto done = std::make_shared<galay::kernel::AsyncWaiter<void>>();
+            const bool started = co_await start_detached_task(
+                [](Http2StreamManager* m, std::shared_ptr<galay::kernel::AsyncWaiter<void>> d)
+                    -> galay::kernel::Task<void> {
+                    co_await m->start([](Http2ConnContext& ctx) -> galay::kernel::Task<void> {
+                        while (auto batch = co_await ctx.get_active_streams(16)) {
+                            (void)batch;
+                        }
+                        co_return;
+                    });
+                    (void)d->notify();
+                }(mgr, done));
+            if (!started) {
+                ::close(fds[1]);
+                (void)co_await conn.close();
+                co_return false;
+            }
+            co_await galay::kernel::sleep(std::chrono::milliseconds(5));
+
+            const auto shut = co_await mgr->shutdown(Http2ErrorCode::kNoError);
+            co_await done->wait();
+
+            std::string wire;
+            char buf[4096];
+            while (true) {
+                const ssize_t n = ::recv(fds[1], buf, sizeof(buf), MSG_DONTWAIT);
+                if (n <= 0) {
+                    break;
+                }
+                wire.append(buf, static_cast<size_t>(n));
+            }
+            ::close(fds[1]);
+
+            bool saw_rst_s1 = false;
+            size_t off = 0;
+            while (off + kHttp2FrameHeaderLength <= wire.size()) {
+                const auto fh = Http2FrameHeader::deserialize(
+                    reinterpret_cast<const uint8_t*>(wire.data() + off));
+                if (fh.type == Http2FrameType::RstStream && fh.stream_id == 1) {
+                    saw_rst_s1 = true;
+                }
+                off += kHttp2FrameHeaderLength + fh.length;
+            }
+            co_return shut.has_value() && saw_rst_s1;
+        }());
+        rt.stop();
+        require(ok.has_value() && *ok, "R1-29 shutdown must flush RST_STREAM on wire before close");
+    }
+}
+
 } // namespace
 
 int main()
@@ -675,6 +1040,9 @@ int main()
     test_invalid_headers_retire_stream_in_non_active_mode();
     test_buffered_hpack_decode_error_sends_goaway();
     test_padded_data_frame_counts_padding_in_flow_control();
+    test_h2c_server_ipv6_listener();
+    test_r1_28_async_static_mid_read_rst_and_settings_window_reduction();
+    test_r1_29_shutdown_rst_waiter_flush_and_r1_31_stream_table_bounds();
 
     std::cout << "t27_protocol_correctness PASS\n";
     return 0;

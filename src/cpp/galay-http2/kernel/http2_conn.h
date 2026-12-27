@@ -47,10 +47,10 @@ namespace galay::http2
 using namespace galay::kernel;
 using ::galay::utils::Bytes;
 using ::galay::utils::RingBuffer;
-using ::galay::utils::RingBufferBackendStrategy;
+using Http2RingBuffer = RingBuffer<::galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>;
 
 // 前向声明 StreamManager
-template<typename SocketType, RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
+template<typename SocketType>
 class Http2StreamManagerImpl;
 
 // 类型特征：检测是否是 SslSocket
@@ -232,6 +232,8 @@ struct Http2RuntimeConfig
     std::chrono::milliseconds graceful_shutdown_timeout{5000};
     uint32_t flow_control_target_window = kDefaultInitialWindowSize;
     Http2FlowControlStrategy flow_control_strategy;
+    size_t max_body_size = 16 * 1024 * 1024;
+    bool stream_frame_queue_enabled = true;
     std::vector<H2StaticRoute> static_routes;
     std::vector<H2StaticFileMount> static_file_mounts;
 
@@ -270,6 +272,9 @@ struct Http2RuntimeConfig
         if constexpr (requires { config.flow_control_strategy; }) {
             flow_control_strategy = config.flow_control_strategy;
         }
+        if constexpr (requires { config.max_body_size; }) {
+            max_body_size = config.max_body_size;
+        }
         if constexpr (requires { config.static_routes; }) {
             static_routes = config.static_routes;
             for (auto& route : static_routes) {
@@ -288,7 +293,7 @@ struct Http2RuntimeConfig
 };
 
 // 前向声明
-template<typename SocketType, RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
+template<typename SocketType>
 class Http2ConnImpl;
 
 namespace detail {
@@ -487,6 +492,9 @@ public:
     }
 
     std::pair<Entry*, bool> try_emplace(uint32_t stream_id) {
+        if (stream_id == kEmptyKey) {
+            return {nullptr, false};
+        }
         if (m_slots.empty() || (m_entries.size() + 1) * 2 > m_slots.size()) {
             rehash(m_slots.empty() ? 16 : m_slots.size() * 2);
         }
@@ -587,8 +595,7 @@ private:
     std::vector<Slot> m_slots;
 };
 
-template<RingBufferBackendStrategy Strategy>
-inline Http2BufferedFrameStatus inspect_buffered_frame(RingBuffer<Strategy, std::dynamic_extent>& ring_buffer,
+inline Http2BufferedFrameStatus inspect_buffered_frame(Http2RingBuffer& ring_buffer,
                                                      uint32_t max_frame_size) {
     Http2BufferedFrameStatus status;
     if (ring_buffer.readable() < kHttp2FrameHeaderLength) {
@@ -614,66 +621,8 @@ inline Http2BufferedFrameStatus inspect_buffered_frame(RingBuffer<Strategy, std:
     return status;
 }
 
-template<RingBufferBackendStrategy Strategy>
-inline std::expected<Http2Frame::uptr, Http2ErrorCode>
-parse_single_buffered_frame(RingBuffer<Strategy, std::dynamic_extent>& ring_buffer,
-                         uint32_t max_frame_size,
-                         std::vector<uint8_t>& scratch,
-                         bool expecting_continuation = false,
-                         uint32_t continuation_stream_id = 0) {
-    bool batch_expecting = expecting_continuation;
-    uint32_t batch_cont_sid = continuation_stream_id;
-    while (true) {
-        const auto status = inspect_buffered_frame(ring_buffer, max_frame_size);
-        if (status.error.has_value()) {
-            return std::unexpected(*status.error);
-        }
-        if (!status.complete) {
-            return std::unexpected(Http2ErrorCode::kNoError);
-        }
-        if (const auto cont_err = advance_continuation_expectation(
-                status.header, batch_expecting, batch_cont_sid);
-            cont_err.has_value()) {
-            return std::unexpected(*cont_err);
-        }
-        if (!is_known_http2_frame_type(status.header.type)) {
-            ring_buffer.consume(status.total_frame_size);
-            continue;
-        }
-
-        const auto read_iovecs = borrow_read_iovecs(ring_buffer);
-        const auto* first_segment = IoVecWindow::first_non_empty(read_iovecs);
-
-        std::expected<Http2Frame::uptr, Http2ErrorCode> frame_result;
-        if (first_segment != nullptr && first_segment->iov_len >= status.total_frame_size) {
-            frame_result = Http2FrameParser::parse_frame(
-                static_cast<const uint8_t*>(first_segment->iov_base),
-                status.total_frame_size);
-        } else {
-            if (scratch.size() < status.total_frame_size) {
-                scratch.resize(status.total_frame_size);
-            }
-            if (IoVecBytes::copy_prefix(read_iovecs.data(),
-                                       read_iovecs.size(),
-                                       scratch.data(),
-                                       status.total_frame_size) < status.total_frame_size) {
-                return std::unexpected(Http2ErrorCode::kProtocolError);
-            }
-            frame_result = Http2FrameParser::parse_frame(scratch.data(), status.total_frame_size);
-        }
-
-        if (!frame_result.has_value()) {
-            return std::unexpected(frame_result.error());
-        }
-
-        ring_buffer.consume(status.total_frame_size);
-        return frame_result;
-    }
-}
-
-template<RingBufferBackendStrategy Strategy>
 inline std::expected<std::vector<Http2Frame::uptr>, Http2ErrorCode>
-parse_buffered_frame_batch(RingBuffer<Strategy, std::dynamic_extent>& ring_buffer,
+parse_buffered_frame_batch(Http2RingBuffer& ring_buffer,
                         uint32_t max_frame_size,
                         size_t max_frames,
                         std::vector<uint8_t>& scratch,
@@ -692,17 +641,27 @@ parse_buffered_frame_batch(RingBuffer<Strategy, std::dynamic_extent>& ring_buffe
     while (frames.size() < max_frames) {
         const auto status = inspect_buffered_frame(ring_buffer, max_frame_size);
         if (status.error.has_value()) {
+            if (!frames.empty() && !batch_expecting) {
+                break;
+            }
             return std::unexpected(*status.error);
         }
         if (!status.complete) {
             break;
         }
+        bool next_expecting = batch_expecting;
+        uint32_t next_cont_sid = batch_cont_sid;
         if (const auto cont_err = advance_continuation_expectation(
-                status.header, batch_expecting, batch_cont_sid);
+                status.header, next_expecting, next_cont_sid);
             cont_err.has_value()) {
+            if (!frames.empty() && !batch_expecting) {
+                break;
+            }
             return std::unexpected(*cont_err);
         }
         if (!is_known_http2_frame_type(status.header.type)) {
+            batch_expecting = next_expecting;
+            batch_cont_sid = next_cont_sid;
             ring_buffer.consume(status.total_frame_size);
             continue;
         }
@@ -723,15 +682,23 @@ parse_buffered_frame_batch(RingBuffer<Strategy, std::dynamic_extent>& ring_buffe
                                        read_iovecs.size(),
                                        scratch.data(),
                                        status.total_frame_size) < status.total_frame_size) {
+                if (!frames.empty() && !batch_expecting) {
+                    break;
+                }
                 return std::unexpected(Http2ErrorCode::kProtocolError);
             }
             frame_result = Http2FrameParser::parse_frame(scratch.data(), status.total_frame_size);
         }
 
         if (!frame_result.has_value()) {
+            if (!frames.empty() && !batch_expecting) {
+                break;
+            }
             return std::unexpected(frame_result.error());
         }
 
+        batch_expecting = next_expecting;
+        batch_cont_sid = next_cont_sid;
         ring_buffer.consume(status.total_frame_size);
         frames.push_back(std::move(*frame_result));
     }
@@ -739,9 +706,8 @@ parse_buffered_frame_batch(RingBuffer<Strategy, std::dynamic_extent>& ring_buffe
     return frames;
 }
 
-template<RingBufferBackendStrategy Strategy>
 inline std::expected<std::vector<Http2RawFrameView>, Http2ErrorCode>
-parse_buffered_frame_view_batch(RingBuffer<Strategy, std::dynamic_extent>& ring_buffer,
+parse_buffered_frame_view_batch(Http2RingBuffer& ring_buffer,
                             uint32_t max_frame_size,
                             size_t max_frames,
                             bool expecting_continuation = false,
@@ -759,17 +725,27 @@ parse_buffered_frame_view_batch(RingBuffer<Strategy, std::dynamic_extent>& ring_
     while (frames.size() < max_frames) {
         const auto status = inspect_buffered_frame(ring_buffer, max_frame_size);
         if (status.error.has_value()) {
+            if (!frames.empty() && !batch_expecting) {
+                break;
+            }
             return std::unexpected(*status.error);
         }
         if (!status.complete) {
             break;
         }
+        bool next_expecting = batch_expecting;
+        uint32_t next_cont_sid = batch_cont_sid;
         if (const auto cont_err = advance_continuation_expectation(
-                status.header, batch_expecting, batch_cont_sid);
+                status.header, next_expecting, next_cont_sid);
             cont_err.has_value()) {
+            if (!frames.empty() && !batch_expecting) {
+                break;
+            }
             return std::unexpected(*cont_err);
         }
         if (!is_known_http2_frame_type(status.header.type)) {
+            batch_expecting = next_expecting;
+            batch_cont_sid = next_cont_sid;
             ring_buffer.consume(status.total_frame_size);
             continue;
         }
@@ -789,6 +765,9 @@ parse_buffered_frame_view_batch(RingBuffer<Strategy, std::dynamic_extent>& ring_
                                        read_iovecs.size(),
                                        reinterpret_cast<uint8_t*>(frame_bytes.data()),
                                        status.total_frame_size) < status.total_frame_size) {
+                if (!frames.empty() && !batch_expecting) {
+                    break;
+                }
                 return std::unexpected(Http2ErrorCode::kProtocolError);
             }
             frames.emplace_back(status.header,
@@ -797,20 +776,21 @@ parse_buffered_frame_view_batch(RingBuffer<Strategy, std::dynamic_extent>& ring_
                                 status.header.length);
         }
 
+        batch_expecting = next_expecting;
+        batch_cont_sid = next_cont_sid;
         ring_buffer.consume(status.total_frame_size);
     }
 
     return frames;
 }
 
-template<RingBufferBackendStrategy Strategy>
 inline void grow_ring_buffer_preserving_unread(
-    RingBuffer<Strategy, std::dynamic_extent>& buffer,
+    Http2RingBuffer& buffer,
     size_t min_capacity) {
     if (buffer.capacity() >= min_capacity) {
         return;
     }
-    RingBuffer<Strategy, std::dynamic_extent> new_buffer(min_capacity);
+    Http2RingBuffer new_buffer(min_capacity);
     auto read_iovecs = borrow_read_iovecs(buffer);
     for (const auto& iov : read_iovecs) {
         size_t remaining = iov.iov_len;
@@ -835,11 +815,11 @@ inline void grow_ring_buffer_preserving_unread(
     buffer = std::move(new_buffer);
 }
 
-template<typename ValueT, RingBufferBackendStrategy Strategy>
+template<typename ValueT>
 struct Http2ReadStateBase {
     using ResultType = std::expected<ValueT, Http2ErrorCode>;
 
-    Http2ReadStateBase(RingBuffer<Strategy, std::dynamic_extent>& ring_buffer,
+    Http2ReadStateBase(Http2RingBuffer& ring_buffer,
                        Http2Settings& local_settings,
                        bool* peer_closed = nullptr,
                        std::string* last_error_msg = nullptr,
@@ -961,7 +941,7 @@ protected:
         }
     }
 
-    RingBuffer<Strategy, std::dynamic_extent>* m_ring_buffer = nullptr;
+    Http2RingBuffer* m_ring_buffer = nullptr;
     Http2Settings* m_local_settings = nullptr;
     bool* m_peer_closed = nullptr;
     std::string* m_last_error_msg = nullptr;
@@ -973,36 +953,10 @@ protected:
     std::optional<ResultType> m_result;
 };
 
-template<RingBufferBackendStrategy Strategy>
-struct Http2SingleFrameReadState : Http2ReadStateBase<Http2Frame::uptr, Strategy> {
-    using Base = Http2ReadStateBase<Http2Frame::uptr, Strategy>;
-    using Base::Base;
+struct Http2FrameBatchReadState : Http2ReadStateBase<std::vector<Http2Frame::uptr>> {
+    using Base = Http2ReadStateBase<std::vector<Http2Frame::uptr>>;
 
-    bool parse_from_ring_buffer() {
-        auto frame_result = parse_single_buffered_frame(
-            *this->m_ring_buffer,
-            this->m_local_settings->max_frame_size,
-            this->m_scratch,
-            this->m_expecting_continuation ? *this->m_expecting_continuation : false,
-            this->m_continuation_stream_id ? *this->m_continuation_stream_id : 0u);
-        if (!frame_result.has_value()) {
-            if (frame_result.error() == Http2ErrorCode::kNoError) {
-                return false;
-            }
-            this->complete(std::unexpected(frame_result.error()));
-            return true;
-        }
-
-        this->complete(std::move(frame_result));
-        return true;
-    }
-};
-
-template<RingBufferBackendStrategy Strategy>
-struct Http2FrameBatchReadState : Http2ReadStateBase<std::vector<Http2Frame::uptr>, Strategy> {
-    using Base = Http2ReadStateBase<std::vector<Http2Frame::uptr>, Strategy>;
-
-    Http2FrameBatchReadState(RingBuffer<Strategy, std::dynamic_extent>& ring_buffer,
+    Http2FrameBatchReadState(Http2RingBuffer& ring_buffer,
                              Http2Settings& local_settings,
                              size_t max_frames,
                              bool* peer_closed = nullptr,
@@ -1042,11 +996,10 @@ struct Http2FrameBatchReadState : Http2ReadStateBase<std::vector<Http2Frame::upt
     size_t m_max_frames;
 };
 
-template<RingBufferBackendStrategy Strategy>
-struct Http2FrameViewBatchReadState : Http2ReadStateBase<std::vector<Http2RawFrameView>, Strategy> {
-    using Base = Http2ReadStateBase<std::vector<Http2RawFrameView>, Strategy>;
+struct Http2FrameViewBatchReadState : Http2ReadStateBase<std::vector<Http2RawFrameView>> {
+    using Base = Http2ReadStateBase<std::vector<Http2RawFrameView>>;
 
-    Http2FrameViewBatchReadState(RingBuffer<Strategy, std::dynamic_extent>& ring_buffer,
+    Http2FrameViewBatchReadState(Http2RingBuffer& ring_buffer,
                                  Http2Settings& local_settings,
                                  size_t max_frames,
                                  bool* peer_closed = nullptr,
@@ -1511,7 +1464,7 @@ using Http2WriteOperationType =
 /**
  * @brief HTTP/2 连接模板类
  */
-template<typename SocketType, RingBufferBackendStrategy Strategy>
+template<typename SocketType>
 class Http2ConnImpl
 {
 public:
@@ -1534,6 +1487,7 @@ public:
         , m_continuation_stream_id(0)
         , m_is_client(false)
     {
+        m_peer_settings.max_concurrent_streams = std::numeric_limits<uint32_t>::max();
     }
 
     /**
@@ -1556,30 +1510,8 @@ public:
         , m_continuation_stream_id(0)
         , m_is_client(false)
     {
-        // 升级后需要扩展 buffer 大小以适应 HTTP/2
-        if (m_ring_buffer.capacity() < 65536) {
-            // 保留已有数据，扩展容量
-            RingBuffer<Strategy, std::dynamic_extent> new_buffer(65536);
-            // 复制已有数据到新 buffer
-            auto read_iovecs = borrow_read_iovecs(m_ring_buffer);
-            for (const auto& iov : read_iovecs) {
-                size_t remaining = iov.iov_len;
-                const char* src = static_cast<const char*>(iov.iov_base);
-                while (remaining > 0) {
-                    auto write_iovecs = borrow_write_iovecs(new_buffer);
-                    if (write_iovecs.empty()) break;
-                    for (const auto& wv : write_iovecs) {
-                        if (remaining == 0) break;
-                        size_t to_copy = std::min(remaining, wv.iov_len);
-                        std::memcpy(wv.iov_base, src, to_copy);
-                        new_buffer.produce(to_copy);
-                        src += to_copy;
-                        remaining -= to_copy;
-                    }
-                }
-            }
-            m_ring_buffer = std::move(new_buffer);
-        }
+        m_peer_settings.max_concurrent_streams = std::numeric_limits<uint32_t>::max();
+        detail::grow_ring_buffer_preserving_unread(m_ring_buffer, 65536);
     }
 
     /**
@@ -1587,7 +1519,7 @@ public:
      * @param socket 底层 socket
      * @param ring_buffer 环形缓冲区
      */
-    Http2ConnImpl(SocketType&& socket, RingBuffer<Strategy, std::dynamic_extent>&& ring_buffer)
+    Http2ConnImpl(SocketType&& socket, Http2RingBuffer&& ring_buffer)
         : m_socket(std::move(socket))
         , m_ring_buffer(std::move(ring_buffer))
         , m_last_peer_stream_id(0)
@@ -1602,6 +1534,7 @@ public:
         , m_continuation_stream_id(0)
         , m_is_client(false)
     {
+        m_peer_settings.max_concurrent_streams = std::numeric_limits<uint32_t>::max();
     }
 
     ~Http2ConnImpl();
@@ -1805,11 +1738,18 @@ public:
     }
     
     Http2Stream::ptr create_stream(uint32_t stream_id, Http2Stream::ptr stream = nullptr) {
+        if (stream_id == 0 || stream_id > kMaxStreamId) {
+            return nullptr;
+        }
         auto [entry, inserted] = m_streams.try_emplace(stream_id);
+        if (entry == nullptr) {
+            return nullptr;
+        }
         if (inserted || !entry->stream) {
             entry->stream = stream ? std::move(stream) : Http2Stream::create(stream_id);
             entry->stream->m_send_window = static_cast<int32_t>(m_peer_settings.initial_window_size);
             entry->stream->m_recv_window = static_cast<int32_t>(m_local_settings.initial_window_size);
+            entry->stream->set_frame_queue_enabled(m_runtime_config.stream_frame_queue_enabled);
         }
         return entry->stream;
     }
@@ -1838,8 +1778,10 @@ public:
     uint32_t next_local_stream_id() {
         if (m_last_local_stream_id == 0) {
             m_last_local_stream_id = 2;
-        } else {
+        } else if (m_last_local_stream_id <= kMaxStreamId - 2u) {
             m_last_local_stream_id += 2;
+        } else {
+            m_last_local_stream_id = kMaxStreamId + 1u;
         }
         return m_last_local_stream_id;
     }
@@ -1973,18 +1915,18 @@ public:
     }
 
     // StreamManager 访问（需要 include stream_manager.h 后才能使用）
-    Http2StreamManagerImpl<SocketType, Strategy>* stream_manager() { return m_stream_manager.get(); }
+    Http2StreamManagerImpl<SocketType>* stream_manager() { return m_stream_manager.get(); }
     void init_stream_manager() {
         if (!m_stream_manager) {
-            m_stream_manager = std::make_unique<Http2StreamManagerImpl<SocketType, Strategy>>(*this);
+            m_stream_manager = std::make_unique<Http2StreamManagerImpl<SocketType>>(*this);
         }
     }
 
     /**
      * @brief 获取接收缓冲区引用
-     * @return RingBuffer<Strategy, std::dynamic_extent>& 引用
+     * @return Http2RingBuffer& 引用
      */
-    RingBuffer<Strategy, std::dynamic_extent>& ring_buffer() { return m_ring_buffer; }
+    Http2RingBuffer& ring_buffer() { return m_ring_buffer; }
 
     /**
      * @brief 将数据放入接收缓冲区
@@ -2036,23 +1978,6 @@ public:
     }
 
     // ==================== 帧读写（返回可 co_await 的 operation） ====================
-    
-    /**
-     * @brief 获取帧读取 operation
-     * @return 单帧读取等待体，通过 co_await 取得帧或读取错误
-     */
-    auto read_frame() {
-        return detail::build_read_operation(
-            m_socket,
-            detail::Http2SingleFrameReadState(
-                m_ring_buffer,
-                m_local_settings,
-                &m_peer_closed,
-                &m_last_read_error,
-                &m_closing,
-                &m_expecting_continuation,
-                &m_continuation_stream_id));
-    }
 
     /**
      * @brief 获取批量帧读取 operation
@@ -2321,54 +2246,11 @@ public:
         return write_raw(std::move(bytes));
     }
 
-    struct PushPromisePrepareResult {
-        uint32_t promised_stream_id;
-        detail::Http2WriteOperationType<SocketType> send_operation;
-    };
-    
-    /**
-     * @brief 创建推送流并准备 PUSH_PROMISE
-     * @param stream_id 流标识符
-     * @param method 方法名称
-     * @param path 路径
-     * @param authority 请求目标主机与端口
-     * @param scheme 请求协议方案
-     * @return 推送准备结果；如果推送被禁用返回 nullopt
-     */
-    std::optional<PushPromisePrepareResult> prepare_push_promise(
-        uint32_t stream_id,
-        const std::string& method,
-        const std::string& path,
-        const std::string& authority,
-        const std::string& scheme = "http")
-    {
-        if (!m_peer_settings.enable_push) {
-            return std::nullopt;
-        }
-        
-        uint32_t promised_stream_id = next_local_stream_id();
-        
-        std::vector<Http2HeaderField> headers;
-        headers.push_back({":method", method});
-        headers.push_back({":path", path});
-        headers.push_back({":authority", authority});
-        headers.push_back({":scheme", scheme});
-        
-        // 创建推送流
-        auto push_stream = create_stream(promised_stream_id);
-        push_stream->set_state(Http2StreamState::ReservedLocal);
-        
-        return PushPromisePrepareResult{
-            promised_stream_id,
-            send_push_promise(stream_id, promised_stream_id, headers)
-        };
-    }
-
 private:
-    friend class Http2StreamManagerImpl<SocketType, Strategy>;
+    friend class Http2StreamManagerImpl<SocketType>;
 
     SocketType m_socket;
-    RingBuffer<Strategy, std::dynamic_extent> m_ring_buffer;
+    Http2RingBuffer m_ring_buffer;
     std::vector<uint8_t> m_parse_buffer;  // 用于跨 iovec 边界的帧解析
 
     // 连接设置
@@ -2408,7 +2290,7 @@ private:
     uint32_t m_continuation_stream_id;
 
     // StreamManager
-    std::unique_ptr<Http2StreamManagerImpl<SocketType, Strategy>> m_stream_manager;
+    std::unique_ptr<Http2StreamManagerImpl<SocketType>> m_stream_manager;
 
     void detach_streams();
     void rebind_attached_state() noexcept;
@@ -2420,6 +2302,65 @@ using Http2Conn = Http2ConnImpl<galay::async::AsyncTcpSocket>;
 using Http2sConn = Http2ConnImpl<galay::ssl::SslSocket>;
 #endif
 
+/**
+ * @brief h2c / h2 客户端共享协议与连接运行时配置基类
+ */
+struct Http2ClientConfigBase
+{
+    bool tcp_no_delay = true;
+    uint32_t max_concurrent_streams = 100;
+    uint32_t initial_window_size = 65535;
+    uint32_t max_frame_size = 16384;
+    uint32_t max_header_list_size = 8192;
+    bool ping_enabled = true;
+    std::chrono::milliseconds ping_interval{30000};
+    std::chrono::milliseconds ping_timeout{10000};
+    std::chrono::milliseconds settings_ack_timeout{10000};
+    std::chrono::milliseconds graceful_shutdown_rtt{100};
+    std::chrono::milliseconds graceful_shutdown_timeout{5000};
+    uint32_t flow_control_target_window = kDefaultInitialWindowSize;
+    Http2FlowControlStrategy flow_control_strategy;
+    size_t max_body_size = 16 * 1024 * 1024;
+};
+
+/**
+ * @brief h2c / h2 客户端共享 CRTP builder 基类
+ */
+template<typename Derived, typename Config>
+class Http2ClientBuilderBase
+{
+public:
+    Derived& tcp_no_delay(bool v) { m_config.tcp_no_delay = v; return self(); }
+    Derived& max_concurrent_streams(uint32_t v) { m_config.max_concurrent_streams = v; return self(); }
+    Derived& initial_window_size(uint32_t v) { m_config.initial_window_size = v; return self(); }
+    Derived& max_frame_size(uint32_t v) { m_config.max_frame_size = v; return self(); }
+    Derived& max_header_list_size(uint32_t v) { m_config.max_header_list_size = v; return self(); }
+    Derived& ping_enabled(bool v) { m_config.ping_enabled = v; return self(); }
+    Derived& ping_interval(std::chrono::milliseconds v) { m_config.ping_interval = v; return self(); }
+    Derived& ping_timeout(std::chrono::milliseconds v) { m_config.ping_timeout = v; return self(); }
+    Derived& settings_ack_timeout(std::chrono::milliseconds v) { m_config.settings_ack_timeout = v; return self(); }
+    Derived& graceful_shutdown_rtt(std::chrono::milliseconds v) { m_config.graceful_shutdown_rtt = v; return self(); }
+    Derived& graceful_shutdown_timeout(std::chrono::milliseconds v) { m_config.graceful_shutdown_timeout = v; return self(); }
+    Derived& flow_control_target_window(uint32_t v) { m_config.flow_control_target_window = v; return self(); }
+    Derived& flow_control_strategy(Http2FlowControlStrategy v) {
+        m_config.flow_control_strategy = std::move(v);
+        return self();
+    }
+    Derived& max_body_size(size_t v) { m_config.max_body_size = v; return self(); }
+
+    Config build_config() const {
+        return Http2Conn::normalize_settings_config(m_config);
+    }
+
+protected:
+    Http2ClientBuilderBase() = default;
+    explicit Http2ClientBuilderBase(Config config) : m_config(std::move(config)) {}
+
+    Derived& self() noexcept { return static_cast<Derived&>(*this); }
+
+    Config m_config;
+};
+
 } // namespace galay::http2
 
 // Http2StreamManager 的完整定义（解决 unique_ptr 析构需要完整类型的问题）
@@ -2428,14 +2369,14 @@ using Http2sConn = Http2ConnImpl<galay::ssl::SslSocket>;
 namespace galay::http2
 {
 
-template<typename SocketType, RingBufferBackendStrategy Strategy>
-Http2ConnImpl<SocketType, Strategy>::~Http2ConnImpl()
+template<typename SocketType>
+Http2ConnImpl<SocketType>::~Http2ConnImpl()
 {
     detach_streams();
 }
 
-template<typename SocketType, RingBufferBackendStrategy Strategy>
-void Http2ConnImpl<SocketType, Strategy>::detach_streams()
+template<typename SocketType>
+void Http2ConnImpl<SocketType>::detach_streams()
 {
     m_streams.for_each([](uint32_t, Http2Stream::ptr& stream) {
         if (stream && stream->m_io_attached) {
@@ -2444,8 +2385,8 @@ void Http2ConnImpl<SocketType, Strategy>::detach_streams()
     });
 }
 
-template<typename SocketType, RingBufferBackendStrategy Strategy>
-void Http2ConnImpl<SocketType, Strategy>::rebind_attached_state() noexcept
+template<typename SocketType>
+void Http2ConnImpl<SocketType>::rebind_attached_state() noexcept
 {
     m_streams.for_each([this](uint32_t, Http2Stream::ptr& stream) {
         if (stream && stream->m_io_attached) {
@@ -2459,8 +2400,8 @@ void Http2ConnImpl<SocketType, Strategy>::rebind_attached_state() noexcept
     }
 }
 
-template<typename SocketType, RingBufferBackendStrategy Strategy>
-Http2ConnImpl<SocketType, Strategy>::Http2ConnImpl(Http2ConnImpl&& other) noexcept
+template<typename SocketType>
+Http2ConnImpl<SocketType>::Http2ConnImpl(Http2ConnImpl&& other) noexcept
     : m_socket(std::move(other.m_socket))
     , m_ring_buffer(std::move(other.m_ring_buffer))
     , m_parse_buffer(std::move(other.m_parse_buffer))
@@ -2493,8 +2434,8 @@ Http2ConnImpl<SocketType, Strategy>::Http2ConnImpl(Http2ConnImpl&& other) noexce
     rebind_attached_state();
 }
 
-template<typename SocketType, RingBufferBackendStrategy Strategy>
-Http2ConnImpl<SocketType, Strategy>& Http2ConnImpl<SocketType, Strategy>::operator=(
+template<typename SocketType>
+Http2ConnImpl<SocketType>& Http2ConnImpl<SocketType>::operator=(
     Http2ConnImpl&& other) noexcept
 {
     if (this == &other) {

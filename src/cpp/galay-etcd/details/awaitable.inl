@@ -274,6 +274,19 @@ details::JsonOpAwaitableBase::JsonOpAwaitableBase(AsyncEtcdClient& client)
 {
 }
 
+bool details::JsonOpAwaitableBase::fail_if_disconnected()
+{
+    if (!m_client->m_connected ||
+        m_client->m_socket == nullptr ||
+        m_client->m_http_session == nullptr) {
+        ++m_client->m_stats.requests;
+        ++m_client->m_stats.request_failures;
+        m_client->set_error(EtcdErrorType::kNotConnected, "etcd client is not connected");
+        return true;
+    }
+    return false;
+}
+
 void details::JsonOpAwaitableBase::start_post(
     std::string api_path,
     std::string body,
@@ -305,12 +318,15 @@ std::expected<std::string, EtcdError> details::JsonOpAwaitableBase::resume_post(
 }
 
 details::PutAwaitable::PutAwaitable(AsyncEtcdClient& client,
-                                   std::string key,
-                                   std::string value,
+                                   std::string_view key,
+                                   std::string_view value,
                                    std::optional<int64_t> lease_id)
     : JsonOpAwaitableBase(client)
 {
     m_client->reset_last_operation();
+    if (fail_if_disconnected()) {
+        return;
+    }
     if (m_client->needs_password_auth_flow()) {
         auto body = build_put_request_body(key, value, lease_id);
         if (!body.has_value()) {
@@ -322,13 +338,12 @@ details::PutAwaitable::PutAwaitable(AsyncEtcdClient& client,
     }
 
     std::string serialized;
-    const std::string token = m_client->current_auth_token();
     auto built = serialize_put_http_request(
         serialized,
         m_client->m_api_prefix,
         m_client->m_host_header,
         m_client->m_network_config.keepalive,
-        token,
+        m_client->static_auth_token_view(),
         key,
         value,
         lease_id);
@@ -718,12 +733,15 @@ EtcdBoolResult details::CloseAwaitable::await_resume()
 }
 
 details::GetAwaitable::GetAwaitable(AsyncEtcdClient& client,
-                                   std::string key,
+                                   std::string_view key,
                                    bool prefix,
                                    std::optional<int64_t> limit)
     : JsonOpAwaitableBase(client)
 {
     m_client->reset_last_operation();
+    if (fail_if_disconnected()) {
+        return;
+    }
     if (m_client->needs_password_auth_flow()) {
         auto body = build_get_request_body(key, prefix, limit);
         if (!body.has_value()) {
@@ -735,13 +753,12 @@ details::GetAwaitable::GetAwaitable(AsyncEtcdClient& client,
     }
 
     std::string serialized;
-    const std::string token = m_client->current_auth_token();
     auto built = serialize_get_http_request(
         serialized,
         m_client->m_api_prefix,
         m_client->m_host_header,
         m_client->m_network_config.keepalive,
-        token,
+        m_client->static_auth_token_view(),
         key,
         prefix,
         limit);
@@ -775,11 +792,14 @@ EtcdGetResult details::GetAwaitable::await_resume()
 }
 
 details::DeleteAwaitable::DeleteAwaitable(AsyncEtcdClient& client,
-                                         std::string key,
+                                         std::string_view key,
                                          bool prefix)
     : JsonOpAwaitableBase(client)
 {
     m_client->reset_last_operation();
+    if (fail_if_disconnected()) {
+        return;
+    }
     if (m_client->needs_password_auth_flow()) {
         auto body = build_delete_request_body(key, prefix);
         if (!body.has_value()) {
@@ -791,13 +811,12 @@ details::DeleteAwaitable::DeleteAwaitable(AsyncEtcdClient& client,
     }
 
     std::string serialized;
-    const std::string token = m_client->current_auth_token();
     auto built = serialize_delete_http_request(
         serialized,
         m_client->m_api_prefix,
         m_client->m_host_header,
         m_client->m_network_config.keepalive,
-        token,
+        m_client->static_auth_token_view(),
         key,
         prefix);
     if (!built.has_value()) {
@@ -834,6 +853,9 @@ details::GrantLeaseAwaitable::GrantLeaseAwaitable(
     : JsonOpAwaitableBase(client)
 {
     m_client->reset_last_operation();
+    if (fail_if_disconnected()) {
+        return;
+    }
     if (m_client->needs_password_auth_flow()) {
         auto body = build_lease_grant_request_body(ttl_seconds);
         if (!body.has_value()) {
@@ -845,13 +867,12 @@ details::GrantLeaseAwaitable::GrantLeaseAwaitable(
     }
 
     std::string serialized;
-    const std::string token = m_client->current_auth_token();
     auto built = serialize_lease_grant_http_request(
         serialized,
         m_client->m_api_prefix,
         m_client->m_host_header,
         m_client->m_network_config.keepalive,
-        token,
+        m_client->static_auth_token_view(),
         ttl_seconds);
     if (!built.has_value()) {
         m_client->set_error(built.error());
@@ -888,6 +909,9 @@ details::KeepAliveAwaitable::KeepAliveAwaitable(
     , m_lease_id(lease_id)
 {
     m_client->reset_last_operation();
+    if (fail_if_disconnected()) {
+        return;
+    }
     std::optional<std::chrono::milliseconds> timeout = std::nullopt;
     if (!m_client->m_network_config.is_request_timeout_enabled()) {
         timeout = std::chrono::seconds(5);
@@ -905,14 +929,13 @@ details::KeepAliveAwaitable::KeepAliveAwaitable(
     }
 
     std::string serialized;
-    const std::string token = m_client->current_auth_token();
     auto built = serialize_lease_id_http_request(
         serialized,
         m_client->m_api_prefix,
         "lease/keepalive",
         m_client->m_host_header,
         m_client->m_network_config.keepalive,
-        token,
+        m_client->static_auth_token_view(),
         m_lease_id);
     if (!built.has_value()) {
         ++m_client->m_stats.lease_keepalive_failures;
@@ -953,6 +976,9 @@ details::RevokeLeaseAwaitable::RevokeLeaseAwaitable(
     : JsonOpAwaitableBase(client)
 {
     m_client->reset_last_operation();
+    if (fail_if_disconnected()) {
+        return;
+    }
     if (m_client->needs_password_auth_flow()) {
         auto body = build_lease_revoke_request_body(lease_id);
         if (!body.has_value()) {
@@ -964,14 +990,13 @@ details::RevokeLeaseAwaitable::RevokeLeaseAwaitable(
     }
 
     std::string serialized;
-    const std::string token = m_client->current_auth_token();
     auto built = serialize_lease_id_http_request(
         serialized,
         m_client->m_api_prefix,
         "lease/revoke",
         m_client->m_host_header,
         m_client->m_network_config.keepalive,
-        token,
+        m_client->static_auth_token_view(),
         lease_id);
     if (!built.has_value()) {
         m_client->set_error(built.error());
@@ -1007,6 +1032,9 @@ details::PipelineAwaitable::PipelineAwaitable(AsyncEtcdClient& client,
     : JsonOpAwaitableBase(client)
 {
     m_client->reset_last_operation();
+    if (fail_if_disconnected()) {
+        return;
+    }
     m_operation_types.reserve(operations.size());
     for (const auto& op : operations) {
         m_operation_types.push_back(op.type);
@@ -1023,13 +1051,12 @@ details::PipelineAwaitable::PipelineAwaitable(AsyncEtcdClient& client,
     }
 
     std::string serialized;
-    const std::string token = m_client->current_auth_token();
     auto built = serialize_txn_http_request(
         serialized,
         m_client->m_api_prefix,
         m_client->m_host_header,
         m_client->m_network_config.keepalive,
-        token,
+        m_client->static_auth_token_view(),
         operations);
     if (!built.has_value()) {
         m_client->set_error(built.error());

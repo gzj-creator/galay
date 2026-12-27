@@ -17,6 +17,7 @@
 #include <functional>
 #include <istream>
 #include <memory>
+#include <optional>
 #include <ostream>
 #include <string>
 #include <unordered_map>
@@ -103,12 +104,11 @@ public:
                                std::expected<SubscriptionFilter, McpError>& result);
 
 private:
-    struct CachedToolDefinition {
-        Tool tool;
-        std::vector<HeaderAnnotation> annotations;
-    };
+    using ToolHeaderAnnotations = std::unordered_map<std::string, std::vector<HeaderAnnotation>>;
 
-    kernel::Task<void> request(std::string method, std::string fields,
+    kernel::Task<void> request(std::string method,
+                               std::optional<std::string> target_name,
+                               std::optional<std::string> raw_arguments,
                                std::expected<std::string, McpError>& result);
 #ifdef GALAY_SSL_FEATURE_ENABLED
     ConnectAwaitable connect_https();
@@ -125,8 +125,7 @@ private:
     std::unique_ptr<http::HttpsSession> m_httpsSession;
 #endif
     ClientConfig m_config;
-    using ToolDefinitions = std::unordered_map<std::string, CachedToolDefinition>;
-    ToolDefinitions m_toolDefinitions;
+    ToolHeaderAnnotations m_tool_annotations;
     std::string m_url;
     kernel::Scheduler* const m_owner;
     std::int64_t m_nextId{0};

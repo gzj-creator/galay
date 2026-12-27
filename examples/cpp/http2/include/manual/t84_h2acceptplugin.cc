@@ -255,9 +255,8 @@ void test_h2c_accept_plugin_blocks_before_downstream_plugin()
     }
 
     if (const auto started = server.start(); !started) {
-
         std::cerr << "Server startup failed: " << started.error().message << '\n';
-
+        fail("h2c server failed to start");
     }
 
     open_and_close(port);
@@ -315,9 +314,8 @@ void test_h2_accept_plugin_blocks_before_downstream_plugin()
     }
 
     if (const auto started = server.start(); !started) {
-
         std::cerr << "Server startup failed: " << started.error().message << '\n';
-
+        fail("h2 server failed to start");
     }
 
     open_and_close(port);

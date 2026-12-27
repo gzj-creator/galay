@@ -6,7 +6,6 @@
  *
  * @details 提供 HTTP 各方法（GET/POST/PUT/DELETE 等）的默认请求构造，
  * 以及所有标准 HTTP 状态码对应的默认 HTML 响应构造。
- * 同时提供 WebSocket 升级握手相关的辅助方法。
  *
  * 使用方式：
  * @code
@@ -498,29 +497,6 @@ public:
      *          若状态码不在已知范围内，返回 500 Internal Server Error
      */
     static HttpResponse default_http_response(HttpStatusCode code);
-
-    // ==================== WebSocket 相关 ====================
-
-    /**
-     * @brief 构造 WebSocket 协议升级响应
-     * @param[in] clientKey 客户端发送的 Sec-WebSocket-Key 头部值
-     * @return 构造好的 HttpResponse 对象
-     * @details 当启用 ENABLE_WEBSOCKET 时，返回 101 Switching Protocol 响应，
-     *          包含 Upgrade、Connection、Sec-WebSocket-Accept 等头部。
-     *          当未启用 WebSocket 时，返回 501 Not Implemented。
-     */
-    static HttpResponse create_web_socket_upgrade_response(const std::string& clientKey);
-
-private:
-    /**
-     * @brief 生成 WebSocket Accept Key
-     * @param[in] clientKey 客户端的 Sec-WebSocket-Key
-     * @return 经过 SHA-1 哈希并 Base64 编码后的服务端 accept key
-     * @details 按照 RFC 6455 规范，将 clientKey 与固定的 magic string 拼接后
-     *          进行 SHA-1 哈希，再进行 Base64 编码。
-     *          当未启用 ENABLE_WEBSOCKET 时返回空字符串。
-     */
-    static std::string generate_web_socket_accept_key(const std::string& clientKey);
 };
 }
 

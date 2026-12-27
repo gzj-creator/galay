@@ -114,6 +114,7 @@
 - `SslContext(SslContext&& other) noexcept`
 - `SslContext& operator=(SslContext&& other) noexcept`
 - `bool is_valid() const`
+- `bool is_server() const noexcept`
 - `SSL_CTX* native() const`
 - `const SslError& error() const`
 

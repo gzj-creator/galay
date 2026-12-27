@@ -27,7 +27,19 @@ static std::string flatten_iovecs(const std::array<struct iovec, 2>& iovecs, siz
     return out;
 }
 
+static std::vector<Http2OutgoingFrame> drain_channel(
+    const std::shared_ptr<galay::mpsc::UnboundedChannel<Http2OutgoingFrame>>& channel) {
+    std::vector<Http2OutgoingFrame> out;
+    while (auto item = channel->try_recv()) {
+        out.push_back(std::move(*item));
+    }
+    return out;
+}
+
 int main() {
+    static_assert(sizeof(Http2OutgoingFrame) <= 120,
+                  "R1-66: Http2OutgoingFrame must merge header_bytes into inline_bytes and owned_payload into serialized");
+
     static_assert(requires(std::array<char, kHttp2FrameHeaderLength> header) {
         { Http2OutgoingFrame::segmented(header, std::string("abc")) } -> std::same_as<Http2OutgoingFrame>;
     }, "Http2OutgoingFrame must expose segmented(header, owned_payload)");
@@ -101,9 +113,19 @@ int main() {
     assert(serialized_count == 1);
     assert(flatten_iovecs(serialized_iovecs, serialized_count) == "serialized");
 
-    std::vector<Http2OutgoingFrame> send_queue;
+    const auto empty_data_header = Http2FrameBuilder::data_header_bytes(9, 0, true);
+    auto empty_segmented = Http2OutgoingFrame::segmented(empty_data_header, std::string{});
+    assert(!empty_segmented.is_empty());
+    assert(empty_segmented.is_segmented());
+    assert(empty_segmented.serialized_size() == kHttp2FrameHeaderLength);
+    assert(empty_segmented.flatten() == Http2FrameBuilder::data_bytes(9, "", true));
+    std::array<struct iovec, 2> empty_seg_iovecs{};
+    assert(empty_segmented.export_iovecs(empty_seg_iovecs) == 1);
+    assert(flatten_iovecs(empty_seg_iovecs, 1) == Http2FrameBuilder::data_bytes(9, "", true));
+
+    auto send_channel = std::make_shared<galay::mpsc::UnboundedChannel<Http2OutgoingFrame>>();
     auto stream = Http2Stream::create(11);
-    stream->attach_io(&send_queue, nullptr, nullptr);
+    stream->attach_io(send_channel, nullptr, nullptr);
 
     HpackEncoder encoder;
     const std::string encoded_headers = encoder.encode({
@@ -114,6 +136,7 @@ int main() {
     auto shared_data = std::make_shared<const std::string>("xyz");
 
     stream->send_encoded_headers(std::string(encoded_headers), true, true);
+    auto send_queue = drain_channel(send_channel);
 
     assert(send_queue.size() == 1);
     assert(stream->is_end_stream_sent());
@@ -122,10 +145,11 @@ int main() {
     assert(send_queue.back().flatten() ==
            Http2FrameBuilder::headers_bytes(11, encoded_headers, true, true));
 
-    std::vector<Http2OutgoingFrame> shared_send_queue;
+    auto shared_send_channel = std::make_shared<galay::mpsc::UnboundedChannel<Http2OutgoingFrame>>();
     auto shared_header_stream = Http2Stream::create(13);
-    shared_header_stream->attach_io(&shared_send_queue, nullptr, nullptr);
+    shared_header_stream->attach_io(shared_send_channel, nullptr, nullptr);
     shared_header_stream->send_encoded_headers(shared_headers, true, true);
+    auto shared_send_queue = drain_channel(shared_send_channel);
     assert(shared_send_queue.size() == 1);
     std::array<struct iovec, 2> shared_header_frame_iovecs{};
     const size_t shared_header_frame_count =
@@ -135,10 +159,11 @@ int main() {
     assert(shared_send_queue.back().flatten() ==
            Http2FrameBuilder::headers_bytes(13, *shared_headers, true, true));
 
-    std::vector<Http2OutgoingFrame> shared_data_queue;
+    auto shared_data_channel = std::make_shared<galay::mpsc::UnboundedChannel<Http2OutgoingFrame>>();
     auto shared_data_stream = Http2Stream::create(15);
-    shared_data_stream->attach_io(&shared_data_queue, nullptr, nullptr);
+    shared_data_stream->attach_io(shared_data_channel, nullptr, nullptr);
     shared_data_stream->send_data(shared_data, true);
+    auto shared_data_queue = drain_channel(shared_data_channel);
     assert(shared_data_queue.size() == 1);
     std::array<struct iovec, 2> shared_data_frame_iovecs{};
     const size_t shared_data_frame_count =
@@ -148,27 +173,29 @@ int main() {
     assert(shared_data_queue.back().flatten() ==
            Http2FrameBuilder::data_bytes(15, *shared_data, true));
 
-    std::vector<Http2OutgoingFrame> chunk_queue;
+    auto chunk_channel = std::make_shared<galay::mpsc::UnboundedChannel<Http2OutgoingFrame>>();
     auto chunk_stream = Http2Stream::create(17);
-    chunk_stream->attach_io(&chunk_queue, nullptr, nullptr);
+    chunk_stream->attach_io(chunk_channel, nullptr, nullptr);
     std::vector<std::string> chunks;
     chunks.push_back("he");
     chunks.push_back("llo");
     chunk_stream->send_data_chunks(std::move(chunks), true);
+    auto chunk_queue = drain_channel(chunk_channel);
     assert(chunk_queue.size() == 2);
     assert(chunk_queue[0].is_segmented());
     assert(chunk_queue[1].is_segmented());
     assert(chunk_queue[0].flatten() == Http2FrameBuilder::data_bytes(17, "he", false));
     assert(chunk_queue[1].flatten() == Http2FrameBuilder::data_bytes(17, "llo", true));
 
-    std::vector<Http2OutgoingFrame> combined_queue;
+    auto combined_channel = std::make_shared<galay::mpsc::UnboundedChannel<Http2OutgoingFrame>>();
     auto combined_stream = Http2Stream::create(19);
     HpackEncoder combined_encoder;
-    combined_stream->attach_io(&combined_queue, &combined_encoder, nullptr);
+    combined_stream->attach_io(combined_channel, &combined_encoder, nullptr);
     combined_stream->send_headers_and_data({
         {":status", "200"},
         {"content-length", "3"},
     }, std::string("hey"), true);
+    auto combined_queue = drain_channel(combined_channel);
     assert(combined_queue.size() == 2);
     assert(combined_queue[0].is_segmented());
     assert(combined_queue[1].is_segmented());
@@ -181,19 +208,21 @@ int main() {
            Http2FrameBuilder::headers_bytes(19, combined_header_block, false, true));
     assert(combined_queue[1].flatten() == Http2FrameBuilder::data_bytes(19, "hey", true));
 
-    std::vector<Http2OutgoingFrame> encoded_combined_queue;
+    auto encoded_combined_channel = std::make_shared<galay::mpsc::UnboundedChannel<Http2OutgoingFrame>>();
     auto encoded_combined_stream = Http2Stream::create(21);
-    encoded_combined_stream->attach_io(&encoded_combined_queue, nullptr, nullptr);
+    encoded_combined_stream->attach_io(encoded_combined_channel, nullptr, nullptr);
     encoded_combined_stream->send_encoded_headers_and_data(std::string(encoded_headers), std::string("xyz"), true);
+    auto encoded_combined_queue = drain_channel(encoded_combined_channel);
     assert(encoded_combined_queue.size() == 2);
     assert(encoded_combined_queue[0].flatten() ==
            Http2FrameBuilder::headers_bytes(21, encoded_headers, false, true));
     assert(encoded_combined_queue[1].flatten() == Http2FrameBuilder::data_bytes(21, "xyz", true));
 
-    std::vector<Http2OutgoingFrame> shared_encoded_combined_queue;
+    auto shared_encoded_combined_channel = std::make_shared<galay::mpsc::UnboundedChannel<Http2OutgoingFrame>>();
     auto shared_encoded_combined_stream = Http2Stream::create(23);
-    shared_encoded_combined_stream->attach_io(&shared_encoded_combined_queue, nullptr, nullptr);
+    shared_encoded_combined_stream->attach_io(shared_encoded_combined_channel, nullptr, nullptr);
     shared_encoded_combined_stream->send_encoded_headers_and_data(shared_headers, std::string("xyz"), true);
+    auto shared_encoded_combined_queue = drain_channel(shared_encoded_combined_channel);
     assert(shared_encoded_combined_queue.size() == 2);
     std::array<struct iovec, 2> shared_encoded_header_iovecs{};
     const size_t shared_encoded_header_count =

@@ -43,13 +43,18 @@ Task<void> handle_stream(Http2Stream::ptr stream) {
     auto& req = stream->request();
 
 
-    // 构建响应（echo body）
-    co_await stream->reply_header(
+    auto header_sent = co_await stream->reply_header(
         Http2Headers().status(200).content_type("text/plain")
             .server("Galay-H2c-Echo/1.0").content_length(req.body.size()),
         req.body.empty());
+    if (!header_sent) {
+        co_return;
+    }
     if (!req.body.empty()) {
-        co_await stream->reply_data(req.take_single_body_chunk(), true);
+        auto body_sent = co_await stream->reply_data(req.take_single_body_chunk(), true);
+        if (!body_sent) {
+            co_return;
+        }
     }
 
     co_return;
@@ -69,34 +74,31 @@ int main(int argc, char* argv[]) {
     signal(SIGINT, signal_handler);
     signal(SIGTERM, signal_handler);
 
-    try {
-        H2cServer server(H2cServerBuilder<>()
-            .host("0.0.0.0")
-            .port(static_cast<uint16_t>(port))
-            .io_scheduler_count(4)
-            .max_concurrent_streams(100)
-            .enable_push(false)
-            .build_config());
+    H2cServer server(H2cServerBuilder<>()
+        .host("0.0.0.0")
+        .port(static_cast<uint16_t>(port))
+        .io_scheduler_count(4)
+        .max_concurrent_streams(100)
+        .enable_push(false)
+        .build_config());
 
-        std::cout << "Server running on http://0.0.0.0:" << port << "\n";
-        std::cout << "Test: curl --http2-prior-knowledge http://localhost:" << port << "/echo -d \"Hello\"\n";
-        std::cout << "Press Ctrl+C to stop\n";
-        std::cout << "========================================\n";
-
-        server.start(handle_stream);
-
-        while (g_running) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        }
-
-        std::cout << "\nTotal requests: " << g_requests << "\n";
-        server.stop();
-        std::cout << "Server stopped.\n";
-
-    } catch (const std::exception& e) {
-        std::cerr << "Error: " << e.what() << "\n";
+    if (const auto started = server.start(handle_stream); !started) {
+        std::cerr << "Server startup failed: " << started.error().message << "\n";
         return 1;
     }
+
+    std::cout << "Server running on http://0.0.0.0:" << port << "\n";
+    std::cout << "Test: curl --http2-prior-knowledge http://localhost:" << port << "/echo -d \"Hello\"\n";
+    std::cout << "Press Ctrl+C to stop\n";
+    std::cout << "========================================\n";
+
+    while (g_running) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+
+    std::cout << "\nTotal requests: " << g_requests << "\n";
+    server.stop();
+    std::cout << "Server stopped.\n";
 
     return 0;
 }

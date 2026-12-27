@@ -24,6 +24,11 @@ int expect(bool condition, const char* message)
     return 0;
 }
 
+std::filesystem::path project_root()
+{
+    return std::filesystem::path(__FILE__).parent_path().parent_path().parent_path().parent_path();
+}
+
 std::filesystem::path temp_path(const std::string& name)
 {
     auto dir = std::filesystem::temp_directory_path();
@@ -107,7 +112,8 @@ int main()
                             "server.port = 12.0", "server = true", "'' = 1",
                             "governance.rate_limit.invalid = 1", "[unknown]\nvalue = 1",
                             "[unknown]", "server.host = \"\\U00110000\"",
-                            "retry.require_idempotent = 1", "server.host = \"\\uD800\""}) {
+                            "retry.require_idempotent = 1", "server.host = \"\\uD800\"",
+                            "[benchmark]\nrequests = 1000\n"}) {
         const auto malformed = load_text(text);
         if (malformed || malformed.error().code != RpcConfigErrorCode::kMalformed ||
             malformed.error().message.empty()) {
@@ -119,8 +125,7 @@ int main()
                             "server.max_in_flight_per_connection = 0", "client.default_timeout_ms = -1",
                             "pool.max_in_flight_per_connection = -1", "retry.max_attempts = 0",
                             "pool.max_connections_per_endpoint = 0", "discovery.kind = 'other'",
-                            "governance.rate_limit.capacity = 0", "stream.max_frame_bytes = 0",
-                            "benchmark.requests = 0"}) {
+                            "governance.rate_limit.capacity = 0", "stream.max_frame_bytes = 0"}) {
         const auto invalid = load_text(text);
         if (invalid || invalid.error().code != RpcConfigErrorCode::kInvalidValue ||
             invalid.error().message.empty()) {
@@ -174,10 +179,7 @@ int main()
         "prefix = \"/galay/rpc\"\n"
         "\n"
         "[stream]\n"
-        "max_frame_bytes = 4096\n"
-        "\n"
-        "[benchmark]\n"
-        "requests = 1000\n");
+        "max_frame_bytes = 4096\n");
     if (auto rc = expect(partial.has_value(), "partial config did not load")) {
         return rc;
     }
@@ -216,8 +218,32 @@ int main()
                          "stream override not applied")) {
         return rc;
     }
-    if (auto rc = expect(partial->benchmark.requests == 1000,
-                         "benchmark override not applied")) {
+
+    const auto example_client_cfg =
+        load_rpc_config(project_root() / "examples/cpp/rpc/config/rpc_client.toml");
+    if (auto rc = expect(example_client_cfg.has_value() &&
+                             example_client_cfg->client.default_timeout == std::chrono::milliseconds(3000) &&
+                             example_client_cfg->pool.max_connections_per_endpoint == 4 &&
+                             example_client_cfg->pool.max_in_flight_per_connection == 64 &&
+                             example_client_cfg->retry.max_attempts == 2 &&
+                             example_client_cfg->retry.require_idempotent &&
+                             !example_client_cfg->governance.rate_limit.enabled &&
+                             example_client_cfg->governance.rate_limit.capacity == 1024 &&
+                             example_client_cfg->discovery.kind == RpcDiscoveryKind::Local &&
+                             example_client_cfg->discovery.prefix == "/galay/rpc",
+                         "examples/cpp/rpc/config/rpc_client.toml failed load_rpc_config()")) {
+        return rc;
+    }
+    const auto example_server_cfg =
+        load_rpc_config(project_root() / "examples/cpp/rpc/config/rpc_server.toml");
+    if (auto rc = expect(example_server_cfg.has_value() &&
+                             example_server_cfg->server.host == "0.0.0.0" &&
+                             example_server_cfg->server.port == 50051 &&
+                             example_server_cfg->server.max_in_flight_per_connection == 64 &&
+                             example_server_cfg->stream.max_frame_bytes == 1048576 &&
+                             example_server_cfg->discovery.kind == RpcDiscoveryKind::Local &&
+                             example_server_cfg->discovery.prefix == "/galay/rpc",
+                         "examples/cpp/rpc/config/rpc_server.toml failed load_rpc_config()")) {
         return rc;
     }
 

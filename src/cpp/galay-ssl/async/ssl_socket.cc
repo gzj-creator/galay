@@ -13,10 +13,12 @@ SslSocket::SslSocket(SslContext* ctx, IPType type)
     : m_controller(std::make_unique<IOController>(GHandle::invalid(), true))
     , m_engine(ctx)
     , m_retired_read_buffer()
-    , m_ctx(ctx)
-    , m_isServer(false)
+    , m_isServer(ctx != nullptr && ctx->is_server())
     , m_engineInitialized(false)
 {
+    if (type != IPType::IPV4 && type != IPType::IPV6) {
+        return;
+    }
     int domain = (type == IPType::IPV4) ? AF_INET : AF_INET6;
 #if defined(__linux__) && defined(SOCK_NONBLOCK) && defined(SOCK_CLOEXEC)
     int fd = ::socket(domain, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
@@ -53,11 +55,10 @@ SslSocket::SslSocket(SslContext* ctx, GHandle handle)
     : m_controller(std::make_unique<IOController>(handle, true))
     , m_engine(ctx)
     , m_retired_read_buffer()
-    , m_ctx(ctx)
-    , m_isServer(true)
+    , m_isServer(ctx == nullptr || ctx->is_server())
     , m_engineInitialized(false)
 {
-    if (!init_engine()) {
+    if (handle != GHandle::invalid() && !init_engine()) {
         SSL_LOG_WARN("[socket] [init-engine]", "fd={}", handle.fd);
     }
 }
@@ -87,9 +88,21 @@ void SslSocket::release_controller() noexcept
     }
 
 #if defined(USE_IOURING)
-    if (m_controller->m_accept_multishot_armed && ::shutdown(fd, SHUT_RDWR) != 0) {
-        const auto error = IOError(kDisconnectError, errno);
-        SSL_LOG_WARN("[socket] [shutdown]", "fd={} error={}", fd, error.message());
+    if (m_controller->m_buffer_recv_handle != nullptr || m_controller->m_accept_multishot_armed) {
+        if (auto* uring_owner = m_controller->m_uring_multishot_scheduler;
+            uring_owner != nullptr && galay::kernel::detail::current_scheduler() == uring_owner) {
+            const int result = galay::kernel::detail::register_io_scheduler_close(uring_owner, m_controller.get());
+            if (result != 0) {
+                const auto error = IOError(kDisconnectError, galay::kernel::detail::normalize_awaitable_errno(result));
+                SSL_LOG_WARN("[socket] [close]", "fd={} error={}", fd, error.message());
+            }
+            m_controller.reset();
+            return;
+        }
+        if (::shutdown(fd, SHUT_RDWR) != 0 && errno != ENOTCONN && errno != EINVAL) {
+            const auto error = IOError(kDisconnectError, errno);
+            SSL_LOG_WARN("[socket] [shutdown]", "fd={} error={}", fd, error.message());
+        }
     }
 #endif
     // Never leave an owner slot or an SQE pointing to the controller across close.
@@ -104,11 +117,9 @@ SslSocket::SslSocket(SslSocket&& other) noexcept
     : m_controller(std::move(other.m_controller))
     , m_engine(std::move(other.m_engine))
     , m_retired_read_buffer(std::move(other.m_retired_read_buffer))
-    , m_ctx(other.m_ctx)
     , m_isServer(other.m_isServer)
     , m_engineInitialized(other.m_engineInitialized)
 {
-    other.m_ctx = nullptr;
     other.m_engineInitialized = false;
 }
 
@@ -117,13 +128,11 @@ SslSocket& SslSocket::operator=(SslSocket&& other) noexcept
     if (this != &other) {
         release_controller();
         m_controller = std::move(other.m_controller);
-        m_ctx = other.m_ctx;
         m_engine = std::move(other.m_engine);
         m_isServer = other.m_isServer;
         m_engineInitialized = other.m_engineInitialized;
         m_retired_read_buffer = std::move(other.m_retired_read_buffer);
 
-        other.m_ctx = nullptr;
         other.m_engineInitialized = false;
     }
     return *this;
@@ -131,6 +140,9 @@ SslSocket& SslSocket::operator=(SslSocket&& other) noexcept
 
 std::expected<void, IOError> SslSocket::bind(const Host& host)
 {
+    if (!host.valid()) {
+        return std::unexpected(IOError(kParamInvalid, 0));
+    }
     if (handle() == GHandle::invalid()) {
         return std::unexpected(IOError(IOErrorCode::kClosed, 0));
     }

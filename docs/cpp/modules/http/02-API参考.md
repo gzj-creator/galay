@@ -39,7 +39,6 @@
   - `galay-http2/server/http2_server.h`
 - 其他稳定 direct-include 公共头：
   - `galay-http/protoc/galay-http/http_base.h`
-  - `galay-http/protoc/galay-http/http_body.h`
   - `galay-http/protoc/galay-http/http_chunk.h`
   - `galay-http/protoc/galay-http/http_error.h`
   - `galay-http/protoc/galay-http/http_header.h`
@@ -86,8 +85,6 @@
   - `galay-http/common/iovec_utils.h`
   - `galay-http/common/http_log.h`
   - `galay-http/protoc/galay-http/parse_utils.h`
-  - `galay-http/protoc/galay-http/http_request.inl`
-  - `galay-http/protoc/galay-http/http_response.inl`
   - `galay-http/module/module_prelude.hpp`
   - `galay-http/module/galay_http.cppm`
   - `galay-http2/module/galay_http2.cppm`
@@ -100,7 +97,7 @@
 ### `galay.http`
 
 - 模块声明是 `export module galay.http;`
-- 这是 HTTP/1.x 的 canonical import，直接导出 `HttpBase` / `HttpBody` / `HttpChunk` / `HttpError` / `HttpHeader` / `HttpRequest` / `HttpResponse`
+- 这是 HTTP/1.x 的 canonical import，直接导出 `HttpBase` / `HttpChunk` / `HttpError` / `HttpHeader` / `HttpRequest` / `HttpResponse`
 - 同时导出 `HttpClient` / `HttpConn` / `HttpReader` / `HttpRouter` / `HttpServer` / `HttpSession` / `HttpWriter`
 - 请求 / 响应快速构造入口 `Http1_1RequestBuilder`、`Http1_1ResponseBuilder` 和 `HttpHelper` 也在这个模块里
 
@@ -450,12 +447,13 @@ co_await upgrader();
 
 ## h2c
 
-### `H2cClientConfig`
+### `Http2ClientConfigBase` / `H2cClientConfig`
 
-来源：`galay-http2/client/h2c_client.h`
+来源：`galay-http2/kernel/http2_conn.h`、`galay-http2/client/h2c_client.h`
 
 ```cpp
-struct H2cClientConfig {
+struct Http2ClientConfigBase {
+    bool tcp_no_delay = true;
     uint32_t max_concurrent_streams = 100;
     uint32_t initial_window_size = 65535;
     uint32_t max_frame_size = 16384;
@@ -468,16 +466,24 @@ struct H2cClientConfig {
     std::chrono::milliseconds graceful_shutdown_timeout{5000};
     uint32_t flow_control_target_window = kDefaultInitialWindowSize;
     Http2FlowControlStrategy flow_control_strategy;
+    size_t max_body_size = 16 * 1024 * 1024;
+};
+
+struct H2cClientConfig : Http2ClientConfigBase {
+    bool prior_knowledge = false;
 };
 ```
 
 - `flow_control_strategy` 留空时，连接使用内置低水位策略：当连接窗或流窗低于目标窗口的一半时，自动补到目标值
 - `flow_control_target_window` 若被显式设成 `0`，运行时会退回本地 `initial_window_size`，再不合法时才回退到 `kDefaultInitialWindowSize`
+- `max_body_size` 默认 `16 MiB`（`0` 表示不限制），入站 `DATA` 超过该上限时对单个流发送 `RST_STREAM(REFUSED_STREAM)`
 
 ### `H2cClientBuilder`
 
-`galay-http2/client/h2c_client.h` 当前暴露的配置项：
+`H2cClientBuilder` 继承自 `Http2ClientBuilderBase<H2cClientBuilder, H2cClientConfig>`，暴露的配置项：
 
+- `tcp_no_delay(bool)`
+- `prior_knowledge(bool = true)`
 - `max_concurrent_streams(uint32_t)`
 - `initial_window_size(uint32_t)`
 - `max_frame_size(uint32_t)`
@@ -490,7 +496,8 @@ struct H2cClientConfig {
 - `graceful_shutdown_timeout(std::chrono::milliseconds)`
 - `flow_control_target_window(uint32_t)`
 - `flow_control_strategy(Http2FlowControlStrategy)`
-- `build()`
+- `max_body_size(size_t)`
+- `build_config()` / `build()`
 
 `H2cClient` 的真实调用顺序：
 
@@ -507,15 +514,16 @@ co_await client.shutdown();
 - `get()` / `post()` 只能在 `upgrade()` 成功后调用。
 - `shutdown()` 是当前公开头暴露的优雅关闭入口。
 
-### `H2cServerConfig`
+### `Http2ServerConfigBase` / `H2cServerConfig`
 
 来源：`galay-http2/server/http2_server.h`
 
 ```cpp
-struct H2cServerConfig {
+struct Http2ServerConfigBase {
     std::string host = "0.0.0.0";
     uint16_t port = 8080;
     int backlog = 128;
+    bool tcp_no_delay = true;
     size_t io_scheduler_count = GALAY_RUNTIME_SCHEDULER_COUNT_AUTO;
     size_t parallel_scheduler_count = GALAY_RUNTIME_SCHEDULER_COUNT_AUTO;
     RuntimeAffinityConfig affinity;
@@ -532,42 +540,48 @@ struct H2cServerConfig {
     std::chrono::milliseconds graceful_shutdown_timeout{5000};
     uint32_t flow_control_target_window = kDefaultInitialWindowSize;
     Http2FlowControlStrategy flow_control_strategy;
+    size_t max_body_size = 16 * 1024 * 1024;
     Http2ConnectionHandler stream_handler;
     Http2ActiveConnHandler active_conn_handler;
+    std::vector<H2StaticRoute> static_routes;
+    std::vector<H2StaticFileMount> static_file_mounts;
 };
+
+struct H2cServerConfig : Http2ServerConfigBase {};
 ```
 
 - `enable_push` 默认是 `false`；头文件注释明确说明这是出于客户端兼容性考虑
-- `stream_handler` 与 `active_conn_handler` 都是配置字段；`start(handler)` 的重载本质上是启动前覆盖它们
+- `max_body_size` 默认 `16 MiB`（`0` 表示不限制），超出时以 `RST_STREAM(REFUSED_STREAM)` 拒绝对应流
+- `stream_handler` 与 `active_conn_handler` 都是配置字段；`start(handler)` 的重载会在启动前覆盖目标槽位并清空另一槽位
 - 明文回退入口 `set_http1_fallback(...)` 不在配置结构里，而是在 `H2cServer` 实例上单独设置
 
 ### `H2cServerBuilder`
 
-`galay-http2/server/http2_server.h` 中的 `H2cServerBuilder` 暴露：
+`galay-http2/server/http2_server.h` 中的 `H2cServerBuilder<EnableDocs = false>` 继承自 `Http2ServerBuilderBase<H2cServerBuilder<EnableDocs>, H2cServerConfig, EnableDocs>`，暴露：
 
-- `host` / `port` / `backlog`
+- `host` / `port` / `backlog` / `tcp_no_delay`
 - `io_scheduler_count` / `parallel_scheduler_count`
 - `max_concurrent_streams` / `initial_window_size` / `max_frame_size` / `max_header_list_size`
 - `enable_push`
 - `ping_enabled` / `ping_interval` / `ping_timeout`
 - `settings_ack_timeout`
 - `graceful_shutdown_rtt` / `graceful_shutdown_timeout`
-- `flow_control_target_window` / `flow_control_strategy`
-- `stream_handler(Http2ConnectionHandler)`
-- `active_conn_handler(Http2ActiveConnHandler)`
-- `sequential_affinity(...)` / `custom_affinity(...)`
-- `build()`
+- `flow_control_target_window` / `flow_control_strategy` / `max_body_size`
+- `stream_handler(Http2ConnectionHandler)` / `active_conn_handler(Http2ActiveConnHandler)`
+- `static_response(...)` / `static_files(...)`
+- `sequential_affinity(...)` / `custom_affinity(...)`（当 scheduler 计数为 `GALAY_RUNTIME_SCHEDULER_COUNT_AUTO` 时按硬件并发度 `hw > 0 ? hw : 4` 校验 CPU 列表长度）
+- `build_config()` / `build()`
 
 `H2cServer` 的服务端入口：
 
 `H2cServerBuilder<EnableDocs = false>::build()` 返回
-`ApiResult<std::unique_ptr<H2cServer>>`，无参数 `start()` 返回 `ApiResult<void>`，
+`ApiResult<std::unique_ptr<H2cServer>>`，`start()`、`start(Http2ConnectionHandler)` 与 `start(Http2ActiveConnHandler)` 均返回 `ApiResult<void>`，
 都需检查。直接 native stream/static 配置使用 `build_config()` 传给原生构造函数；
 builder 请求路由不可与 stream/active handler 或 static mounts 混用。
 
-- `start()`
-- `start(Http2ConnectionHandler handler)`
-- `start(Http2ActiveConnHandler handler)`
+- `start() -> ApiResult<void>`
+- `start(Http2ConnectionHandler handler) -> ApiResult<void>`
+- `start(Http2ActiveConnHandler handler) -> ApiResult<void>`
 - `set_http1_fallback(Http1FallbackHandler handler)`
 - `stop()`
 
@@ -578,34 +592,27 @@ builder 请求路由不可与 stream/active handler 或 static mounts 混用。
 来源：`galay-http2/client/h2_client.h`
 
 ```cpp
-struct H2ClientConfig {
-    uint32_t max_concurrent_streams = 100;
-    uint32_t initial_window_size = 65535;
-    uint32_t max_frame_size = 16384;
-    uint32_t max_header_list_size = 8192;
+struct H2ClientConfig : Http2ClientConfigBase {
     bool verify_peer = false;
     std::string ca_path;
 };
 ```
 
-- `H2ClientBuilder` 只暴露这 6 个字段；和 `H2cClientBuilder` 不同，TLS 客户端这一路没有单独暴露 ping / graceful shutdown / flow control 策略参数
-- `verify_peer` / `ca_path` 只影响 TLS 证书校验；HTTP/2 preface、ALPN 校验和后续帧处理不由这个结构体配置
+- `H2ClientConfig` 与 `H2ClientBuilder` 共享 `Http2ClientConfigBase` / `Http2ClientBuilderBase`，完整暴露与 `H2cClientBuilder` 一致的 `tcp_no_delay`、协议窗口、ping、graceful shutdown、流控策略和 `max_body_size` 参数，外加 TLS 证书校验字段
+- `verify_peer` / `ca_path` 只影响 TLS 证书校验；HTTP/2 preface 与 ALPN `"h2"` 校验在 `connect()` 内自动完成
 
 ### `H2Client`
 
-`H2ClientBuilder` 暴露：
+`H2ClientBuilder`（继承 `Http2ClientBuilderBase<H2ClientBuilder, H2ClientConfig>`）在共享客户端协议/运行时配置之上额外暴露：
 
-- `max_concurrent_streams(uint32_t)`
-- `initial_window_size(uint32_t)`
-- `max_frame_size(uint32_t)`
-- `max_header_list_size(uint32_t)`
 - `verify_peer(bool)`
 - `ca_path(std::string)`
-- `build()`
+- `build_config()` / `build()`
 
 `H2Client` 的关键入口：
 
 - `connect(const std::string& host, uint16_t port = 443)`
+- `request(Http2Request request)`
 - `get(const std::string& path)`
 - `post(const std::string& path, const std::string& body, const std::string& content_type = "application/x-www-form-urlencoded")`
 - `close()`
@@ -617,7 +624,7 @@ struct H2ClientConfig {
 1. TCP 连接
 2. TLS 握手
 3. ALPN 协商并校验结果必须为 `h2`
-4. 发送 HTTP/2 preface 与本地 settings
+4. 发送 HTTP/2 preface 与本地 settings，并立即启动 `StreamManager` 以在空闲期间处理对端 `SETTINGS` / `PING`
 
 最小流程：
 
@@ -639,43 +646,24 @@ auto stream = client.post("/echo", "hello", "text/plain");
 来源：`galay-http2/server/http2_server.h`
 
 ```cpp
-struct H2ServerConfig {
-    std::string host = "0.0.0.0";
-    uint16_t port = 9443;
-    int backlog = 128;
-    size_t io_scheduler_count = GALAY_RUNTIME_SCHEDULER_COUNT_AUTO;
-    size_t parallel_scheduler_count = GALAY_RUNTIME_SCHEDULER_COUNT_AUTO;
-    RuntimeAffinityConfig affinity;
+struct H2ServerConfig : Http2ServerConfigBase {
+    H2ServerConfig(); // 默认 port = 9443
+
     std::string cert_path;
     std::string key_path;
     std::string ca_path;
     bool verify_peer = false;
     int verify_depth = 4;
-    uint32_t max_concurrent_streams = 100;
-    uint32_t initial_window_size = 65535;
-    uint32_t max_frame_size = 16384;
-    uint32_t max_header_list_size = 8192;
-    bool enable_push = false;
-    bool ping_enabled = true;
-    std::chrono::milliseconds ping_interval{30000};
-    std::chrono::milliseconds ping_timeout{10000};
-    std::chrono::milliseconds settings_ack_timeout{10000};
-    std::chrono::milliseconds graceful_shutdown_rtt{100};
-    std::chrono::milliseconds graceful_shutdown_timeout{5000};
-    uint32_t flow_control_target_window = kDefaultInitialWindowSize;
-    Http2FlowControlStrategy flow_control_strategy;
-    Http2ConnectionHandler stream_handler;
-    Http2ActiveConnHandler active_conn_handler;
 };
 ```
 
-- `H2ServerConfig` 本质上是 `H2cServerConfig + TLS 字段`，默认端口是 `9443`
+- `H2ServerConfig` 继承 `Http2ServerConfigBase` 并增加 TLS 字段，默认端口是 `9443`
 - `cert_path` / `key_path` / `ca_path` / `verify_peer` / `verify_depth` 决定 TLS 握手与客户端证书校验策略
-- `enable_push`、ping、graceful shutdown 和流控字段都是真实公开配置，不是文档层概念
+- `enable_push`、ping、graceful shutdown、流控和 `max_body_size` 字段都是真实公开配置，不是文档层概念
 
 ### `H2ServerBuilder`
 
-`H2ServerBuilder` 在 `H2cServerBuilder` 基础上增加 TLS 参数：
+`H2ServerBuilder<EnableDocs = false>` 继承 `Http2ServerBuilderBase<H2ServerBuilder<EnableDocs>, H2ServerConfig, EnableDocs>`，在共享 HTTP/2 服务端配置基础上增加 TLS 参数：
 
 - `cert_path(std::string)`
 - `key_path(std::string)`
@@ -698,18 +686,19 @@ struct H2ServerConfig {
 - `graceful_shutdown_timeout`
 - `flow_control_target_window`
 - `flow_control_strategy`
+- `max_body_size`
 - `stream_handler`
 - `active_conn_handler`
 
 `H2ServerBuilder<EnableDocs = false>::build()` 返回
-`ApiResult<std::unique_ptr<H2Server>>`，无参数 `start()` 返回 `ApiResult<void>`，
+`ApiResult<std::unique_ptr<H2Server>>`，`start()`、`start(Http2ConnectionHandler)` 与 `start(Http2ActiveConnHandler)` 均返回 `ApiResult<void>`，
 需要检查结果；请求注册、文档开关和 native handler 冲突规则与 h2c 相同。
 
 `H2Server` 的常用入口：
 
-- `start()`
-- `start(Http2ConnectionHandler handler)`
-- `start(Http2ActiveConnHandler handler)`
+- `start() -> ApiResult<void>`
+- `start(Http2ConnectionHandler handler) -> ApiResult<void>`
+- `start(Http2ActiveConnHandler handler) -> ApiResult<void>`
 - `set_http1_fallback(std::function<Task<void>(HttpConnImpl<SslSocket>, HttpRequestHeader)>)`
 - `stop()`
 - `is_running() const`
@@ -757,14 +746,8 @@ public:
     void set_send_file_chunk_size(size_t size);
     size_t get_send_file_chunk_size() const;
 
-    void set_enable_cache(bool enable);
-    bool is_enable_cache() const;
-
     void set_enable_e_tag(bool enable);
     bool is_enable_e_tag() const;
-
-    void set_max_cache_size(size_t size);
-    size_t get_max_cache_size() const;
 
     FileTransferMode decide_transfer_mode(size_t file_size) const;
 };
@@ -772,7 +755,6 @@ public:
 
 - `StaticFileSetting` 没有公开 `mode` 字段；示例代码必须使用 `set_transfer_mode(FileTransferMode::...)`。
 - 默认阈值是：小文件 `64KB`、大文件 `1MB`、chunk 大小 `64KB`、sendfile 分块 `10MB`。
-- `set_enable_cache(...)` 仅对 `mount_hardly(...)` 的启动期预加载缓存生效。
 - `decide_transfer_mode(...)` 只在 `AUTO` 模式下根据文件大小决策；其他模式直接返回显式设置值。
 
 ### `HttpRouter`

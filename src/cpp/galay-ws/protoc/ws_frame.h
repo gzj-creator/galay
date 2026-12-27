@@ -59,6 +59,11 @@ public:
                              WsFrameHeader& header,
                              size_t& header_bytes,
                              bool is_server = true);
+
+    /**
+     * @brief 校验 Close 控制帧载荷（长度 0 或 >=2 且 <=125、合法关闭状态码、合法 UTF-8 原因）
+     */
+    static std::expected<void, WsError> validate_close_payload(std::string_view payload);
     /**
      * @brief 从iovec解析WebSocket帧
      * @param iovecs 输入的iovec数组

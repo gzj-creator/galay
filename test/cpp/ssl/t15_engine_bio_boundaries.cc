@@ -3,6 +3,7 @@
  * @brief 覆盖 SslEngine Memory BIO 边界错误必须显式返回。
  */
 
+#include <galay/cpp/galay-ssl/ssl/ssl_bio_codec.h>
 #include <galay/cpp/galay-ssl/ssl/ssl_context.h>
 #include <galay/cpp/galay-ssl/ssl/ssl_engine.h>
 
@@ -32,6 +33,15 @@ long reject_bio_read(BIO*, int operation, const char*, size_t, int, long,
                      int result, size_t*)
 {
     return operation == BIO_CB_READ ? -1 : result;
+}
+
+long hide_mem_data_ctrl(BIO*, int operation, const char*, size_t, int argi, long,
+                        int result, size_t*)
+{
+    if (operation == (BIO_CB_CTRL | BIO_CB_RETURN) && argi == BIO_CTRL_INFO) {
+        return 0;
+    }
+    return result;
 }
 
 long stop_bio_write(BIO*, int operation, const char*, size_t, int, long,
@@ -146,6 +156,43 @@ int main()
     if (!expect(oversized_extract.error().code() == SslErrorCode::kBufferTooLarge,
                 "oversized extract returned unexpected error")) {
         return 1;
+    }
+
+    // R1-65: SslMemoryBioSession::drain_wbio fast-paths memory BIO via peek + append + consume
+    // without zero-filling or invoking BIO_read, while keeping extract_encrypted_output fallback.
+    {
+        SslMemoryBioSession bio_session;
+        bio_session.engine = SslEngine(&ctx);
+        if (!expect(bio_session.engine.init_memory_bio().has_value(), "bio_session init_memory_bio failed")) {
+            return 1;
+        }
+        BIO* wbio = SSL_get_wbio(bio_session.engine.native());
+        if (!expect(BIO_write(wbio, "zero-fill-free", 14) == 14, "seed bio_session wbio failed")) {
+            return 1;
+        }
+        BIO_set_callback_ex(wbio, reject_bio_read);
+        std::string drained_out = "hdr:";
+        const auto fast_drained = bio_session.drain_wbio(drained_out);
+        BIO_set_callback_ex(wbio, nullptr);
+        if (!expect(fast_drained.has_value() &&
+                        drained_out == "hdr:zero-fill-free" &&
+                        bio_session.engine.pending_encrypted_output() == 0,
+                    "drain_wbio memory-BIO fast path failed or invoked BIO_read")) {
+            return 1;
+        }
+
+        if (!expect(BIO_write(wbio, ":fallback", 9) == 9, "seed fallback wbio failed")) {
+            return 1;
+        }
+        BIO_set_callback_ex(wbio, hide_mem_data_ctrl);
+        const auto fallback_drained = bio_session.drain_wbio(drained_out);
+        BIO_set_callback_ex(wbio, nullptr);
+        if (!expect(fallback_drained.has_value() &&
+                        drained_out == "hdr:zero-fill-free:fallback" &&
+                        bio_session.engine.pending_encrypted_output() == 0,
+                    "drain_wbio fallback path for non-peekable BIO failed")) {
+            return 1;
+        }
     }
 
     const std::filesystem::path source_path =

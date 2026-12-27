@@ -4,10 +4,9 @@
 namespace galay::mysql
 {
 
-// ======================== AsyncMysqlClient<Strategy> 实现 ========================
+// ======================== AsyncMysqlClient 实现 ========================
 
-template<RingBufferBackendStrategy Strategy>
-AsyncMysqlClient<Strategy>::AsyncMysqlClient(IOScheduler* scheduler,
+AsyncMysqlClient::AsyncMysqlClient(IOScheduler* scheduler,
                                              AsyncMysqlConfig config)
     : m_socket(IPType::IPV4)
     , m_scheduler(scheduler)
@@ -19,13 +18,14 @@ AsyncMysqlClient<Strategy>::AsyncMysqlClient(IOScheduler* scheduler,
     , m_socket_ip_type(IPType::IPV4)
 {
     m_encoder.set_max_packet_size(m_effective_max_packet_size);
+    if (auto* ctrl = m_socket.controller(); ctrl != nullptr) {
+        ctrl->m_track_owner_scheduler = true;
+    }
 }
 
-template<RingBufferBackendStrategy Strategy>
-AsyncMysqlClient<Strategy>::~AsyncMysqlClient() = default;
+AsyncMysqlClient::~AsyncMysqlClient() = default;
 
-template<RingBufferBackendStrategy Strategy>
-AsyncMysqlClient<Strategy>::AsyncMysqlClient(AsyncMysqlClient<Strategy>&& other) noexcept
+AsyncMysqlClient::AsyncMysqlClient(AsyncMysqlClient&& other) noexcept
     : m_socket(std::move(other.m_socket))
     , m_scheduler(other.m_scheduler)
     , m_config(std::move(other.m_config))
@@ -47,12 +47,11 @@ AsyncMysqlClient<Strategy>::AsyncMysqlClient(AsyncMysqlClient<Strategy>&& other)
     , m_large_frame_ready(std::exchange(other.m_large_frame_ready, false))
     , m_socket_used(std::exchange(other.m_socket_used, false))
     , m_in_transaction(std::exchange(other.m_in_transaction, false))
-    , m_is_closed(std::exchange(other.m_is_closed, true))
+    , m_is_closed(other.m_is_closed.exchange(true, std::memory_order_acq_rel))
 {
 }
 
-template<RingBufferBackendStrategy Strategy>
-AsyncMysqlClient<Strategy>& AsyncMysqlClient<Strategy>::operator=(AsyncMysqlClient<Strategy>&& other) noexcept
+AsyncMysqlClient& AsyncMysqlClient::operator=(AsyncMysqlClient&& other) noexcept
 {
     if (this != &other) {
         m_socket = std::move(other.m_socket);
@@ -76,13 +75,14 @@ AsyncMysqlClient<Strategy>& AsyncMysqlClient<Strategy>::operator=(AsyncMysqlClie
         m_large_frame_ready = std::exchange(other.m_large_frame_ready, false);
         m_socket_used = std::exchange(other.m_socket_used, false);
         m_in_transaction = std::exchange(other.m_in_transaction, false);
-        m_is_closed = std::exchange(other.m_is_closed, true);
+        m_is_closed.store(
+            other.m_is_closed.exchange(true, std::memory_order_acq_rel),
+            std::memory_order_release);
     }
     return *this;
 }
 
-template<RingBufferBackendStrategy Strategy>
-bool AsyncMysqlClient<Strategy>::has_in_flight_io() noexcept
+bool AsyncMysqlClient::has_in_flight_io() noexcept
 {
     const auto* ctrl = m_socket.controller();
     return ctrl != nullptr &&
@@ -92,26 +92,78 @@ bool AsyncMysqlClient<Strategy>::has_in_flight_io() noexcept
             ctrl->m_awaitable[galay::kernel::IOController::WRITE] != nullptr);
 }
 
-template<RingBufferBackendStrategy Strategy>
-bool AsyncMysqlClient<Strategy>::is_closed() const noexcept
+bool AsyncMysqlClient::is_closed() const noexcept
 {
-    return m_is_closed || is_tls_peer_closed();
+    return m_is_closed.load(std::memory_order_acquire) || is_tls_peer_closed();
 }
 
-template<RingBufferBackendStrategy Strategy>
-bool AsyncMysqlClient<Strategy>::is_tls_active() const noexcept
+IOScheduler* AsyncMysqlClient::resolve_owner_scheduler() noexcept
+{
+    if (auto* ctrl = m_socket.controller(); ctrl != nullptr) {
+        if (auto* tracked = ctrl->m_owner_scheduler.load(std::memory_order_acquire);
+            tracked != nullptr && tracked->type() == galay::kernel::kIOScheduler) {
+            return static_cast<IOScheduler*>(tracked);
+        }
+    }
+    return m_scheduler;
+}
+
+std::expected<void, IOError>
+AsyncMysqlClient::close_on_owner(IOScheduler* owner) noexcept
+{
+    auto* ctrl = m_socket.controller();
+    if (ctrl == nullptr || ctrl->m_handle == GHandle::invalid()) {
+        AsyncTcpSocket released(std::move(m_socket));
+        m_socket_used = false;
+        set_closed(true);
+        m_ring_buffer.clear();
+        clear_tls();
+        return std::unexpected(IOError(galay::kernel::kClosed, 0));
+    }
+    std::expected<void, IOError> result{};
+    if (m_socket.get_shared_count() <= 1) {
+        const int rc = galay::kernel::detail::register_io_scheduler_close(owner, ctrl);
+        if (rc != 0) {
+            result = std::unexpected(IOError(
+                galay::kernel::kDisconnectError,
+                galay::kernel::detail::normalize_awaitable_errno(rc)));
+        }
+    }
+    AsyncTcpSocket released(std::move(m_socket));
+    m_socket_used = false;
+    set_closed(true);
+    m_ring_buffer.clear();
+    clear_tls();
+    return result;
+}
+
+std::expected<void, IOError>
+AsyncMysqlClient::close_inline_stopped() noexcept
+{
+    auto* ctrl = m_socket.controller();
+    const bool was_valid = (ctrl != nullptr && ctrl->m_handle != GHandle::invalid());
+    AsyncTcpSocket released(std::move(m_socket));
+    m_socket_used = false;
+    set_closed(true);
+    m_ring_buffer.clear();
+    clear_tls();
+    if (!was_valid) {
+        return std::unexpected(IOError(galay::kernel::kClosed, 0));
+    }
+    return {};
+}
+
+bool AsyncMysqlClient::is_tls_active() const noexcept
 {
     return m_tls != nullptr && m_tls->active;
 }
 
-template<RingBufferBackendStrategy Strategy>
-bool AsyncMysqlClient<Strategy>::is_tls_peer_closed() const noexcept
+bool AsyncMysqlClient::is_tls_peer_closed() const noexcept
 {
     return m_tls != nullptr && m_tls->peer_closed;
 }
 
-template<RingBufferBackendStrategy Strategy>
-void AsyncMysqlClient<Strategy>::clear_tls() noexcept
+void AsyncMysqlClient::clear_tls() noexcept
 {
     if (!has_in_flight_io()) {
         m_tls.reset();
@@ -120,8 +172,7 @@ void AsyncMysqlClient<Strategy>::clear_tls() noexcept
     }
 }
 
-template<RingBufferBackendStrategy Strategy>
-void AsyncMysqlClient<Strategy>::deactivate_tls_without_free() noexcept
+void AsyncMysqlClient::deactivate_tls_without_free() noexcept
 {
     if (m_tls != nullptr) {
         m_tls->active = false;
@@ -130,22 +181,23 @@ void AsyncMysqlClient<Strategy>::deactivate_tls_without_free() noexcept
     }
 }
 
-template<RingBufferBackendStrategy Strategy>
-void AsyncMysqlClient<Strategy>::ensure_socket_for_ip_type(IPType ip_type, bool force_recreate)
+void AsyncMysqlClient::ensure_socket_for_ip_type(IPType ip_type, bool force_recreate)
 {
     const IPType target = (ip_type == IPType::IPV6) ? IPType::IPV6 : IPType::IPV4;
     if (m_socket.handle() == GHandle::invalid() ||
         (!has_in_flight_io() &&
          (force_recreate || m_socket_ip_type != target || m_socket_used || m_socket.peer_addr().has_value()))) {
         m_socket = galay::async::AsyncTcpSocket(target);
+        if (auto* ctrl = m_socket.controller(); ctrl != nullptr) {
+            ctrl->m_track_owner_scheduler = true;
+        }
         m_socket_ip_type = target;
         m_socket_used = false;
     }
 }
 
-template<RingBufferBackendStrategy Strategy>
 std::expected<void, MysqlError>
-AsyncMysqlClient<Strategy>::init_tls([[maybe_unused]] const MysqlConfig& config)
+AsyncMysqlClient::init_tls([[maybe_unused]] const MysqlConfig& config)
 {
 #if defined(GALAY_SSL_FEATURE_ENABLED)
     auto state = std::make_unique<TlsState>();
@@ -177,8 +229,7 @@ AsyncMysqlClient<Strategy>::init_tls([[maybe_unused]] const MysqlConfig& config)
 #endif
 }
 
-template<RingBufferBackendStrategy Strategy>
-MysqlConnectAwaitable<Strategy> AsyncMysqlClient<Strategy>::connect(MysqlConfig config)
+MysqlConnectAwaitable AsyncMysqlClient::connect(MysqlConfig config)
 {
     const bool input_plausible =
         !config.host.empty() &&
@@ -193,11 +244,10 @@ MysqlConnectAwaitable<Strategy> AsyncMysqlClient<Strategy>::connect(MysqlConfig 
     } else if (m_socket.handle() == GHandle::invalid()) {
         ensure_socket_for_ip_type(IPType::IPV4, false);
     }
-    return MysqlConnectAwaitable<Strategy>(*this, std::move(config));
+    return MysqlConnectAwaitable(*this, std::move(config));
 }
 
-template<RingBufferBackendStrategy Strategy>
-MysqlConnectAwaitable<Strategy> AsyncMysqlClient<Strategy>::connect(std::string_view host, uint16_t port,
+MysqlConnectAwaitable AsyncMysqlClient::connect(std::string_view host, uint16_t port,
                                                                     std::string_view user, std::string_view password,
                                                                     std::string_view database)
 {
@@ -212,28 +262,24 @@ MysqlConnectAwaitable<Strategy> AsyncMysqlClient<Strategy>::connect(std::string_
     return connect(std::move(config));
 }
 
-template<RingBufferBackendStrategy Strategy>
-MysqlQueryAwaitable<Strategy> AsyncMysqlClient<Strategy>::query(std::string_view sql)
+MysqlQueryAwaitable AsyncMysqlClient::query(std::string_view sql)
 {
-    return MysqlQueryAwaitable<Strategy>(*this, sql);
+    return MysqlQueryAwaitable(*this, sql);
 }
 
-template<RingBufferBackendStrategy Strategy>
-MysqlQueryAwaitable<Strategy> AsyncMysqlClient<Strategy>::query_view(
+MysqlQueryAwaitable AsyncMysqlClient::query_view(
     std::string_view sql,
     RowViewCallback on_row)
 {
-    return MysqlQueryAwaitable<Strategy>(*this, sql, std::move(on_row));
+    return MysqlQueryAwaitable(*this, sql, std::move(on_row));
 }
 
-template<RingBufferBackendStrategy Strategy>
-MysqlPipelineAwaitable<Strategy> AsyncMysqlClient<Strategy>::batch(std::span<const protocol::MysqlCommandView> commands)
+MysqlPipelineAwaitable AsyncMysqlClient::batch(std::span<const protocol::MysqlCommandView> commands)
 {
-    return MysqlPipelineAwaitable<Strategy>(*this, commands);
+    return MysqlPipelineAwaitable(*this, commands);
 }
 
-template<RingBufferBackendStrategy Strategy>
-MysqlPipelineAwaitable<Strategy> AsyncMysqlClient<Strategy>::pipeline(std::span<const std::string_view> sqls)
+MysqlPipelineAwaitable AsyncMysqlClient::pipeline(std::span<const std::string_view> sqls)
 {
     size_t reserve_bytes = 0;
     for (const auto sql : sqls) {
@@ -247,103 +293,75 @@ MysqlPipelineAwaitable<Strategy> AsyncMysqlClient<Strategy>::pipeline(std::span<
         builder.append_query(sql);
     }
     if (sqls.empty()) {
-        return MysqlPipelineAwaitable<Strategy>(*this, protocol::MysqlEncodedBatch{});
+        return MysqlPipelineAwaitable(*this, protocol::MysqlEncodedBatch{});
     }
     auto released = builder.release();
     if (released.expected_responses == 0) {
         // Contains an invalid/oversized command
-        return MysqlPipelineAwaitable<Strategy>(*this, protocol::MysqlEncodedBatch{"", 1});
+        return MysqlPipelineAwaitable(*this, protocol::MysqlEncodedBatch{"", 1});
     }
-    return MysqlPipelineAwaitable<Strategy>(*this, std::move(released));
+    return MysqlPipelineAwaitable(*this, std::move(released));
 }
 
-template<RingBufferBackendStrategy Strategy>
-MysqlPrepareAwaitable<Strategy> AsyncMysqlClient<Strategy>::prepare(std::string_view sql)
+MysqlPrepareAwaitable AsyncMysqlClient::prepare(std::string_view sql)
 {
-    return MysqlPrepareAwaitable<Strategy>(*this, sql);
+    return MysqlPrepareAwaitable(*this, sql);
 }
 
-template<RingBufferBackendStrategy Strategy>
-MysqlStmtExecuteAwaitable<Strategy> AsyncMysqlClient<Strategy>::stmt_execute(
+MysqlStmtExecuteAwaitable AsyncMysqlClient::stmt_execute(
     uint32_t stmt_id,
     std::span<const std::optional<std::string>> params,
     std::span<const uint8_t> param_types)
 {
-    return MysqlStmtExecuteAwaitable<Strategy>(*this, m_encoder.encode_stmt_execute(stmt_id, params, param_types, 0));
+    return MysqlStmtExecuteAwaitable(*this, m_encoder.encode_stmt_execute(stmt_id, params, param_types, 0));
 }
 
-template<RingBufferBackendStrategy Strategy>
-MysqlStmtExecuteAwaitable<Strategy> AsyncMysqlClient<Strategy>::stmt_execute(
+MysqlStmtExecuteAwaitable AsyncMysqlClient::stmt_execute(
     uint32_t stmt_id,
     std::span<const std::optional<std::string_view>> params,
     std::span<const uint8_t> param_types)
 {
-    return MysqlStmtExecuteAwaitable<Strategy>(*this, m_encoder.encode_stmt_execute(stmt_id, params, param_types, 0));
+    return MysqlStmtExecuteAwaitable(*this, m_encoder.encode_stmt_execute(stmt_id, params, param_types, 0));
 }
 
-template<RingBufferBackendStrategy Strategy>
-MysqlQueryAwaitable<Strategy> AsyncMysqlClient<Strategy>::stmt_close(uint32_t stmt_id)
+MysqlQueryAwaitable AsyncMysqlClient::stmt_close(uint32_t stmt_id)
 {
-    return MysqlQueryAwaitable<Strategy>::from_encoded(
+    return MysqlQueryAwaitable::from_encoded(
         *this, m_encoder.encode_stmt_close(stmt_id, 0), false);
 }
 
-template<RingBufferBackendStrategy Strategy>
-MysqlQueryAwaitable<Strategy> AsyncMysqlClient<Strategy>::begin_transaction()
+MysqlQueryAwaitable AsyncMysqlClient::begin_transaction()
 {
     return query("BEGIN");
 }
 
-template<RingBufferBackendStrategy Strategy>
-MysqlQueryAwaitable<Strategy> AsyncMysqlClient<Strategy>::commit()
+MysqlQueryAwaitable AsyncMysqlClient::commit()
 {
     return query("COMMIT");
 }
 
-template<RingBufferBackendStrategy Strategy>
-MysqlQueryAwaitable<Strategy> AsyncMysqlClient<Strategy>::rollback()
+MysqlQueryAwaitable AsyncMysqlClient::rollback()
 {
     return query("ROLLBACK");
 }
 
-template<RingBufferBackendStrategy Strategy>
-MysqlQueryAwaitable<Strategy> AsyncMysqlClient<Strategy>::ping()
+MysqlQueryAwaitable AsyncMysqlClient::ping()
 {
-    return MysqlQueryAwaitable<Strategy>::from_encoded(
+    return MysqlQueryAwaitable::from_encoded(
         *this, m_encoder.encode_ping(0), true);
 }
 
-template<RingBufferBackendStrategy Strategy>
-MysqlQueryAwaitable<Strategy> AsyncMysqlClient<Strategy>::reset_connection()
+MysqlQueryAwaitable AsyncMysqlClient::reset_connection()
 {
-    return MysqlQueryAwaitable<Strategy>::from_encoded(
+    return MysqlQueryAwaitable::from_encoded(
         *this, m_encoder.encode_reset_connection(0), true);
 }
 
-template<RingBufferBackendStrategy Strategy>
-MysqlQueryAwaitable<Strategy> AsyncMysqlClient<Strategy>::use_database(std::string_view database)
+MysqlQueryAwaitable AsyncMysqlClient::use_database(std::string_view database)
 {
-    return MysqlQueryAwaitable<Strategy>::from_encoded(
+    return MysqlQueryAwaitable::from_encoded(
         *this, m_encoder.encode_init_db(database, 0), true);
 }
 
-template class details::MysqlConnectAwaitable<RingBufferBackendStrategy::Mmap>;
-template class details::MysqlConnectAwaitable<RingBufferBackendStrategy::Vector>;
-template class details::MysqlConnectAwaitable<RingBufferBackendStrategy::Auto>;
-template class details::MysqlQueryAwaitable<RingBufferBackendStrategy::Mmap>;
-template class details::MysqlQueryAwaitable<RingBufferBackendStrategy::Vector>;
-template class details::MysqlQueryAwaitable<RingBufferBackendStrategy::Auto>;
-template class details::MysqlPrepareAwaitable<RingBufferBackendStrategy::Mmap>;
-template class details::MysqlPrepareAwaitable<RingBufferBackendStrategy::Vector>;
-template class details::MysqlPrepareAwaitable<RingBufferBackendStrategy::Auto>;
-template class details::MysqlStmtExecuteAwaitable<RingBufferBackendStrategy::Mmap>;
-template class details::MysqlStmtExecuteAwaitable<RingBufferBackendStrategy::Vector>;
-template class details::MysqlStmtExecuteAwaitable<RingBufferBackendStrategy::Auto>;
-template class details::MysqlPipelineAwaitable<RingBufferBackendStrategy::Mmap>;
-template class details::MysqlPipelineAwaitable<RingBufferBackendStrategy::Vector>;
-template class details::MysqlPipelineAwaitable<RingBufferBackendStrategy::Auto>;
-template class AsyncMysqlClient<RingBufferBackendStrategy::Mmap>;
-template class AsyncMysqlClient<RingBufferBackendStrategy::Vector>;
-template class AsyncMysqlClient<RingBufferBackendStrategy::Auto>;
 
 } // namespace galay::mysql

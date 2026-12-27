@@ -46,13 +46,20 @@ Task<void> fallback_active_handler(Http2ConnContext& ctx)
     co_return;
 }
 
-void ensure_example_files(const std::filesystem::path& root)
+bool ensure_example_files(const std::filesystem::path& root)
 {
-    std::filesystem::create_directories(root);
-    const auto index = root / "index.txt";
-    if (!std::filesystem::exists(index)) {
-        std::ofstream(index) << "hello from import h2c static server\n";
+    std::error_code ec;
+    std::filesystem::create_directories(root, ec);
+    if (ec) {
+        return false;
     }
+    const auto index = root / "index.txt";
+    if (!std::filesystem::exists(index, ec) && !ec) {
+        std::ofstream out(index);
+        out << "hello from import h2c static server\n";
+        return out.good();
+    }
+    return !ec;
 }
 
 } // namespace
@@ -68,7 +75,10 @@ int main(int argc, char* argv[])
         static_root = argv[2];
     }
 
-    ensure_example_files(static_root);
+    if (!ensure_example_files(static_root)) {
+        std::cerr << "Failed to prepare static root: " << static_root << "\n";
+        return 1;
+    }
     signal(SIGINT, signal_handler);
     signal(SIGTERM, signal_handler);
 
@@ -90,6 +100,7 @@ int main(int argc, char* argv[])
     std::cout << "Static root: " << static_root << "\n";
     if (const auto started = server.start(); !started) {
         std::cerr << "Server startup failed: " << started.error().message << '\n';
+        return 1;
     }
     while (g_running.load()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));

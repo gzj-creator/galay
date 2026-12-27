@@ -73,21 +73,6 @@ public:
 
 private:
     /**
-     * @brief 从iovec中查找\r\n
-     * @param iovecs iovec数组
-     * @param start_iov 起始iovec索引
-     * @param start_byte 起始字节索引
-     * @param buffer 用于存储\r\n之前的数据
-     * @param consumed 输出消费的字节数
-     * @return true找到\r\n，false未找到
-     */
-    static bool find_crlf(const std::vector<iovec>& iovecs,
-                        size_t start_iov,
-                        size_t start_byte,
-                        std::string& buffer,
-                        size_t& consumed);
-
-    /**
      * @brief 从iovec中读取指定长度的数据
      * @param iovecs iovec数组
      * @param start_iov 起始iovec索引
@@ -101,13 +86,6 @@ private:
                           size_t start_byte,
                           size_t length,
                           std::string& output);
-
-    /**
-     * @brief 将数字转换为十六进制字符串
-     * @param value 数值
-     * @return 十六进制字符串
-     */
-    static std::string to_hex(size_t value);
 };
 
 /**
@@ -150,9 +128,6 @@ public:
           std::string& chunk_data,
           size_t max_body_size = 0);
 
-    size_t last_consumed() const noexcept { return m_last_consumed; }
-    bool last_produced_chunk() const noexcept { return m_last_produced_chunk; }
-
     /**
      * @brief 重置解析状态，用于新的 chunked body
      * @return 无返回值
@@ -178,9 +153,7 @@ private:
     size_t m_total_body_bytes = 0;          ///< 当前 chunked body 累计已解析负载字节数
     Phase m_phase = Phase::kSizeLine;       ///< 当前解析阶段
     bool m_pending_cr = false;              ///< 是否刚读取到 '\r'
-    size_t m_last_consumed = 0;
     size_t m_trailer_count = 0;
-    bool m_last_produced_chunk = false;
 };
 
 } // namespace galay::http

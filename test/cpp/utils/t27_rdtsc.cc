@@ -14,9 +14,11 @@
 #include <thread>
 #include <type_traits>
 
-#if defined(__linux__) && defined(__x86_64__)
-#include <sys/prctl.h>
+#if defined(__linux__)
 #include <time.h>
+#if defined(__x86_64__)
+#include <sys/prctl.h>
+#endif
 #endif
 
 namespace {
@@ -75,9 +77,9 @@ void test_access_error() {
 }
 
 std::chrono::nanoseconds reference_time() {
-#if defined(__linux__) && defined(__x86_64__)
-    // The TSC is calibrated against raw time. CLOCK_MONOTONIC can be slewed
-    // independently, especially while the guest catches up after VM resume.
+#if defined(__linux__)
+    // The hardware counter is calibrated/driven against raw time. CLOCK_MONOTONIC
+    // can be slewed independently (e.g. NTP or VM guest time-sync adjustment).
     timespec now{};
     const int rc = ::clock_gettime(CLOCK_MONOTONIC_RAW, &now);
     assert(rc == 0);

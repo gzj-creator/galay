@@ -1126,6 +1126,7 @@ public:
         bool await_suspend(std::coroutine_handle<Promise> handle) noexcept {
             if (!try_acquire_slot(m_channel->close_slot, galay::kernel::Waker(handle),
                                   m_channel.get(), &DpdkStreamHub::Channel::reset_close_context)) {
+                m_local_error = IOError(galay::kernel::kNotReady, EBUSY);
                 return false;
             }
             m_channel->close_error.reset();

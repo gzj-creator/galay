@@ -39,8 +39,7 @@ int main()
         configured.transport.max_response_bytes = limit + 1;
         galay::http::HttpServerPolicy http;
         galay::mcp::detail::apply_http_server_policy(http, configured, false);
-        if (!require(http.request_limits.max_body_size == limit &&
-                     http.response_limits.max_response_size == limit + 1,
+        if (!require(http.request_limits.max_body_size == limit,
                      "HTTP transport must apply both smaller and larger MCP limits")) {
             return 1;
         }

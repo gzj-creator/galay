@@ -27,7 +27,7 @@ using galay::postgres::PostgresOid;
 
 Task<int> run_prepared(IOScheduler* scheduler, PostgresConfig config)
 {
-    AsyncPostgresClient<> client(scheduler);
+    AsyncPostgresClient client(scheduler);
     auto connected = co_await client.connect(std::move(config)).timeout(5s);
     if (!connected || !connected->has_value() || !connected->value()) {
         std::cerr << "PostgreSQL connect failed\n";

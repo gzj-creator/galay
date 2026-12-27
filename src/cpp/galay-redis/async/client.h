@@ -12,6 +12,7 @@
 #define GALAY_REDIS_ASYNC_CLIENT_H
 
 #include "../../galay-kernel/async/async_tcp.h"
+#include "../../galay-kernel/async/async_waiter.h"
 #include "../../galay-kernel/core/io_scheduler.hpp"
 #include "../../galay-kernel/core/task.h"
 #include "../../galay-kernel/core/timeout.hpp"
@@ -30,6 +31,7 @@
 #include <expected>
 #include <functional>
 #include <memory>
+#include <new>
 #include <optional>
 #include <span>
 #include <string>
@@ -111,6 +113,7 @@ namespace galay::redis
     {
         std::string username;     ///< 认证用户名
         std::string password;     ///< 认证密码
+        std::string client_name;  ///< 客户端连接名称（HELLO SETNAME / CLIENT SETNAME）
         int32_t db_index = 0;     ///< 数据库索引
         int version = 2;          ///< RESP 协议版本（2 或 3）
     };
@@ -130,8 +133,9 @@ namespace galay::redis
 #endif
 
     // 前向声明
-    template<galay::utils::RingBufferBackendStrategy Strategy = galay::utils::RingBufferBackendStrategy::Vector>
     class RedisClient;
+    using RedisRingBuffer =
+        galay::utils::RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>;
 #ifdef GALAY_SSL_FEATURE_ENABLED
     class RedissClient;
 
@@ -184,7 +188,7 @@ namespace galay::redis
             return *this;
         }
 
-        RedisClient<> build() const;
+        RedisClient build() const;
 
         AsyncRedisConfig build_config() const
         {
@@ -290,14 +294,180 @@ namespace galay::redis
 
 #include "../details/awaitable.h"
 
+    namespace detail
+    {
+        inline std::shared_ptr<galay::kernel::AsyncWaiter<std::expected<void, IOError>>>
+        create_close_waiter() noexcept
+        {
+            using Waiter = galay::kernel::AsyncWaiter<std::expected<void, IOError>>;
+            return std::shared_ptr<Waiter>(new (std::nothrow) Waiter());
+        }
+
+        template<typename ClientT>
+        class RedisClientCloseAwaitable
+            : public galay::kernel::TimeoutMethods<RedisClientCloseAwaitable<ClientT>>
+        {
+        public:
+            using CloseResult = std::expected<void, IOError>;
+
+            explicit RedisClientCloseAwaitable(ClientT* client) noexcept
+                : m_client(client)
+            {
+            }
+
+            RedisClientCloseAwaitable(const RedisClientCloseAwaitable&) = delete;
+            RedisClientCloseAwaitable& operator=(const RedisClientCloseAwaitable&) = delete;
+
+            RedisClientCloseAwaitable(RedisClientCloseAwaitable&& other) noexcept
+                : m_client(std::exchange(other.m_client, nullptr))
+                , m_waiter(std::move(other.m_waiter))
+                , m_waitable(std::move(other.m_waitable))
+                , m_timeout_timer(std::move(other.m_timeout_timer))
+                , m_result(std::move(other.m_result))
+                , m_timed_out(std::exchange(other.m_timed_out, false))
+            {
+            }
+
+            RedisClientCloseAwaitable& operator=(RedisClientCloseAwaitable&& other) noexcept
+            {
+                if (this != &other) {
+                    m_client = std::exchange(other.m_client, nullptr);
+                    m_waiter = std::move(other.m_waiter);
+                    m_waitable = std::move(other.m_waitable);
+                    m_timeout_timer = std::move(other.m_timeout_timer);
+                    m_result = std::move(other.m_result);
+                    m_timed_out = std::exchange(other.m_timed_out, false);
+                }
+                return *this;
+            }
+
+            ~RedisClientCloseAwaitable() noexcept = default;
+
+            bool await_ready() const noexcept { return m_timed_out; }
+
+            template <typename Promise>
+            bool await_suspend(std::coroutine_handle<Promise> handle) noexcept
+            {
+                if (m_timed_out) {
+                    m_timeout_timer.reset();
+                    m_result = std::unexpected(IOError(galay::kernel::kTimeout, 0));
+                    return false;
+                }
+                if (m_client == nullptr) {
+                    if (m_timeout_timer != nullptr) {
+                        (void)m_timeout_timer->try_complete_operation();
+                        m_timeout_timer.reset();
+                    }
+                    m_result = std::unexpected(IOError(galay::kernel::kClosed, 0));
+                    return false;
+                }
+
+                IOScheduler* owner = m_client->resolve_owner_scheduler();
+                auto* cur = galay::kernel::detail::current_scheduler();
+                if (owner != nullptr &&
+                    cur == static_cast<const galay::kernel::Scheduler*>(owner)) {
+                    m_result = m_client->close_on_owner(owner);
+                    if (m_timeout_timer != nullptr) {
+                        (void)m_timeout_timer->try_complete_operation();
+                        m_timeout_timer.reset();
+                    }
+                    return false;
+                }
+                if (owner == nullptr) {
+                    if (cur != nullptr && cur->type() == galay::kernel::kIOScheduler) {
+                        m_result = m_client->close_on_owner(static_cast<IOScheduler*>(cur));
+                    } else {
+                        m_result = m_client->close_inline_stopped();
+                    }
+                    if (m_timeout_timer != nullptr) {
+                        (void)m_timeout_timer->try_complete_operation();
+                        m_timeout_timer.reset();
+                    }
+                    return false;
+                }
+
+                m_waiter = create_close_waiter();
+                auto close_on_owner_task =
+                    [](ClientT* client,
+                       IOScheduler* target,
+                       std::shared_ptr<Waiter> waiter) -> galay::kernel::Task<void> {
+                    auto res = client->close_on_owner(target);
+                    (void)waiter->notify(std::move(res));
+                    co_return;
+                };
+                if (m_waiter == nullptr ||
+                    !owner->schedule_resume(
+                        galay::kernel::detail::TaskAccess::detach_task(
+                            close_on_owner_task(m_client, owner, m_waiter)))) {
+                    m_waiter.reset();
+                    m_result = m_client->close_inline_stopped();
+                    if (m_timeout_timer != nullptr) {
+                        (void)m_timeout_timer->try_complete_operation();
+                        m_timeout_timer.reset();
+                    }
+                    return false;
+                }
+
+                m_waitable.emplace(m_waiter->wait());
+                if (m_timeout_timer != nullptr) {
+                    m_waitable->bind_timeout_timer(m_timeout_timer);
+                    m_timeout_timer.reset();
+                }
+                return m_waitable->await_suspend(handle);
+            }
+
+            CloseResult await_resume() noexcept
+            {
+                m_timeout_timer.reset();
+                if (m_timed_out) {
+                    return std::unexpected(IOError(galay::kernel::kTimeout, 0));
+                }
+                if (m_waitable.has_value()) {
+                    auto outer = m_waitable->await_resume();
+                    if (!outer.has_value()) {
+                        return std::unexpected(outer.error());
+                    }
+                    return std::move(*outer);
+                }
+                return std::move(m_result);
+            }
+
+            void bind_timeout_timer(const galay::kernel::TimeoutTimer::ptr& timer) noexcept
+            {
+                m_timeout_timer = timer;
+            }
+
+            void mark_timeout() noexcept
+            {
+                m_timed_out = true;
+                m_timeout_timer.reset();
+                if (m_waitable.has_value()) {
+                    m_waitable->mark_timeout();
+                }
+            }
+
+        private:
+            using Waiter = galay::kernel::AsyncWaiter<CloseResult>;
+            using Waitable = galay::kernel::AsyncWaiterAwaitable<CloseResult>;
+
+            ClientT* m_client = nullptr;
+            std::shared_ptr<Waiter> m_waiter;
+            std::optional<Waitable> m_waitable;
+            galay::kernel::TimeoutTimer::ptr m_timeout_timer{};
+            CloseResult m_result{};
+            bool m_timed_out = false;
+        };
+    } // namespace detail
+
     /**
      * @brief Redis客户端类
      * @details 提供异步Redis客户端功能，采用Awaitable模式
      */
-    template<galay::utils::RingBufferBackendStrategy Strategy>
     class RedisClient
     {
     public:
+        using RingBufferType = RedisRingBuffer;
+
         RedisClient(IOScheduler* scheduler,
                     AsyncRedisConfig config = AsyncRedisConfig::no_timeout());
 
@@ -310,46 +480,46 @@ namespace galay::redis
 
         // ======================== 连接方法 ========================
 
-        RedisConnectOperationFor<Strategy> connect(const std::string& url);
+        RedisConnectOperation connect(const std::string& url);
 
-        RedisConnectOperationFor<Strategy> connect(const std::string& ip,
-                                                   int32_t port,
-                                                   RedisConnectOptions options = {});
+        RedisConnectOperation connect(const std::string& ip,
+                                      int32_t port,
+                                      RedisConnectOptions options = {});
 
         // ======================== 命令执行 ========================
 
-        RedisExchangeOperationFor<Strategy> command(RedisEncodedCommand command_packet);
-        RedisBufferExchangeOperationFor<Strategy> command(RedisEncodedCommand command_packet,
-                                                          std::vector<RedisValue>& out);
+        RedisExchangeOperation command(RedisEncodedCommand command_packet);
+        RedisBufferExchangeOperation command(RedisEncodedCommand command_packet,
+                                             std::vector<RedisValue>& out);
 
-        RedisExchangeOperationFor<Strategy> command(const RedisBorrowedCommand& packet);
-        RedisExchangeOperationFor<Strategy> command(RedisBorrowedCommand&& packet) = delete;
-        RedisBufferExchangeOperationFor<Strategy> command(const RedisBorrowedCommand& packet,
-                                                          std::vector<RedisValue>& out);
-        RedisBufferExchangeOperationFor<Strategy> command(RedisBorrowedCommand&& packet,
-                                                          std::vector<RedisValue>& out) = delete;
+        RedisExchangeOperation command(const RedisBorrowedCommand& packet);
+        RedisExchangeOperation command(RedisBorrowedCommand&& packet) = delete;
+        RedisBufferExchangeOperation command(const RedisBorrowedCommand& packet,
+                                             std::vector<RedisValue>& out);
+        RedisBufferExchangeOperation command(RedisBorrowedCommand&& packet,
+                                             std::vector<RedisValue>& out) = delete;
 
-        RedisExchangeOperationFor<Strategy> receive(size_t expected_replies = 1);
-        RedisBufferExchangeOperationFor<Strategy> receive(size_t expected_replies,
-                                                          std::vector<RedisValue>& out);
+        RedisExchangeOperation receive(size_t expected_replies = 1);
+        RedisBufferExchangeOperation receive(size_t expected_replies,
+                                             std::vector<RedisValue>& out);
 
         // ======================== Pipeline批量操作 ========================
 
-        RedisExchangeOperationFor<Strategy> batch(std::span<const RedisCommandView> commands);
-        RedisBufferExchangeOperationFor<Strategy> batch(std::span<const RedisCommandView> commands,
-                                                        std::vector<RedisValue>& out);
+        RedisExchangeOperation batch(std::span<const RedisCommandView> commands);
+        RedisBufferExchangeOperation batch(std::span<const RedisCommandView> commands,
+                                           std::vector<RedisValue>& out);
 
-        RedisExchangeOperationFor<Strategy> batch(const std::string& encoded, size_t expected_replies);
-        RedisExchangeOperationFor<Strategy> batch(std::string&& encoded, size_t expected_replies) = delete;
-        RedisBufferExchangeOperationFor<Strategy> batch(const std::string& encoded,
-                                                        size_t expected_replies,
-                                                        std::vector<RedisValue>& out);
-        RedisBufferExchangeOperationFor<Strategy> batch(std::string&& encoded,
-                                                        size_t expected_replies,
-                                                        std::vector<RedisValue>& out) = delete;
+        RedisExchangeOperation batch(const std::string& encoded, size_t expected_replies);
+        RedisExchangeOperation batch(std::string&& encoded, size_t expected_replies) = delete;
+        RedisBufferExchangeOperation batch(const std::string& encoded,
+                                           size_t expected_replies,
+                                           std::vector<RedisValue>& out);
+        RedisBufferExchangeOperation batch(std::string&& encoded,
+                                           size_t expected_replies,
+                                           std::vector<RedisValue>& out) = delete;
 
-        RedisExchangeOperationFor<Strategy> make_error_exchange(RedisError error);
-        RedisBufferExchangeOperationFor<Strategy> make_error_buffer_exchange(RedisError error);
+        RedisExchangeOperation make_error_exchange(RedisError error);
+        RedisBufferExchangeOperation make_error_buffer_exchange(RedisError error);
 
         // ======================== 连接与状态管理 ========================
 
@@ -357,8 +527,8 @@ namespace galay::redis
         IOScheduler* scheduler() const noexcept { return m_scheduler; }
         protocol::RespParser& parser() { return m_parser; }
         const protocol::RespParser& parser() const { return m_parser; }
-        galay::utils::RingBuffer<Strategy, std::dynamic_extent>& ring_buffer() { return m_ring_buffer; }
-        const galay::utils::RingBuffer<Strategy, std::dynamic_extent>& ring_buffer() const { return m_ring_buffer; }
+        RingBufferType& ring_buffer() { return m_ring_buffer; }
+        const RingBufferType& ring_buffer() const { return m_ring_buffer; }
         const AsyncRedisConfig& async_config() const { return m_config; }
         detail::RedisConnectionStateTracker& state_tracker() noexcept { return m_state_tracker; }
         const detail::RedisConnectionStateTracker& state_tracker() const noexcept { return m_state_tracker; }
@@ -419,10 +589,11 @@ namespace galay::redis
             return m_state.load(std::memory_order_acquire) == ConnectionState::kConnected;
         }
 
-        auto close()
+        using CloseAwaitable = detail::RedisClientCloseAwaitable<RedisClient>;
+
+        CloseAwaitable close() noexcept
         {
-            set_closed(true);
-            return m_socket.close();
+            return CloseAwaitable(this);
         }
 
         bool is_closed() const noexcept { return m_state.load(std::memory_order_acquire) == ConnectionState::kClosed; }
@@ -430,13 +601,19 @@ namespace galay::redis
         {
             return m_socket_used && m_socket.handle().fd >= 0;
         }
+        void shutdown_socket() noexcept;
 
         ~RedisClient() = default;
 
     private:
-        friend class detail::RedisConnectOperation<Strategy>;
+        friend class detail::RedisConnectOperation;
+        friend class detail::RedisClientCloseAwaitable<RedisClient>;
 
-        typename detail::RedisConnectOperation<Strategy>::StateMachineOp
+        [[nodiscard]] IOScheduler* resolve_owner_scheduler() noexcept;
+        std::expected<void, IOError> close_on_owner(IOScheduler* owner) noexcept;
+        std::expected<void, IOError> close_inline_stopped() noexcept;
+
+        detail::RedisConnectOperation::StateMachineOp
         build_resolved_connect_sm(const Host& resolved_host,
                                   std::string ip_or_host,
                                   int32_t port,
@@ -444,7 +621,7 @@ namespace galay::redis
 
         AsyncTcpSocket m_socket;                                               ///< TCP 套接字
         AsyncRedisConfig m_config;                                             ///< 异步配置
-        galay::utils::RingBuffer<Strategy, std::dynamic_extent> m_ring_buffer; ///< 接收环形缓冲区
+        RingBufferType m_ring_buffer;                                          ///< 接收环形缓冲区
         PushHandler m_push_handler;                                            ///< RESP3 主动推送回调
         detail::RedisConnectionStateTracker m_state_tracker;                   ///< 订阅/事务状态追踪
         IOScheduler* m_scheduler;                                              ///< IO 调度器
@@ -515,21 +692,30 @@ namespace galay::redis
         [[nodiscard]] bool is_in_transaction() const noexcept;
         [[nodiscard]] bool is_dirty() const noexcept;
 
+        using CloseAwaitable = detail::RedisClientCloseAwaitable<RedissClient>;
+
         const AsyncRedisConfig& async_config() const;
         const RedissClientConfig& tls_config() const;
         bool is_closed() const;
         [[nodiscard]] bool has_active_socket() const noexcept;
+        void shutdown_socket() noexcept;
         void set_closed(bool closed);
-        galay::kernel::CloseAwaitable close();
+        CloseAwaitable close() noexcept;
 
     private:
+        friend class detail::RedisClientCloseAwaitable<RedissClient>;
+
+        [[nodiscard]] IOScheduler* resolve_owner_scheduler() noexcept;
+        std::expected<void, IOError> close_on_owner(IOScheduler* owner) noexcept;
+        std::expected<void, IOError> close_inline_stopped() noexcept;
+
         std::unique_ptr<detail::RedissClientImpl> m_impl;
     };
 #endif
 
-    inline galay::redis::RedisClient<> galay::redis::RedisClientBuilder::build() const
+    inline galay::redis::RedisClient galay::redis::RedisClientBuilder::build() const
     {
-        return RedisClient<>(m_scheduler, m_config);
+        return RedisClient(m_scheduler, m_config);
     }
 
 #ifdef GALAY_SSL_FEATURE_ENABLED

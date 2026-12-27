@@ -92,7 +92,7 @@ int main() {
         std::string message;
         WsOpcode opcode = WsOpcode::Close;
         galay::websocket::detail::WsMessageReadState state(
-            ring, setting, message, opcode, true, false, nullptr);
+            ring, setting, message, opcode, true);
 
         CHECK(expect_success(state, "single masked text"), "single masked text parse should succeed");
         CHECK(message == payload, "single masked text payload mismatch");
@@ -109,7 +109,7 @@ int main() {
         std::string message;
         WsOpcode opcode = WsOpcode::Close;
         galay::websocket::detail::WsMessageReadState state(
-            ring, setting, message, opcode, true, false, nullptr);
+            ring, setting, message, opcode, true);
 
         CHECK(expect_success(state, "single masked binary"), "single masked binary parse should succeed");
         CHECK(message == payload, "single masked binary payload mismatch");
@@ -128,7 +128,7 @@ int main() {
         std::string message;
         WsOpcode opcode = WsOpcode::Close;
         galay::websocket::detail::WsMessageReadState state(
-            ring, setting, message, opcode, true, false, nullptr);
+            ring, setting, message, opcode, true);
 
         CHECK(expect_success(state, "fragmented message"), "fragmented message parse should succeed");
         CHECK(message == "frag-done", "fragmented message payload mismatch");
@@ -146,28 +146,37 @@ int main() {
         buffered += trailing;
         write_all(ring, buffered);
 
-        std::vector<std::pair<WsOpcode, std::string>> controls;
+        auto progress = std::make_shared<galay::websocket::detail::WsFragmentProgress>();
         std::string message;
         WsOpcode opcode = WsOpcode::Close;
+        std::string control_payload;
+        WsOpcode control_opcode = WsOpcode::Close;
+        bool is_control = false;
         galay::websocket::detail::WsMessageReadState state(
             ring,
             setting,
             message,
             opcode,
             true,
-            false,
-            [&](WsOpcode op, const std::string& payload) {
-                controls.emplace_back(op, payload);
-            });
+            true,
+            progress,
+            &control_payload,
+            &control_opcode,
+            &is_control);
 
         CHECK(expect_success(state, "control interleave"), "control interleave parse should succeed");
-        CHECK(controls.size() == 1, "control interleave should surface one ping");
-        CHECK(controls[0].first == WsOpcode::Ping, "control interleave callback opcode mismatch");
-        CHECK(controls[0].second == "mid-ping", "control interleave callback payload mismatch");
-        CHECK(message == "mid-ping", "control interleave surfaced message mismatch");
-        CHECK(opcode == WsOpcode::Ping, "control interleave surfaced opcode mismatch");
+        CHECK(is_control, "control interleave should flag control frame output");
+        CHECK(control_opcode == WsOpcode::Ping, "control interleave control_opcode mismatch");
+        CHECK(control_payload == "mid-ping", "control interleave control_payload mismatch");
         CHECK(ring.readable() == trailing.size(), "control interleave should leave trailing continuation buffered");
         CHECK(state.m_fast_path_frames >= 1, "reader should fast-path leading data frame before control fallback");
+
+        galay::websocket::detail::WsMessageReadState resume_state(
+            ring, setting, message, opcode, true, true, progress);
+        CHECK(expect_success(resume_state, "control interleave resume"), "resumed continuation parse should succeed");
+        CHECK(message == "part-tail", "resumed fragmented message payload mismatch");
+        CHECK(opcode == WsOpcode::Text, "resumed fragmented message opcode mismatch");
+        CHECK(ring.readable() == 0, "resumed fragmented message should drain trailing continuation");
     }
 
     {
@@ -179,7 +188,7 @@ int main() {
         std::string message;
         WsOpcode opcode = WsOpcode::Close;
         galay::websocket::detail::WsMessageReadState state(
-            ring, setting, message, opcode, true, false, nullptr);
+            ring, setting, message, opcode, true);
 
         CHECK(expect_error(state, kWsInvalidUtf8, "invalid utf8"), "invalid utf8 should report parser error");
         CHECK(message.empty(), "invalid utf8 should not populate message");

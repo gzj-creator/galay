@@ -34,6 +34,7 @@
 using namespace galay::websocket;
 using namespace galay::http;
 using namespace galay::kernel;
+using galay::async::AsyncTcpSocket;
 using galay::utils::RingBuffer;
 
 namespace {
@@ -93,7 +94,7 @@ void test_large_single_frame_streaming_over_small_ring_buffer()
         WsOpcode out_op = WsOpcode::Continuation;
         auto progress = std::make_shared<galay::websocket::detail::WsFragmentProgress>();
         galay::websocket::detail::WsMessageReadState state(
-            ring, setting, out_msg, out_op, true, false, {}, true, progress);
+            ring, setting, out_msg, out_op, true, true, progress);
 
         bool done = false;
         size_t pos = 0;
@@ -147,7 +148,7 @@ void test_incremental_utf8_close_codes_and_outbound_control_validation()
         WsOpcode out_op = WsOpcode::Continuation;
         auto progress = std::make_shared<galay::websocket::detail::WsFragmentProgress>();
         galay::websocket::detail::WsMessageReadState state(
-            ring, setting, out_msg, out_op, true, false, {}, true, progress);
+            ring, setting, out_msg, out_op, true, true, progress);
 
         const std::string bad_frag1 = encode_masked(WsOpcode::Text, std::string("\xFF\xFE", 2), false);
         check(ring.try_write_batch(bad_frag1.data(), bad_frag1.size()) == bad_frag1.size(), "write failed");
@@ -165,7 +166,7 @@ void test_incremental_utf8_close_codes_and_outbound_control_validation()
         WsOpcode out_op = WsOpcode::Continuation;
         auto progress = std::make_shared<galay::websocket::detail::WsFragmentProgress>();
         galay::websocket::detail::WsMessageReadState state(
-            ring, setting, out_msg, out_op, true, false, {}, true, progress);
+            ring, setting, out_msg, out_op, true, true, progress);
 
         const std::string f1 = encode_masked(WsOpcode::Text, std::string("\xF0\x9F", 2), false);
         const std::string f2 = encode_masked(WsOpcode::Continuation, std::string("\x9A\x80", 2), true);
@@ -193,6 +194,52 @@ void test_incremental_utf8_close_codes_and_outbound_control_validation()
     }
     check(WsError(kWsInvalidPayloadLength).to_close_code() == WsCloseCode::ProtocolError,
           "kWsInvalidPayloadLength must map to 1002 ProtocolError");
+
+    // R1-93: Unified WsUtf8Validator delegation in WsFrameParser::is_valid_utf8_bytes / is_valid_utf8_masked_bytes
+    {
+        check(WsFrameParser::is_valid_utf8_bytes(nullptr, 0), "empty nullptr UTF-8 must be valid");
+        check(!WsFrameParser::is_valid_utf8_bytes(nullptr, 1), "non-empty nullptr UTF-8 must be invalid");
+        const uint8_t mask_key[4] = {0x37, 0xFA, 0x21, 0x3D};
+        check(WsFrameParser::is_valid_utf8_masked_bytes(nullptr, 0, mask_key),
+              "empty nullptr masked UTF-8 must be valid");
+        check(!WsFrameParser::is_valid_utf8_masked_bytes(nullptr, 1, mask_key),
+              "non-empty nullptr masked UTF-8 must be invalid");
+
+        const auto verify_utf8_both = [&](std::string_view plain, bool expected, std::string_view label) {
+            check(WsFrameParser::is_valid_utf8_bytes(plain.data(), plain.size()) == expected,
+                  label);
+            for (size_t offset = 0; offset < 4; ++offset) {
+                const uint8_t rotated_key[4] = {
+                    mask_key[offset & 3U],
+                    mask_key[(offset + 1U) & 3U],
+                    mask_key[(offset + 2U) & 3U],
+                    mask_key[(offset + 3U) & 3U],
+                };
+                std::string padded(offset + plain.size(), '\0');
+                for (size_t i = 0; i < plain.size(); ++i) {
+                    padded[offset + i] = static_cast<char>(
+                        static_cast<uint8_t>(plain[i]) ^ rotated_key[i & 3U]);
+                }
+                check(WsFrameParser::is_valid_utf8_masked_bytes(
+                          padded.data() + offset,
+                          plain.size(),
+                          rotated_key) == expected,
+                      label);
+            }
+        };
+
+        verify_utf8_both(
+            "0123456789abcdef0123456789abcdef-\xC3\xA9-\xE4\xB8\xAD-\xF0\x9F\x9A\x80-ascii-tail-0123456789",
+            true,
+            "SIMD ASCII + 2/3/4-byte valid UTF-8 failed");
+        verify_utf8_both(std::string("0123456789abcdef\xC0\xAF", 18), false, "overlong 2-byte UTF-8 accepted");
+        verify_utf8_both(std::string("0123456789abcdef\xE0\x80\xAF", 19), false, "overlong 3-byte UTF-8 accepted");
+        verify_utf8_both(std::string("0123456789abcdef\xF0\x80\x80\xAF", 20), false, "overlong 4-byte UTF-8 accepted");
+        verify_utf8_both(std::string("\xED\xA0\x80", 3), false, "UTF-16 high surrogate accepted");
+        verify_utf8_both(std::string("\xED\xBF\xBF", 3), false, "UTF-16 low surrogate accepted");
+        verify_utf8_both(std::string("\xF4\x90\x80\x80", 4), false, "> U+10FFFF UTF-8 accepted");
+        verify_utf8_both(std::string("valid-prefix-\xF0\x9F\x9A", 16), false, "truncated 4-byte UTF-8 tail accepted");
+    }
 }
 
 void test_handshake_url_wss_defaults_and_zero_task_timed_send()
@@ -240,6 +287,20 @@ void test_handshake_url_wss_defaults_and_zero_task_timed_send()
 #ifdef GALAY_SSL_FEATURE_ENABLED
     WssClientConfig default_wss_cfg;
     check(default_wss_cfg.verify_peer, "WssClientConfig::verify_peer must default to true");
+    {
+        // R1-35: Invalid CA path in WssClient must propagate SslError details as WsError on connect()
+        Runtime ssl_err_rt = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
+        WssClient bad_ca_client = WssClientBuilder()
+            .ca_path("/nonexistent/galay_missing_ca_bundle.pem")
+            .verify_peer(true)
+            .build();
+        auto err_res = ssl_err_rt.block_on_io(bad_ca_client.connect("wss://127.0.0.1:8443/ws"));
+        ssl_err_rt.stop();
+        check(err_res.has_value() && !err_res->has_value() &&
+                  err_res->error().code() == kWsConnectionError &&
+                  err_res->error().message().find("CA") != std::string::npos,
+              "WssClient::connect must propagate CA load SslError details in WsError");
+    }
 #endif
 
     // End-to-end WsClient ("ws://localhost:...") + 0-Task DirectTimedState send + >125B Ping rejection
@@ -433,21 +494,21 @@ void test_p1_ws_streaming_timeout_resume_manual_fragments_and_short_write_upgrad
         WsOpcode op1 = WsOpcode::Close, op2 = WsOpcode::Close, op3 = WsOpcode::Close;
         {
             galay::websocket::detail::WsMessageReadState s1(
-                ring, setting, m1, op1, true, false, {}, true, progress);
+                ring, setting, m1, op1, true, true, progress);
             check(s1.parse_from_buffer() && s1.take_result().value_or(false), "f1 parse failed");
         }
         check(op1 == WsOpcode::Text && m1 == std::string("hi-\xF0\x9F", 5), "f1 mismatch or stolen on destroy");
 
         {
             galay::websocket::detail::WsMessageReadState s2(
-                ring, setting, m2, op2, true, false, {}, true, progress);
+                ring, setting, m2, op2, true, true, progress);
             check(s2.parse_from_buffer() && s2.take_result().value_or(false), "f2 continuation parse failed");
         }
         check(op2 == WsOpcode::Continuation && m2 == std::string("\x9A\x80", 2), "f2 continuation mismatch");
 
         {
             galay::websocket::detail::WsMessageReadState s3(
-                ring, setting, m3, op3, true, false, {}, true, progress);
+                ring, setting, m3, op3, true, true, progress);
             check(s3.parse_from_buffer() && s3.take_result().value_or(false), "f3 final continuation parse failed");
         }
         check(op3 == WsOpcode::Continuation && m3 == "-end", "f3 final continuation mismatch");
@@ -498,6 +559,52 @@ void test_p1_ws_streaming_timeout_resume_manual_fragments_and_short_write_upgrad
         check(act_done.result.has_value() && act_done.result->has_value() && **act_done.result,
               "WsSessionTcpUpgradeFlow failed to complete after short writes + 101 response");
     }
+
+#ifdef GALAY_SSL_FEATURE_ENABLED
+    // 3b. R1-68 & R1-104: WsSessionSslUpgradeMachine writes SSL recv bytes directly into session ring buffer
+    {
+        galay::ssl::SslSocket dummy_ssl(nullptr);
+        WssSession ssl_session(
+            dummy_ssl,
+            *WsUrl::parse("wss://127.0.0.1:8443/chat"),
+            WsWriterSetting::by_client(),
+            8192,
+            WsReaderSetting{});
+        auto ssl_upgrader = ssl_session.upgrade();
+        galay::websocket::detail::WsSessionSslUpgradeMachine<galay::ssl::SslSocket>
+            ssl_machine(&ssl_upgrader);
+        galay::websocket::detail::WsSessionSslUpgradeMachine<galay::ssl::SslSocket>
+            moved_ssl_machine(std::move(ssl_machine));
+
+        auto send_act = moved_ssl_machine.advance();
+        check(send_act.signal == galay::ssl::SslMachineSignal::kSend && send_act.write_length > 30,
+              "WsSessionSslUpgradeMachine must send upgrade request first");
+        moved_ssl_machine.on_send(send_act.write_length);
+
+        auto recv_act = moved_ssl_machine.advance();
+        const auto ring_write_iovs = borrow_write_iovecs(ssl_session.m_ring_buffer);
+        check(recv_act.signal == galay::ssl::SslMachineSignal::kRecv &&
+                  !ring_write_iovs.empty() &&
+                  recv_act.read_buffer == static_cast<char*>(ring_write_iovs[0].iov_base),
+              "WsSessionSslUpgradeMachine must recv directly into session ring buffer without 8KiB scratch");
+
+        const std::string ssl_resp =
+            "HTTP/1.1 101 Switching Protocols\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            "Sec-WebSocket-Accept: " + WsUpgrade::generate_accept_key(moved_ssl_machine.m_state.m_ws_key) +
+            "\r\n\r\n";
+        check(recv_act.read_length >= ssl_resp.size(), "SSL session ring write window too small");
+        std::memcpy(recv_act.read_buffer, ssl_resp.data(), ssl_resp.size());
+        moved_ssl_machine.on_recv(ssl_resp.size());
+
+        auto done_act = moved_ssl_machine.advance();
+        check(done_act.signal == galay::ssl::SslMachineSignal::kComplete &&
+                  done_act.result.has_value() && done_act.result->has_value() &&
+                  **done_act.result && ssl_session.is_upgraded(),
+              "WsSessionSslUpgradeMachine failed to upgrade directly from ring buffer");
+    }
+#endif
 
     // 4. WsFrameReadState streaming stash must NOT dereference caller WsFrame in ~WsFrameReadState()
     {

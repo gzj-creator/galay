@@ -11,7 +11,9 @@
 #include <type_traits>
 #include <utility>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <sys/socket.h>
+#include <thread>
 #include <unistd.h>
 
 #ifdef GALAY_TEST_SSL_IMPORT
@@ -86,6 +88,35 @@ Task<void> check_release_on_owner(SslContext& context)
     co_return;
 }
 
+Task<uint16_t> arm_and_drop_listener_on_owner(SslContext& server_context)
+{
+    uint16_t port = 0;
+    {
+        SslSocket listener(&server_context);
+        require(listener.is_valid(), "create listener socket");
+        require(listener.option().handle_reuse_addr().has_value(), "listener reuse_addr");
+        require(listener.option().handle_non_block().has_value(), "listener non_block");
+        require(listener.bind(Host(IPType::IPV4, "127.0.0.1", 0)).has_value(), "listener bind");
+        require(listener.listen(16).has_value(), "listener listen");
+
+        sockaddr_in bound{};
+        socklen_t bound_len = sizeof(bound);
+        require(::getsockname(listener.handle().fd, reinterpret_cast<sockaddr*>(&bound), &bound_len) == 0,
+                "listener getsockname");
+        port = ntohs(bound.sin_port);
+        require(port != 0, "listener port non-zero");
+
+        Host client_host;
+        const auto accepted = co_await listener.accept(&client_host).timeout(std::chrono::milliseconds(5));
+        require(!accepted, "accept on idle listener must time out");
+#if defined(USE_IOURING)
+        // Exercise the USE_IOURING m_uring_multishot_scheduler owner teardown fallback directly.
+        listener.controller()->m_owner_scheduler.store(nullptr, std::memory_order_relaxed);
+#endif
+    }
+    co_return port;
+}
+
 } // namespace
 
 int main()
@@ -148,8 +179,18 @@ int main()
     auto runtime = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
     require(runtime.start().has_value(), "start runtime");
     const auto released = runtime.block_on_io(check_release_on_owner(server_context));
-    runtime.stop();
     require(released.has_value(), "complete release checks");
+    const auto bound_port = runtime.block_on_io(arm_and_drop_listener_on_owner(server_context));
+    require(bound_port.has_value() && *bound_port != 0, "drop armed listener on owner");
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    {
+        SslSocket rebound(&server_context);
+        require(rebound.is_valid(), "create rebound listener");
+        require(rebound.bind(Host(IPType::IPV4, "127.0.0.1", *bound_port)).has_value(),
+                "rebind port immediately after owner listener teardown");
+        require(rebound.listen(16).has_value(), "listen on rebound port");
+    }
+    runtime.stop();
     std::puts("SSL socket move PASS");
     return 0;
 }

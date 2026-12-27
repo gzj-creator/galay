@@ -117,6 +117,14 @@ Task<void> run_managed_checks(uint16_t port, uint16_t unavailable_port, TestStat
     RpcManagedClientConfig config;
     config.pool.max_connections_per_endpoint = 1;
     config.pool.max_waiters_per_endpoint = 2;
+    std::atomic<int> metric_hits{0};
+    std::atomic<bool> metric_names_ok{true};
+    config.client.channel_options.metrics_callback = [&](const RpcMetricEvent& ev) {
+        if (ev.service != "ManagedService" || ev.method != "echo") {
+            metric_names_ok.store(false, std::memory_order_release);
+        }
+        metric_hits.fetch_add(1, std::memory_order_relaxed);
+    };
 
     RpcManagedClient client(discovery, config);
     auto endpoints = client.refresh("ManagedService");
@@ -175,6 +183,35 @@ Task<void> run_managed_checks(uint16_t port, uint16_t unavailable_port, TestStat
     auto reused_result = co_await client.call("ManagedService", "echo", "managed-reused");
     if (!payload_equals(reused_result, "managed-reused") || client.pooled_client_count() != 1) {
         fail(state, "managed client failed to reuse pooled connection on second call");
+        state->done.store(true, std::memory_order_release);
+        co_return;
+    }
+
+    // R1-60: 验证空负载调用、> 256B 大帧预编码、幂等重试克隆路径以及预编码帧指标名称提取
+    auto empty_result = co_await client.call("ManagedService", "echo");
+    if (!payload_equals(empty_result, "")) {
+        fail(state, "managed client zero-payload pre-encoded call failed");
+        state->done.store(true, std::memory_order_release);
+        co_return;
+    }
+    const std::string large_payload(4096, 'L');
+    RpcCallOptions retry_opts;
+    retry_opts.idempotent(true);
+    retry_opts.max_attempts(2);
+    if (!retry_opts.metadata().insert("x-r1-60", "preencoded").has_value()) {
+        fail(state, "failed to insert metadata on managed call options");
+        state->done.store(true, std::memory_order_release);
+        co_return;
+    }
+    auto large_result = co_await client.call("ManagedService", "echo", large_payload, retry_opts);
+    if (!payload_equals(large_result, large_payload)) {
+        fail(state, "managed client >256B pre-encoded retry call failed");
+        state->done.store(true, std::memory_order_release);
+        co_return;
+    }
+    if (metric_hits.load(std::memory_order_acquire) < 4 ||
+        !metric_names_ok.load(std::memory_order_acquire)) {
+        fail(state, "managed client pre-encoded frame metrics did not preserve service/method");
         state->done.store(true, std::memory_order_release);
         co_return;
     }

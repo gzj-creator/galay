@@ -166,7 +166,6 @@ struct HttpConnectionRecord {
     PeerEndpoint peer{};
     std::size_t keep_alive_requests = 0;
     std::chrono::steady_clock::time_point last_active_at{};
-    bool initialized = false;
 };
 
 struct HttpConnectionLease {
@@ -174,7 +173,6 @@ struct HttpConnectionLease {
     uint64_t connection_id = 0;
     PeerEndpoint peer{};
     std::size_t keep_alive_requests = 1;
-    bool initialized = false;
 };
 
 class HttpConnectionTracker {
@@ -186,7 +184,7 @@ public:
         const int fd = conn.get_socket().handle().fd;
         const uint64_t conn_id = conn.connection_id();
         if (fd < 0) {
-            return HttpConnectionLease{fd, conn_id, PeerEndpoint{}, 1, false};
+            return HttpConnectionLease{fd, conn_id, PeerEndpoint{}, 1};
         }
 
         Shard& shard = shard_for(fd);
@@ -199,7 +197,7 @@ public:
                 rec.last_active_at = now;
                 shard.lru.splice(shard.lru.end(), shard.lru, it->second);
                 return HttpConnectionLease{
-                    fd, conn_id, rec.peer, rec.keep_alive_requests + 1, rec.initialized};
+                    fd, conn_id, rec.peer, rec.keep_alive_requests + 1};
             }
         }
 
@@ -207,33 +205,32 @@ public:
         SpinLockGuard guard{shard.lock};
         if (!peer.is_valid()) {
             erase_locked(shard, fd);
-            return HttpConnectionLease{fd, conn_id, peer, 1, false};
+            return HttpConnectionLease{fd, conn_id, peer, 1};
         }
         const auto now = std::chrono::steady_clock::now();
         evict_expired_locked(shard, now);
 
         auto it = shard.index.find(fd);
         if (it == shard.index.end()) {
-            shard.lru.emplace_back(fd, HttpConnectionRecord{conn_id, peer, 0, now, false});
+            shard.lru.emplace_back(fd, HttpConnectionRecord{conn_id, peer, 0, now});
             auto list_it = std::prev(shard.lru.end());
             shard.index.emplace(fd, list_it);
-            return HttpConnectionLease{fd, conn_id, peer, 1, false};
+            return HttpConnectionLease{fd, conn_id, peer, 1};
         }
 
         auto& rec = it->second->second;
         if ((conn_id != 0 && rec.connection_id != conn_id) || rec.peer != peer) {
-            rec = HttpConnectionRecord{conn_id, peer, 0, now, false};
+            rec = HttpConnectionRecord{conn_id, peer, 0, now};
         } else {
             rec.last_active_at = now;
         }
         shard.lru.splice(shard.lru.end(), shard.lru, it->second);
         return HttpConnectionLease{
-            fd, conn_id, rec.peer, rec.keep_alive_requests + 1, rec.initialized};
+            fd, conn_id, rec.peer, rec.keep_alive_requests + 1};
     }
 
     void finish_request(const HttpConnectionLease& lease,
-                        bool keep_alive,
-                        std::optional<bool> initialized = std::nullopt) noexcept
+                        bool keep_alive) noexcept
     {
         if (lease.fd < 0) {
             return;
@@ -257,9 +254,6 @@ public:
             shard.lru.erase(it->second);
             shard.index.erase(it);
         } else {
-            if (initialized.has_value()) {
-                rec.initialized = *initialized;
-            }
             rec.keep_alive_requests = lease.keep_alive_requests;
             rec.last_active_at = std::chrono::steady_clock::now();
             shard.lru.splice(shard.lru.end(), shard.lru, it->second);
@@ -373,7 +367,6 @@ inline void apply_http_server_policy(http::HttpServerPolicy& dst,
                                      bool apply_keep_alive_limit)
 {
     dst.request_limits.max_body_size = src.transport.max_http_body_bytes;
-    dst.response_limits.max_response_size = src.transport.max_response_bytes;
     if (apply_keep_alive_limit && src.transport.max_keep_alive_requests > 0) {
         dst.keep_alive.max_requests_per_connection = src.transport.max_keep_alive_requests;
     }
@@ -448,7 +441,6 @@ inline galay::kernel::Task<void> send_http_json(http::HttpConn& conn,
                                                 std::string_view server_version,
                                                 std::string_view response_json,
                                                 bool keep_alive,
-                                                std::string_view session_id = {},
                                                 bool close_after_send = false,
                                                 HttpConnectionTracker* tracker = nullptr,
                                                 const HttpConnectionLease* lease = nullptr)
@@ -474,7 +466,7 @@ inline galay::kernel::Task<void> send_http_json(http::HttpConn& conn,
 
     const std::size_t header_estimate =
         server_name.size() + server_version.size() + content_length_sv.size() +
-        reason_text.size() + session_id.size() + 128;
+        reason_text.size() + 128;
 
     std::array<char, 512> stack_header{};
     std::string overflow_header;
@@ -489,10 +481,6 @@ inline galay::kernel::Task<void> send_http_json(http::HttpConn& conn,
         append_fn(server_name);
         append_fn("/");
         append_fn(server_version);
-        if (!session_id.empty()) {
-            append_fn("\r\nMcp-Session-Id: ");
-            append_fn(session_id);
-        }
         if (!omit_content_type) {
             append_fn("\r\nContent-Type: application/json");
         }

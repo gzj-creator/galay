@@ -12,7 +12,6 @@
 #define GALAY_HTTP_REQUEST_H
 
 #include "http_header.h"
-#include "http_body.h"
 #include "http_chunk.h"
 #include "route_params.h"
 #include <vector>
@@ -56,14 +55,6 @@ public:
     HttpRequestHeader& header();
 
     /**
-     * @brief 获取请求体（模板版，移交所有权）
-     * @tparam T Body 类型，须满足 HttpBodyType concept
-     * @return 解析后的 Body 对象
-     */
-    template<HttpBodyType T>
-    T get_body();
-
-    /**
      * @brief 获取请求体原始字符串（破坏性操作，会清空 body）
      * @return Body 字符串
      */
@@ -88,15 +79,6 @@ public:
      * @return 无返回值
      */
     void set_header(HttpRequestHeader& header);
-
-    /**
-     * @brief 设置请求体（模板版，移动语义）
-     * @tparam T Body 类型
-     * @param body Body 对象
-     * @return 无返回值
-     */
-    template<HttpBodyType T>
-    void set_body(T&& body);
 
     /**
      * @brief 设置请求体原始字符串
@@ -184,14 +166,11 @@ private:
     HttpRequestHeader m_header;            ///< 请求头
     size_t m_contentLength = 0;            ///< Content-Length 值
     size_t m_bodyParsed = 0;               ///< 已解析的 body 字节数
-    size_t m_headerLength = 0;             ///< header 的字节长度
     ChunkParser m_chunkParser;             ///< chunked body 增量解析状态
     RouteParams m_routeParams; ///< 路由参数（由 HttpRouter 设置）
     bool m_headerParsed = false;           ///< header 是否已解析完成
 };
 
 }
-
-#include "http_request.inl"
 
 #endif

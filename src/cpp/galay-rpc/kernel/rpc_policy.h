@@ -246,8 +246,8 @@ private:
 /**
  * @brief 非阻塞治理控制器
  *
- * @details 组合同仓库galay-utils中的无锁限流器和熔断器。try_acquire()只做快速
- *          原子判定；调用完成后由onSuccess/on_failure/release记录结果和归还许可。
+ * @details 组合同仓库galay-utils中的无锁限流器和熔断器。try_acquire_permit()只做快速
+ *          原子判定；调用完成后由on_success/on_failure/release记录结果和归还许可。
  */
 class RpcGovernanceController {
 public:
@@ -273,7 +273,9 @@ public:
             const auto current_state = m_breaker.state();
             if (current_state == utils::CircuitState::Open) {
                 const int32_t open_epoch = static_cast<int32_t>(m_breaker.current_epoch());
-                if (m_last_observed_open_epoch.exchange(open_epoch, std::memory_order_acq_rel) != open_epoch) {
+                if (!m_breaker.is_reset_timeout_elapsed() ||
+                    (m_policy.circuit_breaker.reset_timeout <= std::chrono::seconds::zero() &&
+                     m_last_observed_open_epoch.exchange(open_epoch, std::memory_order_acq_rel) != open_epoch)) {
                     return std::unexpected(RpcError(RpcErrorCode::kCircuitOpen, "RPC circuit breaker is open"));
                 }
             }
@@ -306,42 +308,13 @@ public:
             breaker_permit = *acquired;
         }
 
-        if (rate_permit_acquired) {
-            m_acquired_rate_permits.fetch_add(1, std::memory_order_relaxed);
-        }
         return Permit{.breaker = breaker_permit, .rate_permit_acquired = rate_permit_acquired};
-    }
-
-    /**
-     * @brief 尝试通过限流和熔断前置检查
-     * @return 成功或RATE_LIMITED/CIRCUIT_OPEN
-     */
-    std::expected<void, RpcError> try_acquire() {
-        auto permit = try_acquire_permit();
-        if (!permit.has_value()) {
-            return std::unexpected(std::move(permit.error()));
-        }
-        m_last_unscoped_permit.store(pack_breaker_permit(permit->breaker), std::memory_order_release);
-        return {};
     }
 
     /// @brief 记录带代次许可的成功调用
     void on_success(Permit permit) noexcept {
         if (m_policy.circuit_breaker.enabled) {
             m_breaker.on_success(permit.breaker);
-        }
-    }
-
-    /// @brief 记录成功调用
-    /// @return 无返回值
-    void on_success() {
-        if (m_policy.circuit_breaker.enabled) {
-            const uint32_t packed = m_last_unscoped_permit.exchange(0, std::memory_order_acq_rel);
-            if (packed != 0) {
-                m_breaker.on_success(unpack_breaker_permit(packed));
-            } else {
-                m_breaker.on_success();
-            }
         }
     }
 
@@ -352,42 +325,14 @@ public:
         }
     }
 
-    /// @brief 记录失败调用
-    /// @return 无返回值
-    void on_failure() {
-        if (m_policy.circuit_breaker.enabled) {
-            const uint32_t packed = m_last_unscoped_permit.exchange(0, std::memory_order_acq_rel);
-            if (packed != 0) {
-                m_breaker.on_failure(unpack_breaker_permit(packed));
-            } else {
-                m_breaker.on_failure();
-            }
-        }
-    }
-
-    /// @brief 归还带许可的限流配额
+    /// @brief 归还带许可的限流配额；令牌桶模式无需归还
     void release(Permit& permit) noexcept {
         if (!permit.rate_permit_acquired) {
             return;
         }
         permit.rate_permit_acquired = false;
-        release();
-    }
-
-    /// @brief 归还限流许可；令牌桶模式无需归还
-    /// @return 无返回值
-    void release() {
-        auto current = m_acquired_rate_permits.load(std::memory_order_relaxed);
-        while (current > 0) {
-            if (m_acquired_rate_permits.compare_exchange_weak(current,
-                    current - 1,
-                    std::memory_order_relaxed,
-                    std::memory_order_relaxed)) {
-                if (m_policy.rate_limit.enabled && m_policy.rate_limit.refill_per_second <= 0.0) {
-                    m_semaphore.release();
-                }
-                return;
-            }
+        if (m_policy.rate_limit.enabled && m_policy.rate_limit.refill_per_second <= 0.0) {
+            m_semaphore.release();
         }
     }
 
@@ -396,22 +341,6 @@ public:
     utils::CircuitState circuit_state() const { return m_breaker.state(); }
 
 private:
-    static constexpr uint32_t pack_breaker_permit(utils::CircuitBreakerPermit p) noexcept {
-        if (!p.tracked) {
-            return 0;
-        }
-        return (1U << 17) | (static_cast<uint32_t>(p.is_probe ? 1U : 0U) << 16) |
-               static_cast<uint32_t>(p.epoch);
-    }
-
-    static constexpr utils::CircuitBreakerPermit unpack_breaker_permit(uint32_t word) noexcept {
-        return utils::CircuitBreakerPermit{
-            .epoch = static_cast<uint16_t>(word & 0xffffU),
-            .is_probe = ((word >> 16) & 1U) != 0,
-            .tracked = ((word >> 17) & 1U) != 0,
-        };
-    }
-
     static utils::CircuitBreakerConfig make_breaker_config(const RpcCircuitBreakerPolicy& policy) {
         utils::CircuitBreakerConfig config;
         config.failureThreshold = policy.failure_threshold;
@@ -425,9 +354,7 @@ private:
     utils::CountingSemaphore m_semaphore;
     utils::TokenBucketLimiter m_bucket;
     utils::CircuitBreaker m_breaker;
-    std::atomic<size_t> m_acquired_rate_permits{0};
     std::atomic<int32_t> m_last_observed_open_epoch{-1};
-    std::atomic<uint32_t> m_last_unscoped_permit{0};
 };
 
 } // namespace galay::rpc

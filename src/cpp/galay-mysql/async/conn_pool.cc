@@ -10,7 +10,7 @@ namespace galay::mysql
 MysqlPoolLease::MysqlPoolLease() noexcept = default;
 
 MysqlPoolLease::MysqlPoolLease(std::shared_ptr<detail::MysqlPoolSharedState> pool_state,
-                               AsyncMysqlClient<>* client) noexcept
+                               AsyncMysqlClient* client) noexcept
     : m_pool_state(std::move(pool_state))
     , m_client(client)
 {
@@ -37,9 +37,9 @@ MysqlPoolLease::~MysqlPoolLease()
     release();
 }
 
-AsyncMysqlClient<>* MysqlPoolLease::get() const noexcept { return m_client; }
-AsyncMysqlClient<>& MysqlPoolLease::operator*() const noexcept { return *m_client; }
-AsyncMysqlClient<>* MysqlPoolLease::operator->() const noexcept { return m_client; }
+AsyncMysqlClient* MysqlPoolLease::get() const noexcept { return m_client; }
+AsyncMysqlClient& MysqlPoolLease::operator*() const noexcept { return *m_client; }
+AsyncMysqlClient* MysqlPoolLease::operator->() const noexcept { return m_client; }
 MysqlPoolLease::operator bool() const noexcept { return m_client != nullptr; }
 
 void MysqlPoolLease::release() noexcept
@@ -51,7 +51,7 @@ void MysqlPoolLease::release() noexcept
     }
 }
 
-AsyncMysqlClient<>* MysqlPoolLease::dismiss() noexcept
+AsyncMysqlClient* MysqlPoolLease::dismiss() noexcept
 {
     m_pool_state.reset();
     return std::exchange(m_client, nullptr);
@@ -72,7 +72,7 @@ MysqlConnectionPool::~MysqlConnectionPool()
     }
 }
 
-void MysqlConnectionPool::release(AsyncMysqlClient<>* client)
+void MysqlConnectionPool::release(AsyncMysqlClient* client)
 {
     if (m_state != nullptr) {
         m_state->release(client);

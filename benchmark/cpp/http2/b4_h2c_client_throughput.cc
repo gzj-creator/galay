@@ -80,7 +80,7 @@ Task<void> handle_stream(Http2Stream::ptr stream) {
  * @param requests_per_client 每个客户端的请求次数
  * @return 执行该操作的协程任务，完成后无结果值
  */
-Task<void> run_client(std::shared_ptr<H2cClient<>> client,
+Task<void> run_client(std::shared_ptr<H2cClient> client,
                      int client_id,
                      const std::string& host,
                      uint16_t port,
@@ -118,6 +118,11 @@ Task<void> run_client(std::shared_ptr<H2cClient<>> client,
     // 发送请求
     for (int i = 0; i < requests_per_client; i++) {
         auto stream = mgr->allocate_stream();
+        if (!stream) {
+            fail_count++;
+            total_requests++;
+            continue;
+        }
 
         stream->send_headers(
             Http2Headers().method("POST").scheme("http")
@@ -182,12 +187,12 @@ void run_benchmark(const std::string& host,
     runtime.start();
 
     // 客户端对象统一延迟释放，避免 kqueue 队列中残留事件访问已销毁 controller。
-    std::vector<std::shared_ptr<H2cClient<>>> client_pool;
+    std::vector<std::shared_ptr<H2cClient>> client_pool;
     client_pool.reserve(concurrent_clients);
 
     // 启动所有客户端（负载均衡到不同的调度器）
     for (int i = 0; i < concurrent_clients; i++) {
-        auto client = std::make_shared<H2cClient<>>(H2cClientBuilder().build_config());
+        auto client = std::make_shared<H2cClient>(H2cClientBuilder().build_config());
         client_pool.push_back(client);
         auto* scheduler = runtime.get_next_io_scheduler();
         schedule_task(scheduler, run_client(std::move(client), i, host, port, requests_per_client));

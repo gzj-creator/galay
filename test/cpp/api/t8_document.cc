@@ -1,4 +1,6 @@
 #include "route_fixture.h"
+#include <galay/cpp/galay-doc/ui_assets.h>
+#include <galay/cpp/galay-http/protoc/http_fast.h>
 #include <galay/cpp/galay-http/server/api_contract.h>
 #include <galay/cpp/galay-http/protoc/http_response.h>
 #include <serde/json/json.hpp>
@@ -312,6 +314,43 @@ void check_native_document() {
     require(api.docs_installed && api.router.find_handler(HttpMethod::GET, "/reference").fast_handler,
         "native builder installs configured offline UI");
     require(!api.router.find_handler(HttpMethod::GET, "/docs"), "default UI is not installed");
+
+    const auto bundle_match = api.router.find_handler(HttpMethod::GET, "/reference/swagger-ui-bundle.js");
+    require(bundle_match.fast_handler != nullptr, "embedded bundle fast route installed");
+    const std::string raw_get = "GET /reference/swagger-ui-bundle.js HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    HttpRequestView get_view;
+    std::string uri_scratch;
+    std::string chunk_scratch;
+    bool header_complete = false;
+    const auto [get_err, get_consumed] = parse_http1_request_fast(
+        raw_get.data(), raw_get.size(), HttpRequestLimits{}, get_view, uri_scratch, chunk_scratch, header_complete);
+    require(get_err == kNoError && get_consumed == raw_get.size() && header_complete,
+            "parse fast GET request for embedded bundle");
+    std::string captured_body;
+    HttpResponseWriter get_writer(captured_body, false, HttpBodyCaptureTag{});
+    (*bundle_match.fast_handler)(get_view, get_writer);
+    std::string bundle_etag;
+    get_writer.for_each_header([&](std::string_view k, std::string_view v) {
+        if (k == "ETag") bundle_etag = std::string(v);
+    });
+    const auto embedded = docs_detail::embedded_assets();
+    require(get_writer.status_code() == HttpStatusCode::OK_200 &&
+            captured_body == embedded[1].bytes && !bundle_etag.empty(),
+            "zero-copy embedded bundle serves exact .rodata bytes and ETag");
+
+    const std::string raw_inm = "GET /reference/swagger-ui-bundle.js HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: W/" +
+        bundle_etag + "\r\n\r\n";
+    HttpRequestView inm_view;
+    header_complete = false;
+    const auto [inm_err, inm_consumed] = parse_http1_request_fast(
+        raw_inm.data(), raw_inm.size(), HttpRequestLimits{}, inm_view, uri_scratch, chunk_scratch, header_complete);
+    require(inm_err == kNoError && inm_consumed == raw_inm.size() && header_complete,
+            "parse fast conditional GET request");
+    std::string inm_body;
+    HttpResponseWriter inm_writer(inm_body, false, HttpBodyCaptureTag{});
+    (*bundle_match.fast_handler)(inm_view, inm_writer);
+    require(inm_writer.status_code() == HttpStatusCode::NotModified_304 && inm_body.empty(),
+            "conditional GET matches weak ETag without body copy");
 }
 
 } // namespace

@@ -93,6 +93,69 @@ int main()
                                                              std::string("payload"),
                                                              RpcCallOptions{});
 
+    // R1-60: detail::RpcSmallWireFrame inline (<= 256B) vs heap (> 256B) pre-encoding & clone
+    {
+        RpcMetadata meta;
+        if (auto rc = expect(meta.insert("k", "v").has_value(),
+                             "metadata insert failed for RpcSmallWireFrame check")) {
+            return rc;
+        }
+        galay::rpc::detail::RpcSmallWireFrame inline_frame;
+        if (auto rc = expect(inline_frame
+                                 .encode(0, RpcCallMode::UNARY, true, "Svc", " ping ", meta, "abc", 3)
+                                 .has_value(),
+                             "inline RpcSmallWireFrame encode failed")) {
+            return rc;
+        }
+        auto inline_cloned = inline_frame.clone();
+        if (auto rc = expect(inline_frame.heap_buf.empty() &&
+                                 inline_frame.service_view() == "Svc" &&
+                                 inline_frame.method_view() == " ping " &&
+                                 inline_cloned.heap_buf.empty() &&
+                                 inline_cloned.service_view() == "Svc" &&
+                                 inline_cloned.method_view() == " ping " &&
+                                 inline_cloned.size() == inline_frame.size(),
+                             "inline RpcSmallWireFrame views or clone mismatched")) {
+            return rc;
+        }
+
+        const std::string big_payload(512, 'Z');
+        galay::rpc::detail::RpcSmallWireFrame heap_frame;
+        if (auto rc = expect(heap_frame
+                                 .encode(0,
+                                         RpcCallMode::UNARY,
+                                         true,
+                                         "HeapService",
+                                         "echo",
+                                         meta,
+                                         big_payload.data(),
+                                         big_payload.size())
+                                 .has_value(),
+                             "heap RpcSmallWireFrame encode failed")) {
+            return rc;
+        }
+        auto heap_cloned = heap_frame.clone();
+        if (auto rc = expect(!heap_frame.heap_buf.empty() &&
+                                 heap_frame.service_view() == "HeapService" &&
+                                 heap_frame.method_view() == "echo" &&
+                                 !heap_cloned.heap_buf.empty() &&
+                                 heap_cloned.service_view() == "HeapService" &&
+                                 heap_cloned.method_view() == "echo" &&
+                                 heap_cloned.size() == heap_frame.size(),
+                             "heap RpcSmallWireFrame views or clone mismatched")) {
+            return rc;
+        }
+
+        const std::string oversized_svc(70000, 's');
+        galay::rpc::detail::RpcSmallWireFrame bad_frame;
+        auto bad_encode = bad_frame.encode(0, RpcCallMode::UNARY, true, oversized_svc, "m", meta, nullptr, 0);
+        if (auto rc = expect(!bad_encode.has_value() &&
+                                 bad_encode.error().code() == RpcErrorCode::kInvalidRequest,
+                             "oversized service name was not rejected by RpcSmallWireFrame")) {
+            return rc;
+        }
+    }
+
     auto truncated = max_wire;
     truncated.resize(truncated.size() - 1);
     if (auto rc = expect(!RpcCodec::decode_request(truncated.data(), truncated.size()).has_value(),

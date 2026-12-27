@@ -1,7 +1,11 @@
+#include "../common/test_socket.h"
+#include <chrono>
 #include <iostream>
 #include <string>
 
 #include <galay/cpp/galay-http/kernel/http_session.h>
+#include <galay/cpp/galay-kernel/common/sleep.hpp>
+#include <galay/cpp/galay-kernel/core/runtime.h>
 
 int main()
 {
@@ -42,6 +46,105 @@ int main()
     if (!state.send_completed()) {
         std::cerr << "[T78] serialized request should finish after all bytes are sent\n";
         return 1;
+    }
+
+    // R1-26: HttpSessionImpl honors configured reader/writer timeouts (> 0), disables <= 0, and preserves C-05 .timeout(<= 0)
+    {
+        using namespace std::chrono_literals;
+        using galay::http::HttpReaderSetting;
+        using galay::http::HttpWriterSetting;
+        using galay::http::kRequestTimeOut;
+        using ::GHandle;
+        using galay::kernel::Runtime;
+        using galay::kernel::RuntimeBuilder;
+        using galay::kernel::Task;
+
+        Runtime rt = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
+        if (!rt.start().has_value()) {
+            std::cerr << "[T78] runtime start failed\n";
+            return 1;
+        }
+
+        // 1) Configured recv_timeout (30ms) fires automatically without explicit .timeout(...)
+        auto cfg_timeout_ok = rt.block_on_io([]() -> Task<bool> {
+            int fds[2]{-1, -1};
+            if (test_socket_pair(fds) != 0) {
+                co_return false;
+            }
+            AsyncTcpSocket client_sock(GHandle{fds[0]});
+            (void)client_sock.option().handle_non_block();
+            HttpReaderSetting r_set;
+            r_set.set_recv_timeout(30);
+            HttpWriterSetting w_set;
+            w_set.set_send_timeout(0);
+            HttpSession sess(client_sock, 4096, r_set, w_set);
+            auto res = co_await sess.get("/silent");
+            ::close(fds[1]);
+            (void)co_await client_sock.close();
+            co_return !res.has_value() && res.error().code() == kRequestTimeOut;
+        }());
+
+        // 2) Configured recv_timeout == 0 && send_timeout == 0 is disabled (waits cleanly for delayed response),
+        //    while explicit .timeout(0ms) still expires immediately per C-05.
+        int delay_fds[2]{-1, -1};
+        if (test_socket_pair(delay_fds) != 0) {
+            rt.stop();
+            std::cerr << "[T78] socketpair failed\n";
+            return 1;
+        }
+        auto server_join = rt.spawn_io([](int peer_fd) -> Task<void> {
+            AsyncTcpSocket srv_sock(GHandle{peer_fd});
+            (void)srv_sock.option().handle_non_block();
+            char req_buf[512];
+            (void)co_await srv_sock.recv(req_buf, sizeof(req_buf));
+            co_await galay::kernel::sleep(45ms);
+            static constexpr std::string_view kResp =
+                "HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\ndelayed";
+            (void)co_await srv_sock.send(kResp.data(), kResp.size());
+            (void)co_await srv_sock.close();
+        }(delay_fds[1]));
+
+        auto zero_disabled_ok = rt.block_on_io([](int cfd) -> Task<bool> {
+            AsyncTcpSocket client_sock(GHandle{cfd});
+            (void)client_sock.option().handle_non_block();
+            HttpReaderSetting r_set;
+            r_set.set_recv_timeout(0);
+            HttpWriterSetting w_set;
+            w_set.set_send_timeout(0);
+            HttpSession sess(client_sock, 4096, r_set, w_set);
+            auto res = co_await sess.get("/delayed");
+            (void)co_await client_sock.close();
+            co_return res.has_value() && res->has_value() && (*res)->body_str() == "delayed";
+        }(delay_fds[0]));
+        if (server_join) {
+            (void)server_join->join();
+        }
+
+        auto explicit_c05_ok = rt.block_on_io([]() -> Task<bool> {
+            int fds[2]{-1, -1};
+            if (test_socket_pair(fds) != 0) {
+                co_return false;
+            }
+            AsyncTcpSocket client_sock(GHandle{fds[0]});
+            (void)client_sock.option().handle_non_block();
+            HttpReaderSetting r_set;
+            r_set.set_recv_timeout(0);
+            HttpWriterSetting w_set;
+            w_set.set_send_timeout(0);
+            HttpSession sess(client_sock, 4096, r_set, w_set);
+            auto res = co_await sess.get("/c05").timeout(0ms);
+            ::close(fds[1]);
+            (void)co_await client_sock.close();
+            co_return !res.has_value() && res.error().code() == kRequestTimeOut;
+        }());
+
+        rt.stop();
+        if (!cfg_timeout_ok || !*cfg_timeout_ok ||
+            !zero_disabled_ok || !*zero_disabled_ok ||
+            !explicit_c05_ok || !*explicit_c05_ok) {
+            std::cerr << "[T78] R1-26 HttpSession configured/C-05 timeout checks failed\n";
+            return 1;
+        }
     }
 
     std::cout << "T78-HttpSessionSerializedRequest PASS\n";

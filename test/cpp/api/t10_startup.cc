@@ -159,7 +159,8 @@ void test_lifecycle(Config config)
     require(native.has_value(), "build low-level native server");
 #ifdef GALAY_HTTP2_FEATURE_ENABLED
     if constexpr (requires { config.stream_handler; }) {
-        (*native)->start([](galay::http2::Http2Stream::ptr) -> galay::kernel::Task<void> { co_return; });
+        require((*native)->start([](galay::http2::Http2Stream::ptr) -> galay::kernel::Task<void> { co_return; }).has_value(),
+            "low-level native HTTP/2 startup succeeds");
     } else
 #endif
     {

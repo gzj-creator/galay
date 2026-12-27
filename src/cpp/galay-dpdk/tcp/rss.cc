@@ -42,10 +42,40 @@ rss_queue(const galay::tcp::TcpFlow& flow, std::span<const uint8_t> key, std::sp
 }
 
 std::expected<uint16_t, DpdkError>
+select_source_port(const galay::tcp::TcpStack& stack, net::Ipv4Address remote, uint16_t remote_port,
+                   uint32_t entropy, EphemeralPorts range) noexcept {
+    if (!range.first || range.first > range.last || !remote_port) {
+        return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
+    }
+    const auto count = static_cast<uint32_t>(range.last) - range.first + 1;
+    const auto start = entropy % count;
+    std::optional<uint16_t> reusable_tw;
+    for (uint32_t offset = 0; offset < count; ++offset) {
+        const auto candidate = static_cast<uint16_t>(range.first + (start + offset) % count);
+        if (stack.port_available(remote, remote_port, candidate)) {
+            return candidate;
+        }
+        if (!reusable_tw && stack.port_reusable_time_wait(remote, remote_port, candidate)) {
+            reusable_tw = candidate;
+        }
+    }
+    if (reusable_tw) {
+        return *reusable_tw;
+    }
+    return std::unexpected(DpdkError{DpdkErrorCode::kSourcePortUnavailable, EADDRNOTAVAIL});
+}
+
+std::expected<uint16_t, DpdkError>
 select_source_port(const galay::tcp::TcpStack& stack, const Port& port, uint16_t queue,
                    net::Ipv4Address remote, uint16_t remote_port, uint32_t entropy,
                    EphemeralPorts range) noexcept {
-    if (queue >= port.queue_count() || !range.first || range.first > range.last || !remote_port) {
+    if (queue >= port.queue_count()) {
+        return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
+    }
+    if (port.queue_count() == 1) {
+        return select_source_port(stack, remote, remote_port, entropy, range);
+    }
+    if (!range.first || range.first > range.last || !remote_port) {
         return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
     }
     const auto count = static_cast<uint32_t>(range.last) - range.first + 1;
@@ -60,16 +90,14 @@ select_source_port(const galay::tcp::TcpStack& stack, const Port& port, uint16_t
         if (!free_now && !tw_reusable) {
             continue;
         }
-        if (port.queue_count() > 1) {
-            const auto target = rss_queue(
-                galay::tcp::TcpFlow{stack.config().address, remote, candidate, remote_port},
-                port.rss_key(), port.rss_reta(), mode);
-            if (!target) {
-                return std::unexpected(target.error());
-            }
-            if (*target != queue) {
-                continue;
-            }
+        const auto target = rss_queue(
+            galay::tcp::TcpFlow{stack.config().address, remote, candidate, remote_port},
+            port.rss_key(), port.rss_reta(), mode);
+        if (!target) {
+            return std::unexpected(target.error());
+        }
+        if (*target != queue) {
+            continue;
         }
         if (free_now) {
             return candidate;

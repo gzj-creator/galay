@@ -1,7 +1,6 @@
 #include "../common/benchmark_environment.h"
 
 #include <galay/cpp/galay-http/builder/http_builder.h>
-#include <galay/cpp/galay-http/protoc/http_body.h>
 #include <galay/cpp/galay-http/protoc/http_chunk.h>
 #include <galay/cpp/galay-http/protoc/http_header.h>
 #include <galay/cpp/galay-http/protoc/http_request.h>
@@ -95,16 +94,6 @@ HeaderPair make_header_pair()
     return headers;
 }
 
-PlainBody make_plain_body()
-{
-    PlainBody body;
-    std::string payload = "plain-body-payload";
-    if (!body.from_string(std::move(payload))) {
-        std::cerr << "[benchmark_http_message_clone_pressure] body fixture failed\n";
-    }
-    return body;
-}
-
 ChunkParser make_partial_chunk_parser()
 {
     ChunkParser parser;
@@ -158,7 +147,6 @@ int main(int argc, char** argv)
     HttpRequestHeader request_header = make_request_header();
     HttpResponseHeader response_header = make_response_header();
     HeaderPair headers = make_header_pair();
-    PlainBody body = make_plain_body();
     ChunkParser parser = make_partial_chunk_parser();
 
     if (!run_bench("BM_HttpRequestClone", iterations, [&]() {
@@ -196,17 +184,6 @@ int main(int argc, char** argv)
     if (!run_bench("BM_HeaderPairClone", iterations, [&]() {
             HeaderPair copy = headers.clone();
             return copy.get_value("host").size() + copy.get_value("x-trace").size();
-        })) return 1;
-
-    if (!run_bench("BM_PlainBodyClone", iterations, [&]() {
-            PlainBody copy = body.clone();
-            return copy.to_string().size();
-        })) return 1;
-
-    if (!run_bench("BM_PlainBodyMove", iterations, [&]() {
-            PlainBody value = make_plain_body();
-            PlainBody moved = std::move(value);
-            return moved.to_string().size();
         })) return 1;
 
     if (!run_bench("BM_ChunkParserClone", iterations, [&]() {

@@ -250,6 +250,14 @@ KqueueReactor::~KqueueReactor() {
         }
         for (auto& entry : *chunk) {
             if (entry.controller != nullptr) {
+                if (auto* vstate = entry.controller->m_vnode_watch;
+                    vstate != nullptr && vstate->armed_reactor == this) {
+                    vstate->armed_events.clear();
+                    vstate->armed_reactor = nullptr;
+                    vstate->armed_scheduler = nullptr;
+                    vstate->armed_generation = 0;
+                    vstate->armed_anchor_fd = -1;
+                }
                 entry.controller->release_registration_owner_slot();
             }
         }
@@ -564,6 +572,8 @@ int KqueueReactor::add_close(IOController* controller) {
             evs.push_back(ev);
         }
         vstate->armed_events.clear();
+        vstate->armed_reactor = nullptr;
+        vstate->armed_scheduler = nullptr;
         vstate->armed_generation = 0;
         vstate->armed_anchor_fd = -1;
     } else if (has_filewatch) {
@@ -676,7 +686,8 @@ int KqueueReactor::add_file_watch(IOController* controller) {
     void* udata = encode_event_token(controller->m_handle.fd, entry->generation);
     if (auto* vstate = controller->m_vnode_watch;
         vstate != nullptr && vstate->watch_events != nullptr && !vstate->watch_events->empty()) {
-        if (vstate->armed_generation != entry->generation ||
+        if (vstate->armed_reactor != this ||
+            vstate->armed_generation != entry->generation ||
             vstate->armed_anchor_fd != controller->m_handle.fd) {
             vstate->armed_events.clear();
         }
@@ -698,6 +709,8 @@ int KqueueReactor::add_file_watch(IOController* controller) {
             evs.push_back(ev);
         }
         if (evs.empty()) {
+            vstate->armed_reactor = this;
+            vstate->armed_scheduler = detail::current_scheduler();
             return 0;
         }
         const int rc =
@@ -706,6 +719,8 @@ int KqueueReactor::add_file_watch(IOController* controller) {
             for (const auto& [watch_fd, watch_ev] : *vstate->watch_events) {
                 vstate->armed_events[watch_fd] = watch_ev;
             }
+            vstate->armed_reactor = this;
+            vstate->armed_scheduler = detail::current_scheduler();
             vstate->armed_generation = entry->generation;
             vstate->armed_anchor_fd = controller->m_handle.fd;
         }
@@ -734,6 +749,76 @@ int KqueueReactor::add_file_watch(IOController* controller) {
     struct kevent ev;
     EV_SET(&ev, controller->m_handle.fd, EVFILT_VNODE, EV_ADD | EV_CLEAR, fflags, 0, udata);
     return kevent(m_kqueue_fd, &ev, 1, nullptr, 0, nullptr);
+}
+
+int KqueueReactor::rebind_vnode_watches(IOController* controller) {
+    if (controller == nullptr) {
+        return -EINVAL;
+    }
+    auto* vstate = controller->m_vnode_watch;
+    if (vstate == nullptr) {
+        return -EINVAL;
+    }
+    vstate->armed_events.clear();
+    vstate->armed_generation = 0;
+    vstate->armed_anchor_fd = -1;
+    if (controller->m_handle == GHandle::invalid() ||
+        vstate->watch_events == nullptr ||
+        vstate->watch_events->empty()) {
+        controller->release_registration_owner_slot();
+        vstate->armed_reactor = nullptr;
+        vstate->armed_scheduler = nullptr;
+        return 0;
+    }
+    if (m_kqueue_fd < 0) {
+        controller->release_registration_owner_slot();
+        vstate->armed_reactor = nullptr;
+        vstate->armed_scheduler = nullptr;
+        return -EBADF;
+    }
+
+    auto* entry = registration_entry_for_controller(controller);
+    if (entry == nullptr) {
+        vstate->armed_reactor = nullptr;
+        vstate->armed_scheduler = nullptr;
+        return -ENOMEM;
+    }
+
+    void* udata = encode_event_token(controller->m_handle.fd, entry->generation);
+    std::vector<struct kevent> evs;
+    evs.reserve(vstate->watch_events->size());
+    for (const auto& [watch_fd, watch_ev] : *vstate->watch_events) {
+        struct kevent ev{};
+        EV_SET(&ev,
+               watch_fd,
+               EVFILT_VNODE,
+               EV_ADD | EV_CLEAR,
+               to_kqueue_vnode_fflags(static_cast<uint32_t>(watch_ev)),
+               0,
+               udata);
+        evs.push_back(ev);
+    }
+
+    const int rc =
+        kevent(m_kqueue_fd, evs.data(), static_cast<int>(evs.size()), nullptr, 0, nullptr);
+    if (rc < 0) {
+        const int saved_errno = errno;
+        retire_registration_entry(controller);
+        vstate->armed_reactor = nullptr;
+        vstate->armed_scheduler = nullptr;
+        detail::store_backend_error(
+            m_last_error_code, kNotReady, static_cast<uint32_t>(saved_errno));
+        return -saved_errno;
+    }
+
+    for (const auto& [watch_fd, watch_ev] : *vstate->watch_events) {
+        vstate->armed_events[watch_fd] = watch_ev;
+    }
+    vstate->armed_reactor = this;
+    vstate->armed_scheduler = detail::current_scheduler();
+    vstate->armed_generation = entry->generation;
+    vstate->armed_anchor_fd = controller->m_handle.fd;
+    return 0;
 }
 
 int KqueueReactor::add_send_file(IOController* controller) {
@@ -778,6 +863,8 @@ int KqueueReactor::remove(IOController* controller, IOController::Index slot) {
                 delete_one_shot_registration(watch_fd, EVFILT_VNODE);
             }
             vstate->armed_events.clear();
+            vstate->armed_reactor = nullptr;
+            vstate->armed_scheduler = nullptr;
             vstate->armed_generation = 0;
             vstate->armed_anchor_fd = -1;
         } else {

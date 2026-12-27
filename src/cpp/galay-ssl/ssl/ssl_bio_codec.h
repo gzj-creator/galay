@@ -31,6 +31,9 @@ struct SslMemoryBioSession
     SslContext ctx{SslMethod::TLS_Client};
     SslEngine engine{nullptr};
     std::array<char, 16384> rx_cipher{};
+    std::string rx_triggered_tx;
+    std::string tx_cipher_scratch;
+    size_t rx_triggered_tx_sent = 0;
     bool active = false;
     bool peer_closed = false;
     bool has_pending_plaintext = false;
@@ -77,6 +80,9 @@ struct SslMemoryBioSession
         if (!engine.is_valid()) return std::unexpected(SslError(SslErrorCode::kSslCreateFailed));
         if (auto bio = engine.init_memory_bio(); !bio) return bio;
         engine.set_connect_state();
+        rx_triggered_tx.clear();
+        tx_cipher_scratch.clear();
+        rx_triggered_tx_sent = 0;
         active = peer_closed = has_pending_plaintext = handshake_want_read = false;
 
         if (host.empty()) return {};
@@ -87,6 +93,12 @@ struct SslMemoryBioSession
     [[nodiscard]] std::expected<void, SslError> drain_wbio(std::string& out)
     {
         while (const size_t pending = engine.pending_encrypted_output()) {
+            if (const std::string_view view = engine.peek_encrypted_output();
+                !view.empty() && view.size() <= pending) {
+                out.append(view);
+                engine.consume_encrypted_output(view.size());
+                continue;
+            }
             const size_t chunk_len =
                 std::min(pending, static_cast<size_t>(std::numeric_limits<int>::max()));
             const size_t old_size = out.size();
@@ -127,6 +139,79 @@ struct SslMemoryBioSession
         return {};
     }
 
+    [[nodiscard]] bool has_pending_rx_triggered_tx() const noexcept
+    {
+        return rx_triggered_tx_sent < rx_triggered_tx.size();
+    }
+
+    [[nodiscard]] std::string_view pending_rx_triggered_tx() const noexcept
+    {
+        if (!has_pending_rx_triggered_tx()) {
+            return {};
+        }
+        return std::string_view(rx_triggered_tx.data() + rx_triggered_tx_sent,
+                                rx_triggered_tx.size() - rx_triggered_tx_sent);
+    }
+
+    void advance_rx_triggered_tx(size_t bytes_sent) noexcept
+    {
+        rx_triggered_tx_sent += bytes_sent;
+        if (rx_triggered_tx_sent >= rx_triggered_tx.size()) {
+            rx_triggered_tx.clear();
+            rx_triggered_tx_sent = 0;
+        }
+    }
+
+    [[nodiscard]] std::expected<std::string_view, SslError> drain_rx_triggered_tx()
+    {
+        if (has_pending_encrypted_output()) {
+            if (auto drained = drain_wbio(rx_triggered_tx); !drained) {
+                return std::unexpected(drained.error());
+            }
+        }
+        return pending_rx_triggered_tx();
+    }
+
+    [[nodiscard]] std::expected<void, SslError> encrypt_with_scratch(std::string& payload)
+    {
+        auto& cipher = tx_cipher_scratch;
+        cipher.clear();
+        const size_t pending_rx_tx =
+            has_pending_rx_triggered_tx() ? (rx_triggered_tx.size() - rx_triggered_tx_sent) : 0;
+        const size_t needed = payload.size() + ((payload.size() >> 14) + 1) * 64 + pending_rx_tx;
+        if (cipher.capacity() < needed) {
+            cipher.reserve(needed);
+        }
+        if (pending_rx_tx > 0) {
+            cipher.append(rx_triggered_tx.data() + rx_triggered_tx_sent, pending_rx_tx);
+            rx_triggered_tx.clear();
+            rx_triggered_tx_sent = 0;
+        }
+        if (auto drained = drain_wbio(cipher); !drained) {
+            return drained;
+        }
+        for (size_t offset = 0; offset < payload.size();) {
+            size_t written = 0;
+            const auto res = engine.write(
+                payload.data() + offset, payload.size() - offset, written);
+            if (auto drained = drain_wbio(cipher); !drained) {
+                return drained;
+            }
+            if ((res == SslIOResult::Success || res == SslIOResult::WantWrite ||
+                 res == SslIOResult::WantRead) &&
+                written > 0) {
+                offset += written;
+                continue;
+            }
+            return std::unexpected(SslError::from_open_ssl(SslErrorCode::kWriteFailed));
+        }
+        if (auto drained = drain_wbio(cipher); !drained) {
+            return drained;
+        }
+        std::swap(payload, cipher);
+        return {};
+    }
+
     [[nodiscard]] std::expected<void, SslError> feed_ciphertext(size_t n)
     {
         handshake_want_read = false;
@@ -137,32 +222,28 @@ struct SslMemoryBioSession
 
     [[nodiscard]] std::expected<void, SslError> flush_post_handshake_control()
     {
-        SSL* raw = engine.native();
-        if (raw == nullptr || SSL_get_key_update_type(raw) == SSL_KEY_UPDATE_NONE) {
-            return {};
-        }
-        size_t written = 0;
-        ERR_clear_error();
-        if (SSL_write_ex(raw, "", 0, &written) == 1) {
-            return {};
-        }
-        const int err = SSL_get_error(raw, 0);
-        if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
-            return {};
-        }
-        return std::unexpected(SslError::from_open_ssl(SslErrorCode::kWriteFailed));
+        return engine.flush_post_handshake_control();
     }
 
     template <typename RingBuf>
     [[nodiscard]] std::expected<bool, SslError> decrypt_into(RingBuf& ring_buffer)
     {
+        if (auto deferred = engine.take_deferred_read_error()) {
+            has_pending_plaintext = false;
+            return std::unexpected(std::move(*deferred));
+        }
         size_t total_produced = 0;
         while (true) {
             struct iovec iovecs[2]{};
             if (ring_buffer.get_write_iovecs(iovecs, 2) == 0) {
                 has_pending_plaintext = true;
                 if (auto flushed = flush_post_handshake_control(); !flushed) {
-                    return std::unexpected(flushed.error());
+                    if (total_produced > 0) {
+                        engine.set_deferred_read_error(std::move(flushed.error()));
+                        return true;
+                    }
+                    has_pending_plaintext = false;
+                    return std::unexpected(std::move(flushed.error()));
                 }
                 return true;
             }
@@ -178,7 +259,12 @@ struct SslMemoryBioSession
             if (res == SslIOResult::Success || res == SslIOResult::WantRead ||
                 res == SslIOResult::WantWrite) {
                 if (auto flushed = flush_post_handshake_control(); !flushed) {
-                    return std::unexpected(flushed.error());
+                    if (total_produced > 0) {
+                        engine.set_deferred_read_error(std::move(flushed.error()));
+                        has_pending_plaintext = true;
+                        return true;
+                    }
+                    return std::unexpected(std::move(flushed.error()));
                 }
                 return true;
             }
@@ -186,7 +272,13 @@ struct SslMemoryBioSession
                 peer_closed = true;
                 return total_produced > 0;
             }
-            return std::unexpected(SslError::from_open_ssl(SslErrorCode::kReadFailed));
+            auto err = SslError::from_open_ssl(SslErrorCode::kReadFailed);
+            if (total_produced > 0) {
+                engine.set_deferred_read_error(std::move(err));
+                has_pending_plaintext = true;
+                return true;
+            }
+            return std::unexpected(std::move(err));
         }
     }
 

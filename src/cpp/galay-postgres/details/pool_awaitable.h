@@ -17,7 +17,7 @@ struct PostgresPoolAwaitableTraits
           PostgresSlotPoolPolicy,
           PostgresConnectionPool,
           PostgresPoolLease,
-          PostgresConnectAwaitable<>>
+          PostgresConnectAwaitable>
 {
     static PoolStatePtr pool_state(Pool& pool) noexcept
     {
@@ -77,7 +77,7 @@ namespace galay::postgres
 class PostgresConnectionPool::AcquireAwaitable
     : public galay::utils::detail::ConnectionPoolAcquireAwaitable<
           detail::PostgresPoolAwaitableTraits>
-    , public galay::kernel::TimeoutSupport<PostgresConnectionPool::AcquireAwaitable>
+    , public galay::kernel::TimeoutMethods<PostgresConnectionPool::AcquireAwaitable>
 {
 public:
     using Base = galay::utils::detail::ConnectionPoolAcquireAwaitable<
@@ -89,7 +89,7 @@ public:
 class PostgresConnectionPool::LeaseAwaitable
     : public galay::utils::detail::ConnectionPoolLeaseAwaitable<
           detail::PostgresPoolAwaitableTraits>
-    , public galay::kernel::TimeoutSupport<PostgresConnectionPool::LeaseAwaitable>
+    , public galay::kernel::TimeoutMethods<PostgresConnectionPool::LeaseAwaitable>
 {
 public:
     using Base = galay::utils::detail::ConnectionPoolLeaseAwaitable<

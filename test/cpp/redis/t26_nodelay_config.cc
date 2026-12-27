@@ -100,7 +100,7 @@ int read_tcp_no_delay(int fd)
     return value;
 }
 
-Task<RedisVoidResult> connect_redis_client(RedisClient<>* client, uint16_t port)
+Task<RedisVoidResult> connect_redis_client(RedisClient* client, uint16_t port)
 {
     if (client == nullptr) {
         co_return std::unexpected(RedisError(
@@ -110,7 +110,7 @@ Task<RedisVoidResult> connect_redis_client(RedisClient<>* client, uint16_t port)
     co_return co_await client->connect("127.0.0.1", port);
 }
 
-Task<std::expected<void, IOError>> close_redis_client(RedisClient<>* client)
+Task<std::expected<void, IOError>> close_redis_client(RedisClient* client)
 {
     if (client == nullptr) {
         co_return std::unexpected(IOError(kNotReady, 0));
@@ -160,7 +160,7 @@ int observe_async_redis_client_tcp_no_delay(bool tcp_no_delay)
         .scheduler(scheduler)
         .tcp_no_delay(tcp_no_delay)
         .build_config();
-    RedisClient<> client(scheduler, config);
+    RedisClient client(scheduler, config);
 
     auto connect_result = runtime.block_on_io(connect_redis_client(&client, listener.port()));
     require(connect_result.has_value(), "runtime should run RedisClient connect task");

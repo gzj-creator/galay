@@ -106,6 +106,16 @@ Task<void> run_client_error_propagation_checks(TestState* state)
 
         auto failed_wss_session = failed_wss_client.get_session(WsWriterSetting::by_client());
         ok = check(!failed_wss_session, "WSS getSession after failed connect should return an error") && ok;
+
+        WssClient bad_ca_wss_client = WssClientBuilder()
+            .ca_path("/nonexistent/galay_t29_missing_ca.pem")
+            .verify_peer(true)
+            .build();
+        auto bad_ca_connect = co_await bad_ca_wss_client.connect("wss://127.0.0.1:1/ws");
+        ok = check(has_business_error(bad_ca_connect) &&
+                       bad_ca_connect->error().code() == kWsConnectionError &&
+                       !bad_ca_connect->error().message().empty(),
+                   "WSS connect with invalid CA path should propagate WsError TLS diagnostic") && ok;
 #endif
     } catch (const std::exception& ex) {
         std::cerr << "[T80] unexpected exception: " << ex.what() << '\n';

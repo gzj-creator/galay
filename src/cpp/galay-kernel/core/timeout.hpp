@@ -322,113 +322,18 @@ concept TimeoutPolicy = requires(Awaitable& awaitable) {
 
 namespace detail {
 
-/**
- * @brief TimeoutTimer 的调度线程本地块回收池（配合 std::allocate_shared 实现零堆分配复用）。
- *
- * 将控制块与 TimeoutTimer 本体合并在单块连续内存中，属主线程释放时直接归还
- * 线程本地 free-list，跨线程最后释放则直接交回全局分配器，避免跨线程污染。
- */
-class TimeoutTimerPool
+struct TimeoutTimerPoolAccessor
 {
-public:
-    TimeoutTimerPool()
+    template <size_t Bytes, size_t Align>
+    static TimerSharedBlockPool& pool() noexcept
     {
-        // release_block() 是不抛异常路径，一次性预留有界空闲列表，避免释放时扩容。
-        m_free.reserve(GALAY_KERNEL_TIMEOUT_TIMER_POOL_MAX_CACHED);
+        thread_local TimerSharedBlockPool instance;
+        return instance;
     }
-
-    void* acquire_block(size_t bytes, size_t alignment)
-    {
-        if (m_block_size == bytes && m_block_align == alignment && !m_free.empty()) {
-            void* block = m_free.back();
-            m_free.pop_back();
-            return block;
-        }
-        return ::operator new(bytes, std::align_val_t{alignment});
-    }
-
-    void release_block(void* block, size_t bytes, size_t alignment) noexcept
-    {
-        if (block == nullptr) {
-            return;
-        }
-        if (m_block_size == 0) {
-            m_block_size = bytes;
-            m_block_align = alignment;
-        }
-        if (m_alive &&
-            m_block_size == bytes &&
-            m_block_align == alignment &&
-            m_free.size() < GALAY_KERNEL_TIMEOUT_TIMER_POOL_MAX_CACHED &&
-            m_free.size() < m_free.capacity()) {
-            m_free.push_back(block);
-        } else {
-            ::operator delete(block, std::align_val_t{alignment});
-        }
-    }
-
-    ~TimeoutTimerPool();
-
-private:
-    std::vector<void*> m_free;
-    size_t m_block_size = 0;
-    size_t m_block_align = 0;
-    bool m_alive = true;
 };
-
-template <size_t Bytes, size_t Align>
-inline TimeoutTimerPool& timeout_timer_pool_local() noexcept
-{
-    thread_local TimeoutTimerPool pool;
-    return pool;
-}
 
 template <typename T>
-struct TimeoutTimerPoolAllocator
-{
-    using value_type = T;
-
-    uint64_t owner_tag = 0;
-
-    explicit constexpr TimeoutTimerPoolAllocator(uint64_t tag) noexcept
-        : owner_tag(tag)
-    {
-    }
-
-    template <typename U>
-    constexpr TimeoutTimerPoolAllocator(const TimeoutTimerPoolAllocator<U>& other) noexcept
-        : owner_tag(other.owner_tag)
-    {
-    }
-
-    T* allocate(size_t count)
-    {
-        if (count == 1) {
-            return static_cast<T*>(
-                timeout_timer_pool_local<sizeof(T), alignof(T)>().acquire_block(sizeof(T), alignof(T)));
-        }
-        return static_cast<T*>(
-            ::operator new(count * sizeof(T), std::align_val_t{alignof(T)}));
-    }
-
-    void deallocate(T* ptr, size_t count) noexcept
-    {
-        if (ptr == nullptr) {
-            return;
-        }
-        if (count == 1 && current_thread_timer_tag() == owner_tag) {
-            timeout_timer_pool_local<sizeof(T), alignof(T)>().release_block(ptr, sizeof(T), alignof(T));
-        } else {
-            ::operator delete(ptr, std::align_val_t{alignof(T)});
-        }
-    }
-
-    template <typename U>
-    bool operator==(const TimeoutTimerPoolAllocator<U>& other) const noexcept
-    {
-        return owner_tag == other.owner_tag;
-    }
-};
+using TimeoutTimerPoolAllocator = TimerSharedBlockAllocator<T, TimeoutTimerPoolAccessor>;
 
 }  // namespace detail
 
@@ -714,14 +619,6 @@ private:
     detail::DeferredWaker m_waker;
     std::atomic<Completion> m_completion{Completion::kPending};
 };
-
-inline detail::TimeoutTimerPool::~TimeoutTimerPool()
-{
-    m_alive = false;
-    for (void* block : m_free) {
-        ::operator delete(block, std::align_val_t{m_block_align});
-    }
-}
 
 inline TimeoutTimer::ptr TimeoutTimer::create(std::chrono::milliseconds duration)
 {

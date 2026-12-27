@@ -162,9 +162,7 @@ int main()
         reader_setting,
         fragmented_message,
         fragmented_opcode,
-        true,
-        false,
-        nullptr);
+        true);
 
     run_bench("BM_FragmentedTextAssemblyFastPath", kIterations, [&]() {
         fragmented_state.reset_for_next_message();

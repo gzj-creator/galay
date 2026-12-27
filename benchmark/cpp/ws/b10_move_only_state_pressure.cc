@@ -92,7 +92,7 @@ bool exercise_reader_writer_move(size_t iteration)
     WsRingBuffer ring(4096);
 
     WsReaderSetting reader_setting;
-    WsReaderImpl<AsyncTcpSocket> reader(ring, reader_setting, socket, true, false);
+    WsReaderImpl<AsyncTcpSocket> reader(ring, reader_setting, socket, true);
     WsReaderImpl<AsyncTcpSocket> moved_reader(std::move(reader));
 
     const std::string payload(64 + (iteration % 17), 'x');

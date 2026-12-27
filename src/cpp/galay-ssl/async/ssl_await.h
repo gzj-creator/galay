@@ -657,10 +657,9 @@ private:
     /**
      * @brief 从 wbio 待发送密文中零拷贝准备写入缓冲区
      * @param pending 待处理字节数
-     * @param error_code 错误码
      * @return 操作成功时返回 true，否则返回 false
      */
-    bool prepare_write_from_pending(size_t pending, SslErrorCode error_code);
+    bool prepare_write_from_pending(size_t pending);
     /**
      * @brief 回收或托管读取临时缓冲
      * @param completed_cleanly 底层读 IO 是否已完成
@@ -758,8 +757,6 @@ private:
         std::expected<void, SslError> result{};          ///< 关闭结果
         bool result_set = false;                         ///< 结果是否已设置
         bool flush_success = false;                      ///< 是否已成功刷新对端关闭响应
-        bool wait_read_after_write = false;              ///< 写入后是否等待读取
-        bool read_pending = false;                       ///< 是否有待处理的读取
     } m_shutdown;
     std::unique_ptr<char[]> m_read_scratch;              ///< 按需借出的 16KB 读密文临时块
     OperationKind m_operation = OperationKind::kNone;    ///< 当前操作类型
@@ -792,8 +789,7 @@ public:
     SslStateMachineAwaitable(IOController* controller, SslSocket* socket, MachineT machine)
         : SequenceAwaitableBase(controller)
         , m_machine(std::move(machine))
-        , m_driver(socket)
-        , m_socket(socket) {}
+        , m_driver(socket) {}
 
     /// @brief 禁用拷贝，awaitable 独占协程、IO 与状态机进度
 private:
@@ -1215,7 +1211,6 @@ private:
     SslOperationDriver m_driver;
     IOTask m_active_task{};
     std::optional<result_type> m_result;
-    SslSocket* m_socket = nullptr;
     ActiveKind m_active_kind = ActiveKind::kNone;
     SslMachineSignal m_running_signal = SslMachineSignal::kContinue;
     bool m_has_active_task = false;
@@ -2409,7 +2404,6 @@ private:
     size_t m_cursor = 0;
     NodeKind m_pending_kind = NodeKind::kLocal;
     size_t m_pending_index = kInvalidIndex;
-    size_t m_last_recv_index = kInvalidIndex;
 
     SslBuilderOutcome<ResultT> m_ops_owner;
     SslHandshakeContext m_handshake_context;

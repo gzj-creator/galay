@@ -8,6 +8,9 @@
 #ifndef GALAY_UTILS_SALT_H
 #define GALAY_UTILS_SALT_H
 
+#include "../algorithm/random.hpp"
+#include "../common/string.hpp"
+#include "../encoding/base64.hpp"
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -41,64 +44,19 @@ namespace galay::utils
         static std::string to_base64(const uint8_t* data, size_t length);
         static std::string to_hex(const uint8_t* data, size_t length);
         static void get_secure_random_bytes(uint8_t* buffer, size_t length);
-        static std::mt19937_64& thread_rng();
 
         static constexpr const char* BCRYPT_BASE64 =
             "./ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
     };
 
-    inline std::mt19937_64& SaltGenerator::thread_rng()
-    {
-        thread_local std::mt19937_64 gen([] {
-            std::random_device rd;
-            std::seed_seq seq{rd(), rd(), rd(), rd()};
-            return std::mt19937_64(seq);
-        }());
-        return gen;
-    }
-
     inline std::string SaltGenerator::to_hex(const uint8_t* data, size_t length)
     {
-        if (data == nullptr || length == 0) {
-            return {};
-        }
-        static const char hexChars[] = "0123456789abcdef";
-        std::string result;
-        result.reserve(length * 2);
-
-        for (size_t i = 0; i < length; ++i)
-        {
-            result.push_back(hexChars[data[i] >> 4]);
-            result.push_back(hexChars[data[i] & 0x0F]);
-        }
-
-        return result;
+        return detail::bytes_to_hex(data, length);
     }
 
     inline std::string SaltGenerator::to_base64(const uint8_t* data, size_t length)
     {
-        if (data == nullptr || length == 0) {
-            return {};
-        }
-        static const char base64Chars[] =
-            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-        std::string result;
-        result.reserve(((length + 2) / 3) * 4);
-
-        for (size_t i = 0; i < length; i += 3)
-        {
-            uint32_t n = static_cast<uint32_t>(data[i]) << 16;
-            if (i + 1 < length) n |= static_cast<uint32_t>(data[i + 1]) << 8;
-            if (i + 2 < length) n |= static_cast<uint32_t>(data[i + 2]);
-
-            result.push_back(base64Chars[(n >> 18) & 0x3F]);
-            result.push_back(base64Chars[(n >> 12) & 0x3F]);
-            result.push_back(i + 1 < length ? base64Chars[(n >> 6) & 0x3F] : '=');
-            result.push_back(i + 2 < length ? base64Chars[n & 0x3F] : '=');
-        }
-
-        return result;
+        return Base64Util::base64_encode(data, length, false);
     }
 
     inline void SaltGenerator::get_secure_random_bytes(uint8_t* buffer, size_t length)
@@ -131,7 +89,7 @@ namespace galay::utils
         if (length == 0) {
             return salt;
         }
-        auto& gen = thread_rng();
+        auto& gen = detail::thread_local_rng();
         std::uniform_int_distribution<int> dis(0, 255);
 
         for (size_t i = 0; i < length; ++i)
@@ -181,7 +139,7 @@ namespace galay::utils
         std::string result;
         result.reserve(length);
 
-        auto& gen = thread_rng();
+        auto& gen = detail::thread_local_rng();
         std::uniform_int_distribution<size_t> dis(0, charset.length() - 1);
 
         for (size_t i = 0; i < length; ++i)

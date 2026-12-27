@@ -20,11 +20,22 @@ std::expected<http::HttpRequest, http::HttpError> normalize_request(http2::Http2
         return std::unexpected(http::HttpError{error, "HTTP/2 :path"});
     }
     auto& headers = header.header_pairs();
+    bool has_host = false;
     if (!source.authority.empty()) {
         const auto added = headers.add_header_pair("Host", source.authority);
         if (added != http::kNoError) return std::unexpected(http::HttpError{added, "HTTP/2 :authority"});
+        has_host = true;
     }
     for (const auto& field : source.headers) {
+        if (http2::detail::equals_lower_ascii(field.name, "host")) {
+            if (has_host) {
+                continue;
+            }
+            const auto added = headers.add_header_pair("Host", field.value);
+            if (added != http::kNoError) return std::unexpected(http::HttpError{added, "HTTP/2 header host"});
+            has_host = true;
+            continue;
+        }
         const auto added = headers.add_header_pair(field.name, field.value);
         if (added != http::kNoError) return std::unexpected(http::HttpError{added, "HTTP/2 header " + field.name});
     }
@@ -116,7 +127,11 @@ kernel::Task<void> send_response(http2::Http2Stream::ptr stream, http::HttpRespo
     response.header().header_pairs().for_each_header([&](std::string_view name, std::string_view value) {
         push_normalized_h2_header(headers, name, value);
     });
-    co_await send_h2_parts(stream, status, std::move(headers), response.get_body_str(), head, explicit_cl);
+    const auto sent = co_await send_h2_parts(
+        stream, status, std::move(headers), response.get_body_str(), head, explicit_cl);
+    if (!sent) {
+        HTTP_LOG_ERROR("[api-h2] [send-task-fail]", "stream={} error={}", stream->stream_id(), sent.error().message());
+    }
 }
 
 } // namespace

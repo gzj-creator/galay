@@ -101,6 +101,13 @@ int main()
         return 1;
     }
 
+    if (contains(async_client, "writev_once") ||
+        contains(async_client, "readv_once") ||
+        !contains(async_client, "encode_scratch")) {
+        std::cerr << "R1-61: async client must inline writev/readv awaitables and reuse session encode_scratch\n";
+        return 1;
+    }
+
     std::cout << "T9-SocketOptionsSource PASS\n";
     return 0;
 }

@@ -765,14 +765,6 @@ struct ColumnDefinitionPacket {
     uint8_t decimals = 0;
 };
 
-struct ResultSetPacket {
-    uint64_t column_count = 0;
-    std::vector<ColumnDefinitionPacket> columns;
-    std::vector<std::vector<std::optional<std::string>>> rows;
-    uint16_t status_flags = 0;
-    uint16_t warnings = 0;
-};
-
 struct StmtPrepareOkPacket {
     uint32_t statement_id = 0;
     uint16_t num_columns = 0;
@@ -810,7 +802,6 @@ public:
 
     std::expected<PacketHeader, ParseError> parse_header(const char* data, size_t len);
     std::expected<HandshakeV10, ParseError> parse_handshake(const char* data, size_t len);
-    ResponseType identify_response(uint8_t first_byte, uint32_t payload_len);
     std::expected<OkPacket, ParseError> parse_ok(const char* data, size_t len, uint32_t capabilities);
     std::expected<ErrPacket, ParseError> parse_err(const char* data, size_t len, uint32_t capabilities);
     std::expected<EofPacket, ParseError> parse_eof(const char* data, size_t len);
@@ -821,11 +812,9 @@ public:
 
     struct PacketView {
         const char* payload;
-        uint32_t payload_len;
+        size_t payload_len;
         uint8_t sequence_id;
     };
-
-    std::expected<PacketView, ParseError> extract_packet(const char* data, size_t len, size_t& consumed);
 };
 
 class MysqlEncoder {
@@ -851,7 +840,7 @@ public:
 };
 ```
 
-- `MysqlParser::extract_packet()` / `parse_header()` 等会返回 `ParseError::kIncomplete`，同步 / 异步接收路径正是依靠这个信号继续从 ring buffer 补读，而不是立即把它当成协议错误。
+- `MysqlParser::parse_header()` 等会返回 `ParseError::kIncomplete`，同步 / 异步接收路径正是依靠这个信号继续从 ring buffer 补读，而不是立即把它当成协议错误。
 - `MysqlEncoder::encode_ping()` / `encode_quit()` / `encode_reset_connection()` 主要服务于低层协议拼包；高层客户端目前只把 `query("SELECT 1")` 暴露为 `ping()`。
 - 真实锚点：`test/mysql/t1_protocol.cc`、`test/mysql/t4_client.cc`、`examples/mysql/include/e5_pipeline.cc`。
 

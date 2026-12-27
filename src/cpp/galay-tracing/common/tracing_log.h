@@ -80,19 +80,4 @@ inline void set(::galay::kernel::BaseLogger::uptr logger)
                           ::galay::kernel::LogLevel::kError, "[tracing] " tag,   \
                           __VA_ARGS__)
 
-/// @brief 兼容早期内部命名，后续代码应优先使用 TRACING_LOG_TRACE
-#define TRACING_BASE_LOG_TRACE(tag, ...) TRACING_LOG_TRACE(tag, __VA_ARGS__)
-
-/// @brief 兼容早期内部命名，后续代码应优先使用 TRACING_LOG_DEBUG
-#define TRACING_BASE_LOG_DEBUG(tag, ...) TRACING_LOG_DEBUG(tag, __VA_ARGS__)
-
-/// @brief 兼容早期内部命名，后续代码应优先使用 TRACING_LOG_INFO
-#define TRACING_BASE_LOG_INFO(tag, ...) TRACING_LOG_INFO(tag, __VA_ARGS__)
-
-/// @brief 兼容早期内部命名，后续代码应优先使用 TRACING_LOG_WARN
-#define TRACING_BASE_LOG_WARN(tag, ...) TRACING_LOG_WARN(tag, __VA_ARGS__)
-
-/// @brief 兼容早期内部命名，后续代码应优先使用 TRACING_LOG_ERROR
-#define TRACING_BASE_LOG_ERROR(tag, ...) TRACING_LOG_ERROR(tag, __VA_ARGS__)
-
 #endif // GALAY_TRACING_BASE_LOG_H

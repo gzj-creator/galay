@@ -87,6 +87,12 @@ public:
     bool is_valid() const { return m_ctx != nullptr; }
 
     /**
+     * @brief 检查上下文是否为服务端模式
+     * @return 服务端方法返回 true，否则返回 false
+     */
+    bool is_server() const noexcept { return m_is_server; }
+
+    /**
      * @brief 获取底层 SSL_CTX 指针
      * @return SSL_CTX* 指针
      */
@@ -178,14 +184,6 @@ public:
     std::expected<void, SslError> set_ciphersuites(const std::string& ciphersuites);
 
     /**
-     * @brief 开启或关闭服务端 TLS Session Ticket（默认关闭以优化长连接吞吐）
-     * @param enabled 是否开启 Session Ticket
-     * @param num_tickets TLS 1.3 每次握手下发的 ticket 数量（enabled 为 true 时生效）
-     * @return 成功返回 void，失败返回 SslError
-     */
-    std::expected<void, SslError> set_session_tickets(bool enabled, size_t num_tickets = 2);
-
-    /**
      * @brief 设置服务端 TLS 会话 ID 上下文（启用 TLS 1.2 Session ID 恢复所必需）
      * @param context 会话上下文标识（最长 SSL_MAX_SSL_SESSION_ID_LENGTH 字节，通常 <= 32B）
      * @return 成功返回 void，失败返回 SslError
@@ -258,16 +256,16 @@ public:
 
     /**
      * @brief 关闭 TLS session ticket
-     * @return 无返回值
+     * @return 成功返回 void，失败返回 SslError
      */
-    void disable_session_tickets();
+    [[nodiscard]] std::expected<void, SslError> disable_session_tickets();
 
     /**
      * @brief 显式启用 TLS session ticket 并设置服务端每连接签发数量
      * @param num_tickets TLS 1.3 每次完整握手签发的 ticket 数量（默认 2）
-     * @return 无返回值
+     * @return 成功返回 void，失败返回 SslError
      */
-    void enable_session_tickets(size_t num_tickets = 2);
+    [[nodiscard]] std::expected<void, SslError> enable_session_tickets(size_t num_tickets = 2);
 
     /**
      * @brief 尝试启用 OpenSSL Kernel TLS (kTLS) 卸载选项
@@ -297,8 +295,9 @@ private:
                                   unsigned int inlen,
                                   void* arg);
 
-    SSL_CTX* m_ctx;    ///< OpenSSL SSL_CTX（回调状态挂载于其 ex_data，随 SSL_CTX 引用计数释放）
-    SslError m_error;  ///< 创建时的错误
+    SSL_CTX* m_ctx;          ///< OpenSSL SSL_CTX（回调状态挂载于其 ex_data，随 SSL_CTX 引用计数释放）
+    SslError m_error;        ///< 创建时的错误
+    bool m_is_server = false; ///< 是否为服务端上下文
 };
 
 } // namespace galay::ssl

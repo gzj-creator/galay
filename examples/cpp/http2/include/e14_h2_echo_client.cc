@@ -19,7 +19,7 @@ using namespace galay::http2;
 using namespace galay::kernel;
 
 Task<void> run_client(const std::string& host, uint16_t port) {
-    H2Client<> client(H2ClientBuilder()
+    H2Client client(H2ClientBuilder()
         .verify_peer(false)
         .build());
 
@@ -43,7 +43,9 @@ Task<void> run_client(const std::string& host, uint16_t port) {
     std::cout << "ALPN: " << (alpn.empty() ? "(empty)" : alpn) << "\n";
     if (alpn != "h2") {
         std::cerr << "ALPN is not h2\n";
-        co_await client.close();
+        if (const auto closed = co_await client.close(); !closed || !*closed) {
+            std::cerr << "Close failed\n";
+        }
         co_return;
     }
 
@@ -51,7 +53,9 @@ Task<void> run_client(const std::string& host, uint16_t port) {
     auto stream = client.post("/echo", body, "text/plain");
     if (!stream) {
         std::cerr << "Request failed: stream create error\n";
-        co_await client.close();
+        if (const auto closed = co_await client.close(); !closed || !*closed) {
+            std::cerr << "Close failed\n";
+        }
         co_return;
     }
 
@@ -80,7 +84,9 @@ Task<void> run_client(const std::string& host, uint16_t port) {
 
     if (!finished) {
         std::cerr << "No response\n";
-        co_await client.close();
+        if (const auto closed = co_await client.close(); !closed || !*closed) {
+            std::cerr << "Close failed\n";
+        }
         co_return;
     }
 
@@ -88,7 +94,9 @@ Task<void> run_client(const std::string& host, uint16_t port) {
     std::cout << "Status: " << response.status << "\n";
     std::cout << "Body: " << response.body << "\n";
 
-    co_await client.close();
+    if (const auto closed = co_await client.close(); !closed || !*closed) {
+        std::cerr << "Close failed\n";
+    }
     co_return;
 }
 
@@ -105,7 +113,10 @@ int main(int argc, char* argv[]) {
     std::cout << "========================================\n";
 
     Runtime runtime = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
-    runtime.start();
+    if (const auto started = runtime.start(); !started) {
+        std::cerr << "Runtime start failed: " << started.error().message() << "\n";
+        return 1;
+    }
 
     auto* scheduler = runtime.get_next_io_scheduler();
     if (!scheduler) {

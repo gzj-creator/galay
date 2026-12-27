@@ -14,6 +14,123 @@
 
 #include "../common/kernel_config.h"
 
+#if defined(USE_EPOLL) || defined(USE_IOURING)
+
+#include "../common/defn.hpp"
+#include "../common/error.h"
+#include "watch_defs.hpp"
+#include <sys/inotify.h>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <expected>
+#include <string>
+#include <utility>
+
+namespace galay::kernel::io
+{
+
+inline FileWatchResult make_inotify_watch_result(const struct inotify_event& event)
+{
+    FileWatchResult result{};
+    result.isDir = (event.mask & IN_ISDIR) != 0;
+    if (event.len > 0) {
+        result.name = std::string(event.name);
+    }
+    uint32_t mask = 0;
+    if (event.mask & IN_ACCESS)        mask |= static_cast<uint32_t>(FileWatchEvent::Access);
+    if (event.mask & IN_MODIFY)        mask |= static_cast<uint32_t>(FileWatchEvent::Modify);
+    if (event.mask & IN_ATTRIB)        mask |= static_cast<uint32_t>(FileWatchEvent::Attrib);
+    if (event.mask & IN_CLOSE_WRITE)   mask |= static_cast<uint32_t>(FileWatchEvent::CloseWrite);
+    if (event.mask & IN_CLOSE_NOWRITE) mask |= static_cast<uint32_t>(FileWatchEvent::CloseNoWrite);
+    if (event.mask & IN_OPEN)          mask |= static_cast<uint32_t>(FileWatchEvent::Open);
+    if (event.mask & IN_MOVED_FROM)    mask |= static_cast<uint32_t>(FileWatchEvent::MovedFrom);
+    if (event.mask & IN_MOVED_TO)      mask |= static_cast<uint32_t>(FileWatchEvent::MovedTo);
+    if (event.mask & IN_CREATE)        mask |= static_cast<uint32_t>(FileWatchEvent::Create);
+    if (event.mask & IN_DELETE)        mask |= static_cast<uint32_t>(FileWatchEvent::Delete);
+    if (event.mask & IN_DELETE_SELF)   mask |= static_cast<uint32_t>(FileWatchEvent::DeleteSelf);
+    if (event.mask & IN_MOVE_SELF)     mask |= static_cast<uint32_t>(FileWatchEvent::MoveSelf);
+    result.event = static_cast<FileWatchEvent>(mask);
+    return result;
+}
+
+inline bool is_deliverable_inotify_event(
+    const struct inotify_event& event,
+    const FileWatchResult& mapped) noexcept
+{
+    return (event.mask & IN_IGNORED) == 0 && mapped.event != FileWatchEvent::None;
+}
+
+inline size_t append_inotify_events(
+    const char* buf,
+    size_t len,
+    std::deque<FileWatchResult>* ready_events)
+{
+    size_t offset = 0;
+    size_t count = 0;
+    while (offset + sizeof(struct inotify_event) <= len) {
+        const auto* event =
+            reinterpret_cast<const struct inotify_event*>(buf + offset);
+        if (event->len > len - offset - sizeof(struct inotify_event)) {
+            break;
+        }
+        FileWatchResult mapped = make_inotify_watch_result(*event);
+        if (is_deliverable_inotify_event(*event, mapped)) {
+            if (ready_events != nullptr) {
+                ready_events->push_back(std::move(mapped));
+            }
+            ++count;
+        }
+        offset += sizeof(struct inotify_event) + event->len;
+    }
+    return count;
+}
+
+inline std::expected<FileWatchResult, IOError> parse_inotify_events(
+    const char* buffer,
+    size_t length,
+    std::deque<FileWatchResult>* ready_events)
+{
+    if (length < sizeof(struct inotify_event)) {
+        return std::unexpected(IOError(kReadFailed, 0));
+    }
+    const auto* first_raw =
+        reinterpret_cast<const struct inotify_event*>(buffer);
+    if (first_raw->len > length - sizeof(struct inotify_event)) {
+        return std::unexpected(IOError(kReadFailed, 0));
+    }
+
+    size_t offset = 0;
+    bool has_first = false;
+    FileWatchResult first{};
+    while (offset + sizeof(struct inotify_event) <= length) {
+        const auto* event =
+            reinterpret_cast<const struct inotify_event*>(buffer + offset);
+        if (event->len > length - offset - sizeof(struct inotify_event)) {
+            break;
+        }
+        FileWatchResult mapped = make_inotify_watch_result(*event);
+        if (is_deliverable_inotify_event(*event, mapped)) {
+            if (!has_first) {
+                first = std::move(mapped);
+                has_first = true;
+            } else if (ready_events != nullptr) {
+                ready_events->push_back(std::move(mapped));
+            }
+        }
+        offset += sizeof(struct inotify_event) + event->len;
+    }
+
+    if (!has_first) {
+        return std::unexpected(IOError(kNotReady, 0));
+    }
+    return first;
+}
+
+} // namespace galay::kernel::io
+
+#endif // defined(USE_EPOLL) || defined(USE_IOURING)
+
 #if defined(USE_KQUEUE) || defined(USE_EPOLL)
 
 #include "../common/defn.hpp"
@@ -21,10 +138,6 @@
 #include "../common/handle_option.h"
 #include "../common/host.hpp"
 #include <fcntl.h>
-#ifdef USE_EPOLL
-#include "watch_defs.hpp"
-#include <sys/inotify.h>
-#endif
 #include <sys/socket.h>
 #include <sys/uio.h>
 #ifdef USE_EPOLL
@@ -32,7 +145,6 @@
 #endif
 #include <unistd.h>
 #include <cerrno>
-#include <deque>
 #include <expected>
 #include <utility>
 
@@ -284,62 +396,6 @@ inline std::expected<size_t, IOError> handle_send_file(GHandle socket_handle, in
 #endif
 }
 
-#ifdef USE_EPOLL
-inline FileWatchResult make_inotify_watch_result(const struct inotify_event& event)
-{
-    FileWatchResult result{};
-    result.isDir = (event.mask & IN_ISDIR) != 0;
-    if (event.len > 0) {
-        result.name = std::string(event.name);
-    }
-    uint32_t mask = 0;
-    if (event.mask & IN_ACCESS) mask |= static_cast<uint32_t>(FileWatchEvent::Access);
-    if (event.mask & IN_MODIFY) mask |= static_cast<uint32_t>(FileWatchEvent::Modify);
-    if (event.mask & IN_ATTRIB) mask |= static_cast<uint32_t>(FileWatchEvent::Attrib);
-    if (event.mask & IN_CLOSE_WRITE) mask |= static_cast<uint32_t>(FileWatchEvent::CloseWrite);
-    if (event.mask & IN_CLOSE_NOWRITE) mask |= static_cast<uint32_t>(FileWatchEvent::CloseNoWrite);
-    if (event.mask & IN_OPEN) mask |= static_cast<uint32_t>(FileWatchEvent::Open);
-    if (event.mask & IN_MOVED_FROM) mask |= static_cast<uint32_t>(FileWatchEvent::MovedFrom);
-    if (event.mask & IN_MOVED_TO) mask |= static_cast<uint32_t>(FileWatchEvent::MovedTo);
-    if (event.mask & IN_CREATE) mask |= static_cast<uint32_t>(FileWatchEvent::Create);
-    if (event.mask & IN_DELETE) mask |= static_cast<uint32_t>(FileWatchEvent::Delete);
-    if (event.mask & IN_DELETE_SELF) mask |= static_cast<uint32_t>(FileWatchEvent::DeleteSelf);
-    if (event.mask & IN_MOVE_SELF) mask |= static_cast<uint32_t>(FileWatchEvent::MoveSelf);
-    result.event = static_cast<FileWatchEvent>(mask);
-    return result;
-}
-
-inline std::expected<FileWatchResult, IOError> parse_inotify_events(
-    const char* buffer,
-    size_t length,
-    std::deque<FileWatchResult>* ready_events)
-{
-    size_t offset = 0;
-    bool has_first = false;
-    FileWatchResult first{};
-    while (offset + sizeof(struct inotify_event) <= length) {
-        const auto* event =
-            reinterpret_cast<const struct inotify_event*>(buffer + offset);
-        const size_t event_size = sizeof(struct inotify_event) + event->len;
-        if (event_size == 0 || offset + event_size > length) {
-            break;
-        }
-        auto result = make_inotify_watch_result(*event);
-        if (!has_first) {
-            first = std::move(result);
-            has_first = true;
-        } else if (ready_events != nullptr) {
-            ready_events->push_back(std::move(result));
-        }
-        offset += event_size;
-    }
-    if (!has_first) {
-        return std::unexpected(IOError(kReadFailed, 0));
-    }
-    return first;
-}
-#endif
-
 } // namespace galay::kernel::io
 
 
@@ -488,60 +544,6 @@ inline std::expected<size_t, IOError> handle_file_write(struct io_uring_cqe* cqe
         return std::unexpected(IOError(kNotReady, 0));
     }
     return std::unexpected(IOError(kWriteFailed, static_cast<uint32_t>(-res)));
-}
-
-inline FileWatchResult make_inotify_watch_result(const struct inotify_event& event)
-{
-    FileWatchResult result{};
-    result.isDir = (event.mask & IN_ISDIR) != 0;
-    if (event.len > 0) {
-        result.name = std::string(event.name);
-    }
-    uint32_t mask = 0;
-    if (event.mask & IN_ACCESS)       mask |= static_cast<uint32_t>(FileWatchEvent::Access);
-    if (event.mask & IN_MODIFY)       mask |= static_cast<uint32_t>(FileWatchEvent::Modify);
-    if (event.mask & IN_ATTRIB)       mask |= static_cast<uint32_t>(FileWatchEvent::Attrib);
-    if (event.mask & IN_CLOSE_WRITE)  mask |= static_cast<uint32_t>(FileWatchEvent::CloseWrite);
-    if (event.mask & IN_CLOSE_NOWRITE) mask |= static_cast<uint32_t>(FileWatchEvent::CloseNoWrite);
-    if (event.mask & IN_OPEN)         mask |= static_cast<uint32_t>(FileWatchEvent::Open);
-    if (event.mask & IN_MOVED_FROM)   mask |= static_cast<uint32_t>(FileWatchEvent::MovedFrom);
-    if (event.mask & IN_MOVED_TO)     mask |= static_cast<uint32_t>(FileWatchEvent::MovedTo);
-    if (event.mask & IN_CREATE)       mask |= static_cast<uint32_t>(FileWatchEvent::Create);
-    if (event.mask & IN_DELETE)       mask |= static_cast<uint32_t>(FileWatchEvent::Delete);
-    if (event.mask & IN_DELETE_SELF)  mask |= static_cast<uint32_t>(FileWatchEvent::DeleteSelf);
-    if (event.mask & IN_MOVE_SELF)    mask |= static_cast<uint32_t>(FileWatchEvent::MoveSelf);
-    result.event = static_cast<FileWatchEvent>(mask);
-    return result;
-}
-
-inline std::expected<FileWatchResult, IOError> parse_inotify_events(
-    const char* buffer,
-    size_t length,
-    std::deque<FileWatchResult>* ready_events)
-{
-    size_t offset = 0;
-    bool has_first = false;
-    FileWatchResult first{};
-    while (offset + sizeof(struct inotify_event) <= length) {
-        const auto* event =
-            reinterpret_cast<const struct inotify_event*>(buffer + offset);
-        const size_t event_size = sizeof(struct inotify_event) + event->len;
-        if (event_size == 0 || offset + event_size > length) {
-            break;
-        }
-        auto result = make_inotify_watch_result(*event);
-        if (!has_first) {
-            first = std::move(result);
-            has_first = true;
-        } else if (ready_events != nullptr) {
-            ready_events->push_back(std::move(result));
-        }
-        offset += event_size;
-    }
-    if (!has_first) {
-        return std::unexpected(IOError(kReadFailed, 0));
-    }
-    return first;
 }
 
 inline std::expected<FileWatchResult, IOError> handle_file_watch(

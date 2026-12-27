@@ -356,6 +356,23 @@ void default_event_macro_writes_enabled_structured_event() {
     assert(writer.context->trace_id() == context.trace_id());
 }
 
+void default_log_writer_deduplicates_identical_registrations() {
+    TestWriter writer;
+    galay::tracing::set_default_log_writer(&writer);
+    const auto* first_ptr = galay::tracing::detail::default_log_writer_ptr();
+    assert(first_ptr != nullptr);
+
+    for (int i = 0; i < 16; ++i) {
+        galay::tracing::set_default_log_writer(&writer);
+        assert(galay::tracing::detail::default_log_writer_ptr() == first_ptr);
+    }
+
+    galay::tracing::set_default_log_writer(nullptr);
+    galay::tracing::set_default_log_writer(&writer);
+    assert(galay::tracing::detail::default_log_writer_ptr() == first_ptr);
+    galay::tracing::set_default_log_writer(nullptr);
+}
+
 } // namespace
 
 int main() {
@@ -374,4 +391,5 @@ int main() {
     event_macro_writes_enabled_structured_event();
     default_event_macro_does_not_evaluate_disabled_fields();
     default_event_macro_writes_enabled_structured_event();
+    default_log_writer_deduplicates_identical_registrations();
 }

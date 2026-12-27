@@ -30,6 +30,10 @@ Task<void> run_client(const std::string& host, uint16_t port) {
         std::cerr << "Connect failed: " << connect_result.error().message() << "\n";
         co_return;
     }
+    if (!*connect_result) {
+        std::cerr << "Connect failed: " << connect_result->error().message() << "\n";
+        co_return;
+    }
     std::cout << "Connected!\n";
 
     // 升级到 HTTP/2（内部启动 StreamManager）
@@ -57,6 +61,13 @@ Task<void> run_client(const std::string& host, uint16_t port) {
     headers.emplace_back("content-length", content_length);
 
     auto stream = mgr->allocate_stream();
+    if (!stream) {
+        std::cerr << "Failed to allocate stream\n";
+        if (const auto closed = co_await client.shutdown(); !closed || !*closed) {
+            std::cerr << "Shutdown failed\n";
+        }
+        co_return;
+    }
 
     std::cout << "=== POST /echo ===\n";
     stream->send_headers(headers, false, true);
@@ -67,14 +78,18 @@ Task<void> run_client(const std::string& host, uint16_t port) {
         auto batch_result = co_await stream->get_frames(16);
         if (!batch_result) {
             std::cerr << "Response stream closed unexpectedly\n";
-            co_await client.shutdown();
+            if (const auto closed = co_await client.shutdown(); !closed || !*closed) {
+                std::cerr << "Shutdown failed\n";
+            }
             co_return;
         }
         auto frames = std::move(batch_result.value());
         for (auto& frame : frames) {
             if (!frame) {
                 std::cerr << "Response stream closed unexpectedly\n";
-                co_await client.shutdown();
+                if (const auto closed = co_await client.shutdown(); !closed || !*closed) {
+                    std::cerr << "Shutdown failed\n";
+                }
                 co_return;
             }
             if ((frame->is_headers() || frame->is_data()) && frame->is_end_stream()) {
@@ -89,7 +104,10 @@ Task<void> run_client(const std::string& host, uint16_t port) {
     std::cout << "Body: " << response.body << "\n\n";
 
     // 优雅关闭
-    co_await client.shutdown();
+    if (const auto closed = co_await client.shutdown(); !closed || !*closed) {
+        std::cerr << "Shutdown failed\n";
+        co_return;
+    }
     std::cout << "Connection closed.\n";
 
     co_return;
@@ -106,27 +124,23 @@ int main(int argc, char* argv[]) {
     std::cout << "H2c (HTTP/2 Cleartext) Echo Client Example\n";
     std::cout << "========================================\n";
 
-    try {
-        Runtime runtime = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
-        runtime.start();
-
-        auto join = runtime.spawn_io(run_client(host, port));
-        if (!join) {
-            runtime.stop();
-            return 1;
-        }
-        auto result = join->join();
-        if (!result) {
-            runtime.stop();
-            return 1;
-        }
-
-        runtime.stop();
-
-    } catch (const std::exception& e) {
-        std::cerr << "Error: " << e.what() << "\n";
+    Runtime runtime = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
+    if (const auto started = runtime.start(); !started) {
+        std::cerr << "Runtime start failed: " << started.error().message() << "\n";
         return 1;
     }
 
+    auto join = runtime.spawn_io(run_client(host, port));
+    if (!join) {
+        runtime.stop();
+        return 1;
+    }
+    auto result = join->join();
+    if (!result) {
+        runtime.stop();
+        return 1;
+    }
+
+    runtime.stop();
     return 0;
 }

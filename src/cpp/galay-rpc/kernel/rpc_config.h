@@ -4,7 +4,7 @@
  * @author galay-rpc
  * @version 1.0.0
  *
- * @details 定义RPC服务端、客户端、连接池、重试、治理、发现、流和基准配置。
+ * @details 定义RPC服务端、客户端、连接池、重试、治理、发现和流配置。
  */
 
 #ifndef GALAY_RPC_CONFIG_H
@@ -44,12 +44,6 @@ struct RpcDiscoveryConfig {
     std::string prefix = "/galay/rpc";
 };
 
-struct RpcBenchmarkConfig {
-    size_t requests = 10000;
-    size_t concurrency = 64;
-    size_t payload = 128;
-};
-
 struct RpcConfig {
     RpcServerRuntimeConfig server;
     RpcClientRuntimeConfig client;
@@ -60,7 +54,6 @@ struct RpcConfig {
     RpcGovernancePolicy governance;
     RpcDiscoveryConfig discovery;
     RpcStreamLimits stream;
-    RpcBenchmarkConfig benchmark;
 };
 
 } // namespace galay::rpc

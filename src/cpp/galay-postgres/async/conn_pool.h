@@ -35,7 +35,7 @@ struct PostgresPoolAwaitableTraits;
 
 struct PostgresSlotPoolPolicy
 {
-    using Client = AsyncPostgresClient<>;
+    using Client = AsyncPostgresClient;
     using ConnectConfig = PostgresConfig;
     using AsyncConfig = AsyncPostgresConfig;
     using PoolConfig = PostgresConnectionPoolConfig;
@@ -43,6 +43,8 @@ struct PostgresSlotPoolPolicy
     using IOScheduler = galay::kernel::IOScheduler;
     using Waker = galay::kernel::Waker;
     using DeferredWaker = galay::kernel::detail::DeferredWaker;
+    using TimeoutTimerPtr = galay::kernel::TimeoutTimer::ptr;
+    using IOControllerPtr = galay::kernel::IOController*;
     using TaskVoid = galay::kernel::Task<void>;
     using TaskRef = galay::kernel::TaskRef;
 
@@ -96,6 +98,51 @@ struct PostgresSlotPoolPolicy
                !client.has_in_flight_io();
     }
 
+    static bool has_open_handle(Client& client) noexcept
+    {
+        return client.socket().handle() != GHandle::invalid();
+    }
+
+    static bool has_waiter_timeout_timer(const TimeoutTimerPtr& timer) noexcept
+    {
+        return timer != nullptr;
+    }
+
+    static void reset_waiter_timeout_timer(TimeoutTimerPtr& timer) noexcept
+    {
+        timer.reset();
+    }
+
+    static bool is_waiter_timed_out(const TimeoutTimerPtr& timer) noexcept
+    {
+        return timer != nullptr && timer->timeouted();
+    }
+
+    static bool try_complete_waiter_timer(const TimeoutTimerPtr& timer) noexcept
+    {
+        return timer == nullptr || timer->try_complete_operation();
+    }
+
+    template <typename WaiterT>
+    static void wake_waiter(WaiterT& waiter) noexcept
+    {
+        if (waiter.timeout_timer != nullptr) {
+            (void)waiter.timeout_timer->completion_waker().request_wake();
+            return;
+        }
+        (void)waiter.waker.request_wake();
+    }
+
+    static std::optional<std::chrono::milliseconds>
+    waiter_timeout_budget(const TimeoutTimerPtr& timer) noexcept
+    {
+        if (timer == nullptr) {
+            return std::nullopt;
+        }
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::nanoseconds(timer->get_delay()));
+    }
+
     static Error make_missing_slot_error()
     {
         return PostgresError(PostgresErrorType::kInternal, "Missing PostgreSQL pool slot");
@@ -140,21 +187,21 @@ public:
     PostgresPoolLease& operator=(const PostgresPoolLease&) = delete;
     ~PostgresPoolLease();
 
-    [[nodiscard]] AsyncPostgresClient<>* get() const noexcept { return m_client; }
-    AsyncPostgresClient<>& operator*() const noexcept { return *m_client; }
-    AsyncPostgresClient<>* operator->() const noexcept { return m_client; }
+    [[nodiscard]] AsyncPostgresClient* get() const noexcept { return m_client; }
+    AsyncPostgresClient& operator*() const noexcept { return *m_client; }
+    AsyncPostgresClient* operator->() const noexcept { return m_client; }
     explicit operator bool() const noexcept { return m_client != nullptr; }
     void release() noexcept;
-    AsyncPostgresClient<>* dismiss() noexcept;
+    AsyncPostgresClient* dismiss() noexcept;
 
 private:
     friend class PostgresConnectionPool;
     friend struct detail::PostgresPoolAwaitableTraits;
     PostgresPoolLease(std::shared_ptr<detail::PostgresPoolSharedState> pool_state,
-                      AsyncPostgresClient<>* client) noexcept;
+                      AsyncPostgresClient* client) noexcept;
 
     std::shared_ptr<detail::PostgresPoolSharedState> m_pool_state;
-    AsyncPostgresClient<>* m_client = nullptr;
+    AsyncPostgresClient* m_client = nullptr;
 };
 
 class PostgresConnectionPool
@@ -172,7 +219,7 @@ public:
 
     AcquireAwaitable acquire();
     LeaseAwaitable lease();
-    void release(AsyncPostgresClient<>* client);
+    void release(AsyncPostgresClient* client);
 
     [[nodiscard]] size_t size() const noexcept
     {

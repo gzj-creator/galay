@@ -16,10 +16,9 @@ namespace galay::http2
  * @details 通过状态机挂起协程，并在 await_resume() 时完成 transport 接管。
  * @note 所有连接、超时和协议错误均以 std::expected 显式返回，不阻塞调用线程。
  */
-template<RingBufferBackendStrategy Strategy>
 class H2cUpgradeAwaitable
     : public SequenceAwaitableBase
-    , public TimeoutMethods<H2cUpgradeAwaitable<Strategy>>
+    , public TimeoutMethods<H2cUpgradeAwaitable>
 {
 public:
     using ResultType = std::expected<bool, Http2Error>;
@@ -30,7 +29,7 @@ public:
     H2cUpgradeAwaitable(H2cUpgradeAwaitable&&) noexcept = default;
     H2cUpgradeAwaitable& operator=(H2cUpgradeAwaitable&&) noexcept = default;
 
-    H2cUpgradeAwaitable(H2cClient<Strategy>& client, const std::string& path);
+    H2cUpgradeAwaitable(H2cClient& client, const std::string& path);
     ~H2cUpgradeAwaitable();
 
     bool await_ready() const noexcept;
@@ -64,16 +63,16 @@ public:
     std::expected<bool, IOError> m_result{true};
 
 private:
-    using InnerOperation = galay::kernel::StateMachineAwaitable<H2cUpgradeMachine<Strategy>>;
+    using InnerOperation = galay::kernel::StateMachineAwaitable<H2cUpgradeMachine>;
 
-    static void discard_transport(H2cClient<Strategy>& client);
-    static bool finalize_transport(H2cClient<Strategy>& client, Scheduler* scheduler);
+    static void discard_transport(H2cClient& client);
+    static bool finalize_transport(H2cClient& client, Scheduler* scheduler);
     static Http2Error translate_io_error(const IOError& error);
 
     ResultType resume_inner();
     void cleanup_inner_if_armed();
 
-    H2cClient<Strategy>* m_client = nullptr;
+    H2cClient* m_client = nullptr;
     std::unique_ptr<InnerOperation> m_inner_operation;
     std::optional<Http2Error> m_error;
     Scheduler* m_scheduler = nullptr;

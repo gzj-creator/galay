@@ -322,17 +322,22 @@ void test_circuit_breaker_manual_clock_timeout() {
     config.resetTimeout = std::chrono::seconds(1);
 
     BasicCircuitBreaker<ManualClock> cb(config);
+    assert(cb.is_reset_timeout_elapsed());
 
     cb.on_failure();
     assert(cb.state() == CircuitState::Open);
+    assert(!cb.is_reset_timeout_elapsed());
 
     ManualClock::advance(std::chrono::milliseconds(999));
+    assert(!cb.is_reset_timeout_elapsed());
     assert(!cb.allow_request());
     assert(cb.state() == CircuitState::Open);
 
     ManualClock::advance(std::chrono::milliseconds(1));
+    assert(cb.is_reset_timeout_elapsed());
     assert(cb.allow_request());
     assert(cb.state() == CircuitState::HalfOpen);
+    assert(cb.is_reset_timeout_elapsed());
 
     std::cout << "CircuitBreaker manual clock timeout tests passed!" << std::endl;
 }

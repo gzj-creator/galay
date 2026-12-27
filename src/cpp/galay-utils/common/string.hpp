@@ -18,6 +18,27 @@
 
 namespace galay::utils {
 
+namespace detail {
+
+inline constexpr char kHexDigitsLower[] = "0123456789abcdef";
+inline constexpr char kHexDigitsUpper[] = "0123456789ABCDEF";
+
+[[nodiscard]] inline std::string bytes_to_hex(const uint8_t* data, size_t len, bool uppercase = false) {
+    if (data == nullptr || len == 0) {
+        return {};
+    }
+
+    const char* hex_chars = uppercase ? kHexDigitsUpper : kHexDigitsLower;
+    std::string result(len * 2, '\0');
+    for (size_t i = 0; i < len; ++i) {
+        result[i * 2] = hex_chars[(data[i] >> 4) & 0x0FU];
+        result[i * 2 + 1] = hex_chars[data[i] & 0x0FU];
+    }
+    return result;
+}
+
+} // namespace detail
+
 /**
  * @file string.hpp
  * @brief 字符串工具类
@@ -334,23 +355,7 @@ public:
      * @return 按函数说明处理后的字符串
      */
     static std::string to_hex(const uint8_t* data, size_t len, bool uppercase = false) {
-        if (data == nullptr) {
-            return {};
-        }
-
-        static const char* lowerHex = "0123456789abcdef";
-        static const char* upperHex = "0123456789ABCDEF";
-        const char* hexChars = uppercase ? upperHex : lowerHex;
-
-        std::string result;
-        result.reserve(len * 2);
-
-        for (size_t i = 0; i < len; ++i) {
-            result += hexChars[(data[i] >> 4) & 0x0F];
-            result += hexChars[data[i] & 0x0F];
-        }
-
-        return result;
+        return detail::bytes_to_hex(data, len, uppercase);
     }
 
     /**
@@ -392,19 +397,17 @@ public:
      * @return 按函数说明处理后的字符串
      */
     static std::string to_visible_hex(const uint8_t* data, size_t len) {
-        if (data == nullptr) {
+        if (data == nullptr || len == 0) {
             return {};
         }
-
-        static const char* hexChars = "0123456789ABCDEF";
 
         std::string result;
         result.reserve(len * 3);
 
         for (size_t i = 0; i < len; ++i) {
             if (i > 0) result += ' ';
-            result += hexChars[(data[i] >> 4) & 0x0F];
-            result += hexChars[data[i] & 0x0F];
+            result += detail::kHexDigitsUpper[(data[i] >> 4) & 0x0FU];
+            result += detail::kHexDigitsUpper[data[i] & 0x0FU];
         }
 
         return result;

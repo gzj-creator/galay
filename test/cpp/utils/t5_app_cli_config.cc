@@ -192,19 +192,28 @@ void test_app_flags_and_multi() {
 
 void test_app_positional_and_choices() {
     App app("test-app");
+    std::string boundInput;
+    std::vector<int> boundExtras;
     auto& mode = app.opt<std::string>("mode", 'm', "Mode").choices({"fast", "slow"}).def("fast");
-    auto& input = app.pos<std::string>("input", "Input file").required();
-    auto& extras = app.pos<int>("extra", "Extra numbers").many();
+    auto& input = app.pos<std::string>("input", "Input file").choices({"in.txt", "alt.txt"}).def("alt.txt").required().bind(&boundInput);
+    auto& extras = app.pos<int>("extra", "Extra numbers").many().bind_all(&boundExtras);
 
     const char* argv[] = {"test-app", "-m", "slow", "in.txt", "1", "2", "3"};
     assert(app.run(7, argv) == 0);
     assert(mode.value() == "slow");
-    assert(input.value() == "in.txt");
-    assert(extras.values().size() == 3 && extras.values()[2] == 3);
+    assert(input.value() == "in.txt" && boundInput == "in.txt");
+    assert(extras.values().size() == 3 && extras.values()[2] == 3 && boundExtras == extras.values());
     assert(app.rest().empty());
+    assert(!mode.assign_flag(false).has_value());
+    assert(!input.assign_flag(false).has_value());
 
     std::ostringstream out;
     std::ostringstream err;
+    const char* badPosChoice[] = {"test-app", "forbidden.txt"};
+    assert(app.run(2, badPosChoice, out, err) == 1);
+    assert(err.str().find("value not allowed: input") != std::string::npos);
+
+    err.str({});
     const char* badChoice[] = {"test-app", "-m", "medium", "in.txt"};
     assert(app.run(4, badChoice, out, err) == 1);
     assert(err.str().find("value not allowed: -m") != std::string::npos);

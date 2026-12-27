@@ -55,22 +55,19 @@ gzj-creator.galay = { path = "../galay", features = ["redis"] }
 - `port`
 - `username`
 - `password`
+- `client_name`
 - `db_index`
 - `version`
 - `connect_timeout_ms`
 - `send_timeout_ms` / `recv_timeout_ms`
 - `tcp_no_delay`
-- `bind_address`
-- `reuse_address`
-- `unix_socket_path`
 
 语义要点：
 
 - 这套配置服务于源码树中的同步 `RedisSession`
 - 配置以显式字段表达，不再使用类型擦除的连接选项包
-- `RedisSession::connect()` 会使用构造时保存的 `host`、`port`、`username`、`password`、`db_index`、`version` 和 `connect_timeout_ms`
+- `RedisSession::connect()` 会使用构造时保存的 `host`、`port`、`username`、`password`、`client_name`、`db_index`、`version` 和 `connect_timeout_ms`；`RedisSession::connect(url)` 也会转发 URL 查询参数中的 `client_name`（RESP3 通过 `HELLO 3 ... SETNAME <name>`，RESP2 通过 `CLIENT SETNAME <name>`，含空白或控制字符时以 `kInvalid` 拒绝）
 - `connect_timeout_ms` 默认为 5000 毫秒，同时作为默认收发超时；设为 `0` 时不设连接和默认收发超时。`send_timeout_ms` 和 `recv_timeout_ms` 只在大于 `0` 时覆盖各自方向的超时。
-- `bind_address`、`reuse_address`、`unix_socket_path` 是预留字段，当前不会启用绑定本地地址或 Unix 域套接字传输
 
 ## `RedisError`
 
@@ -183,9 +180,9 @@ gzj-creator.galay = { path = "../galay", features = ["redis"] }
 ### 类型别名与配置结构
 
 - `class RedisBorrowedCommand`
-- `using RedisExchangeOperation = RedisExchangeOperationFor<>`
-- `using RedisBufferExchangeOperation = RedisBufferExchangeOperationFor<>`
-- `using RedisConnectOperation = RedisConnectOperationFor<>`
+- `using RedisExchangeOperation = detail::RedisExchangeOperation<detail::RedisExchangeResult>`
+- `using RedisBufferExchangeOperation = detail::RedisExchangeOperation<detail::RedisBufferExchangeResult>`
+- `using RedisConnectOperation = detail::RedisConnectOperation`
 - `using RedisResult = std::expected<std::vector<RedisValue>, RedisError>`
 - `using RedisBufferResult = std::expected<size_t, RedisError>`
 - `using RedisVoidResult = std::expected<void, RedisError>`
@@ -195,6 +192,7 @@ gzj-creator.galay = { path = "../galay", features = ["redis"] }
 
 - `username`
 - `password`
+- `client_name`
 - `db_index`
 - `version`
 
@@ -230,7 +228,7 @@ gzj-creator.galay = { path = "../galay", features = ["redis"] }
 
 | 方法 | `co_await` 结果 | 说明 |
 |---|---|---|
-| `connect(url)` | `std::expected<void, RedisError>` | 支持 `redis://user:password@host:port/db_index` |
+| `connect(url)` | `std::expected<void, RedisError>` | 支持 `redis://user:password@host:port/db_index?version=3&client_name=app` |
 | `connect(ip, port, options)` | `std::expected<void, RedisError>` | async 主连接入口 |
 | `command(RedisEncodedCommand)` | `std::expected<std::optional<std::vector<RedisValue>>, RedisError>` | 单命令发送（接管编码缓冲区所有权） |
 | `command(RedisEncodedCommand, std::vector<RedisValue>& out)` | `std::expected<size_t, RedisError>` | 单命令发送并写入调用方复用的 `out` 缓冲区 |
@@ -265,7 +263,7 @@ gzj-creator.galay = { path = "../galay", features = ["redis"] }
 - `await_resume()` 返回 `RedisVoidResult`，即 `std::expected<void, RedisError>`
 - 内部状态机会在 `Connect`、`Send`、`Parse`、`Done` 之间推进；若对象已失效，则落到 `Invalid`
 - `RedisConnectOptions::version` 当前只有 `6` 会被解释成 IPv6，其余值都按 IPv4 处理；它不是 RESP 版本开关
-- `username` 与 `password` 都为空时会跳过 `AUTH`；`db_index == 0` 时会跳过 `SELECT`
+- `username` 与 `password` 都为空时会跳过 `AUTH`；`client_name` 为空时跳过命名，非空时在 RESP3 下拼入 `HELLO 3 ... SETNAME <name>`、在 RESP2 下发送 `CLIENT SETNAME <name>`（若含空白或控制字符则以 `kInvalid` 拒绝）；`db_index == 0` 时会跳过 `SELECT`
 - 当前源码里的错误映射比较具体：连接失败返回 `CONNECTION_ERROR`，`AUTH` 发送/接收失败分别映射到 `SEND_ERROR` / `RECV_ERROR`，鉴权失败映射到 `AUTH_ERROR`，解析失败映射到 `PARSE_ERROR`，连接关闭映射到 `CONNECTION_CLOSED`，无可写 iovec 映射到 `BUFFER_OVERFLOW_ERROR`
 - 需要注意：`SELECT` 阶段收到 Redis 错误回复时，当前实现映射到 `INVALID_ERROR`；这是源码现状，文档按源码为准
 - 若在 `Invalid` 状态下恢复结果，当前实现返回 `INTERNAL_ERROR`
@@ -334,10 +332,8 @@ gzj-creator.galay = { path = "../galay", features = ["redis"] }
 
 - 来源：`RedisConnectionPool::initialize()`
 - `await_resume()` 返回 `RedisVoidResult`
-- 当前实现会通过同步路径 `get_connection_sync()` 尝试创建最多 `initial_connections` 个连接条目
-- 如果最终创建数量仍小于 `min_connections`，会返回 `CONNECTION_ERROR`
+- `initialize()` 采用惰性初始化，仅校验连接池状态并标记为 initialized，不会在 `initialize()` 期间同步建立连接；需要预分配到 `std::min(max_connections, std::max(min_connections, initial_connections))` 个预热槽位时请调用 `warmup()`
 - 成功路径下会把连接池标记为 initialized，后续 `acquire()` 才能进入正常获取流程
-- 这里要避免过度承诺：源码注释与实现都表明它走的是同步创建路径，文档不把它表述成“已完成全部 async 握手并建立可用 Redis 会话”
 
 #### `PoolAcquireAwaitable`
 

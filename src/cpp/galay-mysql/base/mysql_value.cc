@@ -281,10 +281,10 @@ void MysqlResultSet::add_row(MysqlRow row)
     m_rows.push_back(std::move(row));
 }
 
-detail::MysqlResultArena& MysqlResultSet::ensure_arena()
+galay::utils::ResultArena& MysqlResultSet::ensure_arena()
 {
     if (m_arena == nullptr) {
-        m_arena = std::make_unique<detail::MysqlResultArena>();
+        m_arena = std::make_unique<galay::utils::ResultArena>();
     }
     return *m_arena;
 }

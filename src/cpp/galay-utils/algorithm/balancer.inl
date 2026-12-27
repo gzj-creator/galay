@@ -6,20 +6,6 @@
 namespace galay::utils
 {
 
-namespace detail {
-
-inline std::mt19937_64& thread_local_balancer_rng()
-{
-    thread_local std::mt19937_64 rng([] {
-        std::random_device rd;
-        std::seed_seq seq{rd(), rd(), rd(), rd()};
-        return std::mt19937_64(seq);
-    }());
-    return rng;
-}
-
-} // namespace detail
-
 template<typename Type>
 inline RoundRobinLoadBalancer<Type>::RoundRobinLoadBalancer(RoundRobinLoadBalancer&& other) noexcept
     : m_nodes(std::move(other.m_nodes))
@@ -164,7 +150,7 @@ inline std::optional<Type> RandomLoadBalancer<Type>::select() const
         return std::nullopt;
     }
     std::uniform_int_distribution<size_t> dist(0, m_nodes.size() - 1);
-    return m_nodes[dist(detail::thread_local_balancer_rng())];
+    return m_nodes[dist(detail::thread_local_rng())];
 }
 
 template<typename Type>
@@ -221,7 +207,7 @@ inline std::optional<Type> WeightedRandomLoadBalancer<Type>::select() const
     }
 
     const uint64_t random_weight =
-        std::uniform_int_distribution<uint64_t>(0, m_total_weight - 1)(detail::thread_local_balancer_rng());
+        std::uniform_int_distribution<uint64_t>(0, m_total_weight - 1)(detail::thread_local_rng());
     uint64_t current_weight = 0;
 
     for (const auto& node : m_nodes) {

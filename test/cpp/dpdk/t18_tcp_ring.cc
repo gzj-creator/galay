@@ -102,7 +102,12 @@ int main() {
     auto server = tcp::TcpStack::create(fixture::tcp_config());
     CHECK(client && server && server->listen({.port = fixture::kServerPort}));
     const auto port = dpdk::tcp::select_source_port(*client, *client_port, 0, fixture::kServerIp, fixture::kServerPort, 1);
-    CHECK(port && *port == 49153 && !dpdk::tcp::select_source_port(*client, *client_port, 1, fixture::kServerIp, fixture::kServerPort, 0));
+    const auto single_port = dpdk::tcp::select_source_port(*client, fixture::kServerIp, fixture::kServerPort, 1);
+    CHECK(port && *port == 49153 && single_port && *single_port == 49153);
+    CHECK(!dpdk::tcp::select_source_port(*client, fixture::kServerIp, 0, 1));
+    CHECK(!dpdk::tcp::select_source_port(*client, fixture::kServerIp, fixture::kServerPort, 1, {0, 10}));
+    CHECK(!dpdk::tcp::select_source_port(*client, fixture::kServerIp, fixture::kServerPort, 1, {20, 10}));
+    CHECK(!dpdk::tcp::select_source_port(*client, *client_port, 1, fixture::kServerIp, fixture::kServerPort, 0));
     const std::array<uint8_t, 16> reference_key{
         0x6d, 0x5a, 0x56, 0xda, 0x25, 0x5b, 0x0e, 0xc2, 0x41, 0x67, 0x25, 0x3d, 0x43, 0xa3, 0x8f, 0xb0};
     std::array<uint16_t, 512> reference_reta;

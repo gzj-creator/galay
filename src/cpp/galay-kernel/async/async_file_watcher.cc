@@ -22,6 +22,8 @@
 
 #if defined(USE_IOURING) || defined(USE_EPOLL)
 #include <sys/inotify.h>
+#elif defined(USE_KQUEUE)
+#include "../core/kqueue_reactor.h"
 #endif
 
 namespace galay::async
@@ -101,6 +103,7 @@ AsyncFileWatcher::~AsyncFileWatcher()
         m_controller->release_registration_owner_slot();
         m_controller->m_handle = GHandle::invalid();
     }
+    m_vnode_state = KqueueVnodeWatchState{};
     // macOS: 关闭所有打开的文件描述符
     for (const auto& [fd, path] : m_watches) {
         (void)close(fd);
@@ -126,6 +129,7 @@ AsyncFileWatcher::AsyncFileWatcher(AsyncFileWatcher&& other) noexcept
     // FIX: 创建新的 controller 给 moved-from 对象
     other.m_controller = std::make_unique<IOController>(GHandle::invalid());
 #ifdef USE_KQUEUE
+    other.m_vnode_state = KqueueVnodeWatchState{};
     sync_vnode_controller();
     other.sync_vnode_controller();
 #endif
@@ -153,6 +157,7 @@ AsyncFileWatcher& AsyncFileWatcher::operator=(AsyncFileWatcher&& other) noexcept
             m_controller->release_registration_owner_slot();
             m_controller->m_handle = GHandle::invalid();
         }
+        m_vnode_state = KqueueVnodeWatchState{};
         for (const auto& [fd, path] : m_watches) {
             (void)close(fd);
         }
@@ -169,6 +174,7 @@ AsyncFileWatcher& AsyncFileWatcher::operator=(AsyncFileWatcher&& other) noexcept
 #ifdef USE_KQUEUE
         m_watch_events = std::move(other.m_watch_events);
         m_vnode_state = std::move(other.m_vnode_state);
+        other.m_vnode_state = KqueueVnodeWatchState{};
         sync_vnode_controller();
         other.sync_vnode_controller();
 #endif
@@ -256,10 +262,12 @@ std::expected<void, IOError> AsyncFileWatcher::remove_watch(int wd)
         return std::unexpected(IOError(kOpenFailed, EINVAL));
     }
 
+    const bool removed_anchor = (wd == m_controller->m_handle.fd);
     m_vnode_state.armed_events.erase(wd);
-    if (wd == m_controller->m_handle.fd) {
+    if (removed_anchor) {
         m_controller->release_registration_owner_slot();
         m_vnode_state.armed_events.clear();
+        m_vnode_state.armed_generation = 0;
         m_vnode_state.armed_anchor_fd = -1;
     }
 
@@ -268,19 +276,33 @@ std::expected<void, IOError> AsyncFileWatcher::remove_watch(int wd)
     m_watches.erase(it);
     m_watch_events.erase(wd);
 
-    // 如果删除的是当前主锚点 watch_fd，更新为下一个
-    if (wd == m_controller->m_handle.fd) {
+    int rebind_rc = 0;
+    // 如果删除的是当前主锚点 watch_fd，更新为下一个并重绑已挂载的 EVFILT_VNODE udata
+    if (removed_anchor) {
         if (!m_watches.empty()) {
             m_controller->m_handle.fd = m_watches.begin()->first;
             m_watch_fd = m_controller->m_handle.fd;
+            if (m_vnode_state.armed_reactor != nullptr) {
+                if (detail::current_scheduler() == m_vnode_state.armed_scheduler) {
+                    rebind_rc = m_vnode_state.armed_reactor->rebind_vnode_watches(m_controller.get());
+                } else {
+                    m_vnode_state.armed_reactor = nullptr;
+                    m_vnode_state.armed_scheduler = nullptr;
+                }
+            }
         } else {
             m_controller->m_handle.fd = -1;
             m_watch_fd = -1;
+            m_vnode_state.armed_reactor = nullptr;
+            m_vnode_state.armed_scheduler = nullptr;
         }
     }
 
     if (close_rc < 0) {
         return std::unexpected(IOError(kDisconnectError, static_cast<uint32_t>(close_err)));
+    }
+    if (rebind_rc < 0) {
+        return std::unexpected(IOError(kReadFailed, static_cast<uint32_t>(-rebind_rc)));
     }
     return {};
 #endif

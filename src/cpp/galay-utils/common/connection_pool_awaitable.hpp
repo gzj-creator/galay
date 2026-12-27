@@ -100,6 +100,8 @@ public:
     using Client = typename Traits::Client;                    ///< 连接客户端类型。
     using Waiter = typename Traits::Waiter;                    ///< 等待队列节点类型。
     using ConnectAwaitable = typename Traits::ConnectAwaitable;///< 异步建连等待体类型。
+    using TimeoutTimerPtr = typename Traits::TimeoutTimerPtr;  ///< 共享超时定时器句柄类型。
+    using IOControllerPtr = typename Traits::IOControllerPtr;  ///< 底层 IO 控制器指针类型。
     using Error = typename Traits::Error;                      ///< 协议错误类型。
     using Result = std::expected<std::optional<Client*>, Error>; ///< 获取结果类型。
 
@@ -123,6 +125,7 @@ public:
         , m_client(std::exchange(other.m_client, nullptr))
         , m_waiter(std::move(other.m_waiter))
         , m_connect_awaitable(std::move(other.m_connect_awaitable))
+        , m_timeout_timer(std::move(other.m_timeout_timer))
         , m_state(std::exchange(other.m_state, State::kInvalid))
     {
     }
@@ -135,6 +138,7 @@ public:
             m_client = std::exchange(other.m_client, nullptr);
             m_waiter = std::move(other.m_waiter);
             m_connect_awaitable = std::move(other.m_connect_awaitable);
+            m_timeout_timer = std::move(other.m_timeout_timer);
             m_state = std::exchange(other.m_state, State::kInvalid);
         }
         return *this;
@@ -184,14 +188,17 @@ public:
     bool await_suspend(std::coroutine_handle<Promise> handle)
     {
         if (m_state != State::kInvalid) {
+            Traits::reset_timeout_timer(m_timeout_timer);
             return false;
         }
         if (m_pool_state == nullptr || Traits::max_connections(*m_pool_state) == 0) {
             m_state = State::kInvalidParam;
+            Traits::reset_timeout_timer(m_timeout_timer);
             return false;
         }
         if (Traits::is_pool_closed(*m_pool_state)) {
             m_state = State::kEnqueueFailed;
+            Traits::reset_timeout_timer(m_timeout_timer);
             return false;
         }
 
@@ -199,6 +206,7 @@ public:
         if (m_client != nullptr) {
             m_state = State::kReady;
             m_connect_awaitable.reset();
+            Traits::reset_timeout_timer(m_timeout_timer);
             return false;
         }
 
@@ -208,10 +216,12 @@ public:
 
         m_state = State::kWaiting;
         m_connect_awaitable.reset();
-        auto local_waiter = Traits::template make_waiter<Promise>(m_pool_state, handle);
+        auto local_waiter =
+            Traits::template make_waiter<Promise>(m_pool_state, handle, m_timeout_timer);
         m_waiter = local_waiter;
         if (local_waiter == nullptr || !Traits::enqueue_waiter(*m_pool_state, local_waiter)) {
             m_waiter.reset();
+            Traits::reset_timeout_timer(m_timeout_timer);
             m_state = State::kEnqueueFailed;
             return false;
         }
@@ -224,15 +234,18 @@ public:
         }
 
         if (Traits::arm_waiter(*local_waiter, PoolWaiterPhase::kWaiting)) {
+            Traits::reset_timeout_timer(m_timeout_timer);
             return true;
         }
 
         if (!Traits::waiter_needs_reconnect(*local_waiter)) {
+            Traits::reset_timeout_timer(m_timeout_timer);
             return false;
         }
 
         Client* assigned = Traits::take_waiter_client(*local_waiter);
         if (assigned == nullptr) {
+            Traits::reset_timeout_timer(m_timeout_timer);
             return false;
         }
         m_waiter.reset();
@@ -335,6 +348,49 @@ public:
         m_state = State::kTimedOut;
     }
 
+    /** @brief 绑定外层 WithTimeout 共享定时器以协调排队等待与内联建连超时。 */
+    void bind_timeout_timer(const TimeoutTimerPtr& timer) noexcept
+    {
+        m_timeout_timer = timer;
+        if (m_connect_awaitable.has_value()) {
+            Traits::bind_connect_timeout_timer(*m_connect_awaitable, timer);
+        }
+        if (m_waiter != nullptr) {
+            Traits::bind_waiter_timeout_timer(*m_waiter, timer);
+        }
+    }
+
+    /** @brief 供外层 WithTimeout 判断当前是否仍持有未完成的 IO 注册或排队等待。 */
+    [[nodiscard]] bool owns_io_registration() noexcept
+    {
+        if (m_state == State::kCreating && m_connect_awaitable.has_value()) {
+            return Traits::connect_owns_io_registration(*m_connect_awaitable);
+        }
+        if (m_state == State::kWaiting && m_waiter != nullptr) {
+            return Traits::waiter_phase(*m_waiter).load(std::memory_order_acquire) !=
+                   PoolWaiterPhase::kAssigned;
+        }
+        return m_state == State::kTimedOut;
+    }
+
+    /** @brief 返回 State::kCreating 内联建连所持有的底层 IOController。 */
+    [[nodiscard]] IOControllerPtr io_registration_controller() noexcept
+    {
+        if (m_state == State::kCreating && m_connect_awaitable.has_value()) {
+            return Traits::connect_io_controller(*m_connect_awaitable);
+        }
+        return nullptr;
+    }
+
+    /** @brief 返回 State::kCreating 内联建连在底层 IOController 上占用的槽位掩码。 */
+    [[nodiscard]] uint8_t owned_io_slot_mask() noexcept
+    {
+        if (m_state == State::kCreating && m_connect_awaitable.has_value()) {
+            return Traits::connect_io_slot_mask(*m_connect_awaitable);
+        }
+        return 0;
+    }
+
     /** @brief 返回连接池内部共享状态句柄（供 LeaseAwaitable 封装租约）。 */
     [[nodiscard]] const PoolStatePtr& pool_state() const noexcept
     {
@@ -361,6 +417,10 @@ private:
             m_client = slot;
             m_state = State::kCreating;
             m_connect_awaitable.emplace(*m_client, Traits::connect_config(*m_pool_state));
+            if (Traits::has_timeout_timer(m_timeout_timer)) {
+                Traits::bind_connect_timeout_timer(*m_connect_awaitable, m_timeout_timer);
+                Traits::reset_timeout_timer(m_timeout_timer);
+            }
             if (m_connect_awaitable->await_ready()) {
                 return false;
             }
@@ -369,7 +429,9 @@ private:
 
         m_state = State::kWaiting;
         m_connect_awaitable.reset();
-        auto local_waiter = Traits::template make_waiter<Promise>(m_pool_state, handle);
+        auto local_waiter =
+            Traits::template make_waiter<Promise>(m_pool_state, handle, m_timeout_timer);
+        Traits::reset_timeout_timer(m_timeout_timer);
         m_waiter = local_waiter;
         if (local_waiter == nullptr ||
             !Traits::schedule_waiter_reconnect(m_pool_state, local_waiter, slot)) {
@@ -437,6 +499,7 @@ private:
         m_state = State::kInvalid;
         m_waiter.reset();
         m_connect_awaitable.reset();
+        Traits::reset_timeout_timer(m_timeout_timer);
         return std::exchange(m_client, nullptr);
     }
 
@@ -447,12 +510,14 @@ private:
         m_client = nullptr;
         m_waiter.reset();
         m_connect_awaitable.reset();
+        Traits::reset_timeout_timer(m_timeout_timer);
     }
 
     PoolStatePtr m_pool_state;                             ///< 目标连接池共享状态。
     Client* m_client = nullptr;                            ///< 当前连接或正在建立连接的客户端。
     std::shared_ptr<Waiter> m_waiter;                      ///< 排队或跨调度器建连等待节点。
     std::optional<ConnectAwaitable> m_connect_awaitable;   ///< 同调度器内联异步建连等待体。
+    TimeoutTimerPtr m_timeout_timer{};                     ///< 外层 WithTimeout 绑定的共享定时器。
     State m_state = State::kInvalid;                       ///< 当前获取阶段。
 };
 
@@ -531,6 +596,26 @@ public:
         m_acquire.mark_timeout();
     }
 
+    void bind_timeout_timer(const typename Traits::TimeoutTimerPtr& timer) noexcept
+    {
+        m_acquire.bind_timeout_timer(timer);
+    }
+
+    [[nodiscard]] bool owns_io_registration() noexcept
+    {
+        return m_acquire.owns_io_registration();
+    }
+
+    [[nodiscard]] typename Traits::IOControllerPtr io_registration_controller() noexcept
+    {
+        return m_acquire.io_registration_controller();
+    }
+
+    [[nodiscard]] uint8_t owned_io_slot_mask() noexcept
+    {
+        return m_acquire.owned_io_slot_mask();
+    }
+
 private:
     ConnectionPoolAcquireAwaitable<Traits> m_acquire; ///< 底层连接获取等待体。
 };
@@ -550,12 +635,15 @@ struct AsyncSlotPoolWaiter
     using IOScheduler = typename Policy::IOScheduler;
     using Waker = typename Policy::Waker;
     using DeferredWaker = typename Policy::DeferredWaker;
+    using TimeoutTimerPtr = typename Policy::TimeoutTimerPtr;
 
     AsyncSlotPoolWaiter(std::shared_ptr<State> state,
                         Waker waiter_waker,
-                        IOScheduler* fallback_sched = nullptr) noexcept
+                        IOScheduler* fallback_sched = nullptr,
+                        TimeoutTimerPtr bound_timer = {}) noexcept
         : pool_state(std::move(state))
         , waker(std::move(waiter_waker))
+        , timeout_timer(std::move(bound_timer))
         , fallback_io_scheduler(fallback_sched)
     {
     }
@@ -563,6 +651,7 @@ struct AsyncSlotPoolWaiter
     ~AsyncSlotPoolWaiter()
     {
         waker.clear_waker();
+        Policy::reset_waiter_timeout_timer(timeout_timer);
         if (auto* orphan = client.exchange(nullptr, std::memory_order_acq_rel); orphan != nullptr) {
             if (pool_state != nullptr) {
                 if (needs_reconnect.load(std::memory_order_acquire)) {
@@ -579,6 +668,7 @@ struct AsyncSlotPoolWaiter
 
     std::shared_ptr<State> pool_state;
     DeferredWaker waker;
+    TimeoutTimerPtr timeout_timer{};
     IOScheduler* fallback_io_scheduler = nullptr;
     std::atomic<Client*> client{nullptr};
     std::optional<Error> connect_error;
@@ -647,9 +737,17 @@ public:
                 continue;
             }
             auto* owner = client->scheduler() != nullptr ? client->scheduler() : m_scheduler;
-            const bool off_owner = owner != nullptr && !Policy::is_current_scheduler(owner);
-            const bool needs_async_close =
-                owner != nullptr && (!client->is_closed() || client->has_in_flight_io());
+            if (owner == nullptr) {
+                continue;
+            }
+            const bool off_owner = !Policy::is_current_scheduler(owner);
+            bool needs_async_close = false;
+            if (!off_owner) {
+                needs_async_close = !client->is_closed() || client->has_in_flight_io();
+                if constexpr (requires(Client& c) { Policy::has_open_handle(c); }) {
+                    needs_async_close = needs_async_close || Policy::has_open_handle(*client);
+                }
+            }
             if (off_owner || needs_async_close) {
                 if (!Policy::schedule_task(owner, retire_client_on_owner(std::move(client)))) {
                     // Owner scheduler is already stopped; safe to destroy inline on current thread.
@@ -886,7 +984,9 @@ public:
             std::shared_ptr<Waiter> waiter;
             while (m_waiters.try_dequeue(waiter)) {
                 m_waiter_count.fetch_sub(1, std::memory_order_seq_cst);
-                if (waiter == nullptr || !try_claim_waiter(*waiter)) {
+                if (waiter == nullptr ||
+                    Policy::is_waiter_timed_out(waiter->timeout_timer) ||
+                    !try_claim_waiter(*waiter)) {
                     continue;
                 }
 
@@ -895,8 +995,21 @@ public:
 
                 auto expected = waiter->phase.load(std::memory_order_acquire);
                 bool transitioned = false;
+                bool claimed_timer = false;
                 while (expected == PoolWaiterPhase::kSuspending ||
                        expected == PoolWaiterPhase::kWaiting) {
+                    if (expected == PoolWaiterPhase::kWaiting) {
+                        if (!needs_reconnect) {
+                            if (!claimed_timer) {
+                                if (!Policy::try_complete_waiter_timer(waiter->timeout_timer)) {
+                                    break;
+                                }
+                                claimed_timer = true;
+                            }
+                        } else if (Policy::is_waiter_timed_out(waiter->timeout_timer)) {
+                            break;
+                        }
+                    }
                     const PoolWaiterPhase desired =
                         (expected == PoolWaiterPhase::kWaiting && needs_reconnect)
                             ? PoolWaiterPhase::kReconnecting
@@ -922,7 +1035,7 @@ public:
                 }
 
                 if (!needs_reconnect) {
-                    (void)waiter->waker.request_wake(); // Caller may have cancelled concurrently
+                    Policy::wake_waiter(*waiter);
                     return true;
                 }
 
@@ -938,8 +1051,9 @@ public:
                 waiter->connect_error = Policy::make_schedule_reconnect_error();
                 const auto prev =
                     waiter->phase.exchange(PoolWaiterPhase::kAssigned, std::memory_order_acq_rel);
-                if (prev != PoolWaiterPhase::kCancelled) {
-                    (void)waiter->waker.request_wake(); // Caller may have cancelled concurrently
+                if (prev != PoolWaiterPhase::kCancelled &&
+                    Policy::try_complete_waiter_timer(waiter->timeout_timer)) {
+                    Policy::wake_waiter(*waiter);
                 }
             }
 
@@ -1019,21 +1133,30 @@ private:
 
     static bool try_fail_waiter(const std::shared_ptr<Waiter>& waiter) noexcept
     {
-        if (waiter == nullptr || !try_claim_waiter(*waiter)) {
+        if (waiter == nullptr ||
+            Policy::is_waiter_timed_out(waiter->timeout_timer) ||
+            !try_claim_waiter(*waiter)) {
             return false;
         }
         waiter->client.store(nullptr, std::memory_order_release);
         waiter->needs_reconnect.store(false, std::memory_order_release);
         auto expected = waiter->phase.load(std::memory_order_acquire);
+        bool claimed_timer = false;
         while (expected == PoolWaiterPhase::kSuspending ||
                expected == PoolWaiterPhase::kWaiting) {
+            if (expected == PoolWaiterPhase::kWaiting && !claimed_timer) {
+                if (!Policy::try_complete_waiter_timer(waiter->timeout_timer)) {
+                    return false;
+                }
+                claimed_timer = true;
+            }
             if (waiter->phase.compare_exchange_weak(
                     expected,
                     PoolWaiterPhase::kAssigned,
                     std::memory_order_acq_rel,
                     std::memory_order_acquire)) {
                 if (expected == PoolWaiterPhase::kWaiting) {
-                    (void)waiter->waker.request_wake(); // Caller may have cancelled concurrently
+                    Policy::wake_waiter(*waiter);
                 }
                 return true;
             }
@@ -1043,9 +1166,23 @@ private:
 
     static TaskVoid retire_client_on_owner(std::unique_ptr<Client> client)
     {
-        if (client != nullptr && (!client->is_closed() || client->has_in_flight_io())) {
+        if (client == nullptr) {
+            co_return;
+        }
+        if (!client->is_closed() && !client->has_in_flight_io()) {
             auto cl = co_await client->close();
-            (void)cl; // Drain in-flight IO and close fd on owner scheduler
+            (void)cl; // Best-effort graceful protocol close on owner scheduler
+        }
+        if constexpr (requires(Client& c) { Policy::has_open_handle(c); }) {
+            if (client->has_in_flight_io() || Policy::has_open_handle(*client)) {
+                client->set_closed(true);
+                auto sc = co_await client->socket().close();
+                (void)sc; // Force-cancel parked reactor/uring registrations before freeing buffers
+                client->clear_tls();
+            }
+        } else if (client->has_in_flight_io()) {
+            auto cl = co_await client->close();
+            (void)cl; // Drain in-flight IO on owner scheduler
         }
         co_return;
     }
@@ -1069,7 +1206,8 @@ private:
         }
 
         PoolWaiterPhase expected = PoolWaiterPhase::kReconnecting;
-        if (!waiter->phase.compare_exchange_strong(
+        if (Policy::is_waiter_timed_out(waiter->timeout_timer) ||
+            !waiter->phase.compare_exchange_strong(
                 expected,
                 PoolWaiterPhase::kExecutingReconnect,
                 std::memory_order_acq_rel,
@@ -1085,9 +1223,10 @@ private:
         if (slot == nullptr) {
             waiter->connect_error = Policy::make_missing_slot_error();
             PoolWaiterPhase fin = PoolWaiterPhase::kExecutingReconnect;
-            if (waiter->phase.compare_exchange_strong(
+            if (Policy::try_complete_waiter_timer(waiter->timeout_timer) &&
+                waiter->phase.compare_exchange_strong(
                     fin, PoolWaiterPhase::kAssigned, std::memory_order_acq_rel, std::memory_order_acquire)) {
-                (void)waiter->waker.request_wake(); // Caller may have cancelled concurrently
+                Policy::wake_waiter(*waiter);
             }
             co_return;
         }
@@ -1096,15 +1235,29 @@ private:
             state->recycle_disconnected(slot);
             waiter->connect_error = Policy::make_pool_closed_error(false);
             PoolWaiterPhase fin = PoolWaiterPhase::kExecutingReconnect;
-            if (waiter->phase.compare_exchange_strong(
+            if (Policy::try_complete_waiter_timer(waiter->timeout_timer) &&
+                waiter->phase.compare_exchange_strong(
                     fin, PoolWaiterPhase::kAssigned, std::memory_order_acq_rel, std::memory_order_acquire)) {
-                (void)waiter->waker.request_wake(); // Caller may have cancelled concurrently
+                Policy::wake_waiter(*waiter);
             }
             co_return;
         }
 
         state->prepare_slot_for_connect_on_owner(slot);
-        auto connected = co_await slot->connect(state->connect_config());
+        auto connect_aw = slot->connect(state->connect_config());
+        std::optional<std::expected<std::optional<bool>, Error>> connected_opt;
+        if constexpr (requires(const typename Policy::TimeoutTimerPtr& t) {
+                          Policy::waiter_timeout_budget(t);
+                      }) {
+            if (const auto budget = Policy::waiter_timeout_budget(waiter->timeout_timer);
+                budget.has_value()) {
+                (void)connected_opt.emplace(co_await std::move(connect_aw).timeout(*budget));
+            }
+        }
+        if (!connected_opt.has_value()) {
+            (void)connected_opt.emplace(co_await std::move(connect_aw));
+        }
+        auto& connected = *connected_opt;
         if (!connected || !connected->has_value()) {
             Error err = !connected
                 ? std::move(connected.error())
@@ -1113,9 +1266,10 @@ private:
             waiter->connect_error = std::move(err);
             waiter->needs_reconnect.store(false, std::memory_order_release);
             PoolWaiterPhase fin = PoolWaiterPhase::kExecutingReconnect;
-            if (waiter->phase.compare_exchange_strong(
+            if (Policy::try_complete_waiter_timer(waiter->timeout_timer) &&
+                waiter->phase.compare_exchange_strong(
                     fin, PoolWaiterPhase::kAssigned, std::memory_order_acq_rel, std::memory_order_acquire)) {
-                (void)waiter->waker.request_wake(); // Caller may have cancelled concurrently
+                Policy::wake_waiter(*waiter);
             }
             co_return;
         }
@@ -1125,10 +1279,16 @@ private:
             waiter->connect_error = Policy::make_pool_closed_error(true);
             waiter->needs_reconnect.store(false, std::memory_order_release);
             PoolWaiterPhase fin = PoolWaiterPhase::kExecutingReconnect;
-            if (waiter->phase.compare_exchange_strong(
+            if (Policy::try_complete_waiter_timer(waiter->timeout_timer) &&
+                waiter->phase.compare_exchange_strong(
                     fin, PoolWaiterPhase::kAssigned, std::memory_order_acq_rel, std::memory_order_acquire)) {
-                (void)waiter->waker.request_wake(); // Caller may have cancelled concurrently
+                Policy::wake_waiter(*waiter);
             }
+            co_return;
+        }
+
+        if (!Policy::try_complete_waiter_timer(waiter->timeout_timer)) {
+            state->release(slot);
             co_return;
         }
 
@@ -1137,7 +1297,7 @@ private:
         PoolWaiterPhase fin = PoolWaiterPhase::kExecutingReconnect;
         if (waiter->phase.compare_exchange_strong(
                 fin, PoolWaiterPhase::kAssigned, std::memory_order_acq_rel, std::memory_order_acquire)) {
-            (void)waiter->waker.request_wake(); // Caller may have cancelled concurrently
+            Policy::wake_waiter(*waiter);
             co_return;
         }
 
@@ -1232,6 +1392,45 @@ struct AsyncSlotPoolAwaitableTraitsBase
     using Lease = LeaseT;
     using Error = typename Policy::Error;
     using TaskRef = typename Policy::TaskRef;
+    using TimeoutTimerPtr = typename Policy::TimeoutTimerPtr;
+    using IOControllerPtr = typename Policy::IOControllerPtr;
+
+    static bool has_timeout_timer(const TimeoutTimerPtr& timer) noexcept
+    {
+        return Policy::has_waiter_timeout_timer(timer);
+    }
+
+    static void reset_timeout_timer(TimeoutTimerPtr& timer) noexcept
+    {
+        Policy::reset_waiter_timeout_timer(timer);
+    }
+
+    static void bind_connect_timeout_timer(ConnectAwaitable& ca,
+                                           const TimeoutTimerPtr& timer) noexcept
+    {
+        ca.bind_timeout_timer(timer);
+    }
+
+    static void bind_waiter_timeout_timer(Waiter& waiter,
+                                          const TimeoutTimerPtr& timer) noexcept
+    {
+        waiter.timeout_timer = timer;
+    }
+
+    static bool connect_owns_io_registration(ConnectAwaitable& ca) noexcept
+    {
+        return ca.owns_io_registration();
+    }
+
+    static IOControllerPtr connect_io_controller(ConnectAwaitable& ca) noexcept
+    {
+        return ca.io_registration_controller();
+    }
+
+    static uint8_t connect_io_slot_mask(ConnectAwaitable& ca) noexcept
+    {
+        return ca.owned_io_slot_mask();
+    }
 
     static size_t max_connections(const PoolState& state) noexcept
     {
@@ -1271,13 +1470,15 @@ struct AsyncSlotPoolAwaitableTraitsBase
     template <typename Promise>
     static std::shared_ptr<Waiter> make_waiter(
         const PoolStatePtr& state,
-        std::coroutine_handle<Promise> handle)
+        std::coroutine_handle<Promise> handle,
+        const TimeoutTimerPtr& timeout_timer = {})
     {
         auto* belong_sched = handle.promise().task_ref_view().belong_scheduler();
         return std::make_shared<Waiter>(
             state,
             typename Policy::Waker(handle),
-            Policy::as_io_scheduler(belong_sched));
+            Policy::as_io_scheduler(belong_sched),
+            timeout_timer);
     }
 
     static bool enqueue_waiter(PoolState& state, const std::shared_ptr<Waiter>& waiter)
@@ -1323,9 +1524,12 @@ struct AsyncSlotPoolAwaitableTraitsBase
                     PoolWaiterPhase::kWaiting,
                     std::memory_order_acq_rel,
                     std::memory_order_acquire)) {
-                waiter.waker.clear_waker();
+                clear_waiter_waker(waiter);
                 return false;
             }
+        }
+        if (Policy::has_waiter_timeout_timer(waiter.timeout_timer)) {
+            return true;
         }
         return waiter.waker.arm();
     }
@@ -1355,6 +1559,7 @@ struct AsyncSlotPoolAwaitableTraitsBase
     static void clear_waiter_waker(Waiter& waiter) noexcept
     {
         waiter.waker.clear_waker();
+        Policy::reset_waiter_timeout_timer(waiter.timeout_timer);
     }
 
     static void release_client(const PoolStatePtr& state, Client* client)

@@ -53,10 +53,6 @@
 #include <sys/socket.h>
 #include <sys/uio.h>
 
-#ifdef USE_EPOLL
-#include <libaio.h>
-#endif
-
 #include "io_handlers.hpp"
 
 #include "io_controller.hpp"
@@ -1058,7 +1054,6 @@ struct CloseAwaitable: public AwaitableBase, public TimeoutSupport<CloseAwaitabl
             TimeoutSupport<CloseAwaitable>::operator=(std::move(other));
             m_owned = std::move(other.m_owned);
             m_controller = other.m_controller;
-            m_waker = std::move(other.m_waker);
             m_result = std::move(other.m_result);
         }
         return *this;
@@ -1131,7 +1126,6 @@ struct CloseAwaitable: public AwaitableBase, public TimeoutSupport<CloseAwaitabl
 
     std::shared_ptr<IOController> m_owned;  ///< 共享模式下接管的控制器引用；借用模式为空
     IOController* m_controller;  ///< 关联的 IO 控制器
-    Waker m_waker;  ///< 保留兼容字段；同步关闭路径不再做原子 retain/release
     std::expected<void, IOError> m_result;  ///< 关闭操作结果
 
 private:
@@ -1279,15 +1273,8 @@ struct SendToAwaitable: public SendToIOContext, public TimeoutSupport<SendToAwai
  * @brief 文件读操作的上下文
  */
 struct FileReadIOContext: public IOContextBase {
-#ifdef USE_EPOLL
-    FileReadIOContext(char* buffer, size_t length, off_t offset,
-                      int event_fd, io_context_t aio_ctx, size_t expect_count = 1)
-        : m_buffer(buffer), m_length(length), m_offset(offset),
-          m_event_fd(event_fd), m_aio_ctx(aio_ctx), m_expect_count(expect_count) {}
-#else
     FileReadIOContext(char* buffer, size_t length, off_t offset)
         : m_buffer(buffer), m_length(length), m_offset(offset) {}
-#endif
 
 #ifdef USE_IOURING
     /**
@@ -1305,13 +1292,6 @@ struct FileReadIOContext: public IOContextBase {
     size_t m_length;  ///< 请求读取的字节数
     off_t m_offset;  ///< 文件偏移
     std::expected<size_t, IOError> m_result;  ///< 实际读取字节数或错误
-
-#ifdef USE_EPOLL
-    int m_event_fd;  ///< epoll + libaio 模式下的 eventfd
-    io_context_t m_aio_ctx;  ///< epoll + libaio 模式下的 AIO 上下文
-    size_t m_expect_count;  ///< 期望完成的 AIO 操作数
-    size_t m_finished_count{0};  ///< 已完成的 AIO 操作数
-#endif
 };
 
 /**
@@ -1320,18 +1300,10 @@ struct FileReadIOContext: public IOContextBase {
 struct FileReadAwaitable: public FileReadIOContext, public TimeoutSupport<FileReadAwaitable> {
     static constexpr bool kSupportsPostSuspendTimeoutBind = true;
 
-#ifdef USE_EPOLL
-    FileReadAwaitable(IOController* controller,
-                      char* buffer, size_t length, off_t offset,
-                      int event_fd, io_context_t aio_ctx, size_t expect_count = 1)
-        : FileReadIOContext(buffer, length, offset, event_fd, aio_ctx, expect_count),
-          m_controller(controller) {}
-#else
     FileReadAwaitable(IOController* controller,
                       char* buffer, size_t length, off_t offset)
         : FileReadIOContext(buffer, length, offset),
           m_controller(controller) {}
-#endif
 
     bool await_ready() { return false; }
     template <typename Promise>
@@ -1355,15 +1327,8 @@ struct FileReadAwaitable: public FileReadIOContext, public TimeoutSupport<FileRe
  * @brief 文件写操作的上下文
  */
 struct FileWriteIOContext: public IOContextBase {
-#ifdef USE_EPOLL
-    FileWriteIOContext(const char* buffer, size_t length, off_t offset,
-                       int event_fd, io_context_t aio_ctx, size_t expect_count = 1)
-        : m_buffer(buffer), m_length(length), m_offset(offset),
-          m_event_fd(event_fd), m_aio_ctx(aio_ctx), m_expect_count(expect_count) {}
-#else
     FileWriteIOContext(const char* buffer, size_t length, off_t offset)
         : m_buffer(buffer), m_length(length), m_offset(offset) {}
-#endif
 
 #ifdef USE_IOURING
     /**
@@ -1381,13 +1346,6 @@ struct FileWriteIOContext: public IOContextBase {
     size_t m_length;  ///< 请求写入的字节数
     off_t m_offset;  ///< 文件偏移
     std::expected<size_t, IOError> m_result;  ///< 实际写入字节数或错误
-
-#ifdef USE_EPOLL
-    int m_event_fd;  ///< epoll + libaio 模式下的 eventfd
-    io_context_t m_aio_ctx;  ///< epoll + libaio 模式下的 AIO 上下文
-    size_t m_expect_count;  ///< 期望完成的 AIO 操作数
-    size_t m_finished_count{0};  ///< 已完成的 AIO 操作数
-#endif
 };
 
 /**
@@ -1396,18 +1354,10 @@ struct FileWriteIOContext: public IOContextBase {
 struct FileWriteAwaitable: public FileWriteIOContext, public TimeoutSupport<FileWriteAwaitable> {
     static constexpr bool kSupportsPostSuspendTimeoutBind = true;
 
-#ifdef USE_EPOLL
-    FileWriteAwaitable(IOController* controller,
-                       const char* buffer, size_t length, off_t offset,
-                       int event_fd, io_context_t aio_ctx, size_t expect_count = 1)
-        : FileWriteIOContext(buffer, length, offset, event_fd, aio_ctx, expect_count),
-          m_controller(controller) {}
-#else
     FileWriteAwaitable(IOController* controller,
                        const char* buffer, size_t length, off_t offset)
         : FileWriteIOContext(buffer, length, offset),
           m_controller(controller) {}
-#endif
 
     bool await_ready() { return false; }
     template <typename Promise>
@@ -1475,6 +1425,8 @@ struct FileWatchIOContext: public IOContextBase {
 };
 
 #ifdef USE_KQUEUE
+class KqueueReactor;
+
 /**
  * @brief kqueue EVFILT_VNODE 持久监控与突发事件缓冲状态
  */
@@ -1483,6 +1435,8 @@ struct KqueueVnodeWatchState {
     const std::unordered_map<int, FileWatchEvent>* watch_events = nullptr;
     const std::unordered_map<int, std::string>* watch_paths = nullptr;
     std::unordered_map<int, FileWatchEvent> armed_events{};
+    KqueueReactor* armed_reactor = nullptr;
+    Scheduler* armed_scheduler = nullptr;
     uint32_t armed_generation = 0;
     int armed_anchor_fd = -1;
 };
@@ -1861,6 +1815,10 @@ struct SequenceAwaitableBase: public AwaitableBase, public TimeoutTimerBinding {
     template <typename Promise>
     bool await_suspend(std::coroutine_handle<Promise> handle) {
         return detail::suspend_sequence_awaitable(*this, handle);
+    }
+
+    virtual void on_controller_closed(IOError error) {
+        m_error = std::move(error);
     }
 
 #ifdef USE_IOURING
@@ -2535,6 +2493,22 @@ public:
         if (!m_result_set && !m_error.has_value()) {
             m_error = timeout_error;
         }
+    }
+
+    void on_controller_closed(IOError error) override {
+        if constexpr (detail::is_expected_v<result_type>) {
+            using ErrorT = typename detail::expected_traits<result_type>::error_type;
+            if constexpr (!std::is_constructible_v<ErrorT, IOError>) {
+                if (!m_result_set) {
+                    deliver_error_to_machine(error);
+                }
+                if (!m_result_set && !m_error.has_value()) {
+                    m_error = std::move(error);
+                }
+                return;
+            }
+        }
+        m_error = std::move(error);
     }
 
 #ifdef USE_IOURING

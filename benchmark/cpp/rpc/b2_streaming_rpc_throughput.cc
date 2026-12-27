@@ -101,7 +101,7 @@ Task<void> bench_worker(const BenchConfig& config) {
     local_latencies.reserve(kLatencyReserve);
 
     while (g_running.load(std::memory_order_relaxed)) {
-        RpcConn conn(IPType::IPV4, RpcReaderSetting{}, RpcWriterSetting{}, ring_buffer_size);
+        RpcConn conn(IPType::IPV4, RpcReaderSetting{}, ring_buffer_size);
 
         bool connected = false;
         for (int retry_count = 0; retry_count < kMaxConnectRetries && g_running.load(std::memory_order_relaxed); ++retry_count) {

@@ -36,111 +36,18 @@ namespace galay::kernel
 namespace detail
 {
 
-class SleepTimerPool
+struct SleepTimerPoolAccessor
 {
-public:
-    SleepTimerPool()
+    template <size_t Bytes, size_t Align>
+    static TimerSharedBlockPool& pool() noexcept
     {
-        m_free.reserve(GALAY_KERNEL_TIMEOUT_TIMER_POOL_MAX_CACHED);
+        thread_local TimerSharedBlockPool instance;
+        return instance;
     }
-
-    void* acquire_block(size_t bytes, size_t alignment)
-    {
-        if (m_block_size == bytes && m_block_align == alignment && !m_free.empty()) {
-            void* block = m_free.back();
-            m_free.pop_back();
-            return block;
-        }
-        return ::operator new(bytes, std::align_val_t{alignment});
-    }
-
-    void release_block(void* block, size_t bytes, size_t alignment) noexcept
-    {
-        if (block == nullptr) {
-            return;
-        }
-        if (m_block_size == 0) {
-            m_block_size = bytes;
-            m_block_align = alignment;
-        }
-        if (m_alive &&
-            m_block_size == bytes &&
-            m_block_align == alignment &&
-            m_free.size() < GALAY_KERNEL_TIMEOUT_TIMER_POOL_MAX_CACHED &&
-            m_free.size() < m_free.capacity()) {
-            m_free.push_back(block);
-        } else {
-            ::operator delete(block, std::align_val_t{alignment});
-        }
-    }
-
-    ~SleepTimerPool()
-    {
-        m_alive = false;
-        for (void* block : m_free) {
-            ::operator delete(block, std::align_val_t{m_block_align});
-        }
-    }
-
-private:
-    std::vector<void*> m_free;
-    size_t m_block_size = 0;
-    size_t m_block_align = 0;
-    bool m_alive = true;
 };
-
-inline SleepTimerPool& sleep_timer_pool_local() noexcept
-{
-    thread_local SleepTimerPool pool;
-    return pool;
-}
 
 template <typename T>
-struct SleepTimerPoolAllocator
-{
-    using value_type = T;
-
-    uint64_t owner_tag = 0;
-
-    explicit constexpr SleepTimerPoolAllocator(uint64_t tag) noexcept
-        : owner_tag(tag)
-    {
-    }
-
-    template <typename U>
-    constexpr SleepTimerPoolAllocator(const SleepTimerPoolAllocator<U>& other) noexcept
-        : owner_tag(other.owner_tag)
-    {
-    }
-
-    T* allocate(size_t count)
-    {
-        if (count == 1) {
-            return static_cast<T*>(
-                sleep_timer_pool_local().acquire_block(sizeof(T), alignof(T)));
-        }
-        return static_cast<T*>(
-            ::operator new(count * sizeof(T), std::align_val_t{alignof(T)}));
-    }
-
-    void deallocate(T* ptr, size_t count) noexcept
-    {
-        if (ptr == nullptr) {
-            return;
-        }
-        if (count == 1 && current_thread_timer_tag() == owner_tag) {
-            sleep_timer_pool_local().release_block(ptr, sizeof(T), alignof(T));
-        } else {
-            ::operator delete(ptr, std::align_val_t{alignof(T)});
-        }
-    }
-
-    template <typename U>
-    bool operator==(const SleepTimerPoolAllocator<U>& other) const noexcept
-    {
-        return owner_tag == other.owner_tag;
-    }
-};
+using SleepTimerPoolAllocator = TimerSharedBlockAllocator<T, SleepTimerPoolAccessor>;
 
 }  // namespace detail
 

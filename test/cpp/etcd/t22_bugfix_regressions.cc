@@ -1571,6 +1571,154 @@ bool test_perf_cluster_o1_lease_and_direct_awaitable_with_client()
     return ok;
 }
 
+bool test_r1_watch_reconnect_and_compaction_stats_and_static_token_fast_path()
+{
+    int listen_fd = -1;
+    uint16_t port = 0;
+    if (!create_loopback_listener(listen_fd, port)) {
+        return false;
+    }
+
+    std::atomic<bool> stop_srv{false};
+    std::atomic<int> watch_conns{0};
+    std::string put_req;
+    std::string watch_req_1;
+    std::string watch_req_2;
+    const std::string k_b64 = internal::encode_base64("/r1/compact");
+    const std::string v_b64 = internal::encode_base64("v25");
+
+    std::thread srv([&] {
+        // Conn 1: static token PUT over lock-free static_auth_token_view() fast-path
+        int put_fd = ::accept(listen_fd, nullptr, nullptr);
+        if (put_fd >= 0) {
+            auto req = read_http_request_message(put_fd, 1500);
+            if (req.has_value()) {
+                put_req = *req;
+            }
+            (void)send_all_bytes(
+                put_fd,
+                build_http_json_response(200, "OK", R"({"header":{"revision":"24"}})", false));
+            ::close(put_fd);
+        }
+
+        // Conn 2: Watch #1 -> returns recoverable compaction (compact_revision=25, canceled=true)
+        int wfd1 = ::accept(listen_fd, nullptr, nullptr);
+        if (wfd1 >= 0) {
+            watch_conns.fetch_add(1, std::memory_order_acq_rel);
+            auto req = read_http_request_message(wfd1, 1500);
+            if (req.has_value()) {
+                watch_req_1 = *req;
+            }
+            const std::string body =
+                R"({"result":{"header":{"revision":"30"},"watch_id":"1","compact_revision":"25","canceled":true}})" "\n";
+            (void)send_all_bytes(wfd1, build_http_json_response(200, "OK", body, false));
+            ::close(wfd1);
+        }
+
+        // Conn 3: Watch #2 (reconnected at start_revision=25) -> event at mod_revision=25 + repeated compact_revision=25 (unrecoverable)
+        int wfd2 = ::accept(listen_fd, nullptr, nullptr);
+        if (wfd2 >= 0) {
+            watch_conns.fetch_add(1, std::memory_order_acq_rel);
+            auto req = read_http_request_message(wfd2, 1500);
+            if (req.has_value()) {
+                watch_req_2 = *req;
+            }
+            const std::string body =
+                R"({"result":{"header":{"revision":"31"},"watch_id":"1","events":[{"type":"PUT","kv":{"key":")" +
+                k_b64 + R"(","value":")" + v_b64 + R"(","mod_revision":"25"}}]}})" "\n"
+                R"({"result":{"header":{"revision":"31"},"watch_id":"1","compact_revision":"25","canceled":true}})" "\n";
+            (void)send_all_bytes(wfd2, build_http_json_response(200, "OK", body, false));
+            ::close(wfd2);
+        }
+    });
+
+    galay::kernel::Runtime rt = galay::kernel::RuntimeBuilder()
+        .io_scheduler_count(1)
+        .parallel_scheduler_count(0)
+        .build();
+    bool ok = false;
+    if (rt.start()) {
+        auto* sched = rt.get_io_scheduler(0);
+        auto coro = [&]() -> galay::kernel::Task<bool> {
+            EtcdCredentialConfig creds;
+            creds.auth_token = "static-watch-tok";
+            auto cli = AsyncEtcdClientBuilder()
+                .scheduler(sched)
+                .endpoint("http://127.0.0.1:" + std::to_string(port))
+                .request_timeout(std::chrono::seconds(2))
+                .credentials(std::move(creds))
+                .build();
+
+            auto connected = co_await cli.connect();
+            if (!connected.has_value() || !*connected) {
+                co_return false;
+            }
+            auto put_ok = co_await cli.put("/r1/compact", "v25");
+            if (!put_ok.has_value() || !*put_ok) {
+                (void)co_await cli.close();
+                co_return false;
+            }
+
+            std::atomic<int> compactions_seen{0};
+            std::atomic<bool> event_25_seen{false};
+            galay::kernel::AsyncWaiter<void> done;
+            EtcdWatchOptions opts;
+            opts.start_revision = 10;
+            opts.auto_reconnect = true;
+            opts.reconnect_backoff = std::chrono::milliseconds(10);
+            auto started = cli.watch("/r1/compact", opts, [&](EtcdWatchResponse resp) {
+                if (!resp.events.empty() && resp.events[0].kv.mod_revision == 25) {
+                    event_25_seen.store(true, std::memory_order_release);
+                }
+                if (resp.compact_revision > 0) {
+                    if (compactions_seen.fetch_add(1, std::memory_order_acq_rel) + 1 >= 2) {
+                        (void)done.notify();
+                    }
+                }
+            });
+            if (!started.has_value() || !*started) {
+                (void)co_await cli.close();
+                co_return false;
+            }
+
+            auto waited = co_await done.wait().timeout(std::chrono::seconds(2));
+            co_await galay::kernel::sleep(std::chrono::milliseconds(30));
+            auto closed = co_await cli.close();
+            const EtcdClientStats stats = cli.get_stats();
+            co_return waited.has_value() &&
+                      closed.has_value() &&
+                      *closed &&
+                      event_25_seen.load(std::memory_order_acquire) &&
+                      stats.watch_compactions == 2 &&
+                      stats.watch_reconnects == 1 &&
+                      stats.requests == 1 &&
+                      stats.request_failures == 0;
+        };
+        if (auto j = rt.spawn_io(coro()); j.has_value()) {
+            auto r = j->join();
+            ok = r.has_value() && *r;
+        }
+        rt.stop();
+    }
+
+    stop_srv.store(true, std::memory_order_release);
+    (void)::shutdown(listen_fd, SHUT_RDWR);
+    ::close(listen_fd);
+    srv.join();
+
+    if (!ok ||
+        watch_conns.load(std::memory_order_acquire) != 2 ||
+        put_req.find("Authorization: static-watch-tok\r\n") == std::string::npos ||
+        watch_req_1.find("Authorization: static-watch-tok\r\n") == std::string::npos ||
+        watch_req_1.find("\"start_revision\":\"10\"") == std::string::npos ||
+        watch_req_2.find("Authorization: static-watch-tok\r\n") == std::string::npos ||
+        watch_req_2.find("\"start_revision\":\"25\"") == std::string::npos) {
+        std::cerr << "R1-54/R1-71 watch compaction/reconnect stats or static token fast-path failed\n";
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -1607,6 +1755,10 @@ int main()
     }
     if (!test_perf_cluster_o1_lease_and_direct_awaitable_with_client()) {
         std::cerr << "test_perf_cluster_o1_lease_and_direct_awaitable_with_client failed\n";
+        return 1;
+    }
+    if (!test_r1_watch_reconnect_and_compaction_stats_and_static_token_fast_path()) {
+        std::cerr << "test_r1_watch_reconnect_and_compaction_stats_and_static_token_fast_path failed\n";
         return 1;
     }
     std::cout << "t22_bugfix_regressions passed\n";

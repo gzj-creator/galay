@@ -71,7 +71,7 @@ uint16_t reserve_free_port()
 
 Task<void> run_client(uint16_t port)
 {
-    H2Client<> client(H2ClientBuilder().verify_peer(false).build());
+    H2Client client(H2ClientBuilder().verify_peer(false).build());
     auto connect_result = co_await client.connect("127.0.0.1", port);
     if (!connect_result || !connect_result.value()) {
         std::cerr << "[T91] connect failed has_value="
@@ -110,6 +110,27 @@ Task<void> run_client(uint16_t port)
     }
 
     std::cout << "[T91] GET completed\n";
+
+    // R1-28: TLS HTTP/2 static file > 65,535 B initial window must stream cleanly with flow control
+    auto large_stream = client.get("/files/large_tls.bin");
+    if (!large_stream) {
+        std::cerr << "[T91] R1-28 large TLS GET stream allocation failed\n";
+        g_done = true;
+        co_return;
+    }
+    auto large_complete = co_await large_stream->wait_response_complete();
+    const std::string expected_large_tls(160 * 1024, 'T');
+    if (!large_complete ||
+        large_stream->response().status != 200 ||
+        large_stream->response().body != expected_large_tls ||
+        response_header(large_stream, "content-length") != std::to_string(expected_large_tls.size())) {
+        std::cerr << "[T91] R1-28 GET /files/large_tls.bin failed status="
+                  << large_stream->response().status
+                  << " body_size=" << large_stream->response().body.size() << "\n";
+        g_done = true;
+        co_return;
+    }
+
     co_await client.close();
     g_ok = true;
     g_done = true;
@@ -127,6 +148,7 @@ int main()
     fs::create_directories(root);
     {
         std::ofstream(root / "hello.txt") << "hello tls";
+        std::ofstream(root / "large_tls.bin") << std::string(160 * 1024, 'T');
     }
 
     const uint16_t port = reserve_free_port();

@@ -2,667 +2,327 @@
 
 本页按当前**公开安装头文件**与**模块导出**整理 API。若与其他 Markdown 页面冲突，请按以下顺序判断真相来源：
 
-1. `galay-mcp/common/*.h`
-2. `galay-mcp/v1/client/*.h`
-3. `galay-mcp/v1/server/*.h`
-4. `galay-mcp/module/galay_mcp.cppm`
+1. `galay-mcp/common/{mcp_error,mcp_log,mcp_policy}.h`
+2. `galay-mcp/v2/common/{protocol,http_headers}.h`
+3. `galay-mcp/v2/server/{stdio_server,http_server}.h`
+4. `galay-mcp/v2/client/client.h`
+5. `galay-mcp/module/galay_mcp.cppm`
 
 当前对外头文件包括：
 
-- `galay-mcp/common/mcp_base.h`
 - `galay-mcp/common/mcp_error.h`
-- `galay-mcp/common/schema_builder.h`
-- `galay-mcp/common/request_codec.h`
-- `galay-mcp/common/protocol_utils.h`
-- `galay-mcp/v1/client/client.h`
-- `galay-mcp/v1/server/stdio_server.h`
-- `galay-mcp/v1/server/http_server.h`
-- `galay-mcp/v2/common/protocol.h`, `galay-mcp/v2/common/http_headers.h`
+- `galay-mcp/common/mcp_log.h`
+- `galay-mcp/common/mcp_policy.h`
+- `galay-mcp/v2/common/protocol.h`
+- `galay-mcp/v2/common/http_headers.h`
+- `galay-mcp/v2/server/stdio_server.h`
+- `galay-mcp/v2/server/http_server.h`
 - `galay-mcp/v2/client/client.h`
-- `galay-mcp/v2/server/stdio_server.h`, `galay-mcp/v2/server/http_server.h`
 - `galay-mcp/module/module_prelude.hpp`
 - `galay-mcp/module/galay_mcp.cppm`
 
-本页优先回答以下检索问题：公开入口是什么、参数 / 返回值是什么、前置条件与失败路径是什么、线程 / 并发语义是什么、示例与测试锚点在哪里。
-
 ## 1. 外部工程与模块名
 
-在应用的 `mcpp.toml` 中引用相邻的 Galay 工作区。先在 Galay 仓库中初始化 `thirdparty/serde` 子模块。
+在应用的 `mcpp.toml` 中引用 Galay 工作区：
 
 ```toml
 [dependencies]
 gzj-creator.galay = { path = "../galay", features = ["mcp"] }
 ```
 
-使用 C++23 和 `import galay.mcp;`，或者直接包含所需头文件。
-## 2. JSON、协议常量与基础结构
+使用 C++23 和 `import galay.mcp;`，或者直接包含所需头文件。JSON Schema 构建直接使用 `<serde/json/schema.hpp>` 中的 `json::SchemaBuilder`，通用 JSON 解析与序列化直接使用 `<serde/json/json.hpp>`。
 
-### 协议版本边界
+## 2. MCP `2026-07-28` 协议契约与核心类型 (`galay::mcp::v2`)
 
-根命名空间中的现有 `McpClient`、`McpStdioServer`、`McpHttpServer` 保持
-2024-11-05 行为。
+来源：`galay-mcp/v2/common/protocol.h`、`galay-mcp/v2/common/http_headers.h`
 
-2026-07-28 实现位于 `galay::mcp::v2`，不再执行 `initialize`/
-`notifications/initialized`，不保存 MCP session，也不提供 `ping`。每个请求的
-`params._meta` 都必须包含 `io.modelcontextprotocol/protocolVersion` 与
-`io.modelcontextprotocol/clientCapabilities`；服务端提供 `server/discover`。
+`galay::mcp::v2` 实现无会话 MCP `2026-07-28` 协议，不执行握手期 `initialize` / `notifications/initialized`，不携带 `Mcp-Session-Id`，也不提供 `ping`。每个请求的 `params._meta` 都必须包含 `io.modelcontextprotocol/protocolVersion` 与 `io.modelcontextprotocol/clientCapabilities`；服务端提供 `server/discover`。
 
-v2 的成功结果带 `resultType`；`tools/list`、`resources/list`、
-`prompts/list`、`server/discover` 和 `resources/read` 还带 `ttlMs` 与
-`cacheScope`。HTTP v2 客户端会发送 `Accept: application/json, text/event-stream`、
-`MCP-Protocol-Version`、`Mcp-Method`，命名请求还会发送 `Mcp-Name`。header/body
-不一致返回 HTTP 400 与 `-32020`。工具 schema 中的 `x-mcp-header` 会在 HTTP
-`tools/call` 中镜像为 `Mcp-Param-*`，非法 annotation 会从 HTTP 客户端的工具列表中
-过滤。v2 HTTP 实现支持 `subscriptions/listen` 长生命周期 SSE 订阅流；服务端只接受
-客户端显式 opt-in 且当前注册能力支持的通知，客户端使用独立连接接收事件，关闭该连接即取消订阅；
-`resources/templates/list`、`completion/complete` 等未注册的 v2 方法会显式返回
-`-32601`。
+成功结果带 `resultType`；`tools/list`、`resources/list`、`prompts/list`、`server/discover` 和 `resources/read` 带 `ttlMs` 与 `cacheScope`。HTTP 客户端自动发送 `Accept: application/json, text/event-stream`、`MCP-Protocol-Version`、`Mcp-Method`，命名请求发送 `Mcp-Name`。Header 与请求体不一致返回 HTTP 400 与 `-32020`（`ErrorCodes::HEADER_MISMATCH`）。工具 schema 中的 `x-mcp-header` 会在 HTTP `tools/call` 中镜像为 `Mcp-Param-*`，非法 annotation 会从 HTTP 客户端的工具列表中过滤。HTTP 实现支持 `subscriptions/listen` 长生命周期 SSE 订阅流；服务端只接受客户端显式 opt-in 且当前注册能力支持的通知，客户端使用独立连接接收事件，关闭该连接即取消订阅；`resources/templates/list`、`completion/complete` 等未注册方法显式返回 `-32601`。
 
-来源：`galay-mcp/common/mcp_base.h`；JSON 操作直接使用 `<serde/json/json.hpp>`。
+### 协议常量
 
 ```cpp
-// JSON 文本使用 std::string，DOM 使用 serde 的 json::Json。
+namespace galay::mcp::v2 {
 
-constexpr const char* MCP_VERSION = "2024-11-05";
-constexpr const char* JSONRPC_VERSION = "2.0";
+inline constexpr const char* MCP_VERSION = "2026-07-28";
+inline constexpr const char* JSONRPC_VERSION = "2.0";
 
 namespace Methods {
-    constexpr const char* INITIALIZE = "initialize";
-    constexpr const char* INITIALIZED = "notifications/initialized";
-    constexpr const char* PING = "ping";
-    constexpr const char* TOOLS_LIST = "tools/list";
-    constexpr const char* TOOLS_CALL = "tools/call";
-    constexpr const char* RESOURCES_LIST = "resources/list";
-    constexpr const char* RESOURCES_READ = "resources/read";
-    constexpr const char* PROMPTS_LIST = "prompts/list";
-    constexpr const char* PROMPTS_GET = "prompts/get";
+inline constexpr const char* SERVER_DISCOVER = "server/discover";
+inline constexpr const char* TOOLS_LIST = "tools/list";
+inline constexpr const char* TOOLS_CALL = "tools/call";
+inline constexpr const char* RESOURCES_LIST = "resources/list";
+inline constexpr const char* RESOURCES_TEMPLATES_LIST = "resources/templates/list";
+inline constexpr const char* RESOURCES_READ = "resources/read";
+inline constexpr const char* PROMPTS_LIST = "prompts/list";
+inline constexpr const char* PROMPTS_GET = "prompts/get";
+inline constexpr const char* SUBSCRIPTIONS_LISTEN = "subscriptions/listen";
+inline constexpr const char* CANCELLED = "notifications/cancelled";
+}
+
+namespace NotificationMethods {
+inline constexpr const char* SUBSCRIPTIONS_ACKNOWLEDGED = "notifications/subscriptions/acknowledged";
+inline constexpr const char* TOOLS_LIST_CHANGED = "notifications/tools/list_changed";
+inline constexpr const char* RESOURCES_LIST_CHANGED = "notifications/resources/list_changed";
+inline constexpr const char* RESOURCES_UPDATED = "notifications/resources/updated";
+inline constexpr const char* PROMPTS_LIST_CHANGED = "notifications/prompts/list_changed";
 }
 
 namespace ErrorCodes {
-    constexpr int PARSE_ERROR = -32700;
-    constexpr int INVALID_REQUEST = -32600;
-    constexpr int METHOD_NOT_FOUND = -32601;
-    constexpr int INVALID_PARAMS = -32602;
-    constexpr int INTERNAL_ERROR = -32603;
-    constexpr int SERVER_ERROR_START = -32099;
-    constexpr int SERVER_ERROR_END = -32000;
+inline constexpr int PARSE_ERROR = -32700;
+inline constexpr int INVALID_REQUEST = -32600;
+inline constexpr int METHOD_NOT_FOUND = -32601;
+inline constexpr int INVALID_PARAMS = -32602;
+inline constexpr int INTERNAL_ERROR = -32603;
+inline constexpr int HEADER_MISMATCH = -32020;
+inline constexpr int MISSING_REQUIRED_CLIENT_CAPABILITY = -32021;
+inline constexpr int UNSUPPORTED_PROTOCOL_VERSION = -32022;
 }
+
+using RequestId = std::variant<int64_t, std::string>;
+
+} // namespace galay::mcp::v2
 ```
 
-### `MessageType`
+### 协议数据结构与编解码函数
 
-来源：`galay-mcp/common/mcp_base.h`
-
-```cpp
-enum class MessageType {
-    Request,
-    Response,
-    Notification,
-    Error
-};
-```
-
-| 枚举值 | 含义 |
+| 类型 / 函数 | 说明 |
 | --- | --- |
-| `Request` | JSON-RPC 请求，通常携带 `id`、`method`、可选 `params` |
-| `Response` | JSON-RPC 成功响应，通常携带 `id` 和 `result` |
-| `Notification` | JSON-RPC 通知，没有 `id`，不期待响应 |
-| `Error` | JSON-RPC 错误响应，通常携带 `id` 和 `error` |
+| `Implementation` | 实现身份（`name`、`version` 必填；`title`、`description`、`websiteUrl`、`icons` 可选），提供 `encode()` / `decode()` |
+| `RequestMeta` | 每条请求必填的 `_meta`（`protocolVersion`、`clientCapabilities` 等），提供 `encode()` / `decode()` |
+| `ServerCapabilities` | 发现返回的能力集合（`tools`、`resources`、`prompts`、`resourceSubscriptions`、`*ListChanged` 等），提供 `encode()` / `decode()` |
+| `Tool` / `Resource` / `PromptArgument` / `Prompt` | 工具、资源、提示及提示参数元数据，均提供 `encode()` / `decode()`（`Tool::decode` 要求 `inputSchema` 顶层 `type == "object"`） |
+| `DiscoverResult` / `ListResult` | `server/discover` 与列表响应编码结构 |
+| `ToolCallResult` / `ReadResourceResult` / `GetPromptResult` | 工具执行、资源读取、提示结果结构（提供 `ToolCallResult::text(...)`、`ReadResourceResult::text(...)` 和 `encode()`） |
+| `JsonRpcRequest` / `JsonRpcError` | JSON-RPC 请求与错误对象（`JsonRpcError` 提供 `encode()` / `decode()`） |
+| `SubscriptionFilter` | `subscriptions/listen` 订阅过滤集合，提供 `encode()` / `decode()` |
+| `ParsedRequest` / `InboundMessage` / `ParsedResponse` / `ParsedResult` | Move-only 解析拥有对象，内部 `json::Json` 视图在移动后保持可读 |
+| `make_request_params(meta[, fieldsJson])` | 将请求业务字段与 `_meta` 合并为 JSON 对象字符串 |
+| `parse_inbound_message` / `parse_request` / `parse_response` / `parse_result` | JSON-RPC 2.0 请求、通知、响应与结果校验解析入口 |
+| `make_result_response` / `make_error_response` / `make_unsupported_protocol_version_response` | JSON-RPC 响应构造 helper |
+| `encode_sse_event` / `extract_sse_event_data` / `parse_sse_event` | SSE 事件帧编解码 helper |
+| `read_bounded_stdio_line(input, max_bytes)` | 有界行长 stdio 读取 helper，超限返回 `McpErrorCode::kPayloadTooLarge` |
+| `HeaderAnnotation` / `tool_header_annotations` / `argument_header_value` / `encode_header_value` / `decode_header_value` | `x-mcp-header` 静态路径提取、参数提取及安全/base64 HTTP 头编解码 |
 
-### `ContentType`
+## 3. 错误、日志与生产运行策略 (`galay::mcp`)
 
-来源：`galay-mcp/common/mcp_base.h`
+来源：`galay-mcp/common/mcp_error.h`、`galay-mcp/common/mcp_log.h`、`galay-mcp/common/mcp_policy.h`
+
+### `McpErrorCode` 与 `McpError`
+
+- `enum class McpErrorCode` 全部枚举项使用 `kPascalCase`：
+  - 成功：`kSuccess`
+  - 连接：`kConnectionFailed`、`kConnectionClosed`、`kConnectionTimeout`
+  - 协议与治理：`kProtocolError`、`kInvalidMessage`、`kInvalidMethod`、`kInvalidParams`、`kInvalidTransportMode`、`kTimeout`、`kCancelled`、`kOverload`、`kUnauthorized`、`kPayloadTooLarge`
+  - JSON-RPC：`kParseError`、`kInvalidRequest`、`kMethodNotFound`、`kInternalError`
+  - 业务：`kToolNotFound`、`kToolExecutionFailed`、`kResourceNotFound`、`kResourceAccessDenied`、`kPromptNotFound`
+  - 生命周期与 IO：`kInitializationFailed`、`kAlreadyInitialized`、`kNotInitialized`、`kReadError`、`kWriteError`、`kUnknown`
+- `McpError` 提供 `code()`、`message()`、`details()`、`is_success()`、`to_string()`、`to_json_rpc_error_code()` 以及对应的 `snake_case` 静态工厂函数（如 `McpError::invalid_params(...)`、`McpError::overload(...)`、`McpError::from_json_rpc_error(...)`）。
+
+### `McpProductionPolicy`
 
 ```cpp
-enum class ContentType {
-    Text,
-    Image,
-    Resource
+struct McpTransportLimits {
+    std::size_t max_stdio_line_bytes = 8U * 1024U * 1024U;
+    std::size_t max_http_body_bytes = 32U * 1024U * 1024U;
+    std::size_t max_response_bytes = 32U * 1024U * 1024U;
+    std::size_t max_in_flight_requests = 1024;
+    std::size_t max_keep_alive_requests = 1000;
+    std::size_t max_subscriptions = 1024;
+};
+
+struct McpTimeoutPolicy {
+    std::chrono::milliseconds request_timeout{0};
+    bool request_timeout_enabled() const noexcept;
+};
+
+struct McpHttpAuthPolicy {
+    enum class Mode { Disabled, BearerToken, Callback };
+    using Validator = std::function<std::expected<void, McpError>(std::string_view)>;
+    std::string bearer_token;
+    Validator validator;
+    Mode mode = Mode::Disabled;
+    bool enabled() const noexcept;
+    std::expected<void, McpError> validate(std::string_view authorization_header) const;
+};
+
+struct McpProductionPolicy {
+    McpTransportLimits transport;
+    McpTimeoutPolicy timeouts;
+    McpHttpAuthPolicy http_auth;
 };
 ```
 
-| 枚举值 | `Content` 的有效字段 |
-| --- | --- |
-| `Text` | `text` |
-| `Image` | `data` + `mimeType` |
-| `Resource` | `uri` |
+### 库级日志
 
-### serde 编解码入口
+- `galay::mcp::log::set(BaseLogger::uptr)` / `galay::mcp::log::get()`
+- 宏：`MCP_LOG_ENABLED`、`MCP_LOG_TRACE`、`MCP_LOG_DEBUG`、`MCP_LOG_INFO`、`MCP_LOG_WARN`、`MCP_LOG_ERROR`
 
-MCP 的协议字段映射在 `protocol_fields.h` 中声明。通用 JSON 解析、动态值、编码与字段解码由 serde 的 `json::parse`、`json::Json`、`json::serialize`、`json::decode` 和 `json::deserialize` 提供。serde 返回 `std::expected<T, std::string>`；MCP 在协议边界将错误转换成 `McpError`。
+## 4. `v2::McpStdioServer`
 
-公开数据结构包括：
-
-- `Content`
-- `Tool`
-- `Resource`
-- `PromptArgument`
-- `Prompt`
-- `ClientInfo`
-- `ServerInfo`
-- `ServerCapabilities`
-- `InitializeParams`
-- `InitializeResult`
-- `ToolCallParams`
-- `ToolCallResult`
-- `JsonRpcRequest`
-- `JsonRpcResponse`
-- `JsonRpcNotification`
-- `JsonRpcError`
-
-这些结构都提供 `encode()`；除 `JsonRpcRequest` / `JsonRpcNotification` 外，多数也提供 `decode(const json::Json&)`，实现直接调用 serde。
-
-常用结构的字段要求可按以下速查：
-
-| 类型 | 必需字段 / 成功返回形状 | 可选字段 / 边界 |
-| --- | --- | --- |
-| `Content` | `type` 必需；`text` / `image` / `resource` 三种分支分别要求 `text`、`data`+`mimeType`、`uri` | 未知 `type` 会返回 `invalid_message("Unknown content type")` |
-| `Tool` | `name`、`description` | `inputSchema` 在 `decode` 中是可选原始 JSON |
-| `Resource` | `uri`、`name`、`description`、`mimeType` | 无 |
-| `PromptArgument` | `name`、`description` | `required` 缺省时为 `false` |
-| `Prompt` | `name`、`description` | `arguments` 缺省时为空数组 |
-| `ClientInfo` / `ServerInfo` | `name`、`version` | `ServerInfo.capabilities` 在 `decode` 中是可选原始 JSON |
-| `ServerCapabilities` | 顶层对象 | 只检查 `tools` / `resources` / `prompts` / `logging` 字段是否“存在且非 null”，不解析其内部子字段 |
-| `InitializeParams` | `protocolVersion`、`clientInfo` | `capabilities` 缺省时按空对象处理 |
-| `InitializeResult` | `protocolVersion`、`serverInfo`、`capabilities` | 无 |
-| `ToolCallParams` | `name` | `arguments` 缺省时为空对象 |
-| `ToolCallResult` | 顶层对象 | `content` 缺省时为空数组；`is_error` 缺省时为 `false` |
-| `JsonRpcRequest` | `method` | `jsonrpc` 默认 `"2.0"`；`id`、`params` 可选 |
-| `JsonRpcNotification` | `method` | `jsonrpc` 默认 `"2.0"`；`params` 可选 |
-| `JsonRpcResponse` | `id` | `result` / `error` 都以原始 JSON 字符串保存 |
-| `JsonRpcError` | `code`、`message` | `data` 为可选原始 JSON |
-
-## 3. 错误模型
-
-来源：`galay-mcp/common/mcp_error.h`
-
-### `enum class McpErrorCode`
-
-`McpErrorCode` 当前枚举值包括：
-
-- 成功：`Success`
-- 连接：`ConnectionFailed`、`ConnectionClosed`、`ConnectionTimeout`
-- 协议：`ProtocolError`、`InvalidMessage`、`InvalidMethod`、`InvalidParams`
-- JSON-RPC：`ParseError`、`InvalidRequest`、`MethodNotFound`、`InternalError`
-- 工具：`ToolNotFound`、`ToolExecutionFailed`
-- 资源：`ResourceNotFound`、`ResourceAccessDenied`
-- 提示：`PromptNotFound`
-- 生命周期：`InitializationFailed`、`AlreadyInitialized`、`NotInitialized`
-- IO：`ReadError`、`WriteError`
-- 其他：`Unknown`
-
-### `class McpError`
-
-```cpp
-class McpError {
-public:
-    McpError();
-    McpError(McpErrorCode code, const std::string& message);
-    McpError(McpErrorCode code, const std::string& message, const std::string& details);
-
-    McpErrorCode code() const;
-    const std::string& message() const;
-    const std::string& details() const;
-    bool is_success() const;
-    std::string to_string() const;
-    int to_json_rpc_error_code() const;
-
-    static McpError success();
-    static McpError connection_failed(const std::string& details = "");
-    static McpError connection_closed(const std::string& details = "");
-    static McpError connection_error(const std::string& details = "");
-    static McpError protocol_error(const std::string& details = "");
-    static McpError invalid_message(const std::string& details = "");
-    static McpError invalid_method(const std::string& method);
-    static McpError invalid_params(const std::string& details = "");
-    static McpError parse_error(const std::string& details = "");
-    static McpError invalid_request(const std::string& details = "");
-    static McpError method_not_found(const std::string& method);
-    static McpError internal_error(const std::string& details = "");
-    static McpError tool_not_found(const std::string& toolName);
-    static McpError tool_execution_failed(const std::string& details = "");
-    static McpError tool_error(const std::string& details = "");
-    static McpError resource_not_found(const std::string& uri);
-    static McpError prompt_not_found(const std::string& name);
-    static McpError initialization_failed(const std::string& details = "");
-    static McpError already_initialized();
-    static McpError not_initialized();
-    static McpError read_error(const std::string& details = "");
-    static McpError write_error(const std::string& details = "");
-    static McpError unknown(const std::string& details = "");
-    static McpError invalid_response(const std::string& details = "");
-    static McpError from_json_rpc_error(int code, const std::string& message, const std::string& details = "");
-};
-```
-
-同步 API 通常返回 `std::expected<T, McpError>`；HTTP 异步 API 则把结果写回调用方提供的 `std::expected<...>&`。
-
-`to_json_rpc_error_code()` 的映射边界：
-
-- `ParseError` / `InvalidRequest` / `MethodNotFound` / `InvalidMethod` / `InvalidParams` 会映射到对应 JSON-RPC 标准错误码。
-- `ToolExecutionFailed`、`InitializationFailed`、`ReadError`、`WriteError` 以及大多数非标准错误会收敛成 `INTERNAL_ERROR`（`-32603`）。
-
-## 4. `SchemaBuilder` 与 `PromptArgumentBuilder`
-
-来源：`<serde/json/schema.hpp>` 的 `json::SchemaBuilder` 与 `galay-mcp/common/schema_builder.h` 的 `PromptArgumentBuilder`。
-
-### `json::SchemaBuilder`
-
-```cpp
-class SchemaBuilder {
-public:
-    SchemaBuilder& add_string(const std::string& name, const std::string& description, bool required = false);
-    SchemaBuilder& add_number(const std::string& name, const std::string& description, bool required = false);
-    SchemaBuilder& add_integer(const std::string& name, const std::string& description, bool required = false);
-    SchemaBuilder& add_boolean(const std::string& name, const std::string& description, bool required = false);
-    SchemaBuilder& add_array(const std::string& name, const std::string& description, const std::string& itemType = "string", bool required = false);
-    SchemaBuilder& add_object(const std::string& name, const std::string& description, const std::string& objectSchema, bool required = false);
-    SchemaBuilder& add_object(const std::string& name, const std::string& description, const SchemaBuilder& objectSchema, bool required = false);
-    SchemaBuilder& add_enum(const std::string& name, const std::string& description, const std::vector<std::string>& enumValues, bool required = false);
-    json::result<std::string> encode() const;
-    std::string build() const;
-};
-```
-
-说明：
-
-- `add_array(...)` 的第三个参数是 `itemType`，默认 `"string"`。
-- `add_object(...)` 支持直接传入已有 schema JSON，或传入另一个 `SchemaBuilder`。
-- `build()` 生成最终 JSON Schema 字符串。
-- `encode()` 显式返回 serde 错误；JSON Schema 构建实现归 serde 所有。
-
-### `PromptArgumentBuilder`
-
-```cpp
-class PromptArgumentBuilder {
-public:
-    PromptArgumentBuilder& add_argument(const std::string& name, const std::string& description, bool required = false);
-    std::vector<PromptArgument> build() const;
-};
-```
-
-## 5. 协议解码与校验
-
-来源：`galay-mcp/common/request_codec.h`
-
-```cpp
-struct JsonRpcRequestView {
-    std::optional<int64_t> id;
-    std::string method;
-    json::Json params;
-    bool hasParams = false;
-};
-
-struct ParsedJsonRpcRequest {
-    JsonRpcRequestView request;
-};
-
-struct JsonRpcResponseView {
-    int64_t id = 0;
-    json::Json result;
-    json::Json error;
-    bool hasResult = false;
-    bool hasError = false;
-};
-
-struct ParsedJsonRpcResponse {
-    JsonRpcResponseView response;
-};
-
-std::expected<ParsedJsonRpcRequest, McpError> parse_json_rpc_request(std::string_view body);
-std::expected<ParsedJsonRpcResponse, McpError> parse_json_rpc_response(std::string_view body);
-```
-
-生命周期说明：
-
-- `request.params`、`response.result` 和 `response.error` 的存储由 serde 管理，解码后不依赖原始输入字符串的生命周期。
-- `parse_json_rpc_request(...)` 要求顶层是对象、`method` 必须存在且为字符串、`id` 若存在必须是 `int64`。
-- `parse_json_rpc_response(...)` 要求顶层是对象，且 `id` 必须存在并为 `int64`。
-
-## 6. `McpProtocolUtils`
-
-来源：`galay-mcp/common/protocol_utils.h`
-
-```cpp
-namespace protocol {
-
-std::string build_initialize_result(const std::string& server_name,
-                                 const std::string& serverVersion,
-                                 bool hasTools,
-                                 bool hasResources,
-                                 bool hasPrompts);
-
-JsonRpcResponse make_result_response(int64_t id, const std::string& result);
-
-JsonRpcResponse make_error_response(int64_t id,
-                                  int code,
-                                  const std::string& message,
-                                  const std::string& details = "");
-
-template <typename MapType, typename Extractor>
-std::string build_list_result_from_map(const MapType& map, const char* key, Extractor extractor);
-
-} // namespace protocol
-```
-
-说明：
-
-- 这些 helper 是**头文件内联函数 / 模板**，没有单独的 `.cc` 实现文件。
-- `build_initialize_result(...)` 直接生成 `InitializeResult` 对应 JSON。
-- `build_list_result_from_map(...)` 用于把工具、资源、提示注册表转成统一的列表响应 JSON。
-
-## 7. `McpStdioServer`
-
-来源：`galay-mcp/v1/server/stdio_server.h`
+来源：`galay-mcp/v2/server/stdio_server.h`
 
 ```cpp
 class McpStdioServer {
 public:
     using ToolHandler = std::function<std::expected<std::string, McpError>(const json::Json&)>;
     using ResourceReader = std::function<std::expected<std::string, McpError>(const std::string&)>;
-    using PromptGetter = std::function<std::expected<std::string, McpError>(const std::string&, const json::Json&)>;
+    using PromptGetter = std::function<std::expected<std::string, McpError>(
+        const std::string&, const json::Json&)>;
 
     McpStdioServer();
     ~McpStdioServer();
 
-    void set_server_info(const std::string& name, const std::string& version);
-    void add_tool(const std::string& name, const std::string& description, const std::string& inputSchema, ToolHandler handler);
-    void add_resource(const std::string& uri, const std::string& name, const std::string& description, const std::string& mimeType, ResourceReader reader);
-    void add_prompt(const std::string& name, const std::string& description, const std::vector<PromptArgument>& arguments, PromptGetter getter);
-
+    void set_server_info(std::string name, std::string version);
+    void set_production_policy(McpProductionPolicy policy);
+    void set_streams(std::istream& input, std::ostream& output) noexcept;
+    void add_tool(std::string name, std::string description, std::string inputSchema, ToolHandler handler);
+    void add_resource(std::string uri, std::string name, std::string description,
+                      std::string mimeType, ResourceReader reader);
+    void add_prompt(std::string name, std::string description,
+                    std::vector<PromptArgument> arguments, PromptGetter getter);
     void run();
-    void stop();
-    bool is_running() const;
+    void stop() noexcept;
+    bool is_running() const noexcept;
 };
 ```
 
-约束：
+- 锚点：`examples/cpp/mcp/common/e1_stdio.h`、`test/cpp/mcp/t16_v2_stdio_server.cc`、`test/cpp/mcp/t8_stdio_limits_and_exceptions.cc`。
 
-- 拷贝 / 移动被禁用。
-- `run()` 阻塞当前线程，持续从 `stdin` 读取请求并向 `stdout` 写响应。
-
-### 入口、返回与失败语义
-
-| 入口 | 参数 | 成功结果 | 失败 / 边界 |
-| --- | --- | --- | --- |
-| `set_server_info(name, version)` | 服务器名、版本号 | `void` | 仅影响后续 `initialize` 响应中的 `serverInfo` |
-| `add_tool(name, description, inputSchema, handler)` | 工具元数据 + `ToolHandler` | `void` | 同名工具会覆盖已有注册项，并重建 `tools/list` 缓存 |
-| `add_resource(uri, name, description, mimeType, reader)` | 资源元数据 + `ResourceReader` | `void` | 同 URI 会覆盖已有注册项，并重建 `resources/list` 缓存 |
-| `add_prompt(name, description, arguments, getter)` | 提示元数据 + `PromptGetter` | `void` | 同名提示会覆盖已有注册项，并重建 `prompts/list` 缓存 |
-| `run()` | 无 | `void`，阻塞循环直到 `stop()` 或 `stdin` EOF | 解析失败会向对端发送 `PARSE_ERROR`；空行会在本地被视为 `invalid_message("Empty message")` 并跳过 |
-| `stop()` | 无 | `void` | 只翻转 `m_running`；不会主动关闭 `stdin/stdout` |
-| `is_running()` | 无 | `bool` | 仅读取原子状态 |
-
-### 已实现的 RPC 行为
-
-- `initialize`：要求请求带 `id` 且 `params` 可解析为 `InitializeParams`；重复初始化返回 `INVALID_REQUEST / Already initialized`。
-- `tools/list`、`tools/call`、`resources/list`、`resources/read`、`prompts/list`、`prompts/get`：都要求已初始化，否则返回 `INVALID_REQUEST / Not initialized`。
-- `tools/call` / `resources/read` / `prompts/get`：缺失 `params`、`name` 或 `uri` 时返回 `INVALID_PARAMS`；未注册项返回 `METHOD_NOT_FOUND`；handler / reader / getter 返回 `McpError` 时会映射成 JSON-RPC 错误响应。
-- `ping`：当前实现**不要求初始化**，直接返回空对象结果。
-- 成功初始化后，服务端会在响应之后额外发送一条 `notifications/initialized` 通知。
-
-### 线程与并发语义
-
-- 输出写入通过 `m_outputMutex` 串行化；工具 / 资源 / 提示注册表分别由 `std::shared_mutex` 保护。
-- 源码允许在锁保护下并发访问注册表，但仓库没有“运行中热更新注册表”的示例或测试；把这类用法视为**未验证能力**更稳妥。
-- 头文件中的 `ToolInfo` / `ResourceInfo` / `PromptInfo` 都是私有注册表条目：分别把公开的 `Tool` / `Resource` / `Prompt` 元数据和对应 handler / reader / getter 绑定在一起，不是业务层需要直接操作的类型。
-
-### 示例与测试锚点
-
-- 最小服务器示例：`examples/cpp/mcp/common/e1_stdio.h`
-- 服务端回归程序：`test/t2_stdio.cc`
-- 双向管道联调脚本：`scripts/S4-RunIntegrationTest.sh`
-
-## 8. `McpClient` stdio 模式
-
-来源：`galay-mcp/v1/client/client.h`
-
-```cpp
-class McpClient {
-public:
-    explicit McpClient(McpStdioClientConfig config = {});
-    ~McpClient();
-
-    McpClientMode mode() const;
-
-    std::expected<void, McpError> initialize(const std::string& clientName, const std::string& clientVersion);
-    std::expected<std::string, McpError> call_tool(const std::string& toolName, const std::string& arguments);
-    std::expected<std::vector<Tool>, McpError> list_tools();
-    std::expected<std::vector<Resource>, McpError> list_resources();
-    std::expected<std::string, McpError> read_resource(const std::string& uri);
-    std::expected<std::vector<Prompt>, McpError> list_prompts();
-    std::expected<std::string, McpError> get_prompt(const std::string& name, const std::string& arguments);
-    std::expected<void, McpError> ping();
-    std::expected<void, McpError> disconnect();
-
-    bool is_connected() const;
-    bool is_initialized() const;
-    const ServerInfo& get_server_info() const;
-    const ServerCapabilities& get_server_capabilities() const;
-};
-```
-
-说明：
-
-- `McpClient` 是唯一公开 MCP 客户端；默认构造配置为 stdio 模式。
-- 拷贝 / 移动被禁用。
-- 请求 / 响应解析直接依赖 `request_codec.h` 中的解析 helper。
-- HTTP 模式对象调用这些同步 stdio API 会返回 `InvalidTransportMode`。
-
-### 入口、前置条件与返回
-
-| 入口 | 参数 | 成功结果 | 失败 / 边界 |
-| --- | --- | --- | --- |
-| `McpClient(McpStdioClientConfig{})` | 可选输入 / 输出流指针 | 构造 stdio 模式客户端 | 空流指针允许构造，但读写协议 API 会在解引用前返回 `InvalidParams` |
-| `initialize(clientName, clientVersion)` | 客户端名、版本号 | `void`；缓存 `serverInfo` / `server_capabilities` | 已初始化时返回 `AlreadyInitialized`；初始化响应无法解析时返回 `InitializationFailed` |
-| `call_tool(toolName, arguments)` | 工具名、原始 JSON 参数 | 返回 `ToolCallResult.content` 的**第一条文本内容**；若内容为空或第一项不是文本则返回 `{}` | 未初始化返回 `NotInitialized`；服务端 `is_error=true` 时返回 `ToolExecutionFailed("Tool returned error")` |
-| `list_tools()` | 无 | `std::vector<Tool>` | 未初始化返回 `NotInitialized`；缺失 `tools` 字段时返回空数组 |
-| `list_resources()` | 无 | `std::vector<Resource>` | 未初始化返回 `NotInitialized`；缺失 `resources` 字段时返回空数组 |
-| `read_resource(uri)` | 资源 URI | 返回 `contents` 数组中的第一条文本内容；没有文本内容时返回空字符串 | 未初始化返回 `NotInitialized` |
-| `list_prompts()` | 无 | `std::vector<Prompt>` | 未初始化返回 `NotInitialized`；缺失 `prompts` 字段时返回空数组 |
-| `get_prompt(name, arguments)` | 提示名、可选原始 JSON 参数 | 返回服务端 `result` 原始 JSON | 未初始化返回 `NotInitialized` |
-| `ping()` | 无 | `void` | 未初始化返回 `NotInitialized` |
-| `disconnect()` | 无 | `void` | 只清空本地 `m_initialized` 标志，不发送协议级 `disconnect` 消息 |
-| `is_connected()` / `is_initialized()` / `get_server_info()` / `get_server_capabilities()` | 无 | 本地缓存状态 / 信息 | stdio 模式下 `is_connected()` 等同 `is_initialized()`；这些查询不触发 I/O |
-
-### 生命周期与并发语义
-
-- `initialize(...)` 会先发送 `initialize` 请求，成功后再发送 `notifications/initialized` 通知。
-- 传输层采用“一行一条 JSON-RPC 消息”的 `stdin/stdout` 协议；`read_message()` 会跳过空行并持续读取到第一条非空消息。
-- 同一 `McpClient` 实例应视为**串行调用对象**：源码虽然给输入 / 输出分别加锁，但 `send_request()` 会在单一输入流上直接消费响应并忽略“不是当前 request id”的消息，这会让并发请求互相吞掉对方响应。
-
-### 示例与测试锚点
-
-- 最小客户端示例：`examples/cpp/mcp/common/e1_stdio.h`
-- 客户端回归程序：`test/t1_stdio.cc`
-- 原始协议 / 双向联调脚本：`scripts/S2-Run.sh`、`scripts/S4-RunIntegrationTest.sh`
-
-## 9. `McpHttpServer`
+## 5. `v2::McpHttpServer`
 
 来源：`galay-mcp/v2/server/http_server.h`
 
 ```cpp
 class McpHttpServer {
 public:
-    using ToolHandler = std::function<kernel::Task<void>(const json::Json&, std::expected<std::string, McpError>&)>;
-    using ResourceReader = std::function<kernel::Task<void>(const std::string&, std::expected<std::string, McpError>&)>;
-    using PromptGetter = std::function<kernel::Task<void>(const std::string&, const json::Json&, std::expected<std::string, McpError>&)>;
+    using ToolHandler = std::function<galay::kernel::Task<void>(
+        const json::Json&, std::expected<std::string, McpError>&)>;
+    using ResourceReader = std::function<galay::kernel::Task<void>(
+        const std::string&, std::expected<std::string, McpError>&)>;
+    using PromptGetter = std::function<galay::kernel::Task<void>(
+        const std::string&, const json::Json&, std::expected<std::string, McpError>&)>;
 
-    McpHttpServer(const std::string& host = "0.0.0.0",
-                  int port = 8080,
-                  size_t ioSchedulers = 8,
-                  size_t parallelSchedulers = 0);
+    McpHttpServer(std::string host = "127.0.0.1", int port = 8080,
+                  std::size_t ioSchedulers = 8, std::size_t parallelSchedulers = 0,
+                  bool tcpNoDelay = true);
     ~McpHttpServer();
 
-    std::expected<void, McpError> set_server_info(std::string name, std::string version);
-    std::expected<void, McpError> add_tool(std::string name, std::string description, std::string inputSchema, ToolHandler handler);
-    std::expected<void, McpError> add_resource(std::string uri, std::string name, std::string description, std::string mimeType, ResourceReader reader);
-    std::expected<void, McpError> add_prompt(std::string name, std::string description, std::vector<PromptArgument> arguments, PromptGetter getter);
+    [[nodiscard]] std::expected<void, McpError> set_server_info(std::string name, std::string version);
+    [[nodiscard]] std::expected<void, McpError> set_production_policy(McpProductionPolicy policy);
+    [[nodiscard]] std::expected<void, McpError> add_tool(std::string name, std::string description,
+                                                         std::string inputSchema, ToolHandler handler);
+    [[nodiscard]] std::expected<void, McpError> add_resource(std::string uri, std::string name,
+                                                             std::string description, std::string mimeType,
+                                                             ResourceReader reader);
+    [[nodiscard]] std::expected<void, McpError> add_prompt(std::string name, std::string description,
+                                                           std::vector<PromptArgument> arguments,
+                                                           PromptGetter getter);
+
+    std::expected<void, McpError> notify_tools_list_changed();
+    std::expected<void, McpError> notify_resources_list_changed();
+    std::expected<void, McpError> notify_prompts_list_changed();
+    std::expected<void, McpError> notify_resource_updated(std::string uri);
 
     void start();
     void stop();
-    bool is_running() const;
+    bool is_running() const noexcept;
 };
 ```
 
-约束：
+### 生命周期与并发契约
 
-- 拷贝 / 移动被禁用。
-- `add_tool` / `add_resource` / `add_prompt` 必须在 `start()` 前完成。
-- 公开头文件直接依赖 `galay-http` 与 `galay-kernel`。
+- `set_server_info`、`set_production_policy`、`add_tool`、`add_resource`、`add_prompt` 仅允许在停止态单线程调用，非停止态返回 `McpErrorCode::kInvalidRequest`。
+- `notify_*` 函数可从任意线程无锁提交值命令，不阻塞也不创建协程；服务未运行时返回 `McpErrorCode::kConnectionClosed`，队列满/分配失败返回 `McpErrorCode::kOverload`。
+- `start()` 所在线程独占订阅链表并优先处理注册队列，再广播通知；`stop()` 为外部线程调用的阻塞停机接口，销毁前必须 join `start()` 线程。
+- 锚点：`examples/cpp/mcp/common/e2_http.h`、`test/cpp/mcp/t17_v2_http_server.cc`、`test/cpp/mcp/t19_v2_owner_boundaries.cc`、`test/cpp/mcp/t20_v2_owner_commands.cc`、`test/cpp/mcp/t21_v2_owner_lifecycle.cc`、`test/cpp/mcp/t22_v2_register_priority.cc`、`test/cpp/mcp/t23_v2_security_and_https_regressions.cc`。
 
-### 入口、返回与失败语义
+## 6. `v2::McpStdioClient` 与 `v2::McpHttpClient`
 
-| 入口 | 参数 | 成功结果 | 失败 / 边界 |
-| --- | --- | --- | --- |
-| `McpHttpServer(host, port, ioSchedulers, parallelSchedulers)` | 监听地址、端口；默认 `0.0.0.0:8080`，HTTP runtime 默认 `io=8`、`parallel=0` | 构造实例 | 实际绑定失败由底层 `galay-http` 运行时暴露 |
-| `set_server_info(name, version)` | 服务器名、版本号 | `expected<void, McpError>` | 非停止状态返回 `kInvalidRequest` |
-| `add_tool(...)` / `add_resource(...)` / `add_prompt(...)` | 与 `stdio` 版本同名参数 | `expected<void, McpError>` | 仅停止状态接受配置；运行中、启动转换和停止转换均返回 `kInvalidRequest` |
-| `start()` | 无 | `void`，阻塞当前线程并监听 `POST /mcp` | 重复调用时直接返回；内部固定回复 `application/json` 且带 `Connection: keep-alive` |
-| `stop()` | 无 | `void` | 只清理 `m_running` 与 `m_initialized` 标志 |
-| `is_running()` | 无 | `bool` | 仅读取原子状态 |
-
-### 已实现的 HTTP / RPC 边界
-
-- 仅注册 `POST /mcp` 路由；README、示例、测试中的 HTTP URL 都以该路径为准。
-- `tools/list`、`tools/call`、`resources/list`、`resources/read`、`prompts/list`、`prompts/get` 的参数校验、未注册项错误和 `stdio` 服务端一致。
-- `ping` 同样不要求初始化，直接返回空对象结果。
-- 当前实现同时维护“连接内初始化状态”与进程级 `m_initialized` 标志：一旦有任意连接成功 `initialize`，后续短连接也会被视为已初始化。仓库没有把这点单独固化成测试契约，因此**兼容性最稳妥的做法仍是每个会话都先发 `initialize`**。
-- 与 `stdio` 服务端不同，HTTP 服务端成功初始化后**不会**额外发送 `notifications/initialized`。
-
-### 线程与并发语义
-
-- 头文件明确标注：`add_tool` / `add_resource` / `add_prompt` 必须在 `start()` 前调用，服务器运行期间不支持动态注册。
-- 响应列表（tools/resources/prompts）使用惰性缓存；每次注册只标记缓存脏，首次访问列表时再重建。
-- `ToolInfo` / `ResourceInfo` / `PromptInfo` 在 `McpHttpServer` 中同样只是私有注册表条目；它们存在于公开头里，但不属于业务侧协议面 API。
-
-### 示例与测试锚点
-
-- 最小 HTTP 服务端示例：`examples/cpp/mcp/common/e2_http.h`
-- 服务端回归程序：`test/t4_http.cc`
-- HTTP 集成脚本：`scripts/S7-RunHttpIntegrationTest.sh`
-
-### v2 HTTP server 额外接口与并发契约
-
-2026-07-28 协议版本的独立 API 位于 galay::mcp::v2，不要与本节的 v1
-根命名空间类型混用。v2 McpHttpServer 的通知入口是普通函数，不返回协程：
+来源：`galay-mcp/v2/client/client.h`
 
 ```cpp
-std::expected<void, McpError> notify_tools_list_changed();
-std::expected<void, McpError> notify_resources_list_changed();
-std::expected<void, McpError> notify_prompts_list_changed();
-std::expected<void, McpError> notify_resource_updated(std::string uri);
-```
+struct ClientConfig {
+    std::string clientName{"galay-mcp-v2-client"};
+    std::string clientVersion{"2.0.0"};
+    std::string clientCapabilities{"{}"};
+    std::string authorization;
+    std::string bearerToken;
+    std::string caPath;
+    std::size_t maxStdioLineBytes = 8U * 1024U * 1024U;
+    std::size_t maxSseEventBytes = 8U * 1024U * 1024U;
+    bool verifyPeer = true;
+    bool tcpNoDelay = true;
+};
 
-这些函数可从任意线程提交拥有值的命令，不阻塞，也不创建协程。成功仅代表
-命令已进入 owner 队列，不代表订阅者已收到通知；订阅者事件队列仍有界，满时
-丢弃该事件。入口关闭返回 ConnectionClosed，队列提交失败返回 Overload。
-监听协程的订阅注册使用单独的队列，owner 在发布每条通知之前先处理已到达的
-注册，新订阅可能收到注册前已提交、尚未发布的通知。
-start() 所在线程独占订阅链表并处理命令；stop() 是供外部线程调用的阻塞生命周期
-操作，销毁对象前必须 join start() 线程。注册表及 server 配置只允许在 start()
-前由单线程设置。
-
-v2 McpHttpClient 的 transport 和工具定义表属于 runtime.get_io_scheduler(0)。
-请求和 listen() 必须由该 owner scheduler 执行；跨 scheduler 调用返回
-InvalidParams，重叠请求返回 Overload。connect() / close() 返回
-std::expected<ConnectAwaitable, McpError> 和
-std::expected<CloseAwaitable, McpError>，只做 owner/并发检查，不包装成新协程；
-调用者必须在 owner 上 await 该 transport task 到完成，再执行其他客户端操作。
-
-边界测试：`test/cpp/mcp/t19_v2_owner_boundaries.cc`、
-`test/cpp/mcp/t20_v2_owner_commands.cc`、
-`test/cpp/mcp/t21_v2_owner_lifecycle.cc`、
-`test/cpp/mcp/t22_v2_register_priority.cc`。
-
-## 10. `McpClient` HTTP 模式
-
-来源：`galay-mcp/v1/client/client.h`
-
-```cpp
-class McpClient {
+class McpStdioClient {
 public:
-    McpClient(kernel::Runtime& runtime, McpHttpClientConfig config);
-    ~McpClient();
+    McpStdioClient(std::istream& input, std::ostream& output, ClientConfig config = {});
 
-    McpClientMode mode() const;
-    ConnectAwaitable connect();
-    ConnectAwaitable connect(std::string url);
+    std::expected<DiscoverResult, McpError> discover();
+    std::expected<std::vector<Tool>, McpError> list_tools();
+    std::expected<std::string, McpError> call_tool(std::string name, std::string arguments = "{}");
+    std::expected<std::vector<Resource>, McpError> list_resources();
+    std::expected<std::string, McpError> read_resource(std::string uri);
+    std::expected<std::vector<Prompt>, McpError> list_prompts();
+    std::expected<std::string, McpError> get_prompt(std::string name, std::string arguments = "{}");
+};
 
-    kernel::Task<void> initialize(std::string clientName, std::string clientVersion, std::expected<void, McpError>& result);
-    kernel::Task<void> call_tool(std::string toolName, std::string arguments, std::expected<std::string, McpError>& result);
+class McpHttpClient {
+public:
+    using SubscriptionCallback = std::function<bool(std::string)>;
+    using ConnectAwaitable = decltype(std::declval<http::HttpClient&>().connect(
+        std::declval<const std::string&>()));
+    using CloseAwaitable = decltype(std::declval<http::HttpClient&>().close());
+
+    McpHttpClient(kernel::Runtime& runtime, std::string url, ClientConfig config = {});
+    McpHttpClient(kernel::Scheduler* owner, std::string url, ClientConfig config = {});
+    kernel::Scheduler* owner() const noexcept;
+
+    std::expected<ConnectAwaitable, McpError> connect();
+    std::expected<CloseAwaitable, McpError> close();
+
+    kernel::Task<void> discover(std::expected<DiscoverResult, McpError>& result);
     kernel::Task<void> list_tools(std::expected<std::vector<Tool>, McpError>& result);
+    kernel::Task<void> call_tool(std::string name, std::string arguments,
+                                 std::expected<std::string, McpError>& result);
     kernel::Task<void> list_resources(std::expected<std::vector<Resource>, McpError>& result);
-    kernel::Task<void> read_resource(std::string uri, std::expected<std::string, McpError>& result);
+    kernel::Task<void> read_resource(std::string uri,
+                                     std::expected<std::string, McpError>& result);
     kernel::Task<void> list_prompts(std::expected<std::vector<Prompt>, McpError>& result);
-    kernel::Task<void> get_prompt(std::string name, std::string arguments, std::expected<std::string, McpError>& result);
-    kernel::Task<void> ping(std::expected<void, McpError>& result);
-    CloseAwaitable disconnect_async();
-
-    bool is_connected() const;
-    bool is_initialized() const;
-    const ServerInfo& get_server_info() const;
-    const ServerCapabilities& get_server_capabilities() const;
+    kernel::Task<void> get_prompt(std::string name, std::string arguments,
+                                  std::expected<std::string, McpError>& result);
+    kernel::Task<void> listen(SubscriptionFilter filter,
+                              SubscriptionCallback callback,
+                              std::expected<SubscriptionFilter, McpError>& result);
 };
 ```
 
-调用模型：
+### 客户端并发与调度边界
 
-- 先创建 `kernel::Runtime`。
-- 构造时通过 `McpHttpClientConfig{.url = url}` 选择 HTTP 模式并设置默认 URL。
-- `connect()` / `connect(url)` / `disconnect_async()` 返回 awaitable。
-- 其余 RPC 通过 `kernel::Task<void>` 把结果写回调用方提供的 `std::expected<...>&`。
-- stdio 模式对象调用这些 HTTP 协程 API 会在冷任务被调度后写入 `InvalidTransportMode`。
+- `McpStdioClient` 同一时刻只允许一个在途请求；并发调用立即无阻塞返回 `McpErrorCode::kOverload`。
+- `McpHttpClient` 的 HTTP/HTTPS transport 与 `x-mcp-header` 注解缓存归 `owner()`（默认 `runtime.get_io_scheduler(0)`）独占。所有 RPC、`listen()`、`connect()`、`close()` 必须在 `owner()` 线程上执行；跨线程/调度器调用返回 `McpErrorCode::kInvalidParams`，同一客户端上的重叠普通 RPC 返回 `McpErrorCode::kOverload`。`listen()` 使用独立 HTTP/HTTPS 连接，可与普通 RPC 在同一 `owner()` 上并发运行。
+- 锚点：`test/cpp/mcp/t18_v2_http_client_listen.cc`、`test/cpp/mcp/t19_v2_owner_boundaries.cc`、`test/cpp/mcp/t19_v2_stdio_client_concurrency.cc`、`test/cpp/mcp/t23_v2_security_and_https_regressions.cc`。
 
-### 入口、前置条件与返回
-
-| 入口 | 参数 | 成功结果 | 失败 / 边界 |
-| --- | --- | --- | --- |
-| `McpClient(runtime, McpHttpClientConfig{.url = url})` | `kernel::Runtime&` 与服务端 URL | 构造实例 | 运行时生命周期需覆盖整个客户端对象 |
-| `connect()` / `connect(url)` | 服务端 URL，例如 `http://127.0.0.1:8080/mcp` | `ConnectAwaitable` | 返回类型与底层 `http::HttpClient::connect()` 保持一致；`connect(url)` 会更新后续 RPC 使用的 URL |
-| `initialize(clientName, clientVersion, result)` | 客户端名、版本号、结果引用 | `result = {}` 并缓存 `serverInfo` / `server_capabilities` | 解析初始化响应失败时写入 `InitializationFailed` |
-| `call_tool(toolName, arguments, result)` | 工具名、原始 JSON 参数、结果引用 | `result` 写入第一条文本内容；无文本时写入 `{}` | 未初始化写入 `NotInitialized`；`is_error=true` 时写入 `ToolExecutionFailed("Tool returned error")` |
-| `list_tools(result)` / `list_resources(result)` / `list_prompts(result)` | 结果引用 | 写入相应对象数组 | 未初始化写入 `NotInitialized`；缺失列表字段时写入空数组 |
-| `read_resource(uri, result)` | URI、结果引用 | 写入第一条文本内容；无文本时为空字符串 | 未初始化写入 `NotInitialized` |
-| `get_prompt(name, arguments, result)` | 提示名、可选原始 JSON 参数、结果引用 | 写入服务端 `result` 原始 JSON | 未初始化写入 `NotInitialized` |
-| `ping(result)` | 结果引用 | 写入空成功结果 | 未初始化写入 `NotInitialized` |
-| `disconnect_async()` | 无 | `CloseAwaitable` | 先清理本地 `m_initialized` / `m_connected` 标志，再返回与底层 `http::HttpClient::close()` 一致的关闭等待体 |
-| `is_connected()` / `is_initialized()` / `get_server_info()` / `get_server_capabilities()` | 无 | 读取本地状态 / 缓存 | 不触发网络 I/O |
-
-### 生命周期与并发语义
-
-- 实践顺序是：创建 `Runtime` → `co_await connect()` → `co_await initialize(...)` → 其余 RPC → `co_await disconnect_async()`。
-- `send_request(...)` 在 `m_connected == false` 时会自动重连；HTTP 连接若收到 `Connection: close` 或非 keep-alive 响应，也会把本地连接状态清为 `false`。
-- 当前 `is_connected()` 反映的是“最近一次成功 RPC 后的连接状态”；单独 `co_await connect()` 不会直接把该标志置为 `true`。
-- HTTP 状态码不是 `200 OK` 时会被包装成 `connection_error("HTTP error: <code>")`；JSON-RPC `id` 不匹配时返回 `invalid_response("Mismatched response id")`。
-- 公开头文件和测试都没有给出“同一客户端实例可被多个线程 / 协程并发复用”的保证；如需稳妥，调用方应自行串行化。
-
-### 示例与测试锚点
-
-- 最小 HTTP 客户端示例：`examples/cpp/mcp/common/e2_http.h`
-- 客户端回归程序：`test/t3_http.cc`
-- HTTP 集成脚本：`scripts/S7-RunHttpIntegrationTest.sh`
-
-## 11. 模块导出
+## 7. 模块导出
 
 来源：`galay-mcp/module/module_prelude.hpp`、`galay-mcp/module/galay_mcp.cppm`
 
-`module_prelude.hpp` 是模块构建使用的兼容前导头：它把标准库、`simdjson`、`galay-http`、`galay-kernel` 与 `galay-mcp` 自身公开头放进全局模块片段，降低混合 include / import 构建的失败概率。
+模块 `galay.mcp` 导出以下公共头：
 
-模块 `galay.mcp` 重新导出以下公共头：
+- `common/mcp_error.h`
+- `common/mcp_log.h`
+- `common/mcp_policy.h`
+- `v2/common/protocol.h`
+- `v2/common/http_headers.h`
+- `v2/server/stdio_server.h`
+- `v2/server/http_server.h`
+- `v2/client/client.h`
 
-- `mcp_error.h`
-- `mcp_base.h`
-- `request_codec.h`
-- `schema_builder.h`
-- `protocol_utils.h`
-- `client.h`
-- `stdio_server.h`
-- `http_server.h`
+## 8. 相关文档
 
-## 12. 相关文档
-
-- [00-快速开始](00-快速开始.md) - 首次构建、安装与运行
-- [03-使用指南](03-使用指南.md) - 教程式用法与调试流程
-- [04-示例代码](04-示例代码.md) - 真实示例文件、target 与命令
-- [07-常见问题](07-常见问题.md) - 当前限制与排障
+- [00-快速开始](00-快速开始.md)
+- [03-使用指南](03-使用指南.md)
+- [04-示例代码](04-示例代码.md)
+- [07-常见问题](07-常见问题.md)

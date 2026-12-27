@@ -478,6 +478,17 @@ void loopback_and_lifetime(const DocsConfig& config, bool from_directory)
                                          "If-None-Match: \"unrelated\", W/" + spec_etag + "\r\n",
                                          HttpStatusCode::NotModified_304);
     require(list_not_modified.body_str().empty(), "304 must match weak ETag in comma-separated list");
+    const std::string long_unrelated = "\"" + std::string(96, 'z') + "\"";
+    auto long_list_not_modified = request_raw(
+        port, "GET", config.spec_path,
+        "If-None-Match: " + long_unrelated + ", \"comma,inside,quotes\", W/" + spec_etag + "\r\n",
+        HttpStatusCode::NotModified_304);
+    require(long_list_not_modified.body_str().empty(),
+            "304 must match string_view If-None-Match list exceeding SSO with quoted commas");
+    auto wildcard_not_modified = request_raw(port, "GET", config.spec_path,
+                                             "If-None-Match: *\r\n",
+                                             HttpStatusCode::NotModified_304);
+    require(wildcard_not_modified.body_str().empty(), "304 must match wildcard If-None-Match");
     auto unquoted_inm = request_raw(port, "GET", config.spec_path,
                                     "If-None-Match: prefix" + spec_etag + "suffix\r\n",
                                     HttpStatusCode::OK_200);

@@ -278,7 +278,7 @@ namespace galay::redis
         SlotState m_slot_state = SlotState::kUnconnected;
     };
 
-    using PooledConnection = BasicPooledRedisConnection<RedisClient<>>;
+    using PooledConnection = BasicPooledRedisConnection<RedisClient>;
 #ifdef GALAY_SSL_FEATURE_ENABLED
     using PooledRedissConnection = BasicPooledRedisConnection<RedissClient>;
 #endif
@@ -356,7 +356,9 @@ namespace galay::redis
         void flush_owner_lifo_on_owner() noexcept;
         static Task<void> flush_owner_lifo_task(std::shared_ptr<RedisPoolState> pool);
         struct OwnerLifoState;
-        static Task<void> shutdown_owner_lifo_on_owner_task(std::shared_ptr<OwnerLifoState> lifo_state);
+        struct OwnerLifoShutdownGuard;
+        void drain_owner_lifo_fallback_stopped() noexcept;
+        static Task<void> shutdown_owner_lifo_on_owner_task(OwnerLifoShutdownGuard guard);
 
         std::shared_ptr<PooledConnectionType> try_acquire_available(bool allow_unconnected = false);
         std::shared_ptr<PooledConnectionType> create_connection_slot();
@@ -494,13 +496,13 @@ namespace galay::redis
     };
 
     using RedisConnectionPool = BasicRedisConnectionPool<
-        RedisClient<>,
+        RedisClient,
         ConnectionPoolConfig,
         PoolInitializeAwaitable,
         PoolAcquireAwaitable>;
 
     extern template class BasicRedisConnectionPool<
-        RedisClient<>,
+        RedisClient,
         ConnectionPoolConfig,
         PoolInitializeAwaitable,
         PoolAcquireAwaitable>;

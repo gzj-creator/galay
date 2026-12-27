@@ -255,7 +255,7 @@ public:
     {
         if (this != &other) {
             if (const auto res = restore(); !res) {
-                m_last_restore_error = res.error();
+                // Best-effort RAII move-assignment rollback; explicit callers inspect restore().
             }
             m_owner = other.m_owner;
             m_bound_cpus = std::move(other.m_bound_cpus);
@@ -271,7 +271,7 @@ public:
     ~CpuAffinityGuard()
     {
         if (const auto res = restore(); !res) {
-            m_last_restore_error = res.error();
+            // Best-effort RAII destructor rollback; explicit callers inspect restore().
         }
     }
 
@@ -305,7 +305,6 @@ private:
     std::thread::id m_owner{};
     std::vector<unsigned> m_bound_cpus{};
     std::optional<unsigned> m_claimed_cpu{};
-    std::error_code m_last_restore_error{};
     bool m_active = false;
 #if defined(__linux__)
     detail::CpuMask m_previous{};

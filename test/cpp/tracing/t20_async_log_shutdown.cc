@@ -116,6 +116,40 @@ void check_snapshot_retirement()
     assert(gate->written.load() == 1);
 }
 
+void check_lock_free_retired_snapshot_reclamation_under_load()
+{
+    Logger logger;
+    std::atomic<bool> stop{false};
+    std::vector<std::thread> publishers;
+    for (int i = 0; i < 4; ++i) {
+        publishers.emplace_back([&] {
+            while (!stop.load(std::memory_order_acquire)) {
+                logger.write(LogRecord(LogLevel::kInfo, "concurrent-publish"));
+            }
+        });
+    }
+
+    std::vector<std::weak_ptr<LogSink>> retired_sinks;
+    retired_sinks.reserve(64);
+    for (int i = 0; i < 64; ++i) {
+        auto sink = std::make_shared<GateSink>();
+        sink->release.store(true, std::memory_order_relaxed);
+        retired_sinks.push_back(sink);
+        logger.add_sink(std::move(sink));
+        logger.clear_sinks();
+    }
+
+    stop.store(true, std::memory_order_release);
+    for (auto& publisher : publishers) {
+        publisher.join();
+    }
+    logger.clear_sinks();
+
+    for (const auto& weak_sink : retired_sinks) {
+        assert(weak_sink.expired());
+    }
+}
+
 } // namespace
 
 int main()
@@ -123,5 +157,6 @@ int main()
     check_default_console_write_is_asynchronous();
     check_in_flight_flush();
     check_snapshot_retirement();
+    check_lock_free_retired_snapshot_reclamation_under_load();
     for (int i = 0; i < 32; ++i) check_shutdown();
 }

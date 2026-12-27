@@ -214,6 +214,15 @@ struct JsonRpcRequest {
     [[nodiscard]] std::expected<std::string, McpError> encode() const;
 };
 
+struct JsonRpcError {
+    std::string message;
+    std::optional<std::string> data;
+    int code = 0;
+
+    [[nodiscard]] std::expected<std::string, McpError> encode() const;
+    static std::expected<JsonRpcError, McpError> decode(const json::Json& element);
+};
+
 /** @brief 工具执行结果。content 中每项必须是一个完整内容块 JSON 对象。 */
 struct ToolCallResult {
     std::vector<std::string> content;

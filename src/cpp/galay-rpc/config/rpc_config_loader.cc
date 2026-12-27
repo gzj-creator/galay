@@ -96,14 +96,6 @@ struct Stream {
     }
 };
 
-struct Benchmark {
-    std::optional<int64_t> requests;
-
-    friend constexpr auto reflect_fields(const Benchmark&) {
-        return std::tuple{toml::make_field("requests", &Benchmark::requests)};
-    }
-};
-
 struct ConfigFile {
     std::optional<Server> server;
     std::optional<Client> client;
@@ -112,7 +104,6 @@ struct ConfigFile {
     std::optional<Governance> governance;
     std::optional<Discovery> discovery;
     std::optional<Stream> stream;
-    std::optional<Benchmark> benchmark;
 
     friend constexpr auto reflect_fields(const ConfigFile&) {
         return std::tuple{toml::make_field("server", &ConfigFile::server),
@@ -121,8 +112,7 @@ struct ConfigFile {
                           toml::make_field("retry", &ConfigFile::retry),
                           toml::make_field("governance", &ConfigFile::governance),
                           toml::make_field("discovery", &ConfigFile::discovery),
-                          toml::make_field("stream", &ConfigFile::stream),
-                          toml::make_field("benchmark", &ConfigFile::benchmark)};
+                          toml::make_field("stream", &ConfigFile::stream)};
     }
 };
 
@@ -192,9 +182,6 @@ std::expected<RpcConfig, RpcConfigError> build_config(ConfigFile&& file)
     }
     if (file.stream && !assign_positive(file.stream->max_frame_bytes, config.stream.max_frame_bytes)) {
         return invalid("stream.max_frame_bytes");
-    }
-    if (file.benchmark && !assign_positive(file.benchmark->requests, config.benchmark.requests)) {
-        return invalid("benchmark.requests");
     }
     return config;
 }

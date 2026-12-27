@@ -126,7 +126,7 @@ Task<void> handle_response(Http2Stream::ptr stream, std::shared_ptr<BatchBarrier
  * @param rounds 执行轮数
  * @return 执行该操作的协程任务，完成后无结果值
  */
-Task<void> run_connection(std::shared_ptr<H2cClient<>> client,
+Task<void> run_connection(std::shared_ptr<H2cClient> client,
                          int id,
                          const std::string& host, uint16_t port,
                          int streams_per_conn, int rounds) {
@@ -175,6 +175,10 @@ Task<void> run_connection(std::shared_ptr<H2cClient<>> client,
 
         for (int s = 0; s < streams_per_conn; s++) {
             auto stream = mgr->allocate_stream();
+            if (!stream) {
+                g.fail++;
+                continue;
+            }
             stream->send_headers(request_headers, false, true);
             stream->send_data(kPayload, true);
 
@@ -254,11 +258,11 @@ int main(int argc, char* argv[]) {
 
     auto t0 = std::chrono::steady_clock::now();
 
-    std::vector<std::shared_ptr<H2cClient<>>> client_pool;
+    std::vector<std::shared_ptr<H2cClient>> client_pool;
     client_pool.reserve(connections);
 
     for (int i = 0; i < connections; i++) {
-        auto client = std::make_shared<H2cClient<>>(H2cClientBuilder().build_config());
+        auto client = std::make_shared<H2cClient>(H2cClientBuilder().build_config());
         client_pool.push_back(client);
         auto* sched = rt.get_next_io_scheduler();
         schedule_task(sched, run_connection(std::move(client), i, host, port, streams, rounds));

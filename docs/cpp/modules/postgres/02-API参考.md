@@ -16,7 +16,7 @@
 - `PostgresResultSet`：字段、行、command tag 和 affected rows。
 - `PostgresError`：typed error、severity、SQLSTATE 和消息。
 - `PostgresClient`：同步 connect/query/prepare/execute/transaction/pipeline。
-- `AsyncPostgresClient<>`：对应的 awaitable API。
+- `AsyncPostgresClient`：对应的 awaitable API。
 - `PostgresConnectionPool`、`PostgresPoolLease`：异步连接池与 RAII lease。
 
 公开可恢复错误通过 `std::expected` 返回，不使用异常进行流程控制。

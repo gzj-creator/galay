@@ -2,7 +2,9 @@
 #define GALAY_UTILS_SYSTEM_HPP
 
 #include "../common/defn.hpp"
+#include <cstring>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <optional>
 #include <fstream>
@@ -14,6 +16,7 @@
 #include <fcntl.h>
 #include <dirent.h>
 #include <netdb.h>
+#include <netinet/in.h>
 #include <arpa/inet.h>
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
@@ -328,29 +331,84 @@ public:
      * @param address 待检查的地址字符串
      * @return 地址类型枚举值
      */
-    static AddressType check_address_type(const std::string& address) {
-        struct in_addr ipv4;
-        struct in6_addr ipv6;
-
-        if (inet_pton(AF_INET, address.c_str(), &ipv4) == 1) {
-            return AddressType::IPv4;
+    static AddressType check_address_type(std::string_view address) {
+        if (address.empty() || address.find('\0') != std::string_view::npos) {
+            return AddressType::Invalid;
         }
 
-        if (inet_pton(AF_INET6, address.c_str(), &ipv6) == 1) {
-            return AddressType::IPv6;
-        }
+        if (address.size() < INET6_ADDRSTRLEN) {
+            char ip_buf[INET6_ADDRSTRLEN];
+            std::memcpy(ip_buf, address.data(), address.size());
+            ip_buf[address.size()] = '\0';
 
-        for (char c : address) {
-            if (!std::isalnum(static_cast<unsigned char>(c)) && c != '.' && c != '-') {
-                return AddressType::Invalid;
+            struct in_addr ipv4{};
+            if (inet_pton(AF_INET, ip_buf, &ipv4) == 1) {
+                return AddressType::IPv4;
+            }
+
+            struct in6_addr ipv6{};
+            if (inet_pton(AF_INET6, ip_buf, &ipv6) == 1) {
+                return AddressType::IPv6;
             }
         }
 
-        if (!address.empty() && address.find('.') != std::string::npos) {
-            return AddressType::Domain;
+        std::string_view sv = address;
+        if (sv.ends_with('.')) {
+            sv.remove_suffix(1);
+        }
+        if (sv.empty() || sv.size() > 253) {
+            return AddressType::Invalid;
         }
 
-        return AddressType::Invalid;
+        constexpr auto is_ascii_alpha = [](char ch) noexcept {
+            return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z');
+        };
+        constexpr auto is_ascii_digit = [](char ch) noexcept {
+            return ch >= '0' && ch <= '9';
+        };
+        constexpr auto is_ascii_alnum = [is_ascii_alpha, is_ascii_digit](char ch) noexcept {
+            return is_ascii_alpha(ch) || is_ascii_digit(ch);
+        };
+
+        std::string_view last_label;
+        size_t start = 0;
+        while (true) {
+            const size_t dot = sv.find('.', start);
+            const std::string_view label = (dot == std::string_view::npos)
+                ? sv.substr(start)
+                : sv.substr(start, dot - start);
+
+            if (label.empty() || label.size() > 63) {
+                return AddressType::Invalid;
+            }
+            if (!is_ascii_alnum(label.front()) || !is_ascii_alnum(label.back())) {
+                return AddressType::Invalid;
+            }
+            for (char ch : label) {
+                if (!is_ascii_alnum(ch) && ch != '-') {
+                    return AddressType::Invalid;
+                }
+            }
+
+            last_label = label;
+            if (dot == std::string_view::npos) {
+                break;
+            }
+            start = dot + 1;
+        }
+
+        bool all_digits = true;
+        for (char ch : last_label) {
+            if (!is_ascii_digit(ch)) {
+                all_digits = false;
+                break;
+            }
+        }
+        if (all_digits) {
+            return AddressType::Invalid;
+        }
+
+        return AddressType::Domain;
     }
 
     // System info

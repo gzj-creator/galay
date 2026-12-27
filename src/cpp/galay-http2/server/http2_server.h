@@ -65,6 +65,17 @@ using namespace galay::async;
 using namespace galay::kernel;
 using ::galay::utils::RingBuffer;
 
+namespace detail
+{
+inline size_t resolve_scheduler_count_for_affinity(size_t configured) noexcept {
+    if (configured != GALAY_RUNTIME_SCHEDULER_COUNT_AUTO) {
+        return configured;
+    }
+    const size_t hw = std::thread::hardware_concurrency();
+    return hw > 0 ? hw : 4;
+}
+} // namespace detail
+
 template<galay::async::HandleBackedAsyncByteStream SocketType>
 inline Task<void> run_default_http1_fallback_loop(const char* log_tag,
                                               galay::http::HttpConnImpl<SocketType>&& conn,
@@ -116,9 +127,9 @@ inline Task<void> run_default_http1_fallback_loop(const char* log_tag,
 using Http2ConnectionHandler = Http2StreamHandler;
 
 /**
- * @brief h2c 服务器配置
+ * @brief h2c / h2 服务器共享配置基类
  */
-struct H2cServerConfig
+struct Http2ServerConfigBase
 {
     std::string host = "0.0.0.0";
     uint16_t port = 8080;
@@ -144,10 +155,110 @@ struct H2cServerConfig
     std::chrono::milliseconds graceful_shutdown_timeout{5000};
     uint32_t flow_control_target_window = kDefaultInitialWindowSize;
     Http2FlowControlStrategy flow_control_strategy;
+    size_t max_body_size = 16 * 1024 * 1024;
     Http2ConnectionHandler stream_handler;
     Http2ActiveConnHandler active_conn_handler;
     std::vector<H2StaticRoute> static_routes;
     std::vector<H2StaticFileMount> static_file_mounts;
+};
+
+/**
+ * @brief h2c / h2 服务器共享 CRTP builder 基类
+ */
+template<typename Derived, typename Config, bool EnableDocs>
+class Http2ServerBuilderBase : public galay::http::server_detail::ServerRoutes<EnableDocs> {
+public:
+    Http2ServerBuilderBase() = default;
+    explicit Http2ServerBuilderBase(Config config) : m_config(std::move(config)) {}
+
+    Derived& host(std::string v)              { m_config.host = std::move(v); return self(); }
+    Derived& port(uint16_t v)                 { m_config.port = v; return self(); }
+    Derived& backlog(int v)                   { m_config.backlog = v; return self(); }
+    Derived& tcp_no_delay(bool v)             { m_config.tcp_no_delay = v; return self(); }
+    Derived& io_scheduler_count(size_t v)     { m_config.io_scheduler_count = v; return self(); }
+    Derived& parallel_scheduler_count(size_t v) { m_config.parallel_scheduler_count = v; return self(); }
+    Derived& max_concurrent_streams(uint32_t v) { m_config.max_concurrent_streams = v; return self(); }
+    Derived& initial_window_size(uint32_t v)  { m_config.initial_window_size = v; return self(); }
+    Derived& max_frame_size(uint32_t v)       { m_config.max_frame_size = v; return self(); }
+    Derived& max_header_list_size(uint32_t v) { m_config.max_header_list_size = v; return self(); }
+    Derived& enable_push(bool v)              { m_config.enable_push = v; return self(); }
+    Derived& ping_enabled(bool v)             { m_config.ping_enabled = v; return self(); }
+    Derived& ping_interval(std::chrono::milliseconds v) { m_config.ping_interval = v; return self(); }
+    Derived& ping_timeout(std::chrono::milliseconds v) { m_config.ping_timeout = v; return self(); }
+    Derived& settings_ack_timeout(std::chrono::milliseconds v) { m_config.settings_ack_timeout = v; return self(); }
+    Derived& graceful_shutdown_rtt(std::chrono::milliseconds v) { m_config.graceful_shutdown_rtt = v; return self(); }
+    Derived& graceful_shutdown_timeout(std::chrono::milliseconds v) { m_config.graceful_shutdown_timeout = v; return self(); }
+    Derived& flow_control_target_window(uint32_t v) { m_config.flow_control_target_window = v; return self(); }
+    Derived& flow_control_strategy(Http2FlowControlStrategy v) {
+        m_config.flow_control_strategy = std::move(v);
+        return self();
+    }
+    Derived& max_body_size(size_t v)          { m_config.max_body_size = v; return self(); }
+    Derived& stream_handler(Http2ConnectionHandler handler) {
+        m_config.stream_handler = std::move(handler);
+        return self();
+    }
+    Derived& active_conn_handler(Http2ActiveConnHandler handler) {
+        m_config.active_conn_handler = std::move(handler);
+        return self();
+    }
+    /**
+     * @brief 注册 HTTP/2 exact path 静态响应配置。
+     * @param path 需要与 request `:path` 精确匹配的路径。
+     * @param response 由 builder 移动保存的静态响应配置。
+     * @return 当前 builder，支持链式调用。
+     * @note 该接口只配置路由，不启动阻塞 I/O，也不改变 stream_handler/active_conn_handler API。
+     */
+    Derived& static_response(std::string path, H2StaticResponse response) {
+        m_config.static_routes.push_back(make_h2_static_route(std::move(path), std::move(response)));
+        return self();
+    }
+    /**
+     * @brief 注册 HTTP/2 静态文件挂载点。
+     * @param prefix request `:path` 前缀，例如 `/assets`。
+     * @param config 静态文件根目录、缓存阈值和 ETag 配置。
+     * @return 当前 builder，支持链式调用。
+     * @note 该入口只启用 HTTP/2 DATA frame 用户态发送；h2 TLS 不使用 kernel sendfile。
+     */
+    Derived& static_files(std::string prefix, H2StaticFileConfig config) {
+        m_config.static_file_mounts.push_back(
+            make_h2_static_file_mount(std::move(prefix), std::move(config)));
+        return self();
+    }
+    Derived& sequential_affinity(size_t io_count, size_t parallel_count) {
+        m_config.affinity.mode = RuntimeAffinityConfig::Mode::Sequential;
+        m_config.affinity.seq_io_count = io_count;
+        m_config.affinity.seq_parallel_count = parallel_count;
+        return self();
+    }
+    bool custom_affinity(std::vector<uint32_t> io_cpus, std::vector<uint32_t> parallel_cpus) {
+        const size_t expected_io =
+            detail::resolve_scheduler_count_for_affinity(m_config.io_scheduler_count);
+        const size_t expected_parallel =
+            detail::resolve_scheduler_count_for_affinity(m_config.parallel_scheduler_count);
+        if (io_cpus.size() != expected_io || parallel_cpus.size() != expected_parallel) {
+            return false;
+        }
+        m_config.affinity.mode = RuntimeAffinityConfig::Mode::Custom;
+        m_config.affinity.custom_io_cpus = std::move(io_cpus);
+        m_config.affinity.custom_parallel_cpus = std::move(parallel_cpus);
+        return true;
+    }
+    Config build_config() const {
+        return Http2Conn::normalize_settings_config(m_config);
+    }
+
+protected:
+    Derived& self() noexcept { return static_cast<Derived&>(*this); }
+
+    Config m_config;
+};
+
+/**
+ * @brief h2c 服务器配置
+ */
+struct H2cServerConfig : Http2ServerConfigBase
+{
 };
 
 class H2cServer;
@@ -157,85 +268,13 @@ class H2cServer;
  * @tparam EnableDocs 是否在 build() 时生成并安装 OpenAPI 文档与 Swagger UI；类型化路由在两种模式下均可用。
  */
 template<bool EnableDocs = false>
-class H2cServerBuilder : public galay::http::server_detail::ServerRoutes<EnableDocs> {
+class H2cServerBuilder
+    : public Http2ServerBuilderBase<H2cServerBuilder<EnableDocs>, H2cServerConfig, EnableDocs> {
+    using Base = Http2ServerBuilderBase<H2cServerBuilder<EnableDocs>, H2cServerConfig, EnableDocs>;
 public:
     H2cServerBuilder() = default;
-    explicit H2cServerBuilder(H2cServerConfig config) : m_config(std::move(config)) {}
-    H2cServerBuilder& host(std::string v)              { m_config.host = std::move(v); return *this; }
-    H2cServerBuilder& port(uint16_t v)                 { m_config.port = v; return *this; }
-    H2cServerBuilder& backlog(int v)                   { m_config.backlog = v; return *this; }
-    H2cServerBuilder& tcp_no_delay(bool v)               { m_config.tcp_no_delay = v; return *this; }
-    H2cServerBuilder& io_scheduler_count(size_t v)       { m_config.io_scheduler_count = v; return *this; }
-    H2cServerBuilder& parallel_scheduler_count(size_t v)  { m_config.parallel_scheduler_count = v; return *this; }
-    H2cServerBuilder& max_concurrent_streams(uint32_t v)  { m_config.max_concurrent_streams = v; return *this; }
-    H2cServerBuilder& initial_window_size(uint32_t v)    { m_config.initial_window_size = v; return *this; }
-    H2cServerBuilder& max_frame_size(uint32_t v)         { m_config.max_frame_size = v; return *this; }
-    H2cServerBuilder& max_header_list_size(uint32_t v)    { m_config.max_header_list_size = v; return *this; }
-    H2cServerBuilder& enable_push(bool v)               { m_config.enable_push = v; return *this; }
-    H2cServerBuilder& ping_enabled(bool v)              { m_config.ping_enabled = v; return *this; }
-    H2cServerBuilder& ping_interval(std::chrono::milliseconds v) { m_config.ping_interval = v; return *this; }
-    H2cServerBuilder& ping_timeout(std::chrono::milliseconds v) { m_config.ping_timeout = v; return *this; }
-    H2cServerBuilder& settings_ack_timeout(std::chrono::milliseconds v) { m_config.settings_ack_timeout = v; return *this; }
-    H2cServerBuilder& graceful_shutdown_rtt(std::chrono::milliseconds v) { m_config.graceful_shutdown_rtt = v; return *this; }
-    H2cServerBuilder& graceful_shutdown_timeout(std::chrono::milliseconds v) { m_config.graceful_shutdown_timeout = v; return *this; }
-    H2cServerBuilder& flow_control_target_window(uint32_t v) { m_config.flow_control_target_window = v; return *this; }
-    H2cServerBuilder& flow_control_strategy(Http2FlowControlStrategy v) {
-        m_config.flow_control_strategy = std::move(v);
-        return *this;
-    }
-    H2cServerBuilder& stream_handler(Http2ConnectionHandler handler) {
-        m_config.stream_handler = std::move(handler);
-        return *this;
-    }
-    H2cServerBuilder& active_conn_handler(Http2ActiveConnHandler handler) {
-        m_config.active_conn_handler = std::move(handler);
-        return *this;
-    }
-    /**
-     * @brief 注册 HTTP/2 exact path 静态响应配置。
-     * @param path 需要与 request `:path` 精确匹配的路径。
-     * @param response 由 builder 移动保存的静态响应配置。
-     * @return 当前 builder，支持链式调用。
-     * @note 该接口只配置路由，不启动阻塞 I/O，也不改变 stream_handler/active_conn_handler API。
-     */
-    H2cServerBuilder& static_response(std::string path, H2StaticResponse response) {
-        m_config.static_routes.push_back(make_h2_static_route(std::move(path), std::move(response)));
-        return *this;
-    }
-    /**
-     * @brief 注册 HTTP/2 静态文件挂载点。
-     * @param prefix request `:path` 前缀，例如 `/assets`。
-     * @param config 静态文件根目录、缓存阈值和 ETag 配置。
-     * @return 当前 builder，支持链式调用。
-     * @note 该入口只启用 HTTP/2 DATA frame 用户态发送；h2 TLS 不使用 kernel sendfile。
-     */
-    H2cServerBuilder& static_files(std::string prefix, H2StaticFileConfig config) {
-        m_config.static_file_mounts.push_back(
-            make_h2_static_file_mount(std::move(prefix), std::move(config)));
-        return *this;
-    }
-    H2cServerBuilder& sequential_affinity(size_t io_count, size_t parallel_count) {
-        m_config.affinity.mode = RuntimeAffinityConfig::Mode::Sequential;
-        m_config.affinity.seq_io_count = io_count;
-        m_config.affinity.seq_parallel_count = parallel_count;
-        return *this;
-    }
-    bool custom_affinity(std::vector<uint32_t> io_cpus, std::vector<uint32_t> parallel_cpus) {
-        if (io_cpus.size() != m_config.io_scheduler_count ||
-            parallel_cpus.size() != m_config.parallel_scheduler_count) {
-            return false;
-        }
-        m_config.affinity.mode = RuntimeAffinityConfig::Mode::Custom;
-        m_config.affinity.custom_io_cpus = std::move(io_cpus);
-        m_config.affinity.custom_parallel_cpus = std::move(parallel_cpus);
-        return true;
-    }
+    explicit H2cServerBuilder(H2cServerConfig config) : Base(std::move(config)) {}
     api::ApiResult<std::unique_ptr<H2cServer>> build();
-    H2cServerConfig build_config() const {
-        return Http2Conn::normalize_settings_config(m_config);
-    }
-private:
-    H2cServerConfig m_config;
 };
 
 /**
@@ -264,8 +303,7 @@ inline bool looks_like_http_method(const char* buf) {
  * @param n 数量
  * @return 无返回值
  */
-template<RingBufferBackendStrategy Strategy>
-inline void peek_ring_buffer(RingBuffer<Strategy, std::dynamic_extent>& rb, char* buf, size_t n) {
+inline void peek_ring_buffer(Http2RingBuffer& rb, char* buf, size_t n) {
     auto iovecs = borrow_read_iovecs(rb);
     size_t copied = 0;
     for (const auto& iov : iovecs) {
@@ -281,8 +319,7 @@ inline void peek_ring_buffer(RingBuffer<Strategy, std::dynamic_extent>& rb, char
  * @param rb 环形缓冲区
  * @return 处理后的 std::string 结果
  */
-template<RingBufferBackendStrategy Strategy>
-inline std::string drain_ring_buffer(RingBuffer<Strategy, std::dynamic_extent>& rb) {
+inline std::string drain_ring_buffer(Http2RingBuffer& rb) {
     std::string data;
     data.reserve(rb.readable());
     auto iovecs = borrow_read_iovecs(rb);
@@ -324,6 +361,10 @@ public:
     Http2ServerBase(const ConfigType& config, galay::http::HttpRouter&& router)
         : Http2ServerBase(config)
     {
+        m_active_conn_handler = nullptr;
+        m_config.active_conn_handler = nullptr;
+        m_config.stream_handler = nullptr;
+        m_router_mode = true;
         m_stream_handler = [routes = std::make_shared<galay::http::HttpRouter>(std::move(router))](Http2Stream::ptr stream) {
             return server_detail::execute_http2_route(routes, std::move(stream));
         };
@@ -349,21 +390,30 @@ public:
         return {};
     }
 
-    void start(Http2ConnectionHandler handler) {
-        if (m_running.load()) return;
+    api::ApiResult<void> start(Http2ConnectionHandler handler) {
+        if (m_running.load()) return std::unexpected(api::ApiError{api::ApiErrorCode::kServerError,
+            "server is already running", 409});
+        if (m_start_attempted) return std::unexpected(api::ApiError{api::ApiErrorCode::kServerError,
+            "server has already attempted to start", 409});
         m_stream_handler = std::move(handler);
         m_active_conn_handler = nullptr;
-        if (!start_internal()) {
-            HTTP_LOG_ERROR("[http2] [start-fail]", "transport={} error={}", Derived::kLogTag, m_start_error);
-        }
+        m_config.stream_handler = m_stream_handler;
+        m_config.active_conn_handler = nullptr;
+        m_router_mode = false;
+        return start();
     }
 
-    void start(Http2ActiveConnHandler handler) {
-        if (m_running.load()) return;
+    api::ApiResult<void> start(Http2ActiveConnHandler handler) {
+        if (m_running.load()) return std::unexpected(api::ApiError{api::ApiErrorCode::kServerError,
+            "server is already running", 409});
+        if (m_start_attempted) return std::unexpected(api::ApiError{api::ApiErrorCode::kServerError,
+            "server has already attempted to start", 409});
         m_active_conn_handler = std::move(handler);
-        if (!start_internal()) {
-            HTTP_LOG_ERROR("[http2] [start-fail]", "transport={} error={}", Derived::kLogTag, m_start_error);
-        }
+        m_stream_handler = nullptr;
+        m_config.active_conn_handler = m_active_conn_handler;
+        m_config.stream_handler = nullptr;
+        m_router_mode = false;
+        return start();
     }
 
     void stop() {
@@ -454,13 +504,63 @@ protected:
         auto* mgr = conn.stream_manager();
         HTTP_LOG_DEBUG("[h2] [stream-mgr]", "starting");
         if (m_active_conn_handler) {
-            co_await mgr->start(m_active_conn_handler);
+            if (const auto ran = co_await mgr->start(m_active_conn_handler); !ran) {
+                HTTP_LOG_WARN("[h2] [stream-mgr-fail]", "transport={} error={}", Derived::kLogTag, ran.error().message());
+            }
         } else {
-            co_await mgr->start(m_stream_handler);
+            if (const auto ran = co_await mgr->start(m_stream_handler); !ran) {
+                HTTP_LOG_WARN("[h2] [stream-mgr-fail]", "transport={} error={}", Derived::kLogTag, ran.error().message());
+            }
         }
         HTTP_LOG_DEBUG("[h2] [stream-mgr]", "stopped");
-        co_await close_conn_with_scope(conn, connection_scope);
+        if (const auto closed = co_await close_conn_with_scope(conn, connection_scope); !closed) {
+            HTTP_LOG_WARN("[http2] [close-task-fail]", "transport={} error={}", Derived::kLogTag, closed.error().message());
+        }
         co_return;
+    }
+
+    static bool has_reactor_registration(SocketType& socket) noexcept {
+        if constexpr (requires { socket.controller(); }) {
+            const auto* ctrl = socket.controller();
+            if (ctrl == nullptr) {
+                return false;
+            }
+            if (ctrl->m_owner_scheduler.load(std::memory_order_acquire) != nullptr ||
+                ctrl->m_type != IOEventType::INVALID ||
+                ctrl->m_awaitable[IOController::READ] != nullptr ||
+                ctrl->m_awaitable[IOController::WRITE] != nullptr ||
+                ctrl->m_sequence_owner[IOController::READ] != nullptr ||
+                ctrl->m_sequence_owner[IOController::WRITE] != nullptr ||
+                ctrl->m_sequence_interest_mask != 0 ||
+                ctrl->m_sequence_armed_mask != 0) {
+                return true;
+            }
+#if defined(USE_EPOLL) || defined(USE_KQUEUE)
+            if (ctrl->m_registration_owner_slot != nullptr) {
+                return true;
+            }
+#endif
+#ifdef USE_EPOLL
+            if (ctrl->m_persistent_events != 0 || ctrl->m_registered_events != 0) {
+                return true;
+            }
+#endif
+#ifdef USE_KQUEUE
+            if (ctrl->m_simple_armed_mask != 0 || ctrl->m_vnode_watch != nullptr) {
+                return true;
+            }
+#endif
+#ifdef USE_IOURING
+            if (ctrl->m_sqe_state[IOController::READ] != nullptr ||
+                ctrl->m_sqe_state[IOController::WRITE] != nullptr ||
+                ctrl->m_buffer_recv_handle != nullptr ||
+                ctrl->m_uring_multishot_scheduler != nullptr ||
+                !ctrl->m_ready_recvs.empty()) {
+                return true;
+            }
+#endif
+        }
+        return false;
     }
 
     bool start_internal() {
@@ -622,7 +722,7 @@ protected:
             }
 
             auto* target_scheduler = scheduler;
-            if (m_listeners.size() <= 1) {
+            if (m_listeners.size() <= 1 && !has_reactor_registration(client_socket)) {
                 if (auto* worker = m_runtime.get_next_io_scheduler(); worker != nullptr) {
                     target_scheduler = worker;
                 }
@@ -684,6 +784,7 @@ protected:
     galay::http::server_detail::ServerConnections m_connections;
     std::string m_start_error;
     bool m_start_attempted = false;
+    bool m_router_mode = false;
 };
 
 /**
@@ -746,15 +847,20 @@ private:
         // 配置本地设置
         auto local_settings = Http2Conn::make_settings_frame_from_config(m_config);
         if (conn.apply_local_settings(local_settings) != Http2ErrorCode::kNoError) {
-            co_await close_conn_with_scope(conn, connection_scope);
+            if (const auto closed = co_await close_conn_with_scope(conn, connection_scope); !closed) {
+                HTTP_LOG_WARN("[h2c] [close-task-fail]", "error={}", closed.error().message());
+            }
             co_return;
         }
         conn.runtime_config().from(m_config);
+        conn.runtime_config().stream_frame_queue_enabled = !m_router_mode;
 
         DetectedProtocol protocol = DetectedProtocol::Unknown;
         galay::http::HttpRequestHeader upgrade_request;
         std::string upgrade_body;
-        co_await detect_protocol(conn, protocol, upgrade_request, upgrade_body);
+        if (const auto detected = co_await detect_protocol(conn, protocol, upgrade_request, upgrade_body); !detected) {
+            HTTP_LOG_WARN("[h2c] [detect-task-fail]", "error={}", detected.error().message());
+        }
 
         switch (protocol) {
         case DetectedProtocol::H2cPriorKnowledge:
@@ -805,15 +911,21 @@ private:
                     mgr->set_initial_upgrade_stream(std::move(upgrade_stream));
                 }
             }
-            co_await run_http2_stream_manager(conn, connection_scope);
+            if (const auto ran = co_await run_http2_stream_manager(conn, connection_scope); !ran) {
+                HTTP_LOG_WARN("[h2c] [mgr-task-fail]", "error={}", ran.error().message());
+            }
             break;
         }
         case DetectedProtocol::Http1:
-            co_await handle_http1_fallback(std::move(conn), std::move(upgrade_request), connection_scope);
+            if (const auto fb = co_await handle_http1_fallback(std::move(conn), std::move(upgrade_request), connection_scope); !fb) {
+                HTTP_LOG_WARN("[h2c] [fallback-task-fail]", "error={}", fb.error().message());
+            }
             break;
         default:
             HTTP_LOG_ERROR("[protocol] [detect-fail]", "h2c unknown");
-            co_await close_conn_with_scope(conn, connection_scope);
+            if (const auto closed = co_await close_conn_with_scope(conn, connection_scope); !closed) {
+                HTTP_LOG_WARN("[h2c] [close-task-fail]", "error={}", closed.error().message());
+            }
             break;
         }
 
@@ -907,16 +1019,47 @@ private:
                 co_return;
             }
 
+            static constexpr char kBadRequestResp[] =
+                "HTTP/1.1 400 Bad Request\r\n"
+                "Content-Length: 0\r\n"
+                "Connection: close\r\n"
+                "\r\n";
+
+            auto send_raw_error = [&conn](const char* resp, size_t len) -> Task<void> {
+                size_t sent_err = 0;
+                while (sent_err < len) {
+                    auto send_res = co_await conn.socket().send(resp + sent_err, len - sent_err);
+                    if (!send_res || send_res.value() == 0) {
+                        break;
+                    }
+                    sent_err += send_res.value();
+                }
+            };
+
             auto parse_result = upgrade_request.from_string(
                 std::string_view(header_data.data(), header_end + 4));
             if (parse_result.first != galay::http::kNoError || parse_result.second <= 0) {
                 HTTP_LOG_ERROR("[header] [parse-fail]",
                                "code={}",
                                static_cast<int>(parse_result.first));
+                if (const auto err_sent = co_await send_raw_error(kBadRequestResp, sizeof(kBadRequestResp) - 1); !err_sent) {
+                    HTTP_LOG_DEBUG("[header] [send-400-fail]", "error={}", err_sent.error().message());
+                }
                 co_return;
             }
 
             auto& headers = upgrade_request.header_pairs();
+            const bool has_transfer_encoding =
+                headers.has_key("Transfer-Encoding") || upgrade_request.is_chunked();
+            if ((has_transfer_encoding && headers.has_key("Content-Length")) ||
+                headers.get_values("Content-Length").size() > 1) {
+                HTTP_LOG_ERROR("[header] [smuggling-reject]", "conflicting TE/Content-Length");
+                if (const auto err_sent = co_await send_raw_error(kBadRequestResp, sizeof(kBadRequestResp) - 1); !err_sent) {
+                    HTTP_LOG_DEBUG("[header] [send-400-fail]", "error={}", err_sent.error().message());
+                }
+                co_return;
+            }
+
             std::string upgrade_value = headers.get_value("Upgrade");
             std::transform(upgrade_value.begin(), upgrade_value.end(), upgrade_value.begin(), [](unsigned char ch) {
                 return static_cast<char>(std::tolower(ch));
@@ -925,7 +1068,7 @@ private:
             bool has_upgrade = (upgrade_value == "h2c");
             bool has_http2_settings = headers.has_key("HTTP2-Settings");
 
-            if (has_upgrade && has_http2_settings) {
+            if (has_upgrade && has_http2_settings && !has_transfer_encoding) {
                 HTTP_LOG_DEBUG("[h1] [upgrade] [h2c]", "detected");
 
                 const auto settings_values = headers.get_values("HTTP2-Settings");
@@ -945,20 +1088,28 @@ private:
                 size_t upgrade_content_len = 0;
                 const std::string cl_val = headers.get_value("Content-Length");
                 if (!cl_val.empty()) {
-                    const auto [ptr, ec] = std::from_chars(
-                        cl_val.data(), cl_val.data() + cl_val.size(), upgrade_content_len);
-                    if (ec != std::errc{} || ptr != cl_val.data() + cl_val.size()) {
+                    const auto parsed_cl = detail::parse_strict_http2_content_length(cl_val);
+                    if (!parsed_cl.has_value()) {
+                        if (const auto err_sent = co_await send_raw_error(kBadRequestResp, sizeof(kBadRequestResp) - 1); !err_sent) {
+                            HTTP_LOG_DEBUG("[header] [send-400-fail]", "error={}", err_sent.error().message());
+                        }
                         co_return;
                     }
+                    upgrade_content_len = *parsed_cl;
                 }
                 static constexpr size_t kMaxH2cUpgradeBodySize = 1024 * 1024;
-                if (upgrade_content_len > kMaxH2cUpgradeBodySize) {
+                const size_t max_upgrade_body = m_config.max_body_size == 0
+                    ? kMaxH2cUpgradeBodySize
+                    : std::min<size_t>(kMaxH2cUpgradeBodySize, m_config.max_body_size);
+                if (upgrade_content_len > max_upgrade_body) {
                     static constexpr char kTooLargeResp[] =
                         "HTTP/1.1 413 Payload Too Large\r\n"
                         "Content-Length: 0\r\n"
                         "Connection: close\r\n"
                         "\r\n";
-                    (void)co_await conn.socket().send(kTooLargeResp, sizeof(kTooLargeResp) - 1);
+                    if (const auto err_sent = co_await send_raw_error(kTooLargeResp, sizeof(kTooLargeResp) - 1); !err_sent) {
+                        HTTP_LOG_DEBUG("[upgrade] [send-413-fail]", "error={}", err_sent.error().message());
+                    }
                     co_return;
                 }
 
@@ -1008,7 +1159,9 @@ private:
                     }
                 }
 
-                co_await read_at_least(conn, kHttp2ConnectionPrefaceLength);
+                if (const auto pre_read = co_await read_at_least(conn, kHttp2ConnectionPrefaceLength); !pre_read) {
+                    HTTP_LOG_DEBUG("[preface] [read-task-fail]", "error={}", pre_read.error().message());
+                }
                 if (rb.readable() < kHttp2ConnectionPrefaceLength) {
                     HTTP_LOG_ERROR("[preface] [recv-fail]", "h2c");
                     co_return;
@@ -1059,12 +1212,16 @@ private:
         if (m_http1_fallback) {
             // Custom fallback owns connection lifetime, including protocol upgrades.
             connection_scope.finish();
-            co_await m_http1_fallback(std::move(conn), std::move(first_request_header));
+            if (const auto fb = co_await m_http1_fallback(std::move(conn), std::move(first_request_header)); !fb) {
+                HTTP_LOG_WARN("[h2c] [custom-fallback-fail]", "error={}", fb.error().message());
+            }
             co_return;
         }
 
         // 默认行为：进入 HTTP/1.1 处理链路，而不是直接返回 505。
-        co_await run_default_http1_fallback_loop("[h2c] [h1-fallback]", std::move(conn), connection_scope);
+        if (const auto fb = co_await run_default_http1_fallback_loop("[h2c] [h1-fallback]", std::move(conn), connection_scope); !fb) {
+            HTTP_LOG_WARN("[h2c] [default-fallback-fail]", "error={}", fb.error().message());
+        }
         co_return;
     }
 
@@ -1073,22 +1230,18 @@ private:
 
 template<bool EnableDocs>
 inline api::ApiResult<std::unique_ptr<H2cServer>> H2cServerBuilder<EnableDocs>::build() {
-    return this->template build_native<H2cServer>(build_config(), false);
+    return this->template build_native<H2cServer>(this->build_config(), false);
 }
 
 #ifdef GALAY_SSL_FEATURE_ENABLED
 /**
  * @brief h2 服务器配置（HTTP/2 over TLS）
  */
-struct H2ServerConfig
+struct H2ServerConfig : Http2ServerConfigBase
 {
-    std::string host = "0.0.0.0";
-    uint16_t port = 9443;
-    int backlog = 128;
-    bool tcp_no_delay = true;
-    size_t io_scheduler_count = GALAY_RUNTIME_SCHEDULER_COUNT_AUTO;
-    size_t parallel_scheduler_count = GALAY_RUNTIME_SCHEDULER_COUNT_AUTO;
-    RuntimeAffinityConfig affinity;
+    H2ServerConfig() {
+        this->port = 9443;
+    }
 
     // SSL 配置
     std::string cert_path;
@@ -1096,27 +1249,6 @@ struct H2ServerConfig
     std::string ca_path;
     bool verify_peer = false;
     int verify_depth = 4;
-
-    // HTTP/2 设置
-    uint32_t max_concurrent_streams = 100;
-    uint32_t initial_window_size = 65535;
-    uint32_t max_frame_size = 16384;
-    uint32_t max_header_list_size = 8192;
-    bool enable_push = false;
-
-    // 连接运行时策略
-    bool ping_enabled = true;
-    std::chrono::milliseconds ping_interval{30000};
-    std::chrono::milliseconds ping_timeout{10000};
-    std::chrono::milliseconds settings_ack_timeout{10000};
-    std::chrono::milliseconds graceful_shutdown_rtt{100};
-    std::chrono::milliseconds graceful_shutdown_timeout{5000};
-    uint32_t flow_control_target_window = kDefaultInitialWindowSize;
-    Http2FlowControlStrategy flow_control_strategy;
-    Http2ConnectionHandler stream_handler;
-    Http2ActiveConnHandler active_conn_handler;
-    std::vector<H2StaticRoute> static_routes;
-    std::vector<H2StaticFileMount> static_file_mounts;
 };
 
 class H2Server;
@@ -1126,90 +1258,18 @@ class H2Server;
  * @tparam EnableDocs 是否在 build() 时生成并安装 OpenAPI 文档与 Swagger UI；类型化路由在两种模式下均可用。
  */
 template<bool EnableDocs = false>
-class H2ServerBuilder : public galay::http::server_detail::ServerRoutes<EnableDocs> {
+class H2ServerBuilder
+    : public Http2ServerBuilderBase<H2ServerBuilder<EnableDocs>, H2ServerConfig, EnableDocs> {
+    using Base = Http2ServerBuilderBase<H2ServerBuilder<EnableDocs>, H2ServerConfig, EnableDocs>;
 public:
     H2ServerBuilder() = default;
-    explicit H2ServerBuilder(H2ServerConfig config) : m_config(std::move(config)) {}
-    H2ServerBuilder& host(std::string v)              { m_config.host = std::move(v); return *this; }
-    H2ServerBuilder& port(uint16_t v)                 { m_config.port = v; return *this; }
-    H2ServerBuilder& backlog(int v)                   { m_config.backlog = v; return *this; }
-    H2ServerBuilder& tcp_no_delay(bool v)               { m_config.tcp_no_delay = v; return *this; }
-    H2ServerBuilder& io_scheduler_count(size_t v)       { m_config.io_scheduler_count = v; return *this; }
-    H2ServerBuilder& parallel_scheduler_count(size_t v)  { m_config.parallel_scheduler_count = v; return *this; }
-    H2ServerBuilder& sequential_affinity(size_t io_count, size_t parallel_count) {
-        m_config.affinity.mode = RuntimeAffinityConfig::Mode::Sequential;
-        m_config.affinity.seq_io_count = io_count;
-        m_config.affinity.seq_parallel_count = parallel_count;
-        return *this;
-    }
-    bool custom_affinity(std::vector<uint32_t> io_cpus, std::vector<uint32_t> parallel_cpus) {
-        if (io_cpus.size() != m_config.io_scheduler_count ||
-            parallel_cpus.size() != m_config.parallel_scheduler_count) {
-            return false;
-        }
-        m_config.affinity.mode = RuntimeAffinityConfig::Mode::Custom;
-        m_config.affinity.custom_io_cpus = std::move(io_cpus);
-        m_config.affinity.custom_parallel_cpus = std::move(parallel_cpus);
-        return true;
-    }
-    H2ServerBuilder& cert_path(std::string v)          { m_config.cert_path = std::move(v); return *this; }
-    H2ServerBuilder& key_path(std::string v)           { m_config.key_path = std::move(v); return *this; }
-    H2ServerBuilder& ca_path(std::string v)            { m_config.ca_path = std::move(v); return *this; }
-    H2ServerBuilder& verify_peer(bool v)               { m_config.verify_peer = v; return *this; }
-    H2ServerBuilder& verify_depth(int v)               { m_config.verify_depth = v; return *this; }
-    H2ServerBuilder& max_concurrent_streams(uint32_t v) { m_config.max_concurrent_streams = v; return *this; }
-    H2ServerBuilder& initial_window_size(uint32_t v)    { m_config.initial_window_size = v; return *this; }
-    H2ServerBuilder& max_frame_size(uint32_t v)         { m_config.max_frame_size = v; return *this; }
-    H2ServerBuilder& max_header_list_size(uint32_t v)    { m_config.max_header_list_size = v; return *this; }
-    H2ServerBuilder& enable_push(bool v)               { m_config.enable_push = v; return *this; }
-    H2ServerBuilder& ping_enabled(bool v)              { m_config.ping_enabled = v; return *this; }
-    H2ServerBuilder& ping_interval(std::chrono::milliseconds v) { m_config.ping_interval = v; return *this; }
-    H2ServerBuilder& ping_timeout(std::chrono::milliseconds v) { m_config.ping_timeout = v; return *this; }
-    H2ServerBuilder& settings_ack_timeout(std::chrono::milliseconds v) { m_config.settings_ack_timeout = v; return *this; }
-    H2ServerBuilder& graceful_shutdown_rtt(std::chrono::milliseconds v) { m_config.graceful_shutdown_rtt = v; return *this; }
-    H2ServerBuilder& graceful_shutdown_timeout(std::chrono::milliseconds v) { m_config.graceful_shutdown_timeout = v; return *this; }
-    H2ServerBuilder& flow_control_target_window(uint32_t v) { m_config.flow_control_target_window = v; return *this; }
-    H2ServerBuilder& flow_control_strategy(Http2FlowControlStrategy v) {
-        m_config.flow_control_strategy = std::move(v);
-        return *this;
-    }
-    H2ServerBuilder& stream_handler(Http2ConnectionHandler handler) {
-        m_config.stream_handler = std::move(handler);
-        return *this;
-    }
-    H2ServerBuilder& active_conn_handler(Http2ActiveConnHandler handler) {
-        m_config.active_conn_handler = std::move(handler);
-        return *this;
-    }
-    /**
-     * @brief 注册 HTTP/2 TLS exact path 静态响应配置。
-     * @param path 需要与 request `:path` 精确匹配的路径。
-     * @param response 由 builder 移动保存的静态响应配置。
-     * @return 当前 builder，支持链式调用。
-     * @note TLS 路径始终经用户态加密；该配置入口不启用 kernel sendfile。
-     */
-    H2ServerBuilder& static_response(std::string path, H2StaticResponse response) {
-        m_config.static_routes.push_back(make_h2_static_route(std::move(path), std::move(response)));
-        return *this;
-    }
-    /**
-     * @brief 注册 HTTP/2 TLS 静态文件挂载点。
-     * @param prefix request `:path` 前缀，例如 `/assets`。
-     * @param config 静态文件根目录、缓存阈值和 ETag 配置。
-     * @return 当前 builder，支持链式调用。
-     * @note TLS 路径始终经用户态加密发送 DATA frame，不启用 kernel sendfile。
-     */
-    H2ServerBuilder& static_files(std::string prefix, H2StaticFileConfig config) {
-        m_config.static_file_mounts.push_back(
-            make_h2_static_file_mount(std::move(prefix), std::move(config)));
-        return *this;
-    }
+    explicit H2ServerBuilder(H2ServerConfig config) : Base(std::move(config)) {}
+    H2ServerBuilder& cert_path(std::string v)          { this->m_config.cert_path = std::move(v); return *this; }
+    H2ServerBuilder& key_path(std::string v)           { this->m_config.key_path = std::move(v); return *this; }
+    H2ServerBuilder& ca_path(std::string v)            { this->m_config.ca_path = std::move(v); return *this; }
+    H2ServerBuilder& verify_peer(bool v)               { this->m_config.verify_peer = v; return *this; }
+    H2ServerBuilder& verify_depth(int v)               { this->m_config.verify_depth = v; return *this; }
     api::ApiResult<std::unique_ptr<H2Server>> build();
-    H2ServerConfig build_config() const {
-        return Http2Conn::normalize_settings_config(m_config);
-    }
-private:
-    H2ServerConfig m_config;
 };
 
 /**
@@ -1350,13 +1410,17 @@ private:
 
         std::string alpn = socket.get_alpn_protocol();
         if (alpn != "h2") {
-            co_await handle_http1_fallback(std::move(socket), connection_scope);
+            if (const auto fb = co_await handle_http1_fallback(std::move(socket), connection_scope); !fb) {
+                HTTP_LOG_WARN("[h2] [fallback-task-fail]", "error={}", fb.error().message());
+            }
             co_return;
         }
 
         std::array<char, kHttp2ConnectionPrefaceLength> preface{};
         bool preface_ok = false;
-        co_await read_connection_preface(socket, preface, preface_ok);
+        if (const auto pre = co_await read_connection_preface(socket, preface, preface_ok); !pre) {
+            HTTP_LOG_WARN("[h2] [preface-task-fail]", "error={}", pre.error().message());
+        }
         if (!preface_ok ||
             std::memcmp(preface.data(), kHttp2ConnectionPreface.data(), kHttp2ConnectionPrefaceLength) != 0) {
             connection_scope.release_handle();
@@ -1373,18 +1437,25 @@ private:
         auto local_settings =
             Http2ConnImpl<galay::ssl::SslSocket>::make_settings_frame_from_config(m_config);
         if (conn.apply_local_settings(local_settings) != Http2ErrorCode::kNoError) {
-            co_await close_conn_with_scope(conn, connection_scope);
+            if (const auto closed = co_await close_conn_with_scope(conn, connection_scope); !closed) {
+                HTTP_LOG_WARN("[h2] [close-task-fail]", "error={}", closed.error().message());
+            }
             co_return;
         }
         conn.runtime_config().from(m_config);
+        conn.runtime_config().stream_frame_queue_enabled = !m_router_mode;
 
         auto settings_result = co_await conn.send_settings();
         if (!settings_result) {
-            co_await close_conn_with_scope(conn, connection_scope);
+            if (const auto closed = co_await close_conn_with_scope(conn, connection_scope); !closed) {
+                HTTP_LOG_WARN("[h2] [close-task-fail]", "error={}", closed.error().message());
+            }
             co_return;
         }
 
-        co_await run_http2_stream_manager(conn, connection_scope);
+        if (const auto ran = co_await run_http2_stream_manager(conn, connection_scope); !ran) {
+            HTTP_LOG_WARN("[h2] [mgr-task-fail]", "error={}", ran.error().message());
+        }
         co_return;
     }
 
@@ -1393,10 +1464,14 @@ private:
         galay::http::HttpConnImpl<galay::ssl::SslSocket> conn(std::move(socket));
         if (m_http1_fallback) {
             connection_scope.finish();
-            co_await m_http1_fallback(std::move(conn));
+            if (const auto fb = co_await m_http1_fallback(std::move(conn)); !fb) {
+                HTTP_LOG_WARN("[h2] [custom-fallback-fail]", "error={}", fb.error().message());
+            }
             co_return;
         }
-        co_await run_default_http1_fallback_loop("[h2] [h1-fallback]", std::move(conn), connection_scope);
+        if (const auto fb = co_await run_default_http1_fallback_loop("[h2] [h1-fallback]", std::move(conn), connection_scope); !fb) {
+            HTTP_LOG_WARN("[h2] [default-fallback-fail]", "error={}", fb.error().message());
+        }
         co_return;
     }
 
@@ -1406,7 +1481,7 @@ private:
 
 template<bool EnableDocs>
 inline api::ApiResult<std::unique_ptr<H2Server>> H2ServerBuilder<EnableDocs>::build() {
-    return this->template build_native<H2Server>(build_config(), false);
+    return this->template build_native<H2Server>(this->build_config(), false);
 }
 #endif
 

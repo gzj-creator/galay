@@ -529,7 +529,7 @@ struct RpcReaderSetting {
 };
 
 struct RpcWriterSetting {
-    // 预留扩展
+    uint64_t write_timeout_ms = 5000;  // 单次发送超时（毫秒，0 表示不启用超时；供 RpcChannel 使用）
 };
 ```
 
@@ -565,7 +565,7 @@ public:
 ```cpp
 class RpcWriter {
 public:
-    RpcWriter(const RpcWriterSetting& setting, AsyncTcpSocket& socket);
+    explicit RpcWriter(AsyncTcpSocket& socket) noexcept;
 
     // 发送 RPC 请求
     SendRpcRequestAwaitable<AsyncTcpSocket> send_request(const RpcRequest& request);
@@ -592,12 +592,12 @@ public:
     // 从已有 socket 构造（服务端使用）
     explicit RpcConn(GHandle handle,
                      const RpcReaderSetting& reader_setting = {},
-                     const RpcWriterSetting& writer_setting = {});
+                     size_t ring_buffer_size = kDefaultRingBufferSize);
 
     // 创建新连接（客户端使用）
     explicit RpcConn(IPType type = IPType::IPV4,
                      const RpcReaderSetting& reader_setting = {},
-                     const RpcWriterSetting& writer_setting = {});
+                     size_t ring_buffer_size = kDefaultRingBufferSize);
 
     // 连接到服务器
     ConnectAwaitable connect(const Host& host);
@@ -1141,7 +1141,6 @@ require_idempotent = true
 | `governance.rate_limit` | `enabled`、`capacity` |
 | `discovery` | `kind`（`"local"` 或 `"etcd"`）、`prefix` |
 | `stream` | `max_frame_bytes` |
-| `benchmark` | `requests` |
 
 打开文件失败返回 `kMissingFile`。读取失败、TOML 语法错误、重复键、未知字段或类型错误返回 `kMalformed`。整数必须为正且能放入目标类型，端口最大为 65535，重试次数最大为 4294967295。数值不符合这些约束或服务发现类型无效时返回 `kInvalidValue`，`message` 标明字段名。完整测试见 [t60_config.cc](../../../../test/cpp/rpc/t60_config.cc)。
 

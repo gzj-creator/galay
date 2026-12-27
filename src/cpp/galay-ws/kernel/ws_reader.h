@@ -17,13 +17,11 @@
 #include "../protoc/ws_error.h"
 #include "../protoc/ws_frame.h"
 #include "../../galay-kernel/async/async_tcp.h"
-#include "../../galay-utils/buffer/bytes.hpp"
 #include "../../galay-utils/buffer/ring_buffer_scanner.hpp"
 #include "ws_ring_buffer.h"
 #include "../../galay-kernel/core/awaitable.h"
 #include <expected>
 #include <limits>
-#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -38,11 +36,6 @@
 
 namespace galay::websocket {
 
-using namespace galay::async;
-using namespace galay::kernel;
-using ::galay::utils::Bytes;
-using ::galay::utils::RingBuffer;
-
 template<typename T>
 struct is_ssl_socket : std::false_type {};
 
@@ -53,13 +46,6 @@ struct is_ssl_socket<galay::ssl::SslSocket> : std::true_type {};
 
 template<typename T>
 inline constexpr bool is_ssl_socket_v = is_ssl_socket<T>::value;
-
-/**
- * @brief 控制帧回调函数类型
- * @param opcode 帧操作码
- * @param payload 帧负载
- */
-using ControlFrameCallback = std::function<void(WsOpcode opcode, const std::string& payload)>;
 
 namespace detail {
 
@@ -96,7 +82,7 @@ struct WsConsumeFastPathView {
     size_t contiguous_headroom = 0;
     char* payload_data = nullptr;
     uint8_t masking_key[4] = {0, 0, 0, 0};
-    BorrowedIovecs<2> payload_iovecs;
+    galay::kernel::BorrowedIovecs<2> payload_iovecs;
 };
 
 inline size_t ws_iovec_total_length(const struct iovec* iovecs, size_t iovec_count) noexcept {
@@ -473,27 +459,27 @@ public:
     WsRingBufferTcpReadMachine(WsRingBufferTcpReadMachine&&) noexcept = default;
     WsRingBufferTcpReadMachine& operator=(WsRingBufferTcpReadMachine&&) noexcept = default;
 
-    MachineAction<result_type> advance() {
+    galay::kernel::MachineAction<result_type> advance() {
         if (m_result.has_value()) {
-            return MachineAction<result_type>::complete(std::move(*m_result));
+            return galay::kernel::MachineAction<result_type>::complete(std::move(*m_result));
         }
 
         if (m_state.parse_from_buffer()) {
             m_result = m_state.take_result();
-            return MachineAction<result_type>::complete(std::move(*m_result));
+            return galay::kernel::MachineAction<result_type>::complete(std::move(*m_result));
         }
 
         if (!m_state.prepare_recv_window()) {
             m_result = m_state.take_result();
-            return MachineAction<result_type>::complete(std::move(*m_result));
+            return galay::kernel::MachineAction<result_type>::complete(std::move(*m_result));
         }
 
-        return MachineAction<result_type>::wait_readv(
+        return galay::kernel::MachineAction<result_type>::wait_readv(
             m_state.recv_iovecs_data(),
             m_state.recv_iovecs_count());
     }
 
-    void on_read(std::expected<size_t, IOError> result) {
+    void on_read(std::expected<size_t, galay::kernel::IOError> result) {
         if (!result) {
             m_state.set_recv_error(result.error());
             m_result = m_state.take_result();
@@ -509,7 +495,7 @@ public:
         m_state.on_bytes_received(result.value());
     }
 
-    void on_write(std::expected<size_t, IOError>) {}
+    void on_write(std::expected<size_t, galay::kernel::IOError>) {}
 
     StateT m_state;
     std::optional<result_type> m_result;
@@ -597,7 +583,7 @@ struct WsRingBufferReadBase {
     WsRingBufferReadBase& operator=(WsRingBufferReadBase&&) noexcept = default;
 
     bool prepare_window_impl() {
-        m_write_iovecs = borrow_write_iovecs(*m_ring_buffer);
+        m_write_iovecs = galay::kernel::borrow_write_iovecs(*m_ring_buffer);
         return !m_write_iovecs.empty();
     }
 
@@ -607,12 +593,11 @@ struct WsRingBufferReadBase {
             length = 0;
             return false;
         }
-        if (!IoVecWindow::bind_first_non_empty(m_write_iovecs, buffer, length)) {
+        if (!galay::kernel::IoVecWindow::bind_first_non_empty(m_write_iovecs, buffer, length)) {
             buffer = nullptr;
             length = 0;
             return false;
         }
-        m_recv_staged = false;
         return length > 0;
     }
 
@@ -620,19 +605,7 @@ struct WsRingBufferReadBase {
     size_t recv_iovecs_count() const { return m_write_iovecs.size(); }
 
     void on_bytes_received(size_t recv_bytes) {
-        if (m_recv_staged) {
-            size_t copied = 0;
-            for (const auto& iov : m_write_iovecs) {
-                if (copied >= recv_bytes) {
-                    break;
-                }
-                const size_t to_copy = std::min(iov.iov_len, recv_bytes - copied);
-                std::memcpy(iov.iov_base, m_ssl_recv_scratch.data() + copied, to_copy);
-                copied += to_copy;
-            }
-        }
         m_ring_buffer->produce(recv_bytes);
-        m_recv_staged = false;
     }
 
     ResultType take_result() {
@@ -647,9 +620,7 @@ struct WsRingBufferReadBase {
     RingBufferType* m_ring_buffer;
     WsReaderSetting m_setting;
     bool m_is_server;
-    BorrowedIovecs<2> m_write_iovecs;
-    std::vector<char> m_ssl_recv_scratch;
-    bool m_recv_staged = false;
+    galay::kernel::BorrowedIovecs<2> m_write_iovecs;
     std::optional<WsError> m_ws_error;
 };
 
@@ -700,6 +671,7 @@ struct WsFragmentProgress {
     bool manual_fragment_active = false;
     WsOpcode manual_fragment_opcode = WsOpcode::Close;
     WsUtf8Validator manual_utf8_validator{};
+    bool frame_fragmenting = false;
     bool frame_text_fragmenting = false;
     WsUtf8Validator frame_utf8_validator{};
     WsSingleFrameStreamProgress single_stream{};
@@ -714,6 +686,7 @@ struct WsFragmentProgress {
         manual_fragment_active = false;
         manual_fragment_opcode = WsOpcode::Close;
         manual_utf8_validator.reset();
+        frame_fragmenting = false;
         frame_text_fragmenting = false;
         frame_utf8_validator.reset();
         single_stream.reset();
@@ -734,7 +707,7 @@ inline size_t drain_ws_ring_payload_into_string(RingBufferType& ring_buffer,
         return 0;
     }
 
-    auto read_iovecs = borrow_read_iovecs(ring_buffer);
+    auto read_iovecs = galay::kernel::borrow_read_iovecs(ring_buffer);
     const size_t old_size = target.size();
     target.resize_and_overwrite(old_size + take, [&](char* buf, size_t total_size) noexcept {
         (void)ws_read_iovec_bytes(
@@ -839,14 +812,14 @@ struct WsFrameReadState : WsRingBufferReadBase<Strategy> {
         const WsOpcode op = m_frame->header.opcode;
         const bool fin = m_frame->header.fin;
         if (is_control_frame(op)) {
-            if (op == WsOpcode::Close && m_fragment_progress != nullptr) {
-                m_fragment_progress->frame_text_fragmenting = false;
-                m_fragment_progress->frame_utf8_validator.reset();
-            }
             return true;
         }
 
         if (m_fragment_progress == nullptr) {
+            if (op == WsOpcode::Continuation) {
+                set_parse_error(WsError(kWsProtocolError, "Unexpected continuation frame"));
+                return false;
+            }
             if (op == WsOpcode::Text) {
                 WsUtf8Validator validator = payload_already_fed ? m_streaming_utf8 : WsUtf8Validator{};
                 if (!payload_already_fed &&
@@ -863,7 +836,8 @@ struct WsFrameReadState : WsRingBufferReadBase<Strategy> {
         }
 
         if (op == WsOpcode::Text) {
-            if (m_fragment_progress->frame_text_fragmenting) {
+            if (m_fragment_progress->frame_fragmenting) {
+                m_fragment_progress->frame_fragmenting = false;
                 m_fragment_progress->frame_text_fragmenting = false;
                 m_fragment_progress->frame_utf8_validator.reset();
                 set_parse_error(WsError(kWsProtocolError, "Expected continuation frame"));
@@ -880,9 +854,11 @@ struct WsFrameReadState : WsRingBufferReadBase<Strategy> {
                     set_parse_error(WsError(kWsInvalidUtf8));
                     return false;
                 }
+                m_fragment_progress->frame_fragmenting = false;
                 m_fragment_progress->frame_text_fragmenting = false;
                 m_fragment_progress->frame_utf8_validator.reset();
             } else {
+                m_fragment_progress->frame_fragmenting = true;
                 m_fragment_progress->frame_text_fragmenting = true;
                 m_fragment_progress->frame_utf8_validator = validator;
             }
@@ -890,35 +866,58 @@ struct WsFrameReadState : WsRingBufferReadBase<Strategy> {
         }
 
         if (op == WsOpcode::Binary) {
-            if (m_fragment_progress->frame_text_fragmenting) {
+            if (m_fragment_progress->frame_fragmenting) {
+                m_fragment_progress->frame_fragmenting = false;
                 m_fragment_progress->frame_text_fragmenting = false;
                 m_fragment_progress->frame_utf8_validator.reset();
                 set_parse_error(WsError(kWsProtocolError, "Expected continuation frame"));
                 return false;
             }
+            if (fin) {
+                m_fragment_progress->frame_fragmenting = false;
+                m_fragment_progress->frame_text_fragmenting = false;
+            } else {
+                m_fragment_progress->frame_fragmenting = true;
+                m_fragment_progress->frame_text_fragmenting = false;
+                m_fragment_progress->frame_utf8_validator.reset();
+            }
             return true;
         }
 
-        if (op == WsOpcode::Continuation && m_fragment_progress->frame_text_fragmenting) {
-            WsUtf8Validator validator =
-                payload_already_fed ? m_streaming_utf8 : m_fragment_progress->frame_utf8_validator;
-            if (!payload_already_fed &&
-                !validator.feed(m_frame->payload.data(), m_frame->payload.size())) {
-                m_fragment_progress->frame_text_fragmenting = false;
-                m_fragment_progress->frame_utf8_validator.reset();
-                set_parse_error(WsError(kWsInvalidUtf8));
+        if (op == WsOpcode::Continuation) {
+            if (!m_fragment_progress->frame_fragmenting) {
+                set_parse_error(WsError(kWsProtocolError, "Unexpected continuation frame"));
                 return false;
             }
-            if (fin) {
-                m_fragment_progress->frame_text_fragmenting = false;
-                m_fragment_progress->frame_utf8_validator.reset();
-                if (!validator.accepted()) {
+            if (m_fragment_progress->frame_text_fragmenting) {
+                WsUtf8Validator validator =
+                    payload_already_fed ? m_streaming_utf8 : m_fragment_progress->frame_utf8_validator;
+                if (!payload_already_fed &&
+                    !validator.feed(m_frame->payload.data(), m_frame->payload.size())) {
+                    m_fragment_progress->frame_fragmenting = false;
+                    m_fragment_progress->frame_text_fragmenting = false;
+                    m_fragment_progress->frame_utf8_validator.reset();
                     set_parse_error(WsError(kWsInvalidUtf8));
                     return false;
                 }
-            } else {
-                m_fragment_progress->frame_utf8_validator = validator;
+                if (fin) {
+                    m_fragment_progress->frame_fragmenting = false;
+                    m_fragment_progress->frame_text_fragmenting = false;
+                    m_fragment_progress->frame_utf8_validator.reset();
+                    if (!validator.accepted()) {
+                        set_parse_error(WsError(kWsInvalidUtf8));
+                        return false;
+                    }
+                } else {
+                    m_fragment_progress->frame_utf8_validator = validator;
+                }
+                return true;
             }
+            if (fin) {
+                m_fragment_progress->frame_fragmenting = false;
+                m_fragment_progress->frame_text_fragmenting = false;
+            }
+            return true;
         }
         return true;
     }
@@ -939,6 +938,7 @@ struct WsFrameReadState : WsRingBufferReadBase<Strategy> {
                         m_streaming_frame.reset();
                         m_streaming_payload.clear();
                         if (m_fragment_progress != nullptr) {
+                            m_fragment_progress->frame_fragmenting = false;
                             m_fragment_progress->frame_text_fragmenting = false;
                             m_fragment_progress->frame_utf8_validator.reset();
                         }
@@ -957,7 +957,7 @@ struct WsFrameReadState : WsRingBufferReadBase<Strategy> {
                 return true;
             }
 
-            auto read_iovecs = borrow_read_iovecs(*m_ring_buffer);
+            auto read_iovecs = galay::kernel::borrow_read_iovecs(*m_ring_buffer);
             if (read_iovecs.empty()) {
                 return false;
             }
@@ -991,11 +991,17 @@ struct WsFrameReadState : WsRingBufferReadBase<Strategy> {
                         return false;
                     }
 
-                    if (m_fragment_progress != nullptr && m_fragment_progress->frame_text_fragmenting &&
-                        (header.opcode == WsOpcode::Text || header.opcode == WsOpcode::Binary)) {
+                    if ((header.opcode == WsOpcode::Text || header.opcode == WsOpcode::Binary) &&
+                        m_fragment_progress != nullptr && m_fragment_progress->frame_fragmenting) {
+                        m_fragment_progress->frame_fragmenting = false;
                         m_fragment_progress->frame_text_fragmenting = false;
                         m_fragment_progress->frame_utf8_validator.reset();
                         set_parse_error(WsError(kWsProtocolError, "Expected continuation frame"));
+                        return true;
+                    }
+                    if (header.opcode == WsOpcode::Continuation &&
+                        (m_fragment_progress == nullptr || !m_fragment_progress->frame_fragmenting)) {
+                        set_parse_error(WsError(kWsProtocolError, "Unexpected continuation frame"));
                         return true;
                     }
 
@@ -1064,7 +1070,7 @@ struct WsFrameReadState : WsRingBufferReadBase<Strategy> {
         m_ws_error = std::move(err);
     }
 
-    void set_recv_error(const IOError& io_error) { fail_raw_frame_recv(WsError(io_error)); }
+    void set_recv_error(const galay::kernel::IOError& io_error) { fail_raw_frame_recv(WsError(io_error)); }
 
 #ifdef GALAY_SSL_FEATURE_ENABLED
     void set_ssl_recv_error(const galay::ssl::SslError& error) { fail_raw_frame_recv(WsError(error)); }
@@ -1105,7 +1111,6 @@ struct WsMessageReadState : WsRingBufferReadBase<Strategy> {
     using Base::m_setting;
     using Base::m_is_server;
     using Base::m_write_iovecs;
-    using Base::m_recv_staged;
     using Base::m_ws_error;
     using Base::prepare_window_impl;
     using Base::prepare_window_span_impl;
@@ -1115,8 +1120,6 @@ struct WsMessageReadState : WsRingBufferReadBase<Strategy> {
                        std::string& message,
                        WsOpcode& opcode,
                        bool is_server,
-                       bool use_mask,
-                       ControlFrameCallback control_frame_callback,
                        bool enable_fast_path = true,
                        std::shared_ptr<WsFragmentProgress> fragment_progress = nullptr,
                        std::string* control_message = nullptr,
@@ -1125,8 +1128,6 @@ struct WsMessageReadState : WsRingBufferReadBase<Strategy> {
         : Base(ring_buffer, setting, is_server)
         , m_message(&message)
         , m_opcode(&opcode)
-        , m_use_mask(use_mask)
-        , m_control_frame_callback(std::move(control_frame_callback))
         , m_enable_fast_path(enable_fast_path)
         , m_fragment_progress(std::move(fragment_progress))
         , m_control_message(control_message)
@@ -1165,10 +1166,8 @@ struct WsMessageReadState : WsRingBufferReadBase<Strategy> {
         : Base(std::move(static_cast<Base&>(other)))
         , m_message(other.m_message)
         , m_opcode(other.m_opcode)
-        , m_use_mask(other.m_use_mask)
         , m_first_frame(std::exchange(other.m_first_frame, true))
         , m_fast_path_frames(other.m_fast_path_frames)
-        , m_control_frame_callback(std::move(other.m_control_frame_callback))
         , m_enable_fast_path(other.m_enable_fast_path)
         , m_fragment_progress(std::move(other.m_fragment_progress))
         , m_control_message(std::exchange(other.m_control_message, nullptr))
@@ -1193,10 +1192,8 @@ struct WsMessageReadState : WsRingBufferReadBase<Strategy> {
             std::move(static_cast<Base&>(other));
         m_message = other.m_message;
         m_opcode = other.m_opcode;
-        m_use_mask = other.m_use_mask;
         m_first_frame = std::exchange(other.m_first_frame, true);
         m_fast_path_frames = other.m_fast_path_frames;
-        m_control_frame_callback = std::move(other.m_control_frame_callback);
         m_enable_fast_path = other.m_enable_fast_path;
         m_fragment_progress = std::move(other.m_fragment_progress);
         m_control_message = std::exchange(other.m_control_message, nullptr);
@@ -1375,7 +1372,7 @@ struct WsMessageReadState : WsRingBufferReadBase<Strategy> {
                 continue;
             }
 
-            auto read_iovecs = borrow_read_iovecs(*m_ring_buffer);
+            auto read_iovecs = galay::kernel::borrow_read_iovecs(*m_ring_buffer);
             if (read_iovecs.empty()) {
                 return false;
             }
@@ -1441,9 +1438,6 @@ struct WsMessageReadState : WsRingBufferReadBase<Strategy> {
                 if (!frame.header.fin) {
                     set_parse_error(WsError(kWsControlFrameFragmented));
                     return true;
-                }
-                if (m_control_frame_callback) {
-                    m_control_frame_callback(frame.header.opcode, frame.payload);
                 }
                 if (m_control_message != nullptr && m_control_opcode != nullptr) {
                     *m_control_message = std::move(frame.payload);
@@ -1696,7 +1690,7 @@ struct WsMessageReadState : WsRingBufferReadBase<Strategy> {
         m_ws_error = std::move(err);
     }
 
-    void set_recv_error(const IOError& io_error) { fail_recv(WsError(io_error)); }
+    void set_recv_error(const galay::kernel::IOError& io_error) { fail_recv(WsError(io_error)); }
 
 #ifdef GALAY_SSL_FEATURE_ENABLED
     void set_ssl_recv_error(const galay::ssl::SslError& error) { fail_recv(WsError(error)); }
@@ -1740,7 +1734,6 @@ struct WsMessageReadState : WsRingBufferReadBase<Strategy> {
         m_fast_path_frames = 0;
         m_discard_fragments = false;
         m_completed_delivery = false;
-        m_recv_staged = false;
         m_ws_error.reset();
         m_write_iovecs.set_count(0);
         if (m_fragment_progress != nullptr && m_fragment_progress->active &&
@@ -1785,10 +1778,8 @@ struct WsMessageReadState : WsRingBufferReadBase<Strategy> {
 
     std::string* m_message;
     WsOpcode* m_opcode;
-    bool m_use_mask;
     bool m_first_frame = true;
     size_t m_fast_path_frames = 0;
-    ControlFrameCallback m_control_frame_callback;
     bool m_enable_fast_path = true;
     std::shared_ptr<WsFragmentProgress> m_fragment_progress;
     std::string* m_control_message = nullptr;
@@ -1808,8 +1799,6 @@ WsMessageReadState(WsRingBufferOf<Strategy>&,
                    std::string&,
                    WsOpcode&,
                    bool,
-                   bool,
-                   ControlFrameCallback,
                    bool = true,
                    std::shared_ptr<WsFragmentProgress> = nullptr,
                    std::string* = nullptr,
@@ -1939,7 +1928,7 @@ struct WsFramesReadState : WsRingBufferReadBase<Strategy> {
         m_ws_error = std::move(err);
     }
 
-    void set_recv_error(const IOError& io_error) { fail_raw_frames_recv(WsError(io_error)); }
+    void set_recv_error(const galay::kernel::IOError& io_error) { fail_raw_frames_recv(WsError(io_error)); }
 
 #ifdef GALAY_SSL_FEATURE_ENABLED
     void set_ssl_recv_error(const galay::ssl::SslError& error) { fail_raw_frames_recv(WsError(error)); }
@@ -1973,13 +1962,19 @@ struct WsFramesReadState : WsRingBufferReadBase<Strategy> {
                 }
                 const WsFrameHeader header = m_streaming_frame.header;
                 m_streaming_frame.reset();
+                if (header.opcode == WsOpcode::Close && !m_scratch.empty()) {
+                    if (auto valid = WsFrameParser::validate_close_payload(m_scratch); !valid) {
+                        set_parse_error(std::move(valid.error()));
+                        return true;
+                    }
+                }
                 if (deliver_frame(header.opcode, header.fin, m_scratch.data(), m_scratch.size(), 0)) {
                     return true;
                 }
                 continue;
             }
 
-            auto read_iovecs = borrow_read_iovecs(*m_ring_buffer);
+            auto read_iovecs = galay::kernel::borrow_read_iovecs(*m_ring_buffer);
             if (read_iovecs.empty()) {
                 return m_delivered > 0;
             }
@@ -2056,7 +2051,19 @@ struct WsFramesReadState : WsRingBufferReadBase<Strategy> {
 
                 char* const payload_ptr = seg_base + cursor + hdr_len;
                 const size_t plen = static_cast<size_t>(payload_len);
-                if (masked && plen > 0) {
+                if (static_cast<WsOpcode>(op_val) == WsOpcode::Close && plen > 0) {
+                    char close_buf[125];
+                    std::memcpy(close_buf, payload_ptr, plen);
+                    if (masked) {
+                        ws_apply_mask32_inline(close_buf, plen, mask32);
+                    }
+                    if (!WsFrameParser::validate_close_payload(std::string_view(close_buf, plen))) {
+                        break;
+                    }
+                    if (masked) {
+                        std::memcpy(payload_ptr, close_buf, plen);
+                    }
+                } else if (masked && plen > 0) {
                     ws_apply_mask32_inline(payload_ptr, plen, mask32);
                 }
 
@@ -2081,7 +2088,7 @@ struct WsFramesReadState : WsRingBufferReadBase<Strategy> {
                     }
                     continue;
                 }
-                read_iovecs = borrow_read_iovecs(*m_ring_buffer);
+                read_iovecs = galay::kernel::borrow_read_iovecs(*m_ring_buffer);
                 if (read_iovecs.empty()) {
                     return true;
                 }
@@ -2134,6 +2141,29 @@ struct WsFramesReadState : WsRingBufferReadBase<Strategy> {
             const size_t frame_length = header_bytes + payload_length;
             if (frame_length > readable) {
                 return m_delivered > 0;
+            }
+
+            if (header.opcode == WsOpcode::Close && payload_length > 0) {
+                char close_buf[125];
+                if (!ws_read_iovec_bytes(
+                        read_iovecs.data(), read_iovecs.size(), header_bytes, close_buf, payload_length)) {
+                    set_parse_error(WsError(kWsConnectionError, "Ring buffer read window too fragmented"));
+                    return true;
+                }
+                if (header.mask) {
+                    uint32_t mask32 = 0;
+                    std::memcpy(&mask32, header.masking_key, 4);
+                    ws_apply_mask32_inline(close_buf, payload_length, mask32);
+                }
+                if (auto valid = WsFrameParser::validate_close_payload(
+                        std::string_view(close_buf, payload_length));
+                    !valid) {
+                    if (m_delivered > 0) {
+                        return true;
+                    }
+                    set_parse_error(std::move(valid.error()));
+                    return true;
+                }
             }
 
             char* payload_data = resolve_payload(
@@ -2216,21 +2246,225 @@ WsFramesReadState(WsRingBufferOf<Strategy>&,
                   Visitor,
                   std::shared_ptr<WsFragmentProgress> = nullptr) -> WsFramesReadState<Visitor, Strategy>;
 
+#ifdef GALAY_SSL_FEATURE_ENABLED
+template<typename StateT>
+class WsSslGatedReadAwaitable
+    : public galay::kernel::TimeoutMethods<WsSslGatedReadAwaitable<StateT>> {
+public:
+    using result_type = typename StateT::ResultType;
+    using InnerAwaitable =
+        galay::ssl::SslStateMachineAwaitable<WsRingBufferSslReadMachine<StateT>>;
+    static constexpr bool kSupportsPostSuspendTimeoutBind = true;
+
+    WsSslGatedReadAwaitable(InnerAwaitable inner,
+                            std::shared_ptr<WsSslIoGate> gate = nullptr) noexcept
+        : m_inner(std::move(inner))
+        , m_gate(std::move(gate)) {}
+
+    WsSslGatedReadAwaitable(const WsSslGatedReadAwaitable&) = delete;
+    WsSslGatedReadAwaitable& operator=(const WsSslGatedReadAwaitable&) = delete;
+    WsSslGatedReadAwaitable(WsSslGatedReadAwaitable&&) noexcept = default;
+    WsSslGatedReadAwaitable& operator=(WsSslGatedReadAwaitable&&) noexcept = default;
+
+    ~WsSslGatedReadAwaitable() noexcept {
+        if (m_state == GateState::kRegistered && !m_inner.m_completed) {
+            auto* sched = m_inner.m_waker.get_scheduler();
+            if (sched != nullptr && galay::kernel::detail::current_scheduler() == sched) {
+                if (const uint8_t mask = m_inner.owned_io_slot_mask(); mask != 0) {
+                    (void)galay::kernel::detail::remove_timed_out_io_registration(
+                        sched, m_inner.io_registration_controller(), mask);
+                }
+            }
+            m_inner.on_completed();
+        }
+        detach_from_gate();
+    }
+
+    bool await_ready() {
+        return (m_gate == nullptr || !m_gate->writer_active) && m_inner.await_ready();
+    }
+
+    template<typename Promise>
+    bool await_suspend(std::coroutine_handle<Promise> handle) {
+        if (m_gate == nullptr) {
+            return m_inner.await_suspend(handle);
+        }
+        if (m_gate->writer_active) {
+            m_deferred_waker = galay::kernel::Waker(handle);
+            m_raw_handle = handle;
+            m_deferred_suspend_fn = +[](WsSslGatedReadAwaitable* self, std::coroutine_handle<> h) {
+                return self->m_inner.await_suspend(
+                    std::coroutine_handle<Promise>::from_address(h.address()));
+            };
+            register_in_gate(GateState::kDeferred, true);
+            return true;
+        }
+        if (!m_inner.await_suspend(handle)) {
+            return false;
+        }
+        register_in_gate(GateState::kRegistered, false);
+        return true;
+    }
+
+    result_type await_resume() {
+        detach_from_gate();
+        return m_inner.await_resume();
+    }
+
+    void bind_inline_timeout_timer(galay::kernel::InlineIoTimeoutTimer* t) noexcept { m_inner.bind_inline_timeout_timer(t); }
+    void bind_timeout_timer(galay::kernel::TimeoutTimer* t) noexcept { m_inner.bind_timeout_timer(t); }
+    void cancel_bound_timeout_timer() noexcept { m_inner.cancel_bound_timeout_timer(); }
+    galay::kernel::IOController* io_registration_controller() const noexcept { return m_inner.io_registration_controller(); }
+
+    uint8_t owned_io_slot_mask() const noexcept {
+        return (m_state == GateState::kPreempted || m_state == GateState::kDeferred)
+            ? 0
+            : m_inner.owned_io_slot_mask();
+    }
+
+    bool owns_io_registration() const noexcept {
+        return (m_state == GateState::kPreempted || m_state == GateState::kDeferred)
+            ? !m_inner.m_completed
+            : (m_inner.m_registered != 0 && !m_inner.m_completed);
+    }
+
+    void mark_timeout() {
+        const bool was_deferred = (m_state == GateState::kDeferred);
+        detach_from_gate();
+        if (was_deferred) {
+            m_inner.m_error = galay::kernel::IOError(galay::kernel::kTimeout, 0);
+        } else {
+            m_inner.mark_timeout();
+        }
+    }
+
+    void on_completed() {
+        detach_from_gate();
+        m_inner.on_completed();
+    }
+
+private:
+    enum class GateState : uint8_t { kDetached, kRegistered, kPreempted, kDeferred };
+
+    void register_in_gate(GateState st, bool deferred) noexcept {
+        m_state = st;
+        m_gate->reader_ctx = this;
+        m_gate->reader_seq = &m_inner;
+        m_gate->on_preempted = +[](void* ctx) noexcept {
+            static_cast<WsSslGatedReadAwaitable*>(ctx)->m_state = GateState::kPreempted;
+        };
+        m_gate->resume_reader = +[](void* ctx) noexcept {
+            static_cast<WsSslGatedReadAwaitable*>(ctx)->resume_after_writer();
+        };
+        m_gate->reader_deferred = deferred;
+        m_gate->reader_preempted = false;
+    }
+
+    void complete_and_wake(galay::kernel::Waker& waker,
+                           std::optional<galay::kernel::IOError> err = std::nullopt) noexcept {
+        auto w = std::move(waker);
+        detach_from_gate();
+        if (err.has_value()) {
+            m_inner.m_error = std::move(*err);
+        }
+        m_inner.on_completed();
+        w.wake_up();
+    }
+
+    void resume_after_writer() noexcept {
+        const auto valid_on_owner = [this](galay::kernel::Scheduler* sched) noexcept {
+            return sched != nullptr && galay::kernel::detail::current_scheduler() == sched &&
+                   m_inner.m_controller != nullptr &&
+                   m_inner.m_controller->m_handle != ::GHandle::invalid();
+        };
+
+        if (m_state == GateState::kDeferred) {
+            if (!valid_on_owner(m_deferred_waker.get_scheduler()) || m_deferred_suspend_fn == nullptr) {
+                complete_and_wake(m_deferred_waker, galay::kernel::IOError(galay::kernel::kClosed, 0));
+                return;
+            }
+            if (!m_deferred_suspend_fn(this, m_raw_handle)) {
+                complete_and_wake(m_deferred_waker);
+                return;
+            }
+            m_deferred_waker.reset();
+            m_state = GateState::kRegistered;
+            return;
+        }
+        if (m_state != GateState::kPreempted) {
+            return;
+        }
+        auto* sched = m_inner.m_waker.get_scheduler();
+        if (!valid_on_owner(sched)) {
+            complete_and_wake(m_inner.m_waker, galay::kernel::IOError(galay::kernel::kClosed, 0));
+            return;
+        }
+        m_inner.pop_front();
+        if (!m_inner.claim_requested_domain()) {
+            complete_and_wake(m_inner.m_waker, galay::kernel::IOError(galay::kernel::kNotReady, 0));
+            return;
+        }
+#ifdef USE_IOURING
+        const auto progress = m_inner.prepare_for_submit();
+#else
+        const auto progress = m_inner.prepare_for_submit(m_inner.m_controller->m_handle);
+#endif
+        if (progress == galay::kernel::SequenceProgress::kCompleted) {
+            complete_and_wake(m_inner.m_waker);
+            return;
+        }
+        (void)galay::kernel::detail::sync_sequence_interest_mask(m_inner.m_controller);
+        m_inner.m_in_await_suspend = true;
+        const int rc = galay::kernel::detail::register_io_scheduler_event(
+            sched, ::SEQUENCE, m_inner.m_controller);
+        m_inner.m_in_await_suspend = false;
+        if (rc == 1) {
+            complete_and_wake(m_inner.m_waker);
+        } else if (rc < 0) {
+            complete_and_wake(
+                m_inner.m_waker,
+                galay::kernel::IOError(galay::kernel::kNotReady,
+                                       galay::kernel::detail::normalize_awaitable_errno(rc)));
+        } else {
+            m_state = GateState::kRegistered;
+        }
+    }
+
+    void detach_from_gate() noexcept {
+        if (m_gate != nullptr) {
+            m_gate->detach_reader(this);
+        }
+        m_state = GateState::kDetached;
+    }
+
+    InnerAwaitable m_inner;
+    std::shared_ptr<WsSslIoGate> m_gate;
+    galay::kernel::Waker m_deferred_waker;
+    std::coroutine_handle<> m_raw_handle{};
+    bool (*m_deferred_suspend_fn)(WsSslGatedReadAwaitable*, std::coroutine_handle<>) = nullptr;
+    GateState m_state = GateState::kDetached;
+};
+#endif
+
 template<typename SocketType, typename StateT>
-auto build_read_operation(SocketType& socket, StateT state) {
+auto build_read_operation(SocketType& socket,
+                          StateT state,
+                          std::shared_ptr<WsSslIoGate> ssl_io_gate = nullptr) {
     using ResultType = typename StateT::ResultType;
     if constexpr (is_ssl_socket_v<SocketType>) {
 #ifdef GALAY_SSL_FEATURE_ENABLED
-        return galay::ssl::SslAwaitableBuilder<ResultType>::from_state_machine(
-                   socket.controller(),
-                   &socket,
-                   WsRingBufferSslReadMachine<StateT>(std::move(state)))
-            .build();
+        auto inner = galay::ssl::SslAwaitableBuilder<ResultType>::from_state_machine(
+                         socket.controller(),
+                         &socket,
+                         WsRingBufferSslReadMachine<StateT>(std::move(state)))
+                         .build();
+        return WsSslGatedReadAwaitable<StateT>(std::move(inner), std::move(ssl_io_gate));
 #else
         static_assert(!sizeof(SocketType), "SSL support is disabled");
 #endif
     } else {
-        return AwaitableBuilder<ResultType>::from_state_machine(
+        (void)ssl_io_gate;
+        return galay::kernel::AwaitableBuilder<ResultType>::from_state_machine(
                    socket.controller(),
                    WsRingBufferTcpReadMachine<StateT>(std::move(state)))
             .build();
@@ -2262,20 +2496,19 @@ public:
      * @param setting 读取器配置
      * @param socket Socket 引用
      * @param is_server 是否为服务器端
-     * @param use_mask 是否使用掩码
      */
     WsReaderImpl(RingBufferType& ring_buffer,
                  const WsReaderSetting& setting,
                  SocketType& socket,
                  bool is_server = true,
-                 bool use_mask = false,
-                 std::shared_ptr<detail::WsFragmentProgress> fragment_progress = nullptr)
+                 std::shared_ptr<detail::WsFragmentProgress> fragment_progress = nullptr,
+                 std::shared_ptr<detail::WsSslIoGate> ssl_io_gate = nullptr)
         : m_ring_buffer(&ring_buffer)
         , m_setting(setting)
         , m_socket(&socket)
         , m_is_server(is_server)
-        , m_use_mask(use_mask)
-        , m_fragment_progress(std::move(fragment_progress)) {}
+        , m_fragment_progress(std::move(fragment_progress))
+        , m_ssl_io_gate(std::move(ssl_io_gate)) {}
 
 private:
     WsReaderImpl(const WsReaderImpl&) = delete;
@@ -2294,7 +2527,8 @@ public:
         return detail::build_read_operation(
             *m_socket,
             detail::WsFrameReadState<Strategy>(
-                *m_ring_buffer, m_setting, frame, m_is_server, ensure_fragment_progress()));
+                *m_ring_buffer, m_setting, frame, m_is_server, ensure_fragment_progress()),
+            m_ssl_io_gate);
     }
 
     /**
@@ -2313,10 +2547,9 @@ public:
                 message,
                 opcode,
                 m_is_server,
-                m_use_mask,
-                nullptr,
                 message_fast_path_enabled(),
-                ensure_fragment_progress()));
+                ensure_fragment_progress()),
+            m_ssl_io_gate);
     }
 
     /**
@@ -2336,13 +2569,12 @@ public:
                 message,
                 opcode,
                 m_is_server,
-                m_use_mask,
-                nullptr,
                 message_fast_path_enabled(),
                 ensure_fragment_progress(),
                 &control_message,
                 &control_opcode,
-                &is_control_frame_out));
+                &is_control_frame_out),
+            m_ssl_io_gate);
     }
 
     /**
@@ -2364,7 +2596,8 @@ public:
                 m_setting,
                 m_is_server,
                 std::forward<Visitor>(visitor),
-                ensure_fragment_progress()));
+                ensure_fragment_progress()),
+            m_ssl_io_gate);
     }
 
     void reset_fragment_progress() noexcept {
@@ -2389,9 +2622,9 @@ private:
     WsReaderSetting m_setting;
     SocketType* m_socket;
     bool m_is_server;
-    bool m_use_mask;
     OperationCounters m_operation_counters;
     std::shared_ptr<detail::WsFragmentProgress> m_fragment_progress;
+    std::shared_ptr<detail::WsSslIoGate> m_ssl_io_gate;
 };
 
 template<typename SocketType, RingBufferBackendStrategy Strategy>
@@ -2399,11 +2632,11 @@ WsReaderImpl(WsRingBufferOf<Strategy>&,
              const WsReaderSetting&,
              SocketType&,
              bool = true,
-             bool = false,
-             std::shared_ptr<detail::WsFragmentProgress> = nullptr)
+             std::shared_ptr<detail::WsFragmentProgress> = nullptr,
+             std::shared_ptr<detail::WsSslIoGate> = nullptr)
     -> WsReaderImpl<SocketType, Strategy>;
 
-using WsReader = WsReaderImpl<AsyncTcpSocket>;
+using WsReader = WsReaderImpl<galay::async::AsyncTcpSocket>;
 
 } // namespace galay::websocket
 

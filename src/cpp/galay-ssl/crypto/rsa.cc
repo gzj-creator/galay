@@ -1,5 +1,6 @@
 #include "rsa.h"
 
+#include <limits>
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
@@ -29,6 +30,9 @@ std::expected<std::string, std::string> rsa_oaep_encrypt_with_pem_public_key_and
 {
     if (pem_public_key.empty()) {
         return std::unexpected("empty RSA public key");
+    }
+    if (pem_public_key.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
+        return std::unexpected("RSA public key exceeds maximum BIO size");
     }
 
     ERR_clear_error();

@@ -98,39 +98,37 @@ kernel::Task<http::HttpResponseResult> execute_route(std::shared_ptr<RouteState<
 
 namespace galay::http::server_detail {
 
-using namespace galay::api;
-
 template<bool EnableDocs>
 template<http::HttpMethod Method, class Input, class Output, class Handler>
-ApiResult<void> ServerRoutes<EnableDocs>::add_api(std::string path, Handler handler, Operation operation,
-                                InputBinding<Input> binding) {
-    if (built_) return std::unexpected(ApiError{ApiErrorCode::kFrozenBuilder, "server builder has already been built", 500});
-    if constexpr (!std::is_invocable_r_v<kernel::Task<ApiResult<Output>>, Handler&, ApiContext&, Input>) {
-        return std::unexpected(ApiError{ApiErrorCode::kInvalidBinding, "handler must return Task<ApiResult<Output>>", 500});
+api::ApiResult<void> ServerRoutes<EnableDocs>::add_api(std::string path, Handler handler, api::Operation operation,
+                                api::InputBinding<Input> binding) {
+    if (built_) return std::unexpected(api::ApiError{api::ApiErrorCode::kFrozenBuilder, "server builder has already been built", 500});
+    if constexpr (!std::is_invocable_r_v<kernel::Task<api::ApiResult<Output>>, Handler&, api::ApiContext&, Input>) {
+        return std::unexpected(api::ApiError{api::ApiErrorCode::kInvalidBinding, "handler must return Task<ApiResult<Output>>", 500});
     } else {
         auto plan = binding.prepare(Method, path);
         if (!plan) return std::unexpected(std::move(plan.error()));
-        EndpointSpec endpoint{Method, path, operation, plan->parameters, plan->body_schema, plan->body_required, {}};
-        if constexpr (!std::same_as<Output, NoContent>) {
+        api::EndpointSpec endpoint{Method, path, operation, plan->parameters, plan->body_schema, plan->body_required, {}};
+        if constexpr (!std::same_as<Output, api::NoContent>) {
             if (operation.success_status == 204 || operation.success_status == 205) {
-                return std::unexpected(ApiError{ApiErrorCode::kInvalidMetadata, "204/205 responses require NoContent output", 500});
+                return std::unexpected(api::ApiError{api::ApiErrorCode::kInvalidMetadata, "204/205 responses require NoContent output", 500});
             }
-            auto response = schema_for<Output>(SchemaUse::output);
+            auto response = api::schema_for<Output>(api::SchemaUse::output);
             if (!response) return std::unexpected(std::move(response.error()));
             if constexpr (Method != http::HttpMethod::HEAD) endpoint.response_body = std::move(*response);
         }
-        if (auto checked = validate_endpoint(endpoint, {}); !checked) return checked;
+        if (auto checked = api::validate_endpoint(endpoint, {}); !checked) return checked;
         RouteKey key{Method, path, operation.id};
         if (auto checked = check_route(key); !checked) return checked;
 
         std::vector<int> error_statuses;
         for (const auto& error : operation.errors) error_statuses.push_back(error.status);
 
-        auto state = std::make_shared<router_detail::RouteState<Input, Handler>>(
-            router_detail::RouteState<Input, Handler>{std::move(handler), std::move(plan->decode),
+        auto state = std::make_shared<api::router_detail::RouteState<Input, Handler>>(
+            api::router_detail::RouteState<Input, Handler>{std::move(handler), std::move(plan->decode),
                 operation.id, operation.success_status, std::move(error_statuses)});
         http::HttpRequestHandler route = [state = std::move(state)](http::HttpRequest request) {
-            return router_detail::execute_route<Input, Output>(state, std::move(request), Method == http::HttpMethod::HEAD);
+            return api::router_detail::execute_route<Input, Output>(state, std::move(request), Method == http::HttpMethod::HEAD);
         };
         if constexpr (EnableDocs) docs_.endpoints.push_back(std::move(endpoint));
         routes_.push_back({std::move(key), http::HttpRouteEntry{{}, std::move(route)}});

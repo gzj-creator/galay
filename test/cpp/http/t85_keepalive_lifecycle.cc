@@ -1,6 +1,7 @@
 #include <galay/cpp/galay-http/server/http_policy.h>
 #include <galay/cpp/galay-http/server/http_router.h>
 #include <galay/cpp/galay-http/server/http_server.h>
+#include <galay/cpp/galay-kernel/common/sleep.hpp>
 
 #include <arpa/inet.h>
 #include <atomic>
@@ -556,12 +557,111 @@ void verify_static_sendfile_write_timeout_closes_hung_connection()
             "static sendfile handler should finish promptly once response_write_timeout is enforced");
 }
 
+void verify_unmanaged_route_reattaches_connection_scope_for_keep_alive_stop()
+{
+    // R1-20: After an unmanaged HttpRouteHandler (add_handler) returns into the keep-alive loop,
+    // ServerConnections::Scope must be re-attached so server.stop() shuts down idle keep-alive fds
+    // AND waits for subsequent in-flight requests on that keep-alive connection to drain.
+    g_request_count.store(0);
+
+    HttpServerPolicy policy;
+    policy.timeouts.request_header_timeout = 5s;
+    policy.keep_alive.keep_alive_idle_timeout = 30s;
+
+    // Case A: Idle keep-alive socket after unmanaged handler must receive prompt EOF on server.stop()
+    {
+        const uint16_t port = pick_free_port();
+        auto server = make_server(port, policy);
+        g_stage = 22;
+        server.start(make_router());
+
+        int fd = connect_with_retry(port, 1500ms);
+        send_all(fd,
+                 "GET /ok HTTP/1.1\r\n"
+                 "Host: localhost\r\n"
+                 "Connection: keep-alive\r\n"
+                 "\r\n");
+        const std::string resp1 = recv_once(fd);
+        assert_contains(resp1, "HTTP/1.1 200 OK");
+        assert_contains(resp1, "x-request-count: 1");
+
+        const auto stop_start = std::chrono::steady_clock::now();
+        server.stop();
+        const auto stop_elapsed = std::chrono::steady_clock::now() - stop_start;
+        const std::string eof_after_stop = recv_once(fd);
+        close_fd(fd, "verifyUnmanagedRouteReattachesScopeIdleStop");
+
+        require(eof_after_stop.empty(),
+                "R1-20: server.stop() must shut down re-attached idle keep-alive socket");
+        require(stop_elapsed < 2s,
+                "R1-20: server.stop() must drain re-attached keep-alive socket promptly without waiting 30s idle timeout");
+    }
+
+    // Case B: Subsequent request on the same keep-alive connection must drain before server.stop() returns
+    {
+        std::atomic<bool> second_entered{false};
+        std::atomic<bool> stop_returned{false};
+        std::atomic<bool> second_completed_before_stop{false};
+
+        HttpRouter router;
+        router.add_handler<HttpMethod::GET>("/ok", ok_handler);
+        router.add_request_handler<HttpMethod::GET>(
+            "/after-unmanaged",
+            [&](HttpRequest) -> Task<std::expected<HttpResponse, HttpError>> {
+                second_entered.store(true, std::memory_order_release);
+                co_await galay::kernel::sleep(120ms);
+                second_completed_before_stop.store(
+                    !stop_returned.load(std::memory_order_acquire),
+                    std::memory_order_release);
+                co_return Http1_1ResponseBuilder::ok()
+                    .header("Connection", "close")
+                    .text("drained")
+                    .build_move();
+            });
+
+        const uint16_t port = pick_free_port();
+        auto server = make_server(port, policy);
+        g_stage = 23;
+        server.start(std::move(router));
+
+        int fd = connect_with_retry(port, 2000ms);
+        send_all(fd,
+                 "GET /ok HTTP/1.1\r\n"
+                 "Host: localhost\r\n"
+                 "Connection: keep-alive\r\n"
+                 "\r\n");
+        const std::string first_resp = recv_once(fd);
+        assert_contains(first_resp, "HTTP/1.1 200 OK");
+
+        send_all(fd,
+                 "GET /after-unmanaged HTTP/1.1\r\n"
+                 "Host: localhost\r\n"
+                 "Connection: close\r\n"
+                 "\r\n");
+
+        const auto enter_deadline = std::chrono::steady_clock::now() + 2s;
+        while (!second_entered.load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now() < enter_deadline) {
+            std::this_thread::sleep_for(2ms);
+        }
+        require(second_entered.load(std::memory_order_acquire),
+                "R1-20: second keep-alive request handler did not start");
+
+        server.stop();
+        stop_returned.store(true, std::memory_order_release);
+        close_fd(fd, "verifyUnmanagedRouteReattachesScopeInFlightDrain");
+
+        require(second_completed_before_stop.load(std::memory_order_acquire),
+                "R1-20: server.stop() must wait for keep-alive connection after unmanaged route re-attaches scope");
+    }
+}
+
 } // namespace
 
 int main()
 {
     ::signal(SIGALRM, alarm_handler);
-    ::alarm(20);
+    ::alarm(25);
 
     verify_initial_request_timeout_returns408();
     verify_keep_alive_idle_timeout_closes_before_next_request();
@@ -570,6 +670,7 @@ int main()
     verify_keep_alive_second_request_body_timeout_closes_connection();
     verify_response_write_timeout_interrupts_large_handler_send();
     verify_static_sendfile_write_timeout_closes_hung_connection();
+    verify_unmanaged_route_reattaches_connection_scope_for_keep_alive_stop();
 
     ::alarm(0);
     return 0;

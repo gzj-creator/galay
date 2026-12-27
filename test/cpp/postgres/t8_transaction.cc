@@ -22,7 +22,7 @@ using galay::postgres::PostgresConfig;
 
 Task<int> run_transaction(IOScheduler* scheduler, PostgresConfig config)
 {
-    AsyncPostgresClient<> client(scheduler);
+    AsyncPostgresClient client(scheduler);
     auto connected = co_await client.connect(std::move(config)).timeout(5s);
     if (!connected || !connected->has_value() || !connected->value() ||
         client.transaction_status() != 'I') {

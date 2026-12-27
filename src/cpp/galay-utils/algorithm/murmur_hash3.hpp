@@ -11,6 +11,7 @@
 #ifndef GALAY_UTILS_MURMURHASH3_H
 #define GALAY_UTILS_MURMURHASH3_H
 
+#include "../common/string.hpp"
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -239,21 +240,12 @@ namespace galay::utils
 
     inline std::string MurmurHash3Util::to_hex_string(uint64_t high, uint64_t low)
     {
-        static const char hexChars[] = "0123456789abcdef";
-        std::string result;
-        result.reserve(32);
-
-        for (int i = 60; i >= 0; i -= 4)
-        {
-            result.push_back(hexChars[(high >> i) & 0xF]);
+        std::array<uint8_t, 16> bytes{};
+        for (size_t i = 0; i < 8; ++i) {
+            bytes[i] = static_cast<uint8_t>((high >> ((7 - i) * 8)) & 0xFFU);
+            bytes[8 + i] = static_cast<uint8_t>((low >> ((7 - i) * 8)) & 0xFFU);
         }
-
-        for (int i = 60; i >= 0; i -= 4)
-        {
-            result.push_back(hexChars[(low >> i) & 0xF]);
-        }
-
-        return result;
+        return detail::bytes_to_hex(bytes.data(), bytes.size());
     }
 
     inline std::string MurmurHash3Util::hash128(const void* key, size_t len, uint32_t seed)

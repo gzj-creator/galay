@@ -186,6 +186,124 @@ Task<void> run_pool_threaded_state(IOScheduler** schedulers, std::promise<int>* 
         co_return;
     }
 
+    // R1-48: Off-owner shutdown() while leases remain checked out across owner & foreign schedulers
+    {
+        ConnectionPoolConfig active_cfg = ConnectionPoolConfig::create("127.0.0.1", 6379, 0, 4);
+        active_cfg.initial_connections = 0;
+        active_cfg.enable_health_check = false;
+        RedisConnectionPool active_pool(schedulers[0], active_cfg);
+        if (!(co_await active_pool.initialize())) {
+            std::cerr << "R1-48 active_pool initialize failed\n";
+            exit_code->set_value(1);
+            co_return;
+        }
+        // Seed 4 healthy connections: 2 in owner LIFO (via acquire+release on schedulers[0]) and 2 in shared shards
+        std::vector<std::shared_ptr<PooledConnection>> seeded;
+        for (int i = 0; i < 4; ++i) {
+            auto c = active_pool.m_state->create_connection_slot();
+            if (!c) {
+                exit_code->set_value(1);
+                co_return;
+            }
+            c->set_healthy(true);
+            seeded.push_back(std::move(c));
+        }
+        active_pool.m_state->push_owner_lifo(std::move(seeded[0]));
+        active_pool.m_state->push_owner_lifo(std::move(seeded[1]));
+        if (!active_pool.m_state->return_to_available(std::move(seeded[2])) ||
+            !active_pool.m_state->return_to_available(std::move(seeded[3]))) {
+            exit_code->set_value(1);
+            co_return;
+        }
+
+        // Acquire 1 on owner scheduler (schedulers[0])
+        auto owner_lease_res = co_await active_pool.acquire().timeout(1s);
+        if (!owner_lease_res) {
+            std::cerr << "R1-48 owner acquire failed\n";
+            exit_code->set_value(1);
+            co_return;
+        }
+        auto owner_lease = std::move(*owner_lease_res);
+
+        // Acquire 1 on foreign scheduler (schedulers[1]), then call shutdown() from schedulers[1] while both leases remain checked out!
+        std::shared_ptr<PooledConnection> foreign_lease;
+        auto shutdown_waiter = std::make_shared<AsyncWaiter<bool>>();
+        const bool foreign_scheduled = schedule_task(
+            schedulers[1],
+            [](RedisConnectionPool* p,
+               std::shared_ptr<PooledConnection>* out_lease,
+               std::shared_ptr<AsyncWaiter<bool>> waiter) -> Task<void> {
+                auto acq = co_await p->acquire().timeout(1s);
+                if (!acq) {
+                    (void)waiter->notify(false);
+                    co_return;
+                }
+                *out_lease = std::move(*acq);
+                p->shutdown();
+                (void)waiter->notify(true);
+            }(&active_pool, &foreign_lease, shutdown_waiter));
+        if (!foreign_scheduled) {
+            exit_code->set_value(1);
+            co_return;
+        }
+        auto shutdown_res = co_await shutdown_waiter->wait().timeout(2s);
+        if (!shutdown_res || !*shutdown_res) {
+            std::cerr << "R1-48 foreign acquire + shutdown failed\n";
+            exit_code->set_value(1);
+            co_return;
+        }
+
+        // Yield once on owner scheduler so shutdown_owner_lifo_on_owner_task drains owner LIFO on-owner
+        auto yield_waiter = std::make_shared<AsyncWaiter<void>>();
+        (void)schedule_task(schedulers[0], [](std::shared_ptr<AsyncWaiter<void>> w) -> Task<void> {
+            (void)w->notify();
+            co_return;
+        }(yield_waiter));
+        (void)co_await yield_waiter->wait().timeout(1s);
+
+        const auto during_shutdown = active_pool.get_stats();
+        if (during_shutdown.available_connections != 0 ||
+            during_shutdown.active_connections != 2 ||
+            during_shutdown.total_connections != 2) {
+            std::cerr << "R1-48 stats during active-lease shutdown mismatch: total="
+                      << during_shutdown.total_connections
+                      << " avail=" << during_shutdown.available_connections
+                      << " active=" << during_shutdown.active_connections << "\n";
+            exit_code->set_value(1);
+            co_return;
+        }
+
+        // Release owner lease on owner scheduler, and foreign lease on schedulers[2]
+        active_pool.release(std::move(owner_lease));
+        auto release_waiter = std::make_shared<AsyncWaiter<void>>();
+        (void)schedule_task(
+            schedulers[2],
+            [](RedisConnectionPool* p,
+               std::shared_ptr<PooledConnection> lease,
+               std::shared_ptr<AsyncWaiter<void>> waiter) -> Task<void> {
+                p->release(std::move(lease));
+                (void)waiter->notify();
+                co_return;
+            }(&active_pool, std::move(foreign_lease), release_waiter));
+        (void)co_await release_waiter->wait().timeout(2s);
+
+        const auto after_release = active_pool.get_stats();
+        if (after_release.total_connections != 0 ||
+            after_release.available_connections != 0 ||
+            after_release.active_connections != 0 ||
+            after_release.total_destroyed != 4 ||
+            active_pool.m_state->m_owner_active_delta.load(std::memory_order_relaxed) +
+                active_pool.m_state->m_shared_active_delta.load(std::memory_order_acquire) != 0) {
+            std::cerr << "R1-48 stats after active-lease release mismatch: total="
+                      << after_release.total_connections
+                      << " avail=" << after_release.available_connections
+                      << " active=" << after_release.active_connections
+                      << " destroyed=" << after_release.total_destroyed << "\n";
+            exit_code->set_value(1);
+            co_return;
+        }
+    }
+
     std::cout << "T28-RedisPoolThreadedState PASS ops=" << expected_ops << "\n";
     exit_code->set_value(0);
     co_return;

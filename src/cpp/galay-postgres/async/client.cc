@@ -59,13 +59,12 @@ AsyncPostgresClientBuilder& AsyncPostgresClientBuilder::tcp_no_delay(bool enable
     return *this;
 }
 
-AsyncPostgresClient<> AsyncPostgresClientBuilder::build() const
+AsyncPostgresClient AsyncPostgresClientBuilder::build() const
 {
-    return AsyncPostgresClient<>(m_scheduler, m_config);
+    return AsyncPostgresClient(m_scheduler, m_config);
 }
 
-template<RingBufferBackendStrategy Strategy>
-AsyncPostgresClient<Strategy>::AsyncPostgresClient(galay::kernel::IOScheduler* scheduler,
+AsyncPostgresClient::AsyncPostgresClient(galay::kernel::IOScheduler* scheduler,
                                                    AsyncPostgresConfig config)
     : m_ring_buffer(config.buffer_size)
     , m_active_max_packet_size(config.max_packet_size > 0
@@ -74,13 +73,14 @@ AsyncPostgresClient<Strategy>::AsyncPostgresClient(galay::kernel::IOScheduler* s
     , m_config(std::move(config))
     , m_scheduler(scheduler)
 {
+    if (auto* ctrl = m_socket.controller(); ctrl != nullptr) {
+        ctrl->m_track_owner_scheduler = true;
+    }
 }
 
-template<RingBufferBackendStrategy Strategy>
-AsyncPostgresClient<Strategy>::~AsyncPostgresClient() = default;
+AsyncPostgresClient::~AsyncPostgresClient() = default;
 
-template<RingBufferBackendStrategy Strategy>
-AsyncPostgresClient<Strategy>::AsyncPostgresClient(AsyncPostgresClient&& other) noexcept
+AsyncPostgresClient::AsyncPostgresClient(AsyncPostgresClient&& other) noexcept
     : m_socket(std::move(other.m_socket))
     , m_ring_buffer(std::move(other.m_ring_buffer))
     , m_parse_scratch(std::move(other.m_parse_scratch))
@@ -99,17 +99,15 @@ AsyncPostgresClient<Strategy>::AsyncPostgresClient(AsyncPostgresClient&& other) 
     , m_socket_ip_type(other.m_socket_ip_type)
     , m_transaction_status(other.m_transaction_status)
     , m_socket_used(other.m_socket_used)
-    , m_is_closed(other.m_is_closed)
+    , m_is_closed(other.m_is_closed.exchange(true, std::memory_order_acq_rel))
 {
     other.m_scheduler = nullptr;
     other.m_transaction_status = 'I';
     other.m_socket_used = false;
-    other.m_is_closed = true;
 }
 
-template<RingBufferBackendStrategy Strategy>
-AsyncPostgresClient<Strategy>&
-AsyncPostgresClient<Strategy>::operator=(AsyncPostgresClient&& other) noexcept
+AsyncPostgresClient&
+AsyncPostgresClient::operator=(AsyncPostgresClient&& other) noexcept
 {
     if (this == &other) {
         return *this;
@@ -133,17 +131,16 @@ AsyncPostgresClient<Strategy>::operator=(AsyncPostgresClient&& other) noexcept
     m_socket_ip_type = other.m_socket_ip_type;
     m_transaction_status = other.m_transaction_status;
     m_socket_used = other.m_socket_used;
-    m_is_closed = other.m_is_closed;
+    m_is_closed.store(other.m_is_closed.exchange(true, std::memory_order_acq_rel),
+                      std::memory_order_release);
 
     other.m_scheduler = nullptr;
     other.m_transaction_status = 'I';
     other.m_socket_used = false;
-    other.m_is_closed = true;
     return *this;
 }
 
-template<RingBufferBackendStrategy Strategy>
-bool AsyncPostgresClient<Strategy>::has_in_flight_io() noexcept
+bool AsyncPostgresClient::has_in_flight_io() noexcept
 {
     const auto* ctrl = m_socket.controller();
     return ctrl != nullptr &&
@@ -153,32 +150,42 @@ bool AsyncPostgresClient<Strategy>::has_in_flight_io() noexcept
             ctrl->m_awaitable[galay::kernel::IOController::WRITE] != nullptr);
 }
 
-template<RingBufferBackendStrategy Strategy>
-bool AsyncPostgresClient<Strategy>::is_closed() const noexcept
+bool AsyncPostgresClient::is_closed() const noexcept
 {
-    return m_is_closed || is_tls_peer_closed();
+    return m_is_closed.load(std::memory_order_acquire) || is_tls_peer_closed();
 }
 
-template<RingBufferBackendStrategy Strategy>
-bool AsyncPostgresClient<Strategy>::is_tls_active() const noexcept
+galay::kernel::IOScheduler* AsyncPostgresClient::resolve_owner_scheduler() noexcept
+{
+    if (auto* ctrl = m_socket.controller(); ctrl != nullptr) {
+        auto* tracked = ctrl->m_owner_scheduler.load(std::memory_order_acquire);
+        if (tracked != nullptr && tracked->type() == galay::kernel::kIOScheduler) {
+            return static_cast<galay::kernel::IOScheduler*>(tracked);
+        }
+    }
+    return m_scheduler;
+}
+
+bool AsyncPostgresClient::is_tls_active() const noexcept
 {
     return m_tls != nullptr && m_tls->active;
 }
 
-template<RingBufferBackendStrategy Strategy>
-bool AsyncPostgresClient<Strategy>::is_tls_peer_closed() const noexcept
+bool AsyncPostgresClient::is_tls_peer_closed() const noexcept
 {
     return m_tls != nullptr && m_tls->peer_closed;
 }
 
-template<RingBufferBackendStrategy Strategy>
-void AsyncPostgresClient<Strategy>::clear_tls() noexcept
+void AsyncPostgresClient::clear_tls() noexcept
 {
-    m_tls.reset();
+    if (!has_in_flight_io()) {
+        m_tls.reset();
+    } else {
+        deactivate_tls_without_free();
+    }
 }
 
-template<RingBufferBackendStrategy Strategy>
-void AsyncPostgresClient<Strategy>::deactivate_tls_without_free() noexcept
+void AsyncPostgresClient::deactivate_tls_without_free() noexcept
 {
     if (m_tls != nullptr) {
         m_tls->active = false;
@@ -187,9 +194,8 @@ void AsyncPostgresClient<Strategy>::deactivate_tls_without_free() noexcept
     }
 }
 
-template<RingBufferBackendStrategy Strategy>
 std::expected<void, PostgresError>
-AsyncPostgresClient<Strategy>::init_tls([[maybe_unused]] const PostgresConfig& config)
+AsyncPostgresClient::init_tls([[maybe_unused]] const PostgresConfig& config)
 {
 #if defined(GALAY_SSL_FEATURE_ENABLED)
     auto state = std::make_unique<TlsState>();
@@ -221,8 +227,7 @@ AsyncPostgresClient<Strategy>::init_tls([[maybe_unused]] const PostgresConfig& c
 #endif
 }
 
-template<RingBufferBackendStrategy Strategy>
-void AsyncPostgresClient<Strategy>::ensure_socket_for_ip_type(
+void AsyncPostgresClient::ensure_socket_for_ip_type(
     galay::kernel::IPType ip_type,
     bool force_recreate)
 {
@@ -230,20 +235,23 @@ void AsyncPostgresClient<Strategy>::ensure_socket_for_ip_type(
         (ip_type == galay::kernel::IPType::IPV6)
             ? galay::kernel::IPType::IPV6
             : galay::kernel::IPType::IPV4;
-    if (force_recreate ||
-        m_socket.handle() == GHandle::invalid() ||
-        m_socket_ip_type != effective ||
-        m_socket_used ||
-        m_socket.peer_addr().has_value()) {
+    if (m_socket.handle() == GHandle::invalid() ||
+        (!has_in_flight_io() &&
+         (force_recreate ||
+          m_socket_ip_type != effective ||
+          m_socket_used ||
+          m_socket.peer_addr().has_value()))) {
         m_socket = galay::async::AsyncTcpSocket(effective);
+        if (auto* ctrl = m_socket.controller(); ctrl != nullptr) {
+            ctrl->m_track_owner_scheduler = true;
+        }
         m_socket_ip_type = effective;
         m_socket_used = false;
     }
 }
 
-template<RingBufferBackendStrategy Strategy>
-typename AsyncPostgresClient<Strategy>::ConnectAwaitable
-AsyncPostgresClient<Strategy>::connect(PostgresConfig config)
+AsyncPostgresClient::ConnectAwaitable
+AsyncPostgresClient::connect(PostgresConfig config)
 {
     const bool config_syntactically_valid =
         details::detail::is_syntactically_valid_host(config.host) &&
@@ -267,9 +275,8 @@ AsyncPostgresClient<Strategy>::connect(PostgresConfig config)
     return ConnectAwaitable(*this, std::move(config));
 }
 
-template<RingBufferBackendStrategy Strategy>
-typename AsyncPostgresClient<Strategy>::ConnectAwaitable
-AsyncPostgresClient<Strategy>::connect(std::string_view host,
+AsyncPostgresClient::ConnectAwaitable
+AsyncPostgresClient::connect(std::string_view host,
                                        uint16_t port,
                                        std::string_view user,
                                        std::string_view password,
@@ -286,31 +293,27 @@ AsyncPostgresClient<Strategy>::connect(std::string_view host,
     return connect(std::move(config));
 }
 
-template<RingBufferBackendStrategy Strategy>
-typename AsyncPostgresClient<Strategy>::QueryAwaitable
-AsyncPostgresClient<Strategy>::query(std::string_view sql)
+AsyncPostgresClient::QueryAwaitable
+AsyncPostgresClient::query(std::string_view sql)
 {
     return QueryAwaitable(*this, sql);
 }
 
-template<RingBufferBackendStrategy Strategy>
-typename AsyncPostgresClient<Strategy>::QueryAwaitable
-AsyncPostgresClient<Strategy>::query_view(std::string_view sql, RowViewCallback on_row)
+AsyncPostgresClient::QueryAwaitable
+AsyncPostgresClient::query_view(std::string_view sql, RowViewCallback on_row)
 {
     return QueryAwaitable(*this, sql, std::move(on_row));
 }
 
-template<RingBufferBackendStrategy Strategy>
-typename AsyncPostgresClient<Strategy>::PipelineAwaitable
-AsyncPostgresClient<Strategy>::batch(
+AsyncPostgresClient::PipelineAwaitable
+AsyncPostgresClient::batch(
     std::span<const protocol::PostgresCommandView> commands)
 {
     return PipelineAwaitable(*this, commands);
 }
 
-template<RingBufferBackendStrategy Strategy>
-typename AsyncPostgresClient<Strategy>::PipelineAwaitable
-AsyncPostgresClient<Strategy>::pipeline(std::span<const std::string_view> sqls)
+AsyncPostgresClient::PipelineAwaitable
+AsyncPostgresClient::pipeline(std::span<const std::string_view> sqls)
 {
     if (sqls.empty()) {
         return PipelineAwaitable(*this, protocol::PostgresEncodedBatch{}, true);
@@ -332,18 +335,16 @@ AsyncPostgresClient<Strategy>::pipeline(std::span<const std::string_view> sqls)
     return PipelineAwaitable(*this, builder.release(), false);
 }
 
-template<RingBufferBackendStrategy Strategy>
-typename AsyncPostgresClient<Strategy>::PrepareAwaitable
-AsyncPostgresClient<Strategy>::prepare(std::string_view name,
+AsyncPostgresClient::PrepareAwaitable
+AsyncPostgresClient::prepare(std::string_view name,
                                        std::string_view sql,
                                        std::span<const uint32_t> parameter_types)
 {
     return PrepareAwaitable(*this, name, sql, parameter_types);
 }
 
-template<RingBufferBackendStrategy Strategy>
-typename AsyncPostgresClient<Strategy>::ExecuteAwaitable
-AsyncPostgresClient<Strategy>::execute(
+AsyncPostgresClient::ExecuteAwaitable
+AsyncPostgresClient::execute(
     std::string_view name,
     std::span<const std::optional<std::string>> params)
 {
@@ -359,18 +360,16 @@ AsyncPostgresClient<Strategy>::execute(
     return ExecuteAwaitable(*this, name, views);
 }
 
-template<RingBufferBackendStrategy Strategy>
-typename AsyncPostgresClient<Strategy>::ExecuteAwaitable
-AsyncPostgresClient<Strategy>::execute(
+AsyncPostgresClient::ExecuteAwaitable
+AsyncPostgresClient::execute(
     std::string_view name,
     std::span<const std::optional<std::string_view>> params)
 {
     return ExecuteAwaitable(*this, name, params);
 }
 
-template<RingBufferBackendStrategy Strategy>
-typename AsyncPostgresClient<Strategy>::ExecuteAwaitable
-AsyncPostgresClient<Strategy>::execute_view(
+AsyncPostgresClient::ExecuteAwaitable
+AsyncPostgresClient::execute_view(
     std::string_view name,
     std::span<const std::optional<std::string>> params,
     RowViewCallback on_row)
@@ -387,9 +386,8 @@ AsyncPostgresClient<Strategy>::execute_view(
     return ExecuteAwaitable(*this, name, views, std::move(on_row));
 }
 
-template<RingBufferBackendStrategy Strategy>
-typename AsyncPostgresClient<Strategy>::ExecuteAwaitable
-AsyncPostgresClient<Strategy>::execute_view(
+AsyncPostgresClient::ExecuteAwaitable
+AsyncPostgresClient::execute_view(
     std::string_view name,
     std::span<const std::optional<std::string_view>> params,
     RowViewCallback on_row)
@@ -397,9 +395,8 @@ AsyncPostgresClient<Strategy>::execute_view(
     return ExecuteAwaitable(*this, name, params, std::move(on_row));
 }
 
-template<RingBufferBackendStrategy Strategy>
-typename AsyncPostgresClient<Strategy>::PipelineAwaitable
-AsyncPostgresClient<Strategy>::close_prepared(std::string_view name)
+AsyncPostgresClient::PipelineAwaitable
+AsyncPostgresClient::close_prepared(std::string_view name)
 {
     erase_prepared_fields(name);
     protocol::PostgresCommandBuilder builder;
@@ -409,8 +406,7 @@ AsyncPostgresClient<Strategy>::close_prepared(std::string_view name)
     return PipelineAwaitable(*this, builder.release(), false);
 }
 
-template<RingBufferBackendStrategy Strategy>
-void AsyncPostgresClient<Strategy>::cache_prepared_fields(
+void AsyncPostgresClient::cache_prepared_fields(
     std::string_view name,
     std::span<const PostgresField> fields)
 {
@@ -430,8 +426,7 @@ void AsyncPostgresClient<Strategy>::cache_prepared_fields(
     }
 }
 
-template<RingBufferBackendStrategy Strategy>
-void AsyncPostgresClient<Strategy>::erase_prepared_fields(std::string_view name) noexcept
+void AsyncPostgresClient::erase_prepared_fields(std::string_view name) noexcept
 {
     if (name.empty()) {
         return;
@@ -441,14 +436,12 @@ void AsyncPostgresClient<Strategy>::erase_prepared_fields(std::string_view name)
     }
 }
 
-template<RingBufferBackendStrategy Strategy>
-void AsyncPostgresClient<Strategy>::clear_prepared_fields() noexcept
+void AsyncPostgresClient::clear_prepared_fields() noexcept
 {
     m_prepared_fields.clear();
 }
 
-template<RingBufferBackendStrategy Strategy>
-const std::vector<PostgresField>* AsyncPostgresClient<Strategy>::find_prepared_fields(
+const std::vector<PostgresField>* AsyncPostgresClient::find_prepared_fields(
     std::string_view name) const noexcept
 {
     if (name.empty()) {
@@ -458,9 +451,8 @@ const std::vector<PostgresField>* AsyncPostgresClient<Strategy>::find_prepared_f
     return (it == m_prepared_fields.end() || it->second == nullptr) ? nullptr : it->second.get();
 }
 
-template<RingBufferBackendStrategy Strategy>
 std::shared_ptr<const std::vector<PostgresField>>
-AsyncPostgresClient<Strategy>::find_prepared_fields_shared(std::string_view name) const noexcept
+AsyncPostgresClient::find_prepared_fields_shared(std::string_view name) const noexcept
 {
     if (name.empty()) {
         return nullptr;
@@ -469,33 +461,63 @@ AsyncPostgresClient<Strategy>::find_prepared_fields_shared(std::string_view name
     return it == m_prepared_fields.end() ? nullptr : it->second;
 }
 
-template<RingBufferBackendStrategy Strategy>
-typename AsyncPostgresClient<Strategy>::QueryAwaitable
-AsyncPostgresClient<Strategy>::begin_transaction()
+AsyncPostgresClient::QueryAwaitable
+AsyncPostgresClient::begin_transaction()
 {
     return query("BEGIN");
 }
 
-template<RingBufferBackendStrategy Strategy>
-typename AsyncPostgresClient<Strategy>::QueryAwaitable AsyncPostgresClient<Strategy>::commit()
+AsyncPostgresClient::QueryAwaitable AsyncPostgresClient::commit()
 {
     return QueryAwaitable::for_commit(*this);
 }
 
-template<RingBufferBackendStrategy Strategy>
-typename AsyncPostgresClient<Strategy>::QueryAwaitable AsyncPostgresClient<Strategy>::rollback()
+AsyncPostgresClient::QueryAwaitable AsyncPostgresClient::rollback()
 {
     return query("ROLLBACK");
 }
 
-template<RingBufferBackendStrategy Strategy>
-typename AsyncPostgresClient<Strategy>::QueryAwaitable AsyncPostgresClient<Strategy>::ping()
+AsyncPostgresClient::QueryAwaitable AsyncPostgresClient::ping()
 {
     return query("SELECT 1");
 }
 
-template<RingBufferBackendStrategy Strategy>
-galay::kernel::Task<PostgresVoidResult> AsyncPostgresClient<Strategy>::close()
+galay::kernel::Task<PostgresVoidResult> AsyncPostgresClient::close()
+{
+    auto* owner = resolve_owner_scheduler();
+    if (owner == nullptr ||
+        galay::kernel::detail::current_scheduler() ==
+            static_cast<const galay::kernel::Scheduler*>(owner)) {
+        auto task = close_impl();
+        if (owner != nullptr && task.is_valid()) {
+            galay::kernel::detail::TaskAccess::task_ref(task).state()->m_scheduler = owner;
+        }
+        return task;
+    }
+    return close_off_owner(owner);
+}
+
+galay::kernel::Task<PostgresVoidResult>
+AsyncPostgresClient::close_off_owner(galay::kernel::IOScheduler* owner)
+{
+    auto inner = close_impl();
+    if (inner.is_valid()) {
+        galay::kernel::detail::TaskAccess::task_ref(inner).state()->m_scheduler = owner;
+    }
+    auto res = co_await std::move(inner);
+    if (res.has_value()) {
+        co_return std::move(*res);
+    }
+    if (m_socket.handle() != GHandle::invalid()) {
+        galay::async::AsyncTcpSocket released(std::move(m_socket));
+    }
+    set_closed(true);
+    clear_tls();
+    m_socket_used = false;
+    co_return PostgresVoidResult{};
+}
+
+galay::kernel::Task<PostgresVoidResult> AsyncPostgresClient::close_impl()
 {
     if (has_in_flight_io()) {
         co_return std::unexpected(PostgresError(
@@ -503,18 +525,35 @@ galay::kernel::Task<PostgresVoidResult> AsyncPostgresClient<Strategy>::close()
             "PostgreSQL close conflicts with an in-flight operation"));
     }
 
-    if (m_is_closed) {
-        if (m_socket.handle() != GHandle::invalid()) {
-            auto close_result = co_await m_socket.close();
-            if (!close_result) {
-                co_return std::unexpected(details::detail::map_io_error(
-                    close_result.error(), PostgresErrorType::kConnection));
+    auto close_socket_handle = [this]() -> galay::kernel::Task<PostgresVoidResult> {
+        if (m_socket.handle() == GHandle::invalid()) {
+            co_return PostgresVoidResult{};
+        }
+        auto* cur = galay::kernel::detail::current_scheduler();
+        if (cur == nullptr || cur->type() != galay::kernel::kIOScheduler) {
+            if (resolve_owner_scheduler() == nullptr && !has_in_flight_io()) {
+                galay::async::AsyncTcpSocket released(std::move(m_socket));
+                co_return PostgresVoidResult{};
             }
         }
-        set_closed(true);
-        if (!has_in_flight_io()) {
-            clear_tls();
+        auto close_result = co_await m_socket.close();
+        if (!close_result) {
+            co_return std::unexpected(details::detail::map_io_error(
+                close_result.error(), PostgresErrorType::kConnection));
         }
+        co_return PostgresVoidResult{};
+    };
+
+    if (m_is_closed.load(std::memory_order_acquire)) {
+        auto sock_closed = co_await close_socket_handle();
+        if (!sock_closed || !sock_closed->has_value()) {
+            co_return !sock_closed
+                ? std::unexpected(PostgresError(PostgresErrorType::kInternal,
+                                                std::string(sock_closed.error().message())))
+                : std::move(*sock_closed);
+        }
+        set_closed(true);
+        clear_tls();
         m_socket_used = false;
         co_return PostgresVoidResult{};
     }
@@ -528,27 +567,40 @@ galay::kernel::Task<PostgresVoidResult> AsyncPostgresClient<Strategy>::close()
             terminate.clear();
         }
     }
+
+    const bool explicit_send_timeout = m_config.is_send_timeout_enabled();
+    const auto send_budget = explicit_send_timeout
+        ? m_config.send_timeout
+        : std::chrono::milliseconds(1000);
+    const auto send_deadline = std::chrono::steady_clock::now() + send_budget;
+
     size_t sent = 0;
     while (sent < terminate.size()) {
-        std::expected<size_t, galay::kernel::IOError> send_result =
-            std::unexpected(galay::kernel::IOError(galay::kernel::kNotReady, 0));
-        if (m_config.is_send_timeout_enabled()) {
-            send_result = co_await m_socket.send(terminate.data() + sent,
-                                                 terminate.size() - sent)
-                              .timeout(m_config.send_timeout);
-        } else {
-            send_result = co_await m_socket.send(terminate.data() + sent,
-                                                 terminate.size() - sent);
-        }
+        const auto now = std::chrono::steady_clock::now();
+        const auto remaining = now < send_deadline
+            ? std::chrono::duration_cast<std::chrono::milliseconds>(send_deadline - now)
+            : std::chrono::milliseconds::zero();
+        auto send_result = co_await m_socket.send(terminate.data() + sent,
+                                                  terminate.size() - sent)
+                               .timeout(remaining);
 
         if (!send_result) {
             if (galay::kernel::IOError::contains(send_result.error().code(),
-                                                 galay::kernel::kNotReady) ||
-                galay::kernel::IOError::contains(
-                    send_result.error().code(), galay::kernel::kNotRunningOnIOScheduler)) {
+                                                 galay::kernel::kNotReady)) {
                 co_return std::unexpected(PostgresError(
                     PostgresErrorType::kInternal,
                     "PostgreSQL close conflicts with an in-flight operation"));
+            }
+            if (galay::kernel::IOError::contains(
+                    send_result.error().code(), galay::kernel::kNotRunningOnIOScheduler)) {
+                first_error.emplace(PostgresErrorType::kInternal, send_result.error().message());
+                break;
+            }
+            if (!explicit_send_timeout &&
+                galay::kernel::IOError::contains(send_result.error().code(),
+                                                 galay::kernel::kTimeout)) {
+                // Default 1s Terminate drain budget expired; still close socket cleanly.
+                break;
             }
             const PostgresErrorType type = galay::kernel::IOError::contains(
                 send_result.error().code(), galay::kernel::kTimeout)
@@ -567,18 +619,19 @@ galay::kernel::Task<PostgresVoidResult> AsyncPostgresClient<Strategy>::close()
 
     bool socket_closed = (m_socket.handle() == GHandle::invalid());
     if (!socket_closed) {
-        auto close_result = co_await m_socket.close();
-        if (close_result) {
+        auto sock_closed = co_await close_socket_handle();
+        if (sock_closed && sock_closed->has_value()) {
             socket_closed = true;
         } else if (!first_error.has_value()) {
-            first_error.emplace(details::detail::map_io_error(
-                close_result.error(), PostgresErrorType::kConnection));
+            first_error.emplace(!sock_closed
+                                    ? PostgresError(PostgresErrorType::kInternal,
+                                                    std::string(sock_closed.error().message()))
+                                    : std::move(sock_closed->error()));
         }
     }
     set_closed(true);
-    if (!has_in_flight_io()) {
-        clear_tls();
-    }
+    clear_tls();
+    m_ring_buffer.clear();
     if (socket_closed) {
         m_socket_used = false;
     }
@@ -588,36 +641,16 @@ galay::kernel::Task<PostgresVoidResult> AsyncPostgresClient<Strategy>::close()
     co_return PostgresVoidResult{};
 }
 
-template<RingBufferBackendStrategy Strategy>
-void AsyncPostgresClient<Strategy>::set_server_parameter(std::string name, std::string value)
+void AsyncPostgresClient::set_server_parameter(std::string name, std::string value)
 {
     m_server_parameters.insert_or_assign(std::move(name), std::move(value));
 }
 
-template<RingBufferBackendStrategy Strategy>
-void AsyncPostgresClient<Strategy>::set_backend_key_data(
+void AsyncPostgresClient::set_backend_key_data(
     protocol::BackendKeyDataInfo data) noexcept
 {
     m_backend_key_data = data;
 }
 
-template class details::PostgresConnectAwaitable<RingBufferBackendStrategy::Mmap>;
-template class details::PostgresConnectAwaitable<RingBufferBackendStrategy::Vector>;
-template class details::PostgresConnectAwaitable<RingBufferBackendStrategy::Auto>;
-template class details::PostgresQueryAwaitable<RingBufferBackendStrategy::Mmap>;
-template class details::PostgresQueryAwaitable<RingBufferBackendStrategy::Vector>;
-template class details::PostgresQueryAwaitable<RingBufferBackendStrategy::Auto>;
-template class details::PostgresPrepareAwaitable<RingBufferBackendStrategy::Mmap>;
-template class details::PostgresPrepareAwaitable<RingBufferBackendStrategy::Vector>;
-template class details::PostgresPrepareAwaitable<RingBufferBackendStrategy::Auto>;
-template class details::PostgresExecuteAwaitable<RingBufferBackendStrategy::Mmap>;
-template class details::PostgresExecuteAwaitable<RingBufferBackendStrategy::Vector>;
-template class details::PostgresExecuteAwaitable<RingBufferBackendStrategy::Auto>;
-template class details::PostgresPipelineAwaitable<RingBufferBackendStrategy::Mmap>;
-template class details::PostgresPipelineAwaitable<RingBufferBackendStrategy::Vector>;
-template class details::PostgresPipelineAwaitable<RingBufferBackendStrategy::Auto>;
-template class AsyncPostgresClient<RingBufferBackendStrategy::Mmap>;
-template class AsyncPostgresClient<RingBufferBackendStrategy::Vector>;
-template class AsyncPostgresClient<RingBufferBackendStrategy::Auto>;
 
 } // namespace galay::postgres

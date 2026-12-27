@@ -119,7 +119,7 @@ Task<void> run_client(int id,
     (void)id;
     ActiveClientGuard guard;
 
-    H2Client<> client(H2ClientBuilder()
+    H2Client client(H2ClientBuilder()
         .verify_peer(false)
         .build());
 

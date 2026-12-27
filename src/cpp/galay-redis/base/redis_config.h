@@ -13,7 +13,6 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <optional>
 #include <string>
 
 namespace galay::redis
@@ -26,8 +25,7 @@ namespace galay::redis
         std::string host = "127.0.0.1";
         std::string username;
         std::string password;
-        std::optional<std::string> bind_address;
-        std::optional<std::string> unix_socket_path;
+        std::string client_name;
         int32_t port = 6379;
         int32_t db_index = 0;
         int version = 2;
@@ -35,10 +33,6 @@ namespace galay::redis
         uint32_t send_timeout_ms = 0;
         uint32_t recv_timeout_ms = 0;
         bool tcp_no_delay = true;
-
-        // Reserved for a future sync transport path. Current protocol::Connection
-        // supports host/port/timeout only.
-        bool reuse_address = false;
     };
 
     /**

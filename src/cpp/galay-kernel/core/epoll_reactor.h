@@ -239,7 +239,6 @@ private:
     int arm_persistent_write(IOController* controller);
     int apply_events(IOController* controller, uint32_t events, bool flush_at_threshold = true);
     int update_registration(IOController* controller, uint32_t events, bool rearm = false);
-    int process_sequence(IOEventType type, IOController* controller);
     void process_event(struct epoll_event& ev);
     void sync_events(IOController* controller);
     std::pair<size_t, RegistrationEntry*> find_pending_change(IOController* controller) const;

@@ -474,7 +474,28 @@ void test_salt_generator() {
     assert(SaltGenerator::is_valid_hex(hexSalt));
     std::cout << "  Hex salt (16 bytes): " << hexSalt << std::endl;
 
-    // Test base64 salt generation
+    // Test base64 salt generation across 0/1/2 padding byte lengths
+    for (size_t byte_len : {size_t{15}, size_t{16}, size_t{17}, size_t{24}}) {
+        std::string b64 = SaltGenerator::generate_base64(byte_len);
+        assert(SaltGenerator::is_valid_base64(b64));
+        auto decoded = Base64Util::base64_decode_expected(b64);
+        assert(decoded.has_value() && decoded->size() == byte_len);
+
+        std::string sec_b64 = SaltGenerator::generate_secure_base64(byte_len);
+        assert(SaltGenerator::is_valid_base64(sec_b64));
+        auto sec_decoded = Base64Util::base64_decode_expected(sec_b64);
+        assert(sec_decoded.has_value() && sec_decoded->size() == byte_len);
+    }
+    assert(SaltGenerator::generate_base64(0).empty());
+    assert(SaltGenerator::generate_secure_base64(0).empty());
+
+    // Hex codec parity across SHA1 / SHA256 / HMAC
+    assert(SHA1::hash_hex("abc") == "a9993e364706816aba3e25717850c26c9cd0d89d");
+    assert(SHA256::hash_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    const auto hmac_raw = HMAC::hmac_sha256("key", "The quick brown fox jumps over the lazy dog");
+    assert(HMAC::hmac_sha256_hex("key", "The quick brown fox jumps over the lazy dog") ==
+           StringUtils::to_hex(hmac_raw.data(), hmac_raw.size(), false));
+
     std::string base64Salt = SaltGenerator::generate_base64(16);
     assert(!base64Salt.empty());
     assert(SaltGenerator::is_valid_base64(base64Salt));

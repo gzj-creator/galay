@@ -31,7 +31,6 @@ namespace galay::http
         copy.m_header = m_header.clone();
         copy.m_contentLength = m_contentLength;
         copy.m_bodyParsed = m_bodyParsed;
-        copy.m_headerLength = m_headerLength;
         copy.m_chunkParser = m_chunkParser.clone();
         copy.m_routeParams = m_routeParams.clone();
         copy.m_headerParsed = m_headerParsed;
@@ -302,7 +301,6 @@ namespace galay::http
         }
         m_contentLength = m_body.size();
         m_bodyParsed = m_contentLength;
-        m_headerLength = view.header_length();
         m_headerParsed = true;
         m_header.m_parseState = RequestParseState::Done;
         for (size_t i = 0; i < params.size(); ++i) {

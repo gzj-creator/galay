@@ -146,7 +146,18 @@ int main()
     if (!reacquired_sync.has_value()) {
         return fail("sync pool should reacquire a returned client");
     }
+    EtcdClientLease moved_sync_lease(std::move(*reacquired_sync));
     reacquired_sync->release();
+    if (sync_pool.idle_count() != 0) {
+        return fail("moved-from sync lease release must be a no-op");
+    }
+    EtcdClientLease assigned_sync_lease;
+    assigned_sync_lease = std::move(moved_sync_lease);
+    assigned_sync_lease.release();
+    assigned_sync_lease.release();
+    if (sync_pool.idle_count() != 1) {
+        return fail("sync O(1) slot lease move-assign and idempotent release must return once");
+    }
     sync_leases.clear();
     if (sync_pool.idle_count() != sync_pool.size()) {
         return fail("sync lease destruction should return all clients");

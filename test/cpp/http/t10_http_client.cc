@@ -5,9 +5,15 @@
  */
 
 #include <galay/cpp/galay-http/client/http_client.h>
+#include <galay/cpp/galay-http/server/http_server.h>
 #include <galay/cpp/galay-kernel/core/runtime.h>
+#include <arpa/inet.h>
+#include <cassert>
 #include <chrono>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <thread>
+#include <unistd.h>
 
 using namespace galay::http;
 using namespace galay::kernel;
@@ -362,12 +368,61 @@ Task<void> test_normal_request_with_timeout(IOScheduler* scheduler)
     co_return;
 }
 
+void verify_self_contained_ipv6_and_close_reset()
+{
+    const int v6_probe = ::socket(AF_INET6, SOCK_STREAM, 0);
+    if (v6_probe < 0) {
+        return;
+    }
+    sockaddr_in6 addr{};
+    addr.sin6_family = AF_INET6;
+    addr.sin6_port = 0;
+    (void)::inet_pton(AF_INET6, "::1", &addr.sin6_addr);
+    if (::bind(v6_probe, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        ::close(v6_probe);
+        return;
+    }
+    socklen_t len = sizeof(addr);
+    const int gsn = ::getsockname(v6_probe, reinterpret_cast<sockaddr*>(&addr), &len);
+    const uint16_t port = ntohs(addr.sin6_port);
+    ::close(v6_probe);
+    if (gsn != 0) {
+        return;
+    }
+
+    HttpRouter router;
+    router.add_fast_handler<HttpMethod::GET>("/v6", [](const HttpRequestView&, HttpResponseWriter& w) {
+        w.write_text(HttpStatusCode::OK_200, "v6-ok");
+    });
+
+    HttpServer server(HttpServerBuilder<>()
+        .host("[::1]")
+        .port(port)
+        .io_scheduler_count(1)
+        .build_config());
+    server.start(std::move(router));
+    assert(server.is_running());
+
+    Runtime rt = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
+    auto ok = rt.block_on_io([port]() -> Task<bool> {
+        HttpClient client = HttpClientBuilder().build();
+        auto c = co_await client.connect("http://[::1]:" + std::to_string(port) + "/v6");
+        if (!c) co_return false;
+        auto closed = co_await client.close();
+        co_return closed.has_value() && !client.socket().has_value() && !client.get_session().has_value();
+    }());
+    rt.stop();
+    server.stop();
+    assert(ok.has_value() && *ok);
+}
+
 /**
  * @brief 主函数
  * @return 进程退出码；0 表示成功，非 0 表示失败
  */
 int main()
 {
+    verify_self_contained_ipv6_and_close_reset();
 
     try {
         Runtime runtime;

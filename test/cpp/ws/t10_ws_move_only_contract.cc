@@ -122,11 +122,22 @@ static_assert(!std::is_copy_assignable_v<ws_detail::WsEchoMachine<AsyncTcpSocket
 static_assert(kMoveConstructibleOrStableAddress<ws_detail::WsEchoMachine<AsyncTcpSocket>>);
 static_assert(kMoveAssignableOrStableAddress<ws_detail::WsEchoMachine<AsyncTcpSocket>>);
 
+static_assert(!std::is_copy_constructible_v<ws_detail::WsEchoLoopMachine<AsyncTcpSocket>>);
+static_assert(!std::is_copy_assignable_v<ws_detail::WsEchoLoopMachine<AsyncTcpSocket>>);
+static_assert(kMoveConstructibleOrStableAddress<ws_detail::WsEchoLoopMachine<AsyncTcpSocket>>);
+static_assert(kMoveAssignableOrStableAddress<ws_detail::WsEchoLoopMachine<AsyncTcpSocket>>);
+
 
 static_assert(!std::is_copy_constructible_v<WsSessionUpgraderImpl<AsyncTcpSocket>>);
 static_assert(!std::is_copy_assignable_v<WsSessionUpgraderImpl<AsyncTcpSocket>>);
 static_assert(std::is_nothrow_move_constructible_v<WsSessionUpgraderImpl<AsyncTcpSocket>>);
 static_assert(std::is_nothrow_move_assignable_v<WsSessionUpgraderImpl<AsyncTcpSocket>>);
+static_assert(std::is_same_v<
+    decltype(std::declval<WsSession&>().upgrade()()),
+    galay::kernel::StateMachineAwaitable<ws_detail::WsSessionTcpUpgradeFlow<AsyncTcpSocket>>>);
+static_assert(![]<typename T = ws_detail::WsSessionUpgradeFlowBase> {
+    return requires(T b) { b.m_recv_buffer; };
+}());
 
 static_assert(!std::is_copy_constructible_v<WsSessionImpl<AsyncTcpSocket>>);
 static_assert(!std::is_copy_assignable_v<WsSessionImpl<AsyncTcpSocket>>);
@@ -195,6 +206,9 @@ static_assert(!std::is_copy_constructible_v<WsSessionUpgraderImpl<galay::ssl::Ss
 static_assert(!std::is_copy_assignable_v<WsSessionUpgraderImpl<galay::ssl::SslSocket>>);
 static_assert(std::is_nothrow_move_constructible_v<WsSessionUpgraderImpl<galay::ssl::SslSocket>>);
 static_assert(std::is_nothrow_move_assignable_v<WsSessionUpgraderImpl<galay::ssl::SslSocket>>);
+static_assert(std::is_same_v<
+    decltype(std::declval<WssSession&>().upgrade()()),
+    galay::ssl::SslStateMachineAwaitable<ws_detail::WsSessionSslUpgradeMachine<galay::ssl::SslSocket>>>);
 
 static_assert(!std::is_copy_constructible_v<WsSessionImpl<galay::ssl::SslSocket>>);
 static_assert(!std::is_copy_assignable_v<WsSessionImpl<galay::ssl::SslSocket>>);
@@ -209,6 +223,12 @@ int main()
 {
     test_builder_clone_owns_independent_frame();
     test_direct_echo_move_rebinds_partial_header();
+    {
+        AsyncTcpSocket sock;
+        WsWriter w1(WsWriterSetting::by_server(), sock);
+        WsWriter w2(std::move(w1));
+        (void)w2;
+    }
     std::cout << "T10-WsMoveOnlyContract PASS\n";
     return 0;
 }

@@ -299,70 +299,160 @@ void test_stream_server_stop_wakes_idle_connections(test::TestResultWriter& writ
     RpcStreamServer server = RpcStreamServerBuilder()
                                  .host("127.0.0.1")
                                  .port(0)
-                                 .io_scheduler_count(1)
+                                 .io_scheduler_count(2)
                                  .parallel_scheduler_count(0)
                                  .build();
     EmptyService svc("stream-idle-stop");
     auto reg = server.register_service(svc);
-    auto started = server.start();
-    if (!reg.has_value() || !started.has_value()) {
+    bool passed = reg.has_value();
+
+    for (int round = 0; passed && round < 2; ++round) {
+        if (auto started = server.start(); !started) {
+            passed = false;
+            break;
+        }
+        sockaddr_in peer{};
+        peer.sin_family = AF_INET;
+        peer.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        peer.sin_port = htons(server.bound_port());
+
+        // Send a non-STREAM_INIT frame so RpcStreamServer replies STREAM_CANCEL and re-enters idle get_message().
+        char bad_frame[RPC_HEADER_SIZE]{};
+        RpcHeader hdr;
+        hdr.m_type = static_cast<uint8_t>(RpcMessageType::STREAM_DATA);
+        hdr.m_request_id = 11;
+        hdr.m_body_length = 0;
+        hdr.serialize(bad_frame);
+
+        std::vector<int> clients;
+        for (int i = 0; i < 6; ++i) {
+            const int client_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+            if (client_fd < 0) {
+                passed = false;
+                break;
+            }
+            clients.push_back(client_fd);
+            const timeval io_timeout{2, 0};
+            char cancel_reply[RPC_HEADER_SIZE]{};
+            RpcHeader reply_hdr;
+            if (::setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &io_timeout, sizeof(io_timeout)) != 0 ||
+                ::setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &io_timeout, sizeof(io_timeout)) != 0 ||
+                ::connect(client_fd, reinterpret_cast<const sockaddr*>(&peer), sizeof(peer)) != 0 ||
+                !send_all_bytes(client_fd, bad_frame, sizeof(bad_frame)) ||
+                !recv_all_bytes(client_fd, cancel_reply, sizeof(cancel_reply)) ||
+                !reply_hdr.deserialize(cancel_reply) ||
+                reply_hdr.m_type != static_cast<uint8_t>(RpcMessageType::STREAM_CANCEL)) {
+                passed = false;
+                break;
+            }
+        }
+
+        const auto stop_begin = std::chrono::steady_clock::now();
         server.stop();
-        writer.write_test_case("RpcStreamServer stop wakes and closes idle client connections", false);
-        return;
+        const auto stop_elapsed = std::chrono::steady_clock::now() - stop_begin;
+        passed = passed && !server.is_running() && server.bound_port() == 0 &&
+            stop_elapsed < std::chrono::seconds(2);
+        for (const int client_fd : clients) {
+            char eof_probe = 0;
+            const ssize_t eof_rc = passed ? ::recv(client_fd, &eof_probe, 1, 0) : -1;
+            const int close_rc = ::close(client_fd);
+            passed = passed && eof_rc == 0 && close_rc == 0;
+        }
     }
-
-    const int client_fd = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (client_fd < 0) {
-        server.stop();
-        writer.write_test_case("RpcStreamServer stop wakes and closes idle client connections", false);
-        return;
-    }
-
-    timeval io_timeout{};
-    io_timeout.tv_sec = 2;
-    io_timeout.tv_usec = 0;
-    const bool sockopt_ok =
-        (::setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &io_timeout, sizeof(io_timeout)) == 0) &&
-        (::setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &io_timeout, sizeof(io_timeout)) == 0);
-
-    sockaddr_in peer{};
-    peer.sin_family = AF_INET;
-    peer.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    peer.sin_port = htons(server.bound_port());
-    const bool connected = sockopt_ok &&
-        (::connect(client_fd, reinterpret_cast<const sockaddr*>(&peer), sizeof(peer)) == 0);
-
-    // Send a non-STREAM_INIT frame so RpcStreamServer replies STREAM_CANCEL and re-enters idle get_message().
-    char bad_frame[RPC_HEADER_SIZE]{};
-    RpcHeader hdr;
-    hdr.m_type = static_cast<uint8_t>(RpcMessageType::STREAM_DATA);
-    hdr.m_request_id = 11;
-    hdr.m_body_length = 0;
-    hdr.serialize(bad_frame);
-
-    char cancel_reply[RPC_HEADER_SIZE]{};
-    RpcHeader reply_hdr;
-    const bool active_ok = connected &&
-        send_all_bytes(client_fd, bad_frame, sizeof(bad_frame)) &&
-        recv_all_bytes(client_fd, cancel_reply, sizeof(cancel_reply)) &&
-        reply_hdr.deserialize(cancel_reply) &&
-        reply_hdr.m_type == static_cast<uint8_t>(RpcMessageType::STREAM_CANCEL);
-
-    const auto stop_begin = std::chrono::steady_clock::now();
-    server.stop();
-    const auto stop_elapsed = std::chrono::steady_clock::now() - stop_begin;
-
-    char eof_probe = 0;
-    const ssize_t eof_rc = active_ok ? ::recv(client_fd, &eof_probe, 1, 0) : -1;
-    const int close_rc = ::close(client_fd);
 
     writer.write_test_case(
-        "RpcStreamServer stop wakes and closes idle client connections",
-        active_ok &&
-            !server.is_running() &&
-            stop_elapsed < std::chrono::seconds(2) &&
-            eof_rc == 0 &&
-            close_rc == 0);
+        "RpcStreamServer stop wakes and closes idle client connections across I/O schedulers and restarts",
+        passed);
+}
+
+class HoldStreamService final : public RpcService {
+public:
+    HoldStreamService()
+        : RpcService("HoldStreamSvc")
+    {
+        register_stream_method("hold", &HoldStreamService::hold);
+    }
+
+    std::atomic<bool> entered{false};
+    std::atomic<bool> release{false};
+
+    Task<void> hold(RpcStream& stream)
+    {
+        entered.store(true, std::memory_order_release);
+        entered.notify_all();
+        while (!release.load(std::memory_order_acquire)) {
+            co_await galay::kernel::sleep(std::chrono::milliseconds(5));
+        }
+        (void)co_await stream.send_end();
+        co_return;
+    }
+};
+
+void test_stream_server_start_rejects_while_draining(test::TestResultWriter& writer)
+{
+    RpcStreamServer server = RpcStreamServerBuilder()
+                                 .host("127.0.0.1")
+                                 .port(0)
+                                 .io_scheduler_count(1)
+                                 .parallel_scheduler_count(0)
+                                 .build();
+    HoldStreamService svc;
+    if (!server.register_service(svc).has_value() || !server.start().has_value()) {
+        server.stop();
+        writer.write_test_case("RpcStreamServer start rejects with kUnavailable while draining", false);
+        return;
+    }
+
+    Runtime cli_rt = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
+    if (!cli_rt.start().has_value()) {
+        server.stop();
+        writer.write_test_case("RpcStreamServer start rejects with kUnavailable while draining", false);
+        return;
+    }
+    const uint16_t port = server.bound_port();
+    auto cli_join = cli_rt.spawn_io([](uint16_t target_port) -> Task<void> {
+        RpcClient client;
+        if ((co_await client.connect("127.0.0.1", target_port)).has_value()) {
+            if (auto s = client.create_stream(1, "HoldStreamSvc", "hold"); s.has_value()) {
+                RpcStream stream = std::move(*s);
+                if ((co_await stream.send_init()).has_value()) {
+                    StreamMessage msg;
+                    (void)co_await stream.read(msg);
+                    (void)co_await stream.read(msg);
+                }
+            }
+        }
+        (void)co_await client.close();
+        co_return;
+    }(port));
+    if (!cli_join.has_value()) {
+        cli_rt.stop();
+        server.stop();
+        writer.write_test_case("RpcStreamServer start rejects with kUnavailable while draining", false);
+        return;
+    }
+
+    svc.entered.wait(false, std::memory_order_acquire);
+    const bool stop_requested = server.request_stop();
+    const auto premature_start = server.start();
+    const bool rejected = stop_requested &&
+        !server.is_running() &&
+        server.bound_port() == 0 &&
+        !premature_start.has_value() &&
+        premature_start.error().code() == RpcErrorCode::kUnavailable;
+
+    svc.release.store(true, std::memory_order_release);
+    (void)cli_join->join();
+    cli_rt.stop();
+    server.stop();
+
+    const auto clean_restart = server.start();
+    const bool restarted_ok = clean_restart.has_value() && server.bound_port() != 0;
+    server.stop();
+
+    writer.write_test_case(
+        "RpcStreamServer start rejects with kUnavailable while draining",
+        rejected && restarted_ok && server.bound_port() == 0);
 }
 
 class SimpleUnaryService final : public RpcService {
@@ -435,6 +525,7 @@ int main()
 #endif
     test_stop_wakes_idle_connections(writer);
     test_stream_server_stop_wakes_idle_connections(writer);
+    test_stream_server_start_rejects_while_draining(writer);
     test_null_interceptor_request_handling(writer);
     writer.write_summary();
     return writer.failed() == 0 ? 0 : 1;

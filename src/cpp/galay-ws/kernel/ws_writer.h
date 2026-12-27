@@ -50,12 +50,6 @@
 namespace galay::websocket
 {
 
-using namespace galay::kernel;
-using namespace galay::async;
-#ifdef GALAY_SSL_FEATURE_ENABLED
-using ::galay::utils::Bytes;
-#endif
-
 template<typename SocketType>
 class WsWriterImpl;
 
@@ -63,7 +57,7 @@ template<typename T>
 struct is_tcp_socket : std::false_type {};
 
 template<>
-struct is_tcp_socket<AsyncTcpSocket> : std::true_type {};
+struct is_tcp_socket<galay::async::AsyncTcpSocket> : std::true_type {};
 
 template<typename T>
 inline constexpr bool is_tcp_socket_v = is_tcp_socket<T>::value;
@@ -83,11 +77,7 @@ namespace detail {
 
 template<typename SocketType,
          RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
-struct WsEchoMachine;
-
-template<typename SocketType,
-         RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
-struct WsSslEchoMachine;
+struct WsEchoCore;
 
 #if defined(IOV_MAX)
 inline constexpr size_t kWsMaxWritevIovecs = static_cast<size_t>(IOV_MAX);
@@ -114,33 +104,36 @@ public:
     WsTcpWritevMachine(WsTcpWritevMachine&&) noexcept = default;
     WsTcpWritevMachine& operator=(WsTcpWritevMachine&&) noexcept = default;
 
-    MachineAction<result_type> advance() {
+    galay::kernel::MachineAction<result_type> advance() {
         if (m_result.has_value()) {
-            return MachineAction<result_type>::complete(std::move(*m_result));
+            return galay::kernel::MachineAction<result_type>::complete(std::move(*m_result));
         }
 
         if (m_writer->get_remaining_bytes() == 0) {
             m_result = true;
-            return MachineAction<result_type>::complete(true);
+            return galay::kernel::MachineAction<result_type>::complete(true);
         }
 
         const auto* iov_data = m_writer->get_iovecs_data();
         const auto iov_count = m_writer->get_iovecs_count();
         if (iov_data == nullptr || iov_count == 0) {
             fail_with_message("No remaining iovec to write");
-            return MachineAction<result_type>::complete(std::move(*m_result));
+            return galay::kernel::MachineAction<result_type>::complete(std::move(*m_result));
         }
 
-        return MachineAction<result_type>::wait_writev(
+        return galay::kernel::MachineAction<result_type>::wait_writev(
             iov_data,
             std::min<size_t>(iov_count, kWsMaxWritevIovecs));
     }
 
-    void on_read(std::expected<size_t, IOError>) {}
+    void on_read(std::expected<size_t, galay::kernel::IOError>) {}
 
-    void on_write(std::expected<size_t, IOError> result) {
+    void on_write(std::expected<size_t, galay::kernel::IOError> result) {
         if (!result) {
-            if (IOError::contains(result.error().code(), galay::kernel::kTimeout)) {
+            if (m_writer->sent_bytes() > 0 && m_writer->get_remaining_bytes() > 0) {
+                m_writer->mark_write_poisoned();
+            }
+            if (galay::kernel::IOError::contains(result.error().code(), galay::kernel::kTimeout)) {
                 m_result = std::unexpected(WsError(kWsTimeout, result.error().message()));
             } else {
                 m_result = std::unexpected(WsError(kWsSendError, result.error().message()));
@@ -229,12 +222,18 @@ public:
 
     void on_send(std::expected<size_t, galay::ssl::SslError> result) {
         if (!result) {
+            if (m_writer->sent_bytes() > 0 && m_writer->get_remaining_bytes() > 0) {
+                m_writer->mark_write_poisoned();
+            }
             m_writer->reset_pending_state();
             m_result = std::unexpected(WsError(result.error()));
             return;
         }
 
         if (result.value() == 0) {
+            if (m_writer->sent_bytes() > 0 && m_writer->get_remaining_bytes() > 0) {
+                m_writer->mark_write_poisoned();
+            }
             m_writer->reset_pending_state();
             m_result = std::unexpected(WsError(kWsSendError, "SSL send returned zero bytes"));
             return;
@@ -272,7 +271,7 @@ auto build_send_awaitable(SocketType& socket, WsWriterImpl<SocketType>& writer) 
         static_assert(!sizeof(SocketType), "SSL support is disabled");
 #endif
     } else {
-        return AwaitableBuilder<ResultType>::from_state_machine(
+        return galay::kernel::AwaitableBuilder<ResultType>::from_state_machine(
                    socket.controller(),
                    WsTcpWritevMachine<SocketType>(&writer))
             .build();
@@ -332,9 +331,11 @@ public:
         ClaimedSlotLease(WsWriterImpl* writer,
                          galay::kernel::AsyncMutex* mutex,
                          bool owns_slot,
-                         bool pending_prepared) noexcept
+                         bool pending_prepared,
+                         detail::WsSslIoGate* ssl_gate = nullptr) noexcept
             : m_writer(writer)
             , m_mutex(mutex)
+            , m_ssl_gate(ssl_gate)
             , m_owns_slot(owns_slot)
             , m_pending_prepared(pending_prepared) {}
 
@@ -344,6 +345,7 @@ public:
         ClaimedSlotLease(ClaimedSlotLease&& other) noexcept
             : m_writer(std::exchange(other.m_writer, nullptr))
             , m_mutex(std::exchange(other.m_mutex, nullptr))
+            , m_ssl_gate(std::exchange(other.m_ssl_gate, nullptr))
             , m_owns_slot(std::exchange(other.m_owns_slot, false))
             , m_pending_prepared(std::exchange(other.m_pending_prepared, false)) {}
 
@@ -352,6 +354,7 @@ public:
                 release();
                 m_writer = std::exchange(other.m_writer, nullptr);
                 m_mutex = std::exchange(other.m_mutex, nullptr);
+                m_ssl_gate = std::exchange(other.m_ssl_gate, nullptr);
                 m_owns_slot = std::exchange(other.m_owns_slot, false);
                 m_pending_prepared = std::exchange(other.m_pending_prepared, false);
             }
@@ -363,6 +366,7 @@ public:
         }
 
         bool owns_slot() const noexcept { return m_owns_slot; }
+        bool owns_ssl_gate() const noexcept { return m_ssl_gate != nullptr; }
 
         void attach_locked(WsWriterImpl* writer,
                            galay::kernel::AsyncMutex* mutex) noexcept {
@@ -371,6 +375,10 @@ public:
             if (m_writer != nullptr) {
                 m_owns_slot = true;
             }
+        }
+
+        void attach_ssl_gate(detail::WsSslIoGate* ssl_gate) noexcept {
+            m_ssl_gate = ssl_gate;
         }
 
         void mark_pending_prepared() noexcept {
@@ -383,9 +391,20 @@ public:
 
         void release() noexcept {
             if (m_pending_prepared && m_writer != nullptr) {
+                if (m_writer->sent_bytes() > 0 && m_writer->get_remaining_bytes() > 0) {
+                    m_writer->mark_write_poisoned();
+                }
                 m_writer->reset_pending_state();
                 m_pending_prepared = false;
             }
+#ifdef GALAY_SSL_FEATURE_ENABLED
+            if (m_ssl_gate != nullptr) {
+                auto* gate = std::exchange(m_ssl_gate, nullptr);
+                gate->finish_write();
+            }
+#else
+            m_ssl_gate = nullptr;
+#endif
             m_owns_slot = false;
             if (m_mutex != nullptr) {
                 m_mutex->unlock();
@@ -397,6 +416,7 @@ public:
     private:
         WsWriterImpl* m_writer = nullptr;
         galay::kernel::AsyncMutex* m_mutex = nullptr;
+        detail::WsSslIoGate* m_ssl_gate = nullptr;
         bool m_owns_slot = false;
         bool m_pending_prepared = false;
     };
@@ -424,7 +444,7 @@ public:
 
         class Awaiter {
         public:
-            using TaskType = Task<ResultType>;
+            using TaskType = galay::kernel::Task<ResultType>;
             using InnerTaskAwaiter = decltype(std::declval<TaskType>().operator co_await());
 
             struct ImmediateErrorState {
@@ -744,6 +764,7 @@ public:
         , m_socket(&socket)
         , m_owned_write_mutex(std::make_unique<galay::kernel::AsyncMutex>())
         , m_write_mutex(m_owned_write_mutex.get())
+        , m_write_poisoned(std::make_shared<std::atomic<bool>>(false))
         , m_remaining_bytes(0)
     {
         m_writev_cursor.reserve(2);
@@ -754,13 +775,19 @@ public:
 
     WsWriterImpl(const WsWriterSetting& setting,
                  SocketType& socket,
-                 galay::kernel::AsyncMutex* write_mutex)
+                 galay::kernel::AsyncMutex* write_mutex,
+                 std::shared_ptr<std::atomic<bool>> write_poisoned = nullptr,
+                 std::shared_ptr<detail::WsSslIoGate> ssl_io_gate = nullptr)
         : m_setting(setting)
         , m_socket(&socket)
         , m_owned_write_mutex(write_mutex == nullptr
                                   ? std::make_unique<galay::kernel::AsyncMutex>()
                                   : nullptr)
         , m_write_mutex(write_mutex != nullptr ? write_mutex : m_owned_write_mutex.get())
+        , m_write_poisoned(write_poisoned != nullptr
+                               ? std::move(write_poisoned)
+                               : std::make_shared<std::atomic<bool>>(false))
+        , m_ssl_io_gate(std::move(ssl_io_gate))
         , m_remaining_bytes(0)
     {
         m_writev_cursor.reserve(2);
@@ -768,7 +795,9 @@ public:
 
     WsWriterImpl(const WsWriterSetting& setting,
                  SocketType& socket,
-                 std::shared_ptr<galay::kernel::AsyncMutex> write_mutex)
+                 std::shared_ptr<galay::kernel::AsyncMutex> write_mutex,
+                 std::shared_ptr<std::atomic<bool>> write_poisoned = nullptr,
+                 std::shared_ptr<detail::WsSslIoGate> ssl_io_gate = nullptr)
         : m_setting(setting)
         , m_socket(&socket)
         , m_owned_write_mutex(write_mutex == nullptr
@@ -778,6 +807,10 @@ public:
         , m_write_mutex(m_shared_write_mutex != nullptr
                             ? m_shared_write_mutex.get()
                             : m_owned_write_mutex.get())
+        , m_write_poisoned(write_poisoned != nullptr
+                               ? std::move(write_poisoned)
+                               : std::make_shared<std::atomic<bool>>(false))
+        , m_ssl_io_gate(std::move(ssl_io_gate))
         , m_remaining_bytes(0)
     {
         m_writev_cursor.reserve(2);
@@ -946,27 +979,60 @@ private:
 
     static std::optional<WsError> validate_outbound_frame(WsOpcode opcode,
                                                           bool fin,
-                                                          size_t payload_size) {
+                                                          std::string_view payload) {
         if (is_control_frame(opcode)) {
             if (!fin) {
                 return WsError(kWsControlFrameFragmented);
             }
-            if (payload_size > 125) {
+            if (payload.size() > 125) {
                 return WsError(kWsControlFrameTooLarge);
+            }
+            if (opcode == WsOpcode::Close) {
+                if (auto valid = WsFrameParser::validate_close_payload(payload); !valid) {
+                    return std::move(valid.error());
+                }
             }
         }
         return std::nullopt;
     }
 
-    bool try_claim_direct_slot(galay::kernel::AsyncMutex*& claimed_mutex) noexcept {
+    bool try_claim_direct_slot(galay::kernel::AsyncMutex*& claimed_mutex,
+                               detail::WsSslIoGate*& claimed_ssl_gate) noexcept {
+        claimed_ssl_gate = nullptr;
         if (m_write_mutex == nullptr) {
             return false;
         }
         if (!m_write_mutex->try_lock()) {
             return false;
         }
+#ifdef GALAY_SSL_FEATURE_ENABLED
+        if constexpr (is_ws_writer_ssl_socket_v<SocketType>) {
+            if (m_ssl_io_gate != nullptr) {
+                if (!m_ssl_io_gate->try_acquire_for_write()) {
+                    m_write_mutex->unlock();
+                    return false;
+                }
+                claimed_ssl_gate = m_ssl_io_gate.get();
+            }
+        }
+#endif
         claimed_mutex = m_write_mutex;
         return true;
+    }
+
+    static constexpr const char* kPoisonedWriteErrorMsg =
+        "WebSocket write stream poisoned after partial frame abort";
+
+    std::optional<WsError> precheck_outbound_frame(WsOpcode opcode,
+                                                   bool fin,
+                                                   std::string_view payload) const {
+        if (auto invalid = validate_outbound_frame(opcode, fin, payload); invalid.has_value()) {
+            return invalid;
+        }
+        if (is_write_poisoned()) {
+            return WsError(kWsSendError, kPoisonedWriteErrorMsg);
+        }
+        return std::nullopt;
     }
 
     template<typename Payload>
@@ -982,16 +1048,17 @@ private:
     template<typename Payload>
     SendOperation begin_payload_send(WsOpcode opcode, Payload&& payload, bool fin) {
         m_operation_counters.send_awaitables_started.fetch_add(1, std::memory_order_relaxed);
-        if (auto invalid = validate_outbound_frame(opcode, fin, payload.size()); invalid.has_value()) {
-            return SendOperation(std::move(*invalid));
+        if (auto err = precheck_outbound_frame(opcode, fin, payload); err.has_value()) {
+            return SendOperation(std::move(*err));
         }
         galay::kernel::AsyncMutex* claimed_mutex = nullptr;
-        if (!try_claim_direct_slot(claimed_mutex)) {
+        detail::WsSslIoGate* claimed_ssl_gate = nullptr;
+        if (!try_claim_direct_slot(claimed_mutex, claimed_ssl_gate)) {
             return SendOperation(this,
                                  ClaimedSlotLease{},
                                  make_payload_frame(opcode, std::forward<Payload>(payload), fin));
         }
-        ClaimedSlotLease lease(this, claimed_mutex, true, true);
+        ClaimedSlotLease lease(this, claimed_mutex, true, true, claimed_ssl_gate);
         reset_pending_state();
         if constexpr (!is_tcp_socket_v<SocketType>) {
             prepare_ssl_message(opcode, std::forward<Payload>(payload), fin);
@@ -1004,18 +1071,18 @@ private:
     template<typename FrameArg>
     SendOperation begin_frame_send(FrameArg&& frame) {
         m_operation_counters.send_awaitables_started.fetch_add(1, std::memory_order_relaxed);
-        if (auto invalid = validate_outbound_frame(
-                frame.header.opcode, frame.header.fin, frame.payload.size());
-            invalid.has_value()) {
-            return SendOperation(std::move(*invalid));
+        if (auto err = precheck_outbound_frame(frame.header.opcode, frame.header.fin, frame.payload);
+            err.has_value()) {
+            return SendOperation(std::move(*err));
         }
         galay::kernel::AsyncMutex* claimed_mutex = nullptr;
-        if (!try_claim_direct_slot(claimed_mutex)) {
+        detail::WsSslIoGate* claimed_ssl_gate = nullptr;
+        if (!try_claim_direct_slot(claimed_mutex, claimed_ssl_gate)) {
             return SendOperation(this,
                                  ClaimedSlotLease{},
                                  WsFrame(std::forward<FrameArg>(frame)));
         }
-        ClaimedSlotLease lease(this, claimed_mutex, true, true);
+        ClaimedSlotLease lease(this, claimed_mutex, true, true, claimed_ssl_gate);
         reset_pending_state();
         prepare_send_frame(std::forward<FrameArg>(frame));
         return SendOperation(this, std::move(lease));
@@ -1023,16 +1090,15 @@ private:
 
     SendOperation begin_frame_view_send(WsFrameView frame) {
         m_operation_counters.send_awaitables_started.fetch_add(1, std::memory_order_relaxed);
-        if (auto invalid = validate_outbound_frame(
-                frame.opcode, frame.fin, frame.payload.size());
-            invalid.has_value()) {
-            return SendOperation(std::move(*invalid));
+        if (auto err = precheck_outbound_frame(frame.opcode, frame.fin, frame.payload); err.has_value()) {
+            return SendOperation(std::move(*err));
         }
         galay::kernel::AsyncMutex* claimed_mutex = nullptr;
-        if (!try_claim_direct_slot(claimed_mutex)) {
+        detail::WsSslIoGate* claimed_ssl_gate = nullptr;
+        if (!try_claim_direct_slot(claimed_mutex, claimed_ssl_gate)) {
             return SendOperation(this, ClaimedSlotLease{}, frame);
         }
-        ClaimedSlotLease lease(this, claimed_mutex, true, true);
+        ClaimedSlotLease lease(this, claimed_mutex, true, true, claimed_ssl_gate);
         reset_pending_state();
         prepare_send_frame_view(frame);
         return SendOperation(this, std::move(lease));
@@ -1045,19 +1111,23 @@ private:
             if (auto invalid = validate_outbound_frame(
                     batch_item_opcode(item),
                     batch_item_fin(item),
-                    batch_item_payload(item).size());
+                    batch_item_payload(item));
                 invalid.has_value()) {
                 return SendOperation(std::move(*invalid));
             }
+        }
+        if (is_write_poisoned()) {
+            return SendOperation(WsError(kWsSendError, kPoisonedWriteErrorMsg));
         }
         if (frames.empty()) {
             return SendOperation(true);
         }
         galay::kernel::AsyncMutex* claimed_mutex = nullptr;
-        if (!try_claim_direct_slot(claimed_mutex)) {
+        detail::WsSslIoGate* claimed_ssl_gate = nullptr;
+        if (!try_claim_direct_slot(claimed_mutex, claimed_ssl_gate)) {
             return SendOperation(this, ClaimedSlotLease{}, frames);
         }
-        ClaimedSlotLease lease(this, claimed_mutex, true, true);
+        ClaimedSlotLease lease(this, claimed_mutex, true, true, claimed_ssl_gate);
         reset_pending_state();
         prepare_send_frames_batch(frames);
         return SendOperation(this, std::move(lease));
@@ -1067,7 +1137,7 @@ private:
         return detail::build_send_awaitable(*m_socket, *this);
     }
 
-    Task<std::expected<bool, WsError>> execute_send(
+    galay::kernel::Task<std::expected<bool, WsError>> execute_send(
         ClaimedSlotLease lease,
         DeferredSendPayload deferred,
         std::optional<std::chrono::milliseconds> timeout_ms)
@@ -1086,7 +1156,7 @@ private:
         bool waited_for_lock = false;
         if (!lease.owns_slot()) {
             waited_for_lock = true;
-            std::expected<void, IOError> lock_res{};
+            std::expected<void, galay::kernel::IOError> lock_res{};
             if (timeout_ms.has_value()) {
                 lock_res = co_await mutex->lock().timeout(*timeout_ms);
             } else {
@@ -1094,13 +1164,67 @@ private:
             }
             if (!lock_res) {
                 const bool timed_out =
-                    IOError::contains(lock_res.error().code(), galay::kernel::kTimeout);
+                    galay::kernel::IOError::contains(lock_res.error().code(), galay::kernel::kTimeout);
                 co_return std::unexpected(WsError(
                     timed_out ? kWsTimeout : kWsSendError,
                     lock_res.error().message()));
             }
             lease.attach_locked(this, mutex);
         }
+
+        if (is_write_poisoned()) {
+            lease.release();
+            co_return std::unexpected(WsError(
+                kWsSendError, "WebSocket write stream poisoned after partial frame abort"));
+        }
+
+#ifdef GALAY_SSL_FEATURE_ENABLED
+        if constexpr (is_ws_writer_ssl_socket_v<SocketType>) {
+            if (m_ssl_io_gate != nullptr && !lease.owns_ssl_gate()) {
+                while (!m_ssl_io_gate->try_acquire_for_write()) {
+                    galay::kernel::AsyncWaiter<void> gate_waiter;
+                    m_ssl_io_gate->waiting_writer = &gate_waiter;
+                    struct WaitingWriterReset {
+                        detail::WsSslIoGate* gate;
+                        ~WaitingWriterReset() noexcept {
+                            if (gate != nullptr) {
+                                gate->waiting_writer = nullptr;
+                            }
+                        }
+                    } reset_guard{m_ssl_io_gate.get()};
+
+                    std::expected<void, galay::kernel::IOError> wait_res{};
+                    if (timeout_ms.has_value() && deadline.has_value()) {
+                        const auto now = std::chrono::steady_clock::now();
+                        if (now >= *deadline) {
+                            lease.release();
+                            co_return std::unexpected(WsError(kWsTimeout, "Send timeout"));
+                        }
+                        const auto wait_budget = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            *deadline - now + std::chrono::nanoseconds(999'999));
+                        wait_res = co_await gate_waiter.wait().timeout(wait_budget);
+                    } else {
+                        wait_res = co_await gate_waiter.wait();
+                    }
+                    if (!wait_res) {
+                        const bool timed_out =
+                            galay::kernel::IOError::contains(wait_res.error().code(), galay::kernel::kTimeout);
+                        lease.release();
+                        co_return std::unexpected(WsError(
+                            timed_out ? kWsTimeout : kWsSendError,
+                            wait_res.error().message()));
+                    }
+                    waited_for_lock = true;
+                }
+                lease.attach_ssl_gate(m_ssl_io_gate.get());
+                if (is_write_poisoned()) {
+                    lease.release();
+                    co_return std::unexpected(WsError(
+                        kWsSendError, "WebSocket write stream poisoned after partial frame abort"));
+                }
+            }
+        }
+#endif
 
         if (!std::holds_alternative<std::monostate>(deferred)) {
             lease.mark_pending_prepared();
@@ -1181,6 +1305,8 @@ private:
         m_owned_write_mutex = std::move(other.m_owned_write_mutex);
         m_shared_write_mutex = std::move(other.m_shared_write_mutex);
         m_write_mutex = std::exchange(other.m_write_mutex, nullptr);
+        m_write_poisoned = other.m_write_poisoned;
+        m_ssl_io_gate = std::move(other.m_ssl_io_gate);
         m_buffer = std::move(other.m_buffer);
         m_payload_buffer = std::move(other.m_payload_buffer);
         m_writev_cursor = std::move(other.m_writev_cursor);
@@ -1483,28 +1609,39 @@ public:
         return m_writev_cursor.count();
     }
 
+    bool is_write_poisoned() const noexcept {
+        return m_write_poisoned != nullptr &&
+               m_write_poisoned->load(std::memory_order_acquire);
+    }
+
+    void mark_write_poisoned() noexcept {
+        if (m_write_poisoned != nullptr) {
+            m_write_poisoned->store(true, std::memory_order_release);
+        }
+    }
+
 private:
     WsWriterSetting m_setting;
     SocketType* m_socket;
     std::unique_ptr<galay::kernel::AsyncMutex> m_owned_write_mutex;
     std::shared_ptr<galay::kernel::AsyncMutex> m_shared_write_mutex;
     galay::kernel::AsyncMutex* m_write_mutex = nullptr;
+    std::shared_ptr<std::atomic<bool>> m_write_poisoned;
+    std::shared_ptr<detail::WsSslIoGate> m_ssl_io_gate;
     std::string m_buffer;
     std::string m_payload_buffer;
-    IoVecCursor m_writev_cursor;
+    galay::kernel::IoVecCursor m_writev_cursor;
     size_t m_remaining_bytes;
     size_t m_sent_bytes = 0;
     OperationCounters m_operation_counters;
     FastPathCounters m_fast_path_counters;
-    uint8_t m_masking_key[4];
+    uint8_t m_masking_key[4]{};
 
     template<typename S, RingBufferBackendStrategy Strategy>
-    friend struct detail::WsEchoMachine;
-    template<typename S, RingBufferBackendStrategy Strategy>
-    friend struct detail::WsSslEchoMachine;
+    friend struct detail::WsEchoCore;
 };
 
-using WsWriter = WsWriterImpl<AsyncTcpSocket>;
+using WsWriter = WsWriterImpl<galay::async::AsyncTcpSocket>;
 
 } // namespace galay::websocket
 

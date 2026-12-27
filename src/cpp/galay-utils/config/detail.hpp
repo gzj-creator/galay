@@ -11,8 +11,9 @@
 #ifndef GALAY_UTILS_PARSER_DETAIL_HPP
 #define GALAY_UTILS_PARSER_DETAIL_HPP
 
-#include <cctype>
+#include "../common/string.hpp"
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace galay::utils::parser_detail {
@@ -22,16 +23,8 @@ namespace galay::utils::parser_detail {
  * @param text 输入字符串
  * @return 修剪后的字符串
  */
-inline std::string trim(const std::string& text) {
-    size_t start = 0;
-    size_t end = text.length();
-    while (start < end && std::isspace(static_cast<unsigned char>(text[start]))) {
-        ++start;
-    }
-    while (end > start && std::isspace(static_cast<unsigned char>(text[end - 1]))) {
-        --end;
-    }
-    return text.substr(start, end - start);
+inline std::string trim(std::string_view text) {
+    return StringUtils::trim(text);
 }
 
 /**

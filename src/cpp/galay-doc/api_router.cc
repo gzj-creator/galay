@@ -1,13 +1,34 @@
 #include "api_router.h"
 
-#include <map>
+#include <tuple>
+#include <type_traits>
 
 namespace galay::api {
 namespace router_detail {
+namespace {
+
+struct ErrorEnvelope {
+    std::string_view code;
+    std::string_view message;
+};
+
+constexpr auto reflect_fields(std::type_identity<ErrorEnvelope>) {
+    return std::make_tuple(
+        reflect::make_field("code", &ErrorEnvelope::code),
+        reflect::make_field("message", &ErrorEnvelope::message));
+}
+
+constexpr auto reflect_fields(const ErrorEnvelope&) {
+    return reflect_fields(std::type_identity<ErrorEnvelope>{});
+}
+
+} // namespace
 
 ApiResult<std::string> encode_error(const ApiError& error) {
-    auto encoded = json::serialize(std::map<std::string, std::string>{
-        {"code", std::string(api_error_name(error.code))}, {"message", error.message}});
+    auto encoded = json::serialize(ErrorEnvelope{
+        .code = api_error_name(error.code),
+        .message = error.message,
+    });
     if (!encoded) return std::unexpected(ApiError{ApiErrorCode::kEncodingError, std::move(encoded.error()), 500});
     return std::move(*encoded);
 }

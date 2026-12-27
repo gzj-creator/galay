@@ -32,10 +32,6 @@
 namespace galay::websocket
 {
 
-using namespace galay::async;
-using namespace galay::kernel;
-using namespace galay::http;
-
 template<typename SocketType>
 class WsClientImpl;
 
@@ -55,7 +51,7 @@ struct WsClientConfig
 class WsClientBuilder {
 public:
     WsClientBuilder& tcp_no_delay(bool v) { m_config.tcp_no_delay = v; return *this; }
-    WsClientImpl<AsyncTcpSocket> build() const;
+    WsClientImpl<galay::async::AsyncTcpSocket> build() const;
     WsClientConfig build_config() const { return m_config; }
 
 private:
@@ -85,52 +81,15 @@ public:
      * @return 连接任务；失败通过 expected 错误传播
      * @note 对明文 `WsClient` 而言，若 URL 为 `wss://`，必须改用 `WssClient`
      */
-    Task<std::expected<void, IOError>> connect(const std::string& url) {
-        auto parsed_url = WsUrl::parse(url);
-        if (!parsed_url) {
-            co_return std::unexpected(IOError(kParamInvalid, 0));
-        }
-
-        m_url = parsed_url.value();
-
-        if constexpr (std::is_same_v<SocketType, AsyncTcpSocket>) {
-            if (m_url.is_secure) {
-                co_return std::unexpected(IOError(kParamInvalid, 0));
-            }
-        }
-
-        auto resolved = co_await galay::kernel::async_resolve_host(
-            m_url.host, static_cast<uint16_t>(m_url.port));
-        if (!resolved) {
-            co_return std::unexpected(resolved.error());
-        }
-
-        const IPType ip_type = resolved->is_ipv6() ? IPType::IPV6 : IPType::IPV4;
-        m_socket.reset(::galay::utils::make_raw_nothrow<SocketType>(ip_type));
-        if (!m_socket || m_socket->handle().fd < 0) {
-            m_socket.reset();
-            co_return std::unexpected(IOError(kOpenFailed, errno));
-        }
-
-        auto nonblock_result = m_socket->option().handle_non_block();
-        if (!nonblock_result) {
-            m_socket.reset();
-            co_return std::unexpected(nonblock_result.error());
-        }
-        if (m_config.tcp_no_delay) {
-            auto nodelay_result = m_socket->option().handle_tcp_no_delay();
-            if (!nodelay_result) {
-                m_socket.reset();
-                co_return std::unexpected(nodelay_result.error());
-            }
-        }
-
-        auto connect_result = co_await m_socket->connect(*resolved);
-        if (!connect_result) {
-            m_socket.reset();
-            co_return std::unexpected(connect_result.error());
-        }
-        co_return std::expected<void, IOError>{};
+    galay::kernel::Task<std::expected<void, WsError>> connect(const std::string& url)
+    requires std::is_same_v<SocketType, galay::async::AsyncTcpSocket>
+    {
+        return connect_common(
+            url,
+            false,
+            [](galay::kernel::IPType ip_type) {
+                return ::galay::utils::make_raw_nothrow<SocketType>(ip_type);
+            });
     }
 
     /**
@@ -146,22 +105,28 @@ public:
     get_session(const WsWriterSetting& writer_setting,
                size_t ring_buffer_size = 8192,
                const WsReaderSetting& reader_setting = WsReaderSetting()) {
-        if (!m_socket) {
+        if (!m_socket || m_socket->handle().fd < 0) {
             return std::unexpected(WsError(kWsConnectionError, "WsClient not connected. Call connect() first."));
         }
+        if constexpr (requires { m_socket->is_valid(); }) {
+            if (!m_socket->is_valid()) {
+                return std::unexpected(WsError(kWsConnectionError, "WssClient TLS socket is not valid."));
+            }
+        }
         return std::make_unique<WsSessionImpl<SocketType, Strategy>>(
-            *m_socket, m_url, writer_setting, ring_buffer_size, reader_setting);
+            m_socket, m_url, writer_setting, ring_buffer_size, reader_setting);
     }
 
     /**
      * @brief 关闭底层 socket
      * @return 关闭任务；未连接返回 IOError
      */
-    Task<std::expected<void, IOError>> close() {
+    galay::kernel::Task<std::expected<void, galay::kernel::IOError>> close() {
         if (!m_socket) {
-            co_return std::unexpected(IOError(kNotReady, 0));
+            co_return std::unexpected(galay::kernel::IOError(galay::kernel::kNotReady, 0));
         }
-        co_return co_await m_socket->close();
+        auto socket = std::move(m_socket);
+        co_return co_await socket->close();
     }
 
     SocketType* get_socket() {
@@ -173,13 +138,13 @@ public:
      * @return 明文客户端直接成功；未连接返回 IOError
      * @note 明文 `WsClient` 一般不需要显式调用；`WssClient` 则应在升级前先完成 TLS 握手
      */
-    Task<std::expected<void, IOError>> handshake()
-    requires std::is_same_v<SocketType, AsyncTcpSocket>
+    galay::kernel::Task<std::expected<void, galay::kernel::IOError>> handshake()
+    requires std::is_same_v<SocketType, galay::async::AsyncTcpSocket>
     {
         if (!m_socket) {
-            co_return std::unexpected(IOError(kNotReady, 0));
+            co_return std::unexpected(galay::kernel::IOError(galay::kernel::kNotReady, 0));
         }
-        co_return std::expected<void, IOError>{};
+        co_return std::expected<void, galay::kernel::IOError>{};
     }
 
     /**
@@ -199,12 +164,112 @@ public:
     const WsUrl& url() const { return m_url; }
 
 protected:
-    std::unique_ptr<SocketType> m_socket;
+    template<typename MakeSocketFn>
+    galay::kernel::Task<std::expected<void, WsError>> connect_common(
+        const std::string& url,
+        bool expect_secure,
+        MakeSocketFn make_socket,
+        std::optional<WsError> preflight_error = std::nullopt)
+    {
+        auto parsed_url = WsUrl::parse(url);
+        if (!parsed_url) {
+            co_return std::unexpected(WsError(kWsConnectionError, "Invalid WebSocket URL"));
+        }
+
+        m_url = parsed_url.value();
+
+        if (!expect_secure && m_url.is_secure) {
+            co_return std::unexpected(WsError(
+                kWsConnectionError, "Plain WsClient cannot connect to wss:// URL; use WssClient"));
+        }
+        if (expect_secure && !m_url.is_secure) {
+            co_return std::unexpected(WsError(
+                kWsConnectionError, "WssClient requires a wss:// URL"));
+        }
+        if (preflight_error.has_value()) {
+            co_return std::unexpected(std::move(*preflight_error));
+        }
+
+        if (m_socket) {
+            auto old_socket = std::move(m_socket);
+            if (old_socket.use_count() == 1 && old_socket->handle().fd >= 0) {
+                // Reconnect cleanup: tear down previous unshared socket on its reactor before replacing it.
+                (void)co_await old_socket->close();
+            }
+        }
+
+        auto resolved = co_await galay::kernel::async_resolve_host(
+            m_url.host, static_cast<uint16_t>(m_url.port));
+        if (!resolved) {
+            co_return std::unexpected(WsError(resolved.error()));
+        }
+
+        errno = 0;
+        const galay::kernel::IPType ip_type =
+            resolved->is_ipv6() ? galay::kernel::IPType::IPV6 : galay::kernel::IPType::IPV4;
+        auto* raw_socket = make_socket(ip_type);
+        const int saved_errno = errno;
+        m_socket.reset(raw_socket);
+        if (!m_socket || m_socket->handle().fd < 0) {
+            m_socket.reset();
+            co_return std::unexpected(
+                WsError(galay::kernel::IOError(galay::kernel::kOpenFailed, saved_errno)));
+        }
+
+        const auto close_failed_socket = [this]() -> galay::kernel::Task<void> {
+            auto failed = std::move(m_socket);
+            if (failed && failed->handle().fd >= 0) {
+                // Failed setup/connect cleanup: deregister and close fd before reporting error.
+                (void)co_await failed->close();
+            }
+        };
+
+#ifdef GALAY_SSL_FEATURE_ENABLED
+        if constexpr (requires { m_socket->is_valid(); }) {
+            if (!m_socket->is_valid()) {
+                co_await close_failed_socket();
+                co_return std::unexpected(WsError(
+                    galay::ssl::SslError::from_open_ssl(galay::ssl::SslErrorCode::kSslCreateFailed)));
+            }
+        }
+#endif
+
+        auto nonblock_result = m_socket->option().handle_non_block();
+        if (!nonblock_result) {
+            auto err = nonblock_result.error();
+            co_await close_failed_socket();
+            co_return std::unexpected(WsError(err));
+        }
+        if (m_config.tcp_no_delay) {
+            auto nodelay_result = m_socket->option().handle_tcp_no_delay();
+            if (!nodelay_result) {
+                auto err = nodelay_result.error();
+                co_await close_failed_socket();
+                co_return std::unexpected(WsError(err));
+            }
+        }
+
+        if constexpr (requires { m_socket->set_hostname(m_url.host); }) {
+            if (auto identity = m_socket->set_hostname(m_url.host); !identity) {
+                co_await close_failed_socket();
+                co_return std::unexpected(WsError(identity.error()));
+            }
+        }
+
+        auto connect_result = co_await m_socket->connect(*resolved);
+        if (!connect_result) {
+            co_await close_failed_socket();
+            co_return std::unexpected(WsError(connect_result.error()));
+        }
+        co_return std::expected<void, WsError>{};
+    }
+
+    std::shared_ptr<SocketType> m_socket;
     WsClientConfig m_config;
     WsUrl m_url;
 };
 
-using WsClient = WsClientImpl<AsyncTcpSocket>;
+using WsClient = WsClientImpl<galay::async::AsyncTcpSocket>;
 inline WsClient WsClientBuilder::build() const { return WsClient(m_config); }
 
 #ifdef GALAY_SSL_FEATURE_ENABLED
@@ -262,73 +327,27 @@ public:
      * @return 连接任务；失败通过 expected 错误传播
      * @note 该函数不会自动完成 TLS 握手；成功连接后仍应先 `handshake()` 再执行 `session.upgrade()`
      */
-    Task<std::expected<void, IOError>> connect(const std::string& url) {
-        auto parsed_url = WsUrl::parse(url);
-        if (!parsed_url) {
-            co_return std::unexpected(IOError(kParamInvalid, 0));
-        }
-
-        m_url = parsed_url.value();
-
+    galay::kernel::Task<std::expected<void, WsError>> connect(const std::string& url) {
+        std::optional<WsError> preflight_error;
         if (!m_ssl_context_ready) {
-            co_return std::unexpected(IOError(kParamInvalid, 0));
+            preflight_error = m_ssl_init_error.has_value()
+                ? WsError(*m_ssl_init_error)
+                : WsError(kWsConnectionError, "WssClient TLS context initialization failed");
         }
-
-        if (!m_url.is_secure) {
-            co_return std::unexpected(IOError(kParamInvalid, 0));
-        }
-
-        auto resolved = co_await galay::kernel::async_resolve_host(
-            m_url.host, static_cast<uint16_t>(m_url.port));
-        if (!resolved) {
-            co_return std::unexpected(resolved.error());
-        }
-
-        const IPType ip_type = resolved->is_ipv6() ? IPType::IPV6 : IPType::IPV4;
-        m_socket.reset(new (std::nothrow) galay::ssl::SslSocket(&m_ssl_ctx, ip_type));
-        if (!m_socket || m_socket->handle().fd < 0) {
-            m_socket.reset();
-            co_return std::unexpected(IOError(kOpenFailed, errno));
-        }
-
-        auto nonblock_result = m_socket->option().handle_non_block();
-        if (!nonblock_result) {
-            m_socket.reset();
-            co_return std::unexpected(nonblock_result.error());
-        }
-        if (m_wss_config.tcp_no_delay) {
-            auto nodelay_result = m_socket->option().handle_tcp_no_delay();
-            if (!nodelay_result) {
-                m_socket.reset();
-                co_return std::unexpected(nodelay_result.error());
-            }
-        }
-
-        if (auto identity = m_socket->set_hostname(m_url.host); !identity) {
-            m_socket.reset();
-            co_return std::unexpected(IOError(kParamInvalid, 0));
-        }
-
-        auto connect_result = co_await m_socket->connect(*resolved);
-        if (!connect_result) {
-            m_socket.reset();
-            co_return std::unexpected(connect_result.error());
-        }
-        co_return std::expected<void, IOError>{};
+        return connect_common(
+            url,
+            true,
+            [ctx = &m_ssl_ctx](galay::kernel::IPType ip_type) {
+                return new (std::nothrow) galay::ssl::SslSocket(ctx, ip_type);
+            },
+            std::move(preflight_error));
     }
 
-    Task<std::expected<void, galay::ssl::SslError>> handshake() {
+    galay::kernel::Task<std::expected<void, galay::ssl::SslError>> handshake() {
         if (!m_socket) {
             co_return std::unexpected(galay::ssl::SslError(galay::ssl::SslErrorCode::kUnknown));
         }
         co_return co_await m_socket->handshake();
-    }
-
-    bool is_handshake_completed() const {
-        if (!m_socket) {
-            return false;
-        }
-        return m_socket->is_handshake_completed();
     }
 
 private:
@@ -340,20 +359,25 @@ private:
 
     void init_ssl_context() {
         if (!m_ssl_ctx.is_valid()) {
+            m_ssl_init_error = galay::ssl::SslError::from_open_ssl(
+                galay::ssl::SslErrorCode::kContextCreateFailed);
             m_ssl_context_ready = false;
             return;
         }
+        m_ssl_init_error.reset();
         m_ssl_context_ready = true;
 
         if (!m_wss_config.ca_path.empty()) {
             auto result = m_ssl_ctx.load_ca_certificate(m_wss_config.ca_path);
             if (!result) {
+                m_ssl_init_error = result.error();
                 m_ssl_context_ready = false;
                 return;
             }
         } else if (m_wss_config.verify_peer) {
             auto default_ca_res = m_ssl_ctx.use_default_ca();
             if (!default_ca_res) {
+                m_ssl_init_error = default_ca_res.error();
                 m_ssl_context_ready = false;
                 return;
             }
@@ -369,6 +393,7 @@ private:
 
     WssClientConfig m_wss_config;
     galay::ssl::SslContext m_ssl_ctx;
+    std::optional<galay::ssl::SslError> m_ssl_init_error;
     bool m_ssl_context_ready = true;
 };
 

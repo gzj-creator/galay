@@ -37,13 +37,12 @@ namespace galay::rpc
 
 using namespace galay::kernel;
 using namespace galay::async;
-using ::galay::utils::RingBufferBackendStrategy;
 using ::galay::utils::RingBuffer;
 
 
 // 前向声明
-template<typename SocketType, RingBufferBackendStrategy Strategy> class RpcConnImpl;
-template<typename SocketType, RingBufferBackendStrategy Strategy> class RpcReaderImpl;
+template<typename SocketType> class RpcConnImpl;
+template<typename SocketType> class RpcReaderImpl;
 template<typename SocketType> class RpcWriterImpl;
 
 /// @brief RPC连接默认环形缓冲区大小（64KB）
@@ -520,13 +519,12 @@ using RpcAwaitableResult = std::expected<bool, RpcError>;
  *
  * @details 从RingBuffer中逐步读取并解析完整的RPC请求消息。
  */
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
-class RpcRequestReadState : public RpcRingBufferReadStateBase<RpcAwaitableResult, Strategy>
+class RpcRequestReadState : public RpcRingBufferReadStateBase<RpcAwaitableResult>
 {
 public:
-    using Base = RpcRingBufferReadStateBase<RpcAwaitableResult, Strategy>;
+    using Base = RpcRingBufferReadStateBase<RpcAwaitableResult>;
 
-    RpcRequestReadState(RingBuffer<Strategy, std::dynamic_extent>& ring_buffer,
+    RpcRequestReadState(RpcRingBuffer& ring_buffer,
                         const RpcReaderSetting& setting,
                         RpcRequest& request)
         : Base(ring_buffer)
@@ -625,13 +623,12 @@ private:
  *
  * @details 从RingBuffer中逐步读取并解析完整的RPC响应消息。
  */
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
-class RpcResponseReadState : public RpcRingBufferReadStateBase<RpcAwaitableResult, Strategy>
+class RpcResponseReadState : public RpcRingBufferReadStateBase<RpcAwaitableResult>
 {
 public:
-    using Base = RpcRingBufferReadStateBase<RpcAwaitableResult, Strategy>;
+    using Base = RpcRingBufferReadStateBase<RpcAwaitableResult>;
 
-    RpcResponseReadState(RingBuffer<Strategy, std::dynamic_extent>& ring_buffer,
+    RpcResponseReadState(RpcRingBuffer& ring_buffer,
                          const RpcReaderSetting& setting,
                          RpcResponse& response)
         : Base(ring_buffer)
@@ -734,13 +731,12 @@ private:
  *
  * @details 仅从RingBuffer中读取并解析RPC消息头（16字节）。
  */
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
-class RpcHeaderReadState : public RpcRingBufferReadStateBase<RpcAwaitableResult, Strategy>
+class RpcHeaderReadState : public RpcRingBufferReadStateBase<RpcAwaitableResult>
 {
 public:
-    using Base = RpcRingBufferReadStateBase<RpcAwaitableResult, Strategy>;
+    using Base = RpcRingBufferReadStateBase<RpcAwaitableResult>;
 
-    RpcHeaderReadState(RingBuffer<Strategy, std::dynamic_extent>& ring_buffer, RpcHeader& header)
+    RpcHeaderReadState(RpcRingBuffer& ring_buffer, RpcHeader& header)
         : Base(ring_buffer)
         , m_header(&header)
     {
@@ -778,11 +774,10 @@ private:
  *
  * @details 从RingBuffer中读取指定长度的消息体数据。
  */
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
-class RpcBodyReadState : public RpcRingBufferReadStateBase<RpcAwaitableResult, Strategy>
+class RpcBodyReadState : public RpcRingBufferReadStateBase<RpcAwaitableResult>
 {
 public:
-    using Base = RpcRingBufferReadStateBase<RpcAwaitableResult, Strategy>;
+    using Base = RpcRingBufferReadStateBase<RpcAwaitableResult>;
 
     /**
      * @brief 构造消息体读取状态
@@ -790,7 +785,7 @@ public:
      * @param body 输出缓冲区
      * @param body_len 要读取的体长度
      */
-    RpcBodyReadState(RingBuffer<Strategy, std::dynamic_extent>& ring_buffer, char* body, size_t body_len)
+    RpcBodyReadState(RpcRingBuffer& ring_buffer, char* body, size_t body_len)
         : Base(ring_buffer)
         , m_body(body)
         , m_body_len(body_len)
@@ -1099,15 +1094,14 @@ private:
     bool m_iovecs_bound = false;
 };
 
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 class RpcBatchMessagesReadBase
-    : public RpcRingBufferReadStateBase<std::expected<size_t, RpcError>, Strategy>
+    : public RpcRingBufferReadStateBase<std::expected<size_t, RpcError>>
 {
 public:
     using ResultType = std::expected<size_t, RpcError>;
-    using Base = RpcRingBufferReadStateBase<ResultType, Strategy>;
+    using Base = RpcRingBufferReadStateBase<ResultType>;
 
-    RpcBatchMessagesReadBase(RingBuffer<Strategy, std::dynamic_extent>& ring_buffer,
+    RpcBatchMessagesReadBase(RpcRingBuffer& ring_buffer,
                              const RpcReaderSetting& setting)
         : Base(ring_buffer)
         , m_setting(&setting) {}
@@ -1157,14 +1151,14 @@ protected:
     bool m_reading_oversized = false;
 };
 
-template<typename Visitor, RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
-class RpcRequestsReadState : public RpcBatchMessagesReadBase<Strategy>
+template<typename Visitor>
+class RpcRequestsReadState : public RpcBatchMessagesReadBase
 {
-    using Base = RpcBatchMessagesReadBase<Strategy>;
+    using Base = RpcBatchMessagesReadBase;
 public:
     using typename Base::ResultType;
 
-    RpcRequestsReadState(RingBuffer<Strategy, std::dynamic_extent>& ring_buffer,
+    RpcRequestsReadState(RpcRingBuffer& ring_buffer,
                          const RpcReaderSetting& setting,
                          Visitor&& visitor)
         : Base(ring_buffer, setting)
@@ -1240,14 +1234,14 @@ private:
     std::vector<RpcMetadataEntryView> m_meta_scratch;
 };
 
-template<typename Visitor, RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
-class RpcResponsesReadState : public RpcBatchMessagesReadBase<Strategy>
+template<typename Visitor>
+class RpcResponsesReadState : public RpcBatchMessagesReadBase
 {
-    using Base = RpcBatchMessagesReadBase<Strategy>;
+    using Base = RpcBatchMessagesReadBase;
 public:
     using typename Base::ResultType;
 
-    RpcResponsesReadState(RingBuffer<Strategy, std::dynamic_extent>& ring_buffer,
+    RpcResponsesReadState(RpcRingBuffer& ring_buffer,
                           const RpcReaderSetting& setting,
                           Visitor&& visitor)
         : Base(ring_buffer, setting)
@@ -1543,15 +1537,15 @@ private:
  * @details 支持超时控制的RPC请求接收协程等待体。
  * @tparam SocketType Socket类型
  */
-template<typename SocketType, RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
+template<typename SocketType>
 class GetRpcRequestAwaitable
-    : public ForwardingAwaitable<GetRpcRequestAwaitable<SocketType, Strategy>>
-    , public TimeoutSupport<GetRpcRequestAwaitable<SocketType, Strategy>>
+    : public ForwardingAwaitable<GetRpcRequestAwaitable<SocketType>>
+    , public TimeoutSupport<GetRpcRequestAwaitable<SocketType>>
 {
 public:
-    friend class ForwardingAwaitable<GetRpcRequestAwaitable<SocketType, Strategy>>;
+    friend class ForwardingAwaitable<GetRpcRequestAwaitable<SocketType>>;
     using Result = detail::RpcAwaitableResult;
-    using ReadState = detail::RpcRequestReadState<Strategy>;
+    using ReadState = detail::RpcRequestReadState;
 
     /**
      * @brief 构造请求接收等待体
@@ -1560,7 +1554,7 @@ public:
      * @param request 输出请求对象
      * @param socket Socket引用
      */
-    GetRpcRequestAwaitable(RingBuffer<Strategy, std::dynamic_extent>& ring_buffer,
+    GetRpcRequestAwaitable(RpcRingBuffer& ring_buffer,
                            const RpcReaderSetting& setting,
                            RpcRequest& request,
                            SocketType& socket)
@@ -1589,15 +1583,15 @@ private:
  * @details 支持超时控制的RPC响应接收协程等待体。
  * @tparam SocketType Socket类型
  */
-template<typename SocketType, RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
+template<typename SocketType>
 class GetRpcResponseAwaitable
-    : public ForwardingAwaitable<GetRpcResponseAwaitable<SocketType, Strategy>>
-    , public TimeoutSupport<GetRpcResponseAwaitable<SocketType, Strategy>>
+    : public ForwardingAwaitable<GetRpcResponseAwaitable<SocketType>>
+    , public TimeoutSupport<GetRpcResponseAwaitable<SocketType>>
 {
 public:
-    friend class ForwardingAwaitable<GetRpcResponseAwaitable<SocketType, Strategy>>;
+    friend class ForwardingAwaitable<GetRpcResponseAwaitable<SocketType>>;
     using Result = detail::RpcAwaitableResult;
-    using ReadState = detail::RpcResponseReadState<Strategy>;
+    using ReadState = detail::RpcResponseReadState;
 
     /**
      * @brief 构造响应接收等待体
@@ -1606,7 +1600,7 @@ public:
      * @param response 输出响应对象
      * @param socket Socket引用
      */
-    GetRpcResponseAwaitable(RingBuffer<Strategy, std::dynamic_extent>& ring_buffer,
+    GetRpcResponseAwaitable(RpcRingBuffer& ring_buffer,
                             const RpcReaderSetting& setting,
                             RpcResponse& response,
                             SocketType& socket)
@@ -1755,15 +1749,15 @@ private:
  * @details 仅读取RPC消息头的协程等待体，支持超时控制。
  * @tparam SocketType Socket类型
  */
-template<typename SocketType, RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
+template<typename SocketType>
 class GetRpcHeaderAwaitable
-    : public ForwardingAwaitable<GetRpcHeaderAwaitable<SocketType, Strategy>>
-    , public TimeoutSupport<GetRpcHeaderAwaitable<SocketType, Strategy>>
+    : public ForwardingAwaitable<GetRpcHeaderAwaitable<SocketType>>
+    , public TimeoutSupport<GetRpcHeaderAwaitable<SocketType>>
 {
 public:
-    friend class ForwardingAwaitable<GetRpcHeaderAwaitable<SocketType, Strategy>>;
+    friend class ForwardingAwaitable<GetRpcHeaderAwaitable<SocketType>>;
     using Result = detail::RpcAwaitableResult;
-    using ReadState = detail::RpcHeaderReadState<Strategy>;
+    using ReadState = detail::RpcHeaderReadState;
 
     /**
      * @brief 构造消息头读取等待体
@@ -1771,7 +1765,7 @@ public:
      * @param header 输出消息头
      * @param socket Socket引用
      */
-    GetRpcHeaderAwaitable(RingBuffer<Strategy, std::dynamic_extent>& ring_buffer, RpcHeader& header, SocketType& socket)
+    GetRpcHeaderAwaitable(RpcRingBuffer& ring_buffer, RpcHeader& header, SocketType& socket)
         : m_inner(
             AwaitableBuilder<Result>::from_state_machine(
                 socket.controller(),
@@ -1797,15 +1791,15 @@ private:
  * @details 读取指定长度消息体的协程等待体，支持超时控制。
  * @tparam SocketType Socket类型
  */
-template<typename SocketType, RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
+template<typename SocketType>
 class GetRpcBodyAwaitable
-    : public ForwardingAwaitable<GetRpcBodyAwaitable<SocketType, Strategy>>
-    , public TimeoutSupport<GetRpcBodyAwaitable<SocketType, Strategy>>
+    : public ForwardingAwaitable<GetRpcBodyAwaitable<SocketType>>
+    , public TimeoutSupport<GetRpcBodyAwaitable<SocketType>>
 {
 public:
-    friend class ForwardingAwaitable<GetRpcBodyAwaitable<SocketType, Strategy>>;
+    friend class ForwardingAwaitable<GetRpcBodyAwaitable<SocketType>>;
     using Result = detail::RpcAwaitableResult;
-    using ReadState = detail::RpcBodyReadState<Strategy>;
+    using ReadState = detail::RpcBodyReadState;
 
     /**
      * @brief 构造消息体读取等待体
@@ -1814,7 +1808,7 @@ public:
      * @param body_len 要读取的体长度
      * @param socket Socket引用
      */
-    GetRpcBodyAwaitable(RingBuffer<Strategy, std::dynamic_extent>& ring_buffer, char* body, size_t body_len, SocketType& socket)
+    GetRpcBodyAwaitable(RpcRingBuffer& ring_buffer, char* body, size_t body_len, SocketType& socket)
         : m_inner(
             AwaitableBuilder<Result>::from_state_machine(
                 socket.controller(),
@@ -1865,16 +1859,14 @@ private:
 };
 
 template<typename SocketType,
-         typename Visitor,
-         RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
+         typename Visitor>
 using GetRpcRequestsAwaitable =
-    RpcRingReadStateAwaitable<detail::RpcRequestsReadState<Visitor, Strategy>>;
+    RpcRingReadStateAwaitable<detail::RpcRequestsReadState<Visitor>>;
 
 template<typename SocketType,
-         typename Visitor,
-         RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
+         typename Visitor>
 using GetRpcResponsesAwaitable =
-    RpcRingReadStateAwaitable<detail::RpcResponsesReadState<Visitor, Strategy>>;
+    RpcRingReadStateAwaitable<detail::RpcResponsesReadState<Visitor>>;
 
 /**
  * @brief 零堆分配底层完整写等待体适配器（直接包裹 Socket::write_all / writev_all）
@@ -1967,12 +1959,12 @@ private:
  * @details 提供从连接中读取RPC请求、响应、消息头和消息体的接口。
  * @tparam SocketType Socket类型
  */
-template<typename SocketType, RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
+template<typename SocketType>
 class RpcReaderImpl
 {
 public:
-    using GetHeaderAwaitable = GetRpcHeaderAwaitable<SocketType, Strategy>;  ///< 消息头读取等待体类型
-    using GetBodyAwaitable = GetRpcBodyAwaitable<SocketType, Strategy>;      ///< 消息体读取等待体类型
+    using GetHeaderAwaitable = GetRpcHeaderAwaitable<SocketType>;  ///< 消息头读取等待体类型
+    using GetBodyAwaitable = GetRpcBodyAwaitable<SocketType>;      ///< 消息体读取等待体类型
 
     /**
      * @brief 构造读取器
@@ -1980,7 +1972,7 @@ public:
      * @param setting 读取配置
      * @param socket Socket引用
      */
-    RpcReaderImpl(RingBuffer<Strategy, std::dynamic_extent>& ring_buffer, const RpcReaderSetting& setting, SocketType& socket)
+    RpcReaderImpl(RpcRingBuffer& ring_buffer, const RpcReaderSetting& setting, SocketType& socket)
         : m_ring_buffer(ring_buffer)
         , m_setting(setting)
         , m_socket(socket)
@@ -2006,8 +1998,8 @@ public:
      * @param request 输出请求对象
      * @return 等待体，co_await返回后表示请求已完整解析
      */
-    GetRpcRequestAwaitable<SocketType, Strategy> get_request(RpcRequest& request) {
-        return GetRpcRequestAwaitable<SocketType, Strategy>(m_ring_buffer, m_setting, request, m_socket);
+    GetRpcRequestAwaitable<SocketType> get_request(RpcRequest& request) {
+        return GetRpcRequestAwaitable<SocketType>(m_ring_buffer, m_setting, request, m_socket);
     }
 
     /**
@@ -2015,8 +2007,8 @@ public:
      * @param response 输出响应对象
      * @return 等待体
      */
-    GetRpcResponseAwaitable<SocketType, Strategy> get_response(RpcResponse& response) {
-        return GetRpcResponseAwaitable<SocketType, Strategy>(m_ring_buffer, m_setting, response, m_socket);
+    GetRpcResponseAwaitable<SocketType> get_response(RpcResponse& response) {
+        return GetRpcResponseAwaitable<SocketType>(m_ring_buffer, m_setting, response, m_socket);
     }
 
     /**
@@ -2024,8 +2016,8 @@ public:
      */
     template<typename Visitor>
         requires detail::RpcRequestViewVisitor<std::decay_t<Visitor>>
-    GetRpcRequestsAwaitable<SocketType, std::decay_t<Visitor>, Strategy> get_requests(Visitor&& visitor) {
-        return GetRpcRequestsAwaitable<SocketType, std::decay_t<Visitor>, Strategy>(
+    GetRpcRequestsAwaitable<SocketType, std::decay_t<Visitor>> get_requests(Visitor&& visitor) {
+        return GetRpcRequestsAwaitable<SocketType, std::decay_t<Visitor>>(
             m_socket.controller(), m_ring_buffer, m_setting, std::forward<Visitor>(visitor));
     }
 
@@ -2034,8 +2026,8 @@ public:
      */
     template<typename Visitor>
         requires detail::RpcResponseViewVisitor<std::decay_t<Visitor>>
-    GetRpcResponsesAwaitable<SocketType, std::decay_t<Visitor>, Strategy> get_responses(Visitor&& visitor) {
-        return GetRpcResponsesAwaitable<SocketType, std::decay_t<Visitor>, Strategy>(
+    GetRpcResponsesAwaitable<SocketType, std::decay_t<Visitor>> get_responses(Visitor&& visitor) {
+        return GetRpcResponsesAwaitable<SocketType, std::decay_t<Visitor>>(
             m_socket.controller(), m_ring_buffer, m_setting, std::forward<Visitor>(visitor));
     }
 
@@ -2059,7 +2051,7 @@ public:
     }
 
 private:
-    RingBuffer<Strategy, std::dynamic_extent>& m_ring_buffer;    ///< 环形缓冲区引用
+    RpcRingBuffer& m_ring_buffer;    ///< 环形缓冲区引用
     const RpcReaderSetting& m_setting;      ///< 读取配置引用
     SocketType& m_socket;                   ///< Socket引用
 };
@@ -2078,12 +2070,10 @@ public:
 
     /**
      * @brief 构造写入器
-     * @param setting 写入配置
      * @param socket Socket引用
      */
-    RpcWriterImpl(const RpcWriterSetting& setting, SocketType& socket)
-        : m_setting(setting)
-        , m_socket(socket)
+    explicit RpcWriterImpl(SocketType& socket) noexcept
+        : m_socket(socket)
     {
     }
 
@@ -2093,8 +2083,7 @@ private:
 public:
 
     RpcWriterImpl(RpcWriterImpl&& other) noexcept
-        : m_setting(other.m_setting)
-        , m_socket(other.m_socket)
+        : m_socket(other.m_socket)
     {
     }
 
@@ -2180,7 +2169,6 @@ public:
     }
 
 private:
-    const RpcWriterSetting& m_setting;  ///< 写入配置引用
     SocketType& m_socket;               ///< Socket引用
 };
 
@@ -2194,7 +2182,7 @@ using RpcWriter = RpcWriterImpl<AsyncTcpSocket>;
  *
  * @details 封装TCP连接，使用RingBuffer配合readv/writev提供高效IO。
  */
-template<typename SocketType, RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
+template<typename SocketType>
 class RpcConnImpl
 {
 public:
@@ -2204,16 +2192,13 @@ public:
      * @brief 从已有socket构造（服务端使用）
      * @param handle 句柄
      * @param reader_setting 读取器配置
-     * @param writer_setting 写入器配置
      * @param ring_buffer_size 环形缓冲区字节数
      */
     explicit RpcConnImpl(GHandle handle, const RpcReaderSetting& reader_setting = {},
-                         const RpcWriterSetting& writer_setting = {},
                          size_t ring_buffer_size = kDefaultRingBufferSize)
         : m_socket(handle)
         , m_ring_buffer(normalize_ring_buffer_size(ring_buffer_size))
         , m_reader_setting(reader_setting)
-        , m_writer_setting(writer_setting)
     {
         if (auto non_block = m_socket.option().handle_non_block(); !non_block) {
             RPC_LOG_ERROR("[conn] [non-block-failed]", "fd={} msg={}",
@@ -2225,17 +2210,14 @@ public:
      * @brief 创建新连接（客户端使用）
      * @param type IP 地址类型
      * @param reader_setting 读取器配置
-     * @param writer_setting 写入器配置
      * @param ring_buffer_size 环形缓冲区字节数
      */
     explicit RpcConnImpl(IPType type = IPType::IPV4,
                          const RpcReaderSetting& reader_setting = {},
-                         const RpcWriterSetting& writer_setting = {},
                          size_t ring_buffer_size = kDefaultRingBufferSize)
         : m_socket(type)
         , m_ring_buffer(normalize_ring_buffer_size(ring_buffer_size))
         , m_reader_setting(reader_setting)
-        , m_writer_setting(writer_setting)
     {
         if (auto non_block = m_socket.option().handle_non_block(); !non_block) {
             RPC_LOG_ERROR("[conn] [non-block-failed]", "msg={}", non_block.error().message());
@@ -2265,8 +2247,8 @@ public:
      * @brief 获取读取器
      * @return 绑定当前连接的读取器
      */
-    RpcReaderImpl<SocketType, Strategy> get_reader() {
-        return RpcReaderImpl<SocketType, Strategy>(m_ring_buffer, m_reader_setting, m_socket);
+    RpcReaderImpl<SocketType> get_reader() {
+        return RpcReaderImpl<SocketType>(m_ring_buffer, m_reader_setting, m_socket);
     }
 
     /**
@@ -2274,7 +2256,7 @@ public:
      * @return 绑定当前连接的写入器
      */
     RpcWriterImpl<SocketType> get_writer() {
-        return RpcWriterImpl<SocketType>(m_writer_setting, m_socket);
+        return RpcWriterImpl<SocketType>(m_socket);
     }
 
     /**
@@ -2285,9 +2267,9 @@ public:
 
     /**
      * @brief 获取RingBuffer
-     * @return RingBuffer<Strategy, std::dynamic_extent>& 引用
+     * @return RpcRingBuffer& 引用
      */
-    RingBuffer<Strategy, std::dynamic_extent>& ring_buffer() { return m_ring_buffer; }
+    RpcRingBuffer& ring_buffer() { return m_ring_buffer; }
 
     /**
      * @brief 关闭连接
@@ -2306,9 +2288,8 @@ private:
     }
 
     SocketType m_socket;                        ///< 底层Socket
-    RingBuffer<Strategy, std::dynamic_extent> m_ring_buffer;         ///< 环形缓冲区
+    RpcRingBuffer m_ring_buffer;         ///< 环形缓冲区
     RpcReaderSetting m_reader_setting;          ///< 读取配置
-    RpcWriterSetting m_writer_setting;          ///< 写入配置
 };
 
 /// @brief RPC连接类型别名（AsyncTcpSocket）

@@ -48,7 +48,7 @@ bool integration_enabled()
 int main()
 {
     RpcEndpointCache cache;
-    FakeEtcdServiceRegistry fake("/galay/rpc");
+    FakeEtcdServiceRegistry fake;
     if (auto rc = expect(fake.register_endpoint(endpoint()).has_value(),
                          "fake registry register failed")) {
         return rc;

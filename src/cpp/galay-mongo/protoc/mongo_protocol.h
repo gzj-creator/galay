@@ -103,11 +103,6 @@ public:
     static std::expected<MongoMessage, MongoError> extract_message(const char* data,
                                                                   size_t len,
                                                                   size_t& consumed);
-
-    static MongoDocument make_command(std::string db,
-                                     std::string command_name,
-                                     MongoValue command_value,
-                                     MongoDocument arguments = {});
 };
 
 } // namespace galay::mongo::protocol

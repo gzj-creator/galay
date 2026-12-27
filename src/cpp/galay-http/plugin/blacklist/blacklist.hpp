@@ -12,6 +12,8 @@
 #include "../../../galay-kernel/async/async_mutex.h"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <limits>
@@ -144,6 +146,7 @@ public:
     explicit BlackList(BlackListConfig config = BlackListConfig{})
         : m_config(std::move(config)) {
         init_excluded_keys();
+        register_instance_capacity(m_config.max_tracked_entries);
     }
 
     /**
@@ -156,6 +159,45 @@ public:
     explicit BlackList(std::size_t connection_count_limit)
         : m_config(make_limit_config(connection_count_limit)) {
         init_excluded_keys();
+        register_instance_capacity(m_config.max_tracked_entries);
+    }
+
+    BlackList(const BlackList& other)
+        : m_config(other.m_config)
+        , m_excluded_keys(other.m_excluded_keys)
+        , m_has_unparsed_exclude_ip(other.m_has_unparsed_exclude_ip) {
+        register_instance_capacity(m_config.max_tracked_entries);
+    }
+
+    BlackList& operator=(const BlackList& other) {
+        if (this != &other) {
+            m_config = other.m_config;
+            m_excluded_keys = other.m_excluded_keys;
+            m_has_unparsed_exclude_ip = other.m_has_unparsed_exclude_ip;
+            merge_coexisting_capacity(m_config.max_tracked_entries);
+        }
+        return *this;
+    }
+
+    BlackList(BlackList&& other) noexcept
+        : m_config(std::move(other.m_config))
+        , m_excluded_keys(std::move(other.m_excluded_keys))
+        , m_has_unparsed_exclude_ip(other.m_has_unparsed_exclude_ip) {
+        register_instance_capacity(m_config.max_tracked_entries);
+    }
+
+    BlackList& operator=(BlackList&& other) noexcept {
+        if (this != &other) {
+            m_config = std::move(other.m_config);
+            m_excluded_keys = std::move(other.m_excluded_keys);
+            m_has_unparsed_exclude_ip = other.m_has_unparsed_exclude_ip;
+            merge_coexisting_capacity(m_config.max_tracked_entries);
+        }
+        return *this;
+    }
+
+    ~BlackList() override {
+        m_active_instances.fetch_sub(1, std::memory_order_acq_rel);
     }
 
 
@@ -197,7 +239,16 @@ public:
         const bool include_port =
             m_config.client_key_mode == BlackListConfig::ClientKeyMode::IpAndPort;
         const auto host_key = ConnInfoStorage::HostKey::from_host(host, include_port);
-        auto lock_result = co_await m_mutex.lock();
+        const std::size_t global_max =
+            m_effective_max_entries.load(std::memory_order_acquire);
+        const std::size_t shard_idx =
+            (global_max > 0 && global_max < kShardCount)
+                ? 0
+                : (ConnInfoStorage::HostKeyHash{}(host_key) & (kShardCount - 1));
+        const std::size_t target_shard_max = per_shard_capacity(global_max);
+        auto& shard = m_shards[shard_idx];
+
+        auto lock_result = co_await shard.mutex.lock();
         if (!lock_result) {
             HTTP_LOG_ERROR("[blacklist] [lock-fail]",
                            "ip={} close={} error={}",
@@ -217,17 +268,17 @@ public:
             co_return false;
         }
 
-        if (m_storage.max_entries() != m_config.max_tracked_entries) {
-            m_storage.set_max_entries(m_config.max_tracked_entries);
+        if (shard.storage.max_entries() != target_shard_max) [[unlikely]] {
+            shard.storage.set_max_entries(target_shard_max);
         }
-        ConnInfo& conn_info = m_storage.get_or_create_conn_info(host_key);
+        ConnInfo& conn_info = shard.storage.get_or_create_conn_info(host_key);
         const auto now = std::chrono::steady_clock::now();
         const bool allowed = std::visit(
             [&](const auto& policy) {
                 return apply_policy(conn_info, policy, now);
             },
             m_config.policy);
-        m_mutex.unlock();
+        shard.mutex.unlock();
 
         if (!allowed && m_config.close_blocked_socket) {
             auto closed = co_await socket.close();
@@ -250,7 +301,16 @@ public:
      *          accept hook 并发访问 m_storage，属于调用方错误。
      */
     static void clear_conn_info() {
-        m_storage.clear_conn_info();
+        const std::size_t default_shard_max =
+            per_shard_capacity(ConnInfoStorage::kDefaultMaxEntries);
+        for (auto& shard : m_shards) {
+            shard.storage.clear_conn_info();
+            shard.storage.set_max_entries(default_shard_max);
+        }
+        if (m_active_instances.load(std::memory_order_acquire) == 0) {
+            m_effective_max_entries.store(
+                ConnInfoStorage::kDefaultMaxEntries, std::memory_order_release);
+        }
     }
 
 private:
@@ -426,11 +486,58 @@ private:
         return conn_info.ip_conn_times <= policy.max_attempts;
     }
 
+    static constexpr std::size_t kShardCount = 64;
+    static_assert((kShardCount & (kShardCount - 1)) == 0, "kShardCount must be a power of two");
+
+    struct alignas(64) StorageShard {
+        StorageShard() = default;
+        galay::kernel::AsyncMutex mutex;
+        ConnInfoStorage storage;
+    };
+
+    static constexpr std::size_t per_shard_capacity(std::size_t global_max) noexcept {
+        if (global_max == 0) {
+            return 0;
+        }
+        if (global_max < kShardCount) {
+            return global_max;
+        }
+        return (global_max + kShardCount - 1) / kShardCount;
+    }
+
+    static void merge_coexisting_capacity(std::size_t requested) noexcept {
+        std::size_t current = m_effective_max_entries.load(std::memory_order_relaxed);
+        while (true) {
+            const std::size_t desired =
+                (current == 0 || requested == 0) ? 0 : std::max(current, requested);
+            if (desired == current) {
+                return;
+            }
+            if (m_effective_max_entries.compare_exchange_weak(
+                    current,
+                    desired,
+                    std::memory_order_release,
+                    std::memory_order_relaxed)) {
+                return;
+            }
+        }
+    }
+
+    static void register_instance_capacity(std::size_t requested) noexcept {
+        if (m_active_instances.fetch_add(1, std::memory_order_acq_rel) == 0) {
+            m_effective_max_entries.store(requested, std::memory_order_release);
+            return;
+        }
+        merge_coexisting_capacity(requested);
+    }
+
     BlackListConfig m_config;
     std::vector<ConnInfoStorage::HostKey> m_excluded_keys;
     bool m_has_unparsed_exclude_ip = false;
-    inline static ConnInfoStorage m_storage;
-    inline static galay::kernel::AsyncMutex m_mutex;
+    inline static std::array<StorageShard, kShardCount> m_shards;
+    inline static std::atomic<std::size_t> m_effective_max_entries{
+        ConnInfoStorage::kDefaultMaxEntries};
+    inline static std::atomic<std::size_t> m_active_instances{0};
 };
 
 } // namespace galay::http::plugin

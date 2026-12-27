@@ -26,6 +26,7 @@ export extern "C++" {
 #include "../buffer/ring_buffer.hpp"
 #include "../buffer/ring_buffer_scanner.hpp"
 #include "../buffer/type_ring_buffer.hpp"
+#include "../buffer/result_arena.hpp"
 #include "../thread/thread.hpp"
 #include "../resilience/circuit_breaker.hpp"
 #include "../resilience/rate_limiter.hpp"
@@ -49,4 +50,5 @@ export extern "C++" {
 #include "../crypto/salt.hpp"
 #include "../crypto/hmac.hpp"
 #include "../crypto/pbkdf2.hpp"
+#include "../crypto/scram_sha256.hpp"
 }

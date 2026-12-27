@@ -11,8 +11,11 @@
 #include "../protoc/http_request.h"
 #include "../protoc/http_response.h"
 
+#include <concepts>
 #include <map>
 #include <string>
+#include <string_view>
+#include <utility>
 
 namespace galay::http
 {
@@ -54,7 +57,13 @@ public:
      * @param uri 请求 URI
      * @return 返回自身引用，支持链式调用
      */
-    Http1_1RequestBuilder& uri(const std::string& uri);
+    Http1_1RequestBuilder& uri(std::string_view uri);
+
+    template<std::same_as<std::string> S>
+    Http1_1RequestBuilder& uri(S&& uri) {
+        m_request.header().uri() = std::move(uri);
+        return *this;
+    }
 
     /**
      * @brief 添加请求头
@@ -62,7 +71,7 @@ public:
      * @param value 头部值
      * @return 返回自身引用，支持链式调用
      */
-    Http1_1RequestBuilder& header(const std::string& key, const std::string& value);
+    Http1_1RequestBuilder& header(std::string_view key, std::string_view value);
 
     /**
      * @brief 批量添加请求头
@@ -76,49 +85,60 @@ public:
      * @param host 主机名
      * @return 返回自身引用，支持链式调用
      */
-    Http1_1RequestBuilder& host(const std::string& host);
+    Http1_1RequestBuilder& host(std::string_view host);
 
     /**
      * @brief 设置 Content-Type
      * @param content_type 内容类型
      * @return 返回自身引用，支持链式调用
      */
-    Http1_1RequestBuilder& content_type(const std::string& content_type);
+    Http1_1RequestBuilder& content_type(std::string_view content_type);
 
     /**
      * @brief 设置 User-Agent
      * @param user_agent 用户代理
      * @return 返回自身引用，支持链式调用
      */
-    Http1_1RequestBuilder& user_agent(const std::string& user_agent);
+    Http1_1RequestBuilder& user_agent(std::string_view user_agent);
 
     /**
      * @brief 设置 Connection 头
      * @param connection 连接类型（如 "keep-alive" 或 "close"）
      * @return 返回自身引用，支持链式调用
      */
-    Http1_1RequestBuilder& connection(const std::string& connection);
+    Http1_1RequestBuilder& connection(std::string_view connection);
 
     /**
      * @brief 设置请求体
      * @param body 请求体内容
      * @return 返回自身引用，支持链式调用
      */
-    Http1_1RequestBuilder& body(const std::string& body);
+    Http1_1RequestBuilder& body(std::string_view body);
 
     /**
      * @brief 设置请求体（移动语义）
      * @param body 请求体内容
      * @return 返回自身引用，支持链式调用
      */
-    Http1_1RequestBuilder& body(std::string&& body);
+    template<std::same_as<std::string> S>
+    Http1_1RequestBuilder& body(S&& body) {
+        m_body = std::move(body);
+        return *this;
+    }
 
     /**
      * @brief 设置 JSON 请求体（自动设置 Content-Type）
      * @param json JSON 字符串
      * @return 返回自身引用，支持链式调用
      */
-    Http1_1RequestBuilder& json(const std::string& json);
+    Http1_1RequestBuilder& json(std::string_view json);
+
+    template<std::same_as<std::string> S>
+    Http1_1RequestBuilder& json(S&& json) {
+        content_type("application/json; charset=utf-8");
+        m_body = std::move(json);
+        return *this;
+    }
 
     /**
      * @brief 设置表单请求体（自动设置 Content-Type）
@@ -139,13 +159,13 @@ public:
      */
     HttpRequest build_move();
 
-    static Http1_1RequestBuilder get(const std::string& uri, HeaderPair::Mode mode = HeaderPair::Mode::ClientSide);
-    static Http1_1RequestBuilder post(const std::string& uri, HeaderPair::Mode mode = HeaderPair::Mode::ClientSide);
-    static Http1_1RequestBuilder put(const std::string& uri, HeaderPair::Mode mode = HeaderPair::Mode::ClientSide);
-    static Http1_1RequestBuilder del(const std::string& uri, HeaderPair::Mode mode = HeaderPair::Mode::ClientSide);
-    static Http1_1RequestBuilder patch(const std::string& uri, HeaderPair::Mode mode = HeaderPair::Mode::ClientSide);
-    static Http1_1RequestBuilder head(const std::string& uri, HeaderPair::Mode mode = HeaderPair::Mode::ClientSide);
-    static Http1_1RequestBuilder options(const std::string& uri, HeaderPair::Mode mode = HeaderPair::Mode::ClientSide);
+    static Http1_1RequestBuilder get(std::string_view uri, HeaderPair::Mode mode = HeaderPair::Mode::ClientSide);
+    static Http1_1RequestBuilder post(std::string_view uri, HeaderPair::Mode mode = HeaderPair::Mode::ClientSide);
+    static Http1_1RequestBuilder put(std::string_view uri, HeaderPair::Mode mode = HeaderPair::Mode::ClientSide);
+    static Http1_1RequestBuilder del(std::string_view uri, HeaderPair::Mode mode = HeaderPair::Mode::ClientSide);
+    static Http1_1RequestBuilder patch(std::string_view uri, HeaderPair::Mode mode = HeaderPair::Mode::ClientSide);
+    static Http1_1RequestBuilder head(std::string_view uri, HeaderPair::Mode mode = HeaderPair::Mode::ClientSide);
+    static Http1_1RequestBuilder options(std::string_view uri, HeaderPair::Mode mode = HeaderPair::Mode::ClientSide);
 
 private:
     Http1_1RequestBuilder(const Http1_1RequestBuilder&) = delete;
@@ -199,7 +219,7 @@ public:
      * @param value 头部值
      * @return 返回自身引用，支持链式调用
      */
-    Http1_1ResponseBuilder& header(const std::string& key, const std::string& value);
+    Http1_1ResponseBuilder& header(std::string_view key, std::string_view value);
 
     /**
      * @brief 批量添加响应头
@@ -213,42 +233,67 @@ public:
      * @param content_type 内容类型
      * @return 返回自身引用，支持链式调用
      */
-    Http1_1ResponseBuilder& content_type(const std::string& content_type);
+    Http1_1ResponseBuilder& content_type(std::string_view content_type);
 
     /**
      * @brief 设置响应体
      * @param body 响应体内容
      * @return 返回自身引用，支持链式调用
      */
-    Http1_1ResponseBuilder& body(const std::string& body);
+    Http1_1ResponseBuilder& body(std::string_view body);
 
     /**
      * @brief 设置响应体（移动语义）
      * @param body 响应体内容
      * @return 返回自身引用，支持链式调用
      */
-    Http1_1ResponseBuilder& body(std::string&& body);
+    template<std::same_as<std::string> S>
+    Http1_1ResponseBuilder& body(S&& body) {
+        m_body = std::move(body);
+        return *this;
+    }
 
     /**
      * @brief 设置 JSON 响应体（自动设置 Content-Type）
      * @param json JSON 字符串
      * @return 返回自身引用，支持链式调用
      */
-    Http1_1ResponseBuilder& json(const std::string& json);
+    Http1_1ResponseBuilder& json(std::string_view json);
+
+    template<std::same_as<std::string> S>
+    Http1_1ResponseBuilder& json(S&& json) {
+        content_type("application/json; charset=utf-8");
+        m_body = std::move(json);
+        return *this;
+    }
 
     /**
      * @brief 设置 HTML 响应体（自动设置 Content-Type）
      * @param html HTML 字符串
      * @return 返回自身引用，支持链式调用
      */
-    Http1_1ResponseBuilder& html(const std::string& html);
+    Http1_1ResponseBuilder& html(std::string_view html);
+
+    template<std::same_as<std::string> S>
+    Http1_1ResponseBuilder& html(S&& html) {
+        content_type("text/html; charset=utf-8");
+        m_body = std::move(html);
+        return *this;
+    }
 
     /**
      * @brief 设置纯文本响应体（自动设置 Content-Type）
      * @param text 文本内容
      * @return 返回自身引用，支持链式调用
      */
-    Http1_1ResponseBuilder& text(const std::string& text);
+    Http1_1ResponseBuilder& text(std::string_view text);
+
+    template<std::same_as<std::string> S>
+    Http1_1ResponseBuilder& text(S&& text) {
+        content_type("text/plain; charset=utf-8");
+        m_body = std::move(text);
+        return *this;
+    }
 
     /**
      * @brief 构建 HttpResponse 对象

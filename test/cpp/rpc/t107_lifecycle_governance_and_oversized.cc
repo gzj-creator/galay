@@ -77,15 +77,15 @@ bool test_saturating_deadline_and_governance_half_open()
 
     RpcGovernanceController gov(policy);
 
-    auto first = gov.try_acquire();
+    auto first = gov.try_acquire_permit();
     if (!require_cond(first.has_value(), "initial acquire failed")) {
         return false;
     }
-    gov.on_failure();
-    gov.release();
+    gov.on_failure(*first);
+    gov.release(*first);
 
     // 首次观测到 Open 状态返回 kCircuitOpen。
-    auto open_obs = gov.try_acquire();
+    auto open_obs = gov.try_acquire_permit();
     if (!require_cond(!open_obs.has_value() && open_obs.error().code() == RpcErrorCode::kCircuitOpen,
                       "expected kCircuitOpen on initial open observation")) {
         return false;
@@ -96,16 +96,16 @@ bool test_saturating_deadline_and_governance_half_open()
     rate_policy.rate_limit.refill_per_second = 10.0;
     RpcGovernanceController gov_rate(rate_policy);
 
-    auto first_rate = gov_rate.try_acquire();
+    auto first_rate = gov_rate.try_acquire_permit();
     if (!require_cond(first_rate.has_value(), "gov_rate initial acquire failed")) {
         return false;
     }
-    gov_rate.on_failure();
-    gov_rate.release();
-    (void)gov_rate.try_acquire(); // 首次观测 Open
+    gov_rate.on_failure(*first_rate);
+    gov_rate.release(*first_rate);
+    (void)gov_rate.try_acquire_permit(); // 首次观测 Open
 
     // 令牌尚未补满时立即调用：必须返回 kRateLimited，且不得消耗 HalfOpen 唯一探针机会！
-    auto rate_blocked = gov_rate.try_acquire();
+    auto rate_blocked = gov_rate.try_acquire_permit();
     if (!require_cond(!rate_blocked.has_value() &&
                           rate_blocked.error().code() == RpcErrorCode::kRateLimited,
                       "expected kRateLimited before token refill")) {
@@ -113,20 +113,20 @@ bool test_saturating_deadline_and_governance_half_open()
     }
 
     std::this_thread::sleep_for(std::chrono::milliseconds(130));
-    auto probe = gov_rate.try_acquire();
+    auto probe = gov_rate.try_acquire_permit();
     if (!require_cond(probe.has_value(), "HalfOpen probe was permanently blocked")) {
         return false;
     }
-    gov_rate.on_success();
-    gov_rate.release();
+    gov_rate.on_success(*probe);
+    gov_rate.release(*probe);
 
     std::this_thread::sleep_for(std::chrono::milliseconds(130));
-    auto closed_again = gov_rate.try_acquire();
+    auto closed_again = gov_rate.try_acquire_permit();
     if (!require_cond(closed_again.has_value(), "breaker did not recover to Closed")) {
         return false;
     }
-    gov_rate.on_success();
-    gov_rate.release();
+    gov_rate.on_success(*closed_again);
+    gov_rate.release(*closed_again);
     return true;
 }
 
@@ -352,11 +352,11 @@ Task<bool> run_stream_checks(uint16_t port)
         append_to_ring_buffer(rb, bytes2);
 
         StreamMessage reused;
-        galay::rpc::detail::StreamMessageReadState<galay::utils::RingBufferBackendStrategy::Vector> state1(rb, reused);
+        galay::rpc::detail::StreamMessageReadState state1(rb, reused);
         if (!state1.parse_from_ring_buffer() || !reused.is_end()) {
             co_return false;
         }
-        galay::rpc::detail::StreamMessageReadState<galay::utils::RingBufferBackendStrategy::Vector> state2(rb, reused);
+        galay::rpc::detail::StreamMessageReadState state2(rb, reused);
         if (!state2.parse_from_ring_buffer() || reused.is_end() ||
             !reused.payload_equals("next-chunk")) {
             std::cerr << "StreamMessage::is_end() was not reset on subsequent frame\n";
@@ -616,7 +616,7 @@ bool test_p1_rpc_pool_channel_registry_stream_limits_and_metadata_regressions()
         }
 
         // Verify EtcdServiceRegistry / FakeEtcdServiceRegistry watch callback can reentrantly unwatch/watch without deadlock
-        FakeEtcdServiceRegistry fake_reg("/galay/test");
+        FakeEtcdServiceRegistry fake_reg;
         if (!require_cond(fake_reg.register_endpoint(fresh_ep).has_value(), "fake register failed")) {
             return false;
         }
@@ -637,11 +637,11 @@ bool test_p1_rpc_pool_channel_registry_stream_limits_and_metadata_regressions()
 
     // 7. P1-56: 16-byte oversized header claiming 8MB body must only allocate progressive 64KB chunk initially
     {
-        RingBuffer<RingBufferBackendStrategy::Vector, std::dynamic_extent> rb(4096);
+        RpcRingBuffer rb(4096);
         RpcReaderSetting setting;
         setting.max_message_size = 16 * 1024 * 1024;
         RpcResponse out_resp;
-        galay::rpc::detail::RpcResponseReadState<> state(rb, setting, out_resp);
+        galay::rpc::detail::RpcResponseReadState state(rb, setting, out_resp);
 
         RpcHeader hdr;
         hdr.m_magic = RPC_MAGIC;
@@ -806,7 +806,7 @@ bool test_p2_governance_epoch_retry_overflow_discovery_and_control_cap()
 
         // Single-message state
         {
-            RingBuffer<RingBufferBackendStrategy::Vector, std::dynamic_extent> rb(4096);
+            RpcRingBuffer rb(4096);
             std::array<struct iovec, 2> wiov{};
             const size_t wcnt = rb.get_write_iovecs(wiov);
             if (!require_cond(wcnt > 0 && wiov[0].iov_len >= RPC_HEADER_SIZE, "P2-55: rb write window failed")) {
@@ -816,7 +816,7 @@ bool test_p2_governance_epoch_retry_overflow_discovery_and_control_cap()
             rb.produce(RPC_HEADER_SIZE);
 
             StreamMessage msg;
-            galay::rpc::detail::StreamMessageReadState<> state(rb, msg, lim);
+            galay::rpc::detail::StreamMessageReadState state(rb, msg, lim);
             const bool done = state.parse_from_ring_buffer();
             auto res = state.take_result();
             if (!require_cond(done && !res.has_value() &&
@@ -828,7 +828,7 @@ bool test_p2_governance_epoch_retry_overflow_discovery_and_control_cap()
 
         // Batch view state
         {
-            RingBuffer<RingBufferBackendStrategy::Vector, std::dynamic_extent> rb(4096);
+            RpcRingBuffer rb(4096);
             std::array<struct iovec, 2> wiov{};
             (void)rb.get_write_iovecs(wiov);
             std::memcpy(wiov[0].iov_base, raw_hdr, RPC_HEADER_SIZE);

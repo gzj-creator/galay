@@ -395,6 +395,7 @@ public:
 
         std::vector<std::shared_ptr<LogSink>> sinks; ///< Sink 列表
         mutable std::atomic<std::uint32_t> refs{1};  ///< 侵入式无锁引用计数
+        mutable const SinkSnapshot* retired_next{nullptr}; ///< 无锁退休日链指针
 
     private:
         SinkSnapshot(const SinkSnapshot&) = delete;
@@ -511,10 +512,12 @@ private:
     Logger& operator=(const Logger&) = delete;
 
     void replace_sink_snapshot(const SinkSnapshot* next) noexcept;
+    void collect_retired_snapshots() noexcept;
 
     std::mutex m_mutex;                                              ///< Sink 管理互斥锁
     std::atomic<const SinkSnapshot*> m_sink_snapshot{nullptr};       ///< 当前活跃的 Sink 快照（原生无锁指针）
     mutable std::atomic<std::uint32_t> m_snapshot_pin_count{0};      ///< 瞬时指针固定计数
+    mutable std::atomic<const SinkSnapshot*> m_retired_snapshots{nullptr}; ///< 待回收的历史快照无锁栈
     std::atomic<LogLevel> m_level;                                   ///< 原子日志级别
 };
 

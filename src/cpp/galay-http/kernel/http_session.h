@@ -63,8 +63,28 @@ struct HttpSessionState {
     HttpSessionState(HttpSessionImpl<SocketType>& session, HttpRequest&& request)
         : m_session(&session)
         , m_request(std::move(request))
-        , m_send_buffer(m_request.to_string())
-        , m_total_received(session.get_ring_buffer().readable()) {}
+        , m_total_received(session.get_ring_buffer().readable())
+    {
+        if constexpr (std::is_same_v<SocketType, AsyncTcpSocket>) {
+            const bool is_chunked = m_request.header().is_chunked();
+            if (!is_chunked) {
+                char len_buf[32];
+                const auto [ptr, ec] =
+                    std::to_chars(len_buf, len_buf + sizeof(len_buf), m_request.body_str().size());
+                if (ec == std::errc{}) {
+                    const HttpErrorCode cl_err =
+                        m_request.header().header_pairs().add_header_pair_if_not_exist(
+                            "Content-Length",
+                            std::string_view(len_buf, static_cast<size_t>(ptr - len_buf)));
+                    (void)cl_err;
+                }
+            }
+            m_request.header().append_to(m_send_buffer);
+            m_include_body_iov = !is_chunked && !m_request.body_str().empty();
+        } else {
+            m_send_buffer = m_request.to_string();
+        }
+    }
 
     /**
      * @brief 从已序列化的请求字符串构造
@@ -80,16 +100,41 @@ struct HttpSessionState {
             request_line.substr(0, request_line.find(' ')));
     }
 
-    bool send_completed() const { ///< 判断请求是否已完全发送
-        return m_send_offset >= m_send_buffer.size();
+    size_t total_send_bytes() const noexcept {
+        return m_send_buffer.size() + (m_include_body_iov ? m_request.body_str().size() : 0);
     }
 
-    const char* send_buffer() const { ///< 获取当前发送缓冲区指针
-        return m_send_buffer.data() + m_send_offset;
+    bool send_completed() const { ///< 判断请求是否已完全发送
+        return m_send_offset >= total_send_bytes();
+    }
+
+    const char* send_buffer() const { ///< 获取当前单段发送缓冲区指针
+        if (m_send_offset < m_send_buffer.size()) {
+            return m_send_buffer.data() + m_send_offset;
+        }
+        return m_request.body_str().data() + (m_send_offset - m_send_buffer.size());
     }
 
     size_t send_remaining() const { ///< 获取剩余待发送字节数
-        return m_send_buffer.size() - m_send_offset;
+        return total_send_bytes() - m_send_offset;
+    }
+
+    size_t prepare_tcp_send_iovecs() noexcept {
+        if (!m_include_body_iov) {
+            return 0;
+        }
+        if (m_send_offset < m_send_buffer.size()) {
+            m_send_iovecs[0] = iovec{
+                const_cast<char*>(m_send_buffer.data() + m_send_offset),
+                m_send_buffer.size() - m_send_offset,
+            };
+            m_send_iovecs[1] = iovec{
+                const_cast<char*>(m_request.body_str().data()),
+                m_request.body_str().size(),
+            };
+            return 2;
+        }
+        return 0;
     }
 
     void on_bytes_sent(size_t sent) { ///< 处理已发送字节数
@@ -320,7 +365,9 @@ struct HttpSessionState {
     std::string m_send_buffer;                                          ///< 发送缓冲区
     size_t m_send_offset = 0;                                           ///< 已发送偏移量
     size_t m_total_received = 0;                                        ///< 已接收总字节数
+    bool m_include_body_iov = false;                                    ///< TCP 是否通过第二段 iovec 直发 m_request.body_str()
     bool m_slow_header_started = false;                                 ///< 慢路径是否已消费当前响应头部分字节
+    std::array<iovec, 2> m_send_iovecs{};                               ///< TCP 2-iovec writev 暂存
     std::vector<iovec> m_parse_iovecs;                                  ///< 解析用 iovec 缓冲
     BorrowedIovecs<2> m_write_iovecs;                                   ///< 接收窗口 iovec
     std::optional<HttpError> m_error;                                   ///< HTTP 错误
@@ -345,6 +392,11 @@ struct HttpSessionTcpMachine {
         }
 
         if (!m_state.send_completed()) {
+            if (const size_t iov_count = m_state.prepare_tcp_send_iovecs(); iov_count == 2) {
+                return MachineAction<result_type>::wait_writev(
+                    m_state.m_send_iovecs.data(),
+                    iov_count);
+            }
             return MachineAction<result_type>::wait_write(
                 m_state.send_buffer(),
                 m_state.send_remaining());
@@ -480,6 +532,26 @@ struct HttpSessionSslMachine {
 };
 #endif
 
+inline std::chrono::milliseconds compute_session_configured_timeout(
+    const HttpReaderSetting& reader_setting,
+    const HttpWriterSetting& writer_setting) noexcept
+{
+    const int send_ms = writer_setting.get_send_timeout();
+    const int recv_ms = reader_setting.get_recv_timeout();
+    const bool send_en = send_ms > 0;
+    const bool recv_en = recv_ms > 0;
+    if (send_en && recv_en) {
+        return std::chrono::milliseconds(send_ms > recv_ms ? send_ms : recv_ms);
+    }
+    if (send_en) {
+        return std::chrono::milliseconds(send_ms);
+    }
+    if (recv_en) {
+        return std::chrono::milliseconds(recv_ms);
+    }
+    return std::chrono::milliseconds(-1);
+}
+
 /**
  * @brief 构建 HTTP 会话异步操作（从 HttpRequest）
  * @tparam SocketType Socket 类型
@@ -491,19 +563,23 @@ template<typename SocketType>
 auto build_session_operation(HttpSessionImpl<SocketType>& session, HttpRequest&& request) {
     using State = HttpSessionState<SocketType>;
     using ResultType = typename State::ResultType;
+    const auto configured_timeout = compute_session_configured_timeout(
+        session.get_reader_setting(), session.get_writer_setting());
 
     if constexpr (std::is_same_v<SocketType, AsyncTcpSocket>) {
-        return AwaitableBuilder<ResultType>::from_state_machine(
-                   session.get_socket().controller(),
-                   HttpSessionTcpMachine<SocketType>(session, std::move(request)))
-            .build();
+        auto inner = AwaitableBuilder<ResultType>::from_state_machine(
+                         session.get_socket().controller(),
+                         HttpSessionTcpMachine<SocketType>(session, std::move(request)))
+                         .build();
+        return HttpConfiguredTimeoutAwaitable<decltype(inner)>(std::move(inner), configured_timeout);
     } else {
 #ifdef GALAY_SSL_FEATURE_ENABLED
-        return galay::ssl::SslAwaitableBuilder<ResultType>::from_state_machine(
-                   session.get_socket().controller(),
-                   &session.get_socket(),
-                   HttpSessionSslMachine<SocketType>(session, std::move(request)))
-            .build();
+        auto inner = galay::ssl::SslAwaitableBuilder<ResultType>::from_state_machine(
+                         session.get_socket().controller(),
+                         &session.get_socket(),
+                         HttpSessionSslMachine<SocketType>(session, std::move(request)))
+                         .build();
+        return HttpConfiguredTimeoutAwaitable<decltype(inner)>(std::move(inner), configured_timeout);
 #else
         static_assert(!sizeof(SocketType), "SSL support is disabled");
 #endif
@@ -521,19 +597,23 @@ template<typename SocketType>
 auto build_session_operation(HttpSessionImpl<SocketType>& session, std::string&& serialized_request) {
     using State = HttpSessionState<SocketType>;
     using ResultType = typename State::ResultType;
+    const auto configured_timeout = compute_session_configured_timeout(
+        session.get_reader_setting(), session.get_writer_setting());
 
     if constexpr (std::is_same_v<SocketType, AsyncTcpSocket>) {
-        return AwaitableBuilder<ResultType>::from_state_machine(
-                   session.get_socket().controller(),
-                   HttpSessionTcpMachine<SocketType>(session, std::move(serialized_request)))
-            .build();
+        auto inner = AwaitableBuilder<ResultType>::from_state_machine(
+                         session.get_socket().controller(),
+                         HttpSessionTcpMachine<SocketType>(session, std::move(serialized_request)))
+                         .build();
+        return HttpConfiguredTimeoutAwaitable<decltype(inner)>(std::move(inner), configured_timeout);
     } else {
 #ifdef GALAY_SSL_FEATURE_ENABLED
-        return galay::ssl::SslAwaitableBuilder<ResultType>::from_state_machine(
-                   session.get_socket().controller(),
-                   &session.get_socket(),
-                   HttpSessionSslMachine<SocketType>(session, std::move(serialized_request)))
-            .build();
+        auto inner = galay::ssl::SslAwaitableBuilder<ResultType>::from_state_machine(
+                         session.get_socket().controller(),
+                         &session.get_socket(),
+                         HttpSessionSslMachine<SocketType>(session, std::move(serialized_request)))
+                         .build();
+        return HttpConfiguredTimeoutAwaitable<decltype(inner)>(std::move(inner), configured_timeout);
 #else
         static_assert(!sizeof(SocketType), "SSL support is disabled");
 #endif
@@ -599,6 +679,11 @@ public:
      * @return const HttpReaderSetting& 引用
      */
     const HttpReaderSetting& get_reader_setting() const { return m_reader_setting; }
+    /**
+     * @brief 获取写入器配置
+     * @return const HttpWriterSetting& 引用
+     */
+    const HttpWriterSetting& get_writer_setting() const { return m_writer_setting; }
 
     /**
      * @brief 发送 GET 请求

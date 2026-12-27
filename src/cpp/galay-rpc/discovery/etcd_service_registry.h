@@ -37,6 +37,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -61,10 +62,7 @@ struct RpcEtcdRegistryConfig {
 
 class FakeEtcdServiceRegistry {
 public:
-    explicit FakeEtcdServiceRegistry(std::string prefix)
-        : m_prefix(std::move(prefix))
-    {
-    }
+    FakeEtcdServiceRegistry() = default;
 
     std::expected<void, RpcError> register_endpoint(const RpcEndpointInfo& endpoint) {
         auto& endpoints = m_services[endpoint.service];
@@ -161,11 +159,37 @@ private:
         }
     }
 
-    std::string m_prefix;
     uint64_t m_next_watcher_id = 0;
     std::unordered_map<std::string, std::vector<RpcEndpointInfo>> m_services;
     std::unordered_map<std::string, std::vector<Watcher>> m_watchers;
 };
+
+namespace detail {
+
+template <typename F>
+inline auto submit_registry_blocking(galay::kernel::BlockingExecutor& executor, F&& func)
+    -> std::expected<galay::kernel::JoinHandle<std::invoke_result_t<std::decay_t<F>&>>, RpcError>
+{
+    using Fn = std::decay_t<F>;
+    using Result = std::invoke_result_t<Fn&>;
+
+    auto completion = std::make_shared<galay::kernel::TaskCompletionState<Result>>();
+    auto submitted = executor.submit([completion, function = Fn(std::forward<F>(func))]() mutable {
+        if constexpr (std::is_void_v<Result>) {
+            std::invoke(function);
+            completion->set_value();
+        } else {
+            completion->set_value(std::invoke(function));
+        }
+    });
+    if (!submitted.has_value()) {
+        return std::unexpected(
+            RpcError(RpcErrorCode::kInternalError, std::string(submitted.error().message())));
+    }
+    return galay::kernel::JoinHandle<Result>(std::move(completion));
+}
+
+} // namespace detail
 
 class EtcdServiceRegistry {
 public:
@@ -175,6 +199,7 @@ public:
     }
 
     ~EtcdServiceRegistry() {
+        m_fallback_executor.stop();
         stop_background_worker();
 #ifdef GALAY_RPC_HAS_ETCD
         std::lock_guard<std::mutex> lock(m_etcd_mutex);
@@ -302,7 +327,7 @@ public:
     }
 
     /**
-     * @brief 非阻塞协程服务发现（通过 Runtime blocking 线程池执行，绝不阻塞 IOScheduler）。
+     * @brief 非阻塞协程服务发现（通过 Runtime 或惰性 BlockingExecutor 执行，绝不阻塞 IOScheduler）。
      */
     galay::kernel::Task<std::expected<std::vector<RpcEndpointInfo>, RpcError>> discover_async(
         std::string service) const {
@@ -324,7 +349,19 @@ public:
             }
             co_return std::move(*joined);
         }
-        co_return discover(service);
+        auto spawned = detail::submit_registry_blocking(
+            m_fallback_executor,
+            [this, svc = std::move(service)]() { return this->discover(svc); });
+        if (!spawned.has_value()) {
+            co_return std::unexpected(std::move(spawned.error()));
+        }
+        auto joined = co_await std::move(*spawned);
+        if (!joined.has_value()) {
+            co_return std::unexpected(
+                RpcError(RpcErrorCode::kInternalError,
+                         std::string(joined.error().message())));
+        }
+        co_return std::move(*joined);
     }
 
     /**
@@ -384,7 +421,7 @@ public:
     }
 
     /**
-     * @brief 非阻塞协程 watch 注册（通过 Runtime blocking 线程池执行，绝不阻塞 IOScheduler）。
+     * @brief 非阻塞协程 watch 注册（通过 Runtime 或惰性 BlockingExecutor 执行，绝不阻塞 IOScheduler）。
      */
     galay::kernel::Task<std::expected<uint64_t, RpcError>> watch_async(
         std::string service,
@@ -408,7 +445,21 @@ public:
             }
             co_return std::move(*joined);
         }
-        co_return watch(service, std::move(event_callback));
+        auto spawned = detail::submit_registry_blocking(
+            m_fallback_executor,
+            [this, svc = std::move(service), cb = std::move(event_callback)]() mutable {
+                return this->watch(svc, std::move(cb));
+            });
+        if (!spawned.has_value()) {
+            co_return std::unexpected(std::move(spawned.error()));
+        }
+        auto joined = co_await std::move(*spawned);
+        if (!joined.has_value()) {
+            co_return std::unexpected(
+                RpcError(RpcErrorCode::kInternalError,
+                         std::string(joined.error().message())));
+        }
+        co_return std::move(*joined);
     }
 
     void unwatch(const std::string& service, uint64_t watch_id) noexcept {
@@ -1060,6 +1111,7 @@ private:
     }
 
     RpcEtcdRegistryConfig m_config;
+    mutable galay::kernel::BlockingExecutor m_fallback_executor{0, 4, std::chrono::milliseconds(5000)};
     // The I/O mutex may be acquired before the watch mutex. Cancellation only
     // takes the watch mutex, which is released before calling etcd or callbacks.
     std::mutex m_watch_mutex;
@@ -1268,6 +1320,7 @@ private:
         std::atomic<bool> alive{true};
         RpcEndpointCache cache;
         std::unordered_map<std::string, uint64_t> watched;
+        galay::kernel::BlockingExecutor fallback_executor{0, 4, std::chrono::milliseconds(5000)};
     };
 
     void unsubscribe_all() noexcept {
@@ -1275,6 +1328,7 @@ private:
             return;
         }
         m_state->alive.store(false, std::memory_order_release);
+        m_state->fallback_executor.stop();
         std::unordered_map<std::string, uint64_t> to_unwatch;
         {
             SpinGuard lock(m_state->cache_lock);
@@ -1406,7 +1460,23 @@ private:
                     }
                 }
             } else {
-                watched = reg->watch(service, std::move(watch_cb));
+                auto spawned = detail::submit_registry_blocking(
+                    state_keepalive->fallback_executor,
+                    [reg, svc = service, cb = std::move(watch_cb)]() mutable {
+                        return reg->watch(svc, std::move(cb));
+                    });
+                if (!spawned.has_value()) {
+                    watched = std::unexpected(std::move(spawned.error()));
+                } else {
+                    auto joined = co_await std::move(*spawned);
+                    if (!joined.has_value()) {
+                        watched = std::unexpected(
+                            RpcError(RpcErrorCode::kInternalError,
+                                     std::string(joined.error().message())));
+                    } else {
+                        watched = std::move(*joined);
+                    }
+                }
             }
 
             if (watched.has_value()) {

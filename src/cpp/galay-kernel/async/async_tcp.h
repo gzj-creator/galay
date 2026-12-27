@@ -556,12 +556,6 @@ public:
         return galay::kernel::CloseAwaitable(std::move(m_controller));
     }
 
-    /*
-     * @brief 获取IO控制器
-     * @return IOController* IO控制器；对象为 moved-from 状态时返回 nullptr
-     */
-    galay::kernel::IOController* get_controller() { return m_controller.get(); }
-
     /**
      * @brief 克隆当前socket，共享底层句柄与IO控制器
      *

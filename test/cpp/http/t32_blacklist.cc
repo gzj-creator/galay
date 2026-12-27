@@ -732,6 +732,79 @@ void test_blacklist_stops_downstream_accept_plugin_and_handler()
     BlackList<AsyncTcpSocket>::clear_conn_info();
 }
 
+void test_sharded_multi_ip_and_heterogeneous_capacity_no_thrash()
+{
+    BlackList<AsyncTcpSocket>::clear_conn_info();
+
+    // R1-51 (5) & R1-56: Coexisting BlackList instances with heterogeneous max_tracked_entries
+    // (small=2 vs large=65536) must not thrash set_max_entries or evict tracked entries on accept,
+    // and distinct IPs across 64 shards must enforce per-IP limits concurrently.
+    BlackListConfig small_cfg;
+    BlackListConfig::IntervalBlockPolicy policy;
+    policy.max_attempts_per_interval = 1;
+    policy.interval = 30s;
+    policy.block_duration = 30s;
+    small_cfg.policy = policy;
+    small_cfg.set_max_tracked_entries(2).auto_close(false);
+
+    BlackListConfig large_cfg = small_cfg;
+    large_cfg.set_max_tracked_entries(65536);
+
+    BlackList<AsyncTcpSocket> small_plugin(small_cfg);
+    BlackList<AsyncTcpSocket> large_plugin(large_cfg);
+
+    auto runtime = RuntimeBuilder().io_scheduler_count(4).parallel_scheduler_count(0).build();
+    if (!runtime.start()) {
+        fail("sharded blacklist runtime start failed");
+    }
+
+    constexpr int kIpCount = 48;
+    std::vector<Host> hosts;
+    hosts.reserve(kIpCount);
+    for (int i = 1; i <= kIpCount; ++i) {
+        hosts.emplace_back(IPType::IPV4, "198.51.100." + std::to_string(i), 2000 + i);
+    }
+
+    // Alternate between large_plugin and small_plugin across 48 distinct IPs:
+    // if small_plugin thrashed set_max_entries(2) on every accept, earlier blocked IPs would be evicted!
+    for (int i = 0; i < kIpCount; ++i) {
+        AsyncTcpSocket sock(IPType::IPV4);
+        auto& active = (i % 2 == 0) ? large_plugin : small_plugin;
+        const auto first_try = runtime.block_on_io(active.handle(runtime, sock, hosts[static_cast<size_t>(i)]));
+        if (!first_try || !*first_try) {
+            runtime.stop();
+            fail("first connection per distinct sharded IP must be allowed");
+        }
+    }
+
+    // Now probe all 48 IPs concurrently across 8 threads: every single IP must remain blocked (0 evictions).
+    std::atomic<int> unexpectedly_allowed{0};
+    std::vector<std::thread> workers;
+    workers.reserve(8);
+    for (int t = 0; t < 8; ++t) {
+        workers.emplace_back([&, t]() {
+            AsyncTcpSocket sock(IPType::IPV4);
+            for (int i = t; i < kIpCount; i += 8) {
+                auto& active = (i % 2 == 0) ? small_plugin : large_plugin;
+                const auto again = runtime.block_on_io(
+                    active.handle(runtime, sock, hosts[static_cast<size_t>(i)]));
+                if (!again || *again) {
+                    unexpectedly_allowed.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+    for (auto& w : workers) {
+        w.join();
+    }
+    runtime.stop();
+
+    if (unexpectedly_allowed.load(std::memory_order_relaxed) != 0) {
+        fail("R1-51/R1-56: sharded BlackList evicted or misrouted blocked IPs under heterogeneous capacities");
+    }
+    BlackList<AsyncTcpSocket>::clear_conn_info();
+}
+
 } // namespace
 
 int main()
@@ -749,6 +822,7 @@ int main()
     test_decay_counter_policy_concurrent_pressure_shares_limit_across_server_loops();
     test_excluded_ip_bypasses_blacklist_but_continues_plugin_chain();
     test_blacklist_stops_downstream_accept_plugin_and_handler();
+    test_sharded_multi_ip_and_heterogeneous_capacity_no_thrash();
 
     std::cout << "T83-BlackList PASS\n";
     return 0;

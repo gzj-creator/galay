@@ -749,7 +749,7 @@ void test_async_with_transaction_commit_and_rollback()
     require(runtime.start().has_value(), "postgres runtime start failed");
     auto* scheduler = runtime.get_io_scheduler(0);
     auto tx_coro_fn = [&]() -> galay::kernel::Task<bool> {
-        AsyncPostgresClient<> client(scheduler);
+        AsyncPostgresClient client(scheduler);
         client.socket() = galay::async::AsyncTcpSocket(::GHandle{.fd = fds[0]});
         if (!client.socket().option().handle_non_block()) {
             if (auto cl = co_await client.close(); !cl || (!cl->has_value() && !client.is_closed())) {
@@ -761,7 +761,7 @@ void test_async_with_transaction_commit_and_rollback()
 
         auto committed = co_await with_transaction(
             client,
-            [](AsyncPostgresClient<>& tx_client)
+            [](AsyncPostgresClient& tx_client)
                 -> galay::kernel::Task<std::expected<int, PostgresError>> {
                 auto q = co_await tx_client.query("INSERT INTO t VALUES (1)");
                 if (!q) co_return std::unexpected(std::move(q.error()));
@@ -771,7 +771,7 @@ void test_async_with_transaction_commit_and_rollback()
 
         auto rolled_back = co_await with_transaction(
             client,
-            [](AsyncPostgresClient<>&)
+            [](AsyncPostgresClient&)
                 -> galay::kernel::Task<std::expected<void, PostgresError>> {
                 co_return std::unexpected(PostgresError(PostgresErrorType::kQuery, "pg-boom"));
             });
@@ -1024,7 +1024,7 @@ void test_ssl_request_codec_and_async_tls_upgrade()
     auto join = runtime.spawn_io(
         [](galay::kernel::IOScheduler* sched, uint16_t target_port, std::string ca_file)
             -> galay::kernel::Task<bool> {
-            AsyncPostgresClient<> client(sched);
+            AsyncPostgresClient client(sched);
             PostgresConfig cfg = PostgresConfig::create("127.0.0.1", target_port, "pguser", "secret", "pgdb");
             cfg.ssl_mode = PostgresSslMode::kVerifyFull;
             cfg.ssl_ca_path = std::move(ca_file);
@@ -1186,7 +1186,7 @@ void test_prepared_cache_and_transaction_guard_state()
     require(runtime.start().has_value(), "postgres runtime start failed");
     auto* scheduler = runtime.get_io_scheduler(0);
     auto prep_coro_fn = [&]() -> galay::kernel::Task<bool> {
-        AsyncPostgresClient<> client(scheduler);
+        AsyncPostgresClient client(scheduler);
         client.socket() = galay::async::AsyncTcpSocket(::GHandle{.fd = fds[0]});
         if (!client.socket().option().handle_non_block()) {
             if (auto cl = co_await client.close(); !cl || (!cl->has_value() && !client.is_closed())) {
@@ -1221,7 +1221,7 @@ void test_prepared_cache_and_transaction_guard_state()
         }
 
         {
-            PostgresTransactionGuard<> guard(client);
+            PostgresTransactionGuard guard(client);
             auto began = co_await guard.begin();
             if (!began || !began->has_value() || !guard.is_active()) {
                 if (auto cl = co_await client.close(); !cl || (!cl->has_value() && !client.is_closed())) {
@@ -1479,7 +1479,7 @@ void test_tls_large_result_ip_san_and_reconnect_clear_tls()
     auto join = runtime.spawn_io(
         [](galay::kernel::IOScheduler* sched, uint16_t target_port, std::string ca_file)
             -> galay::kernel::Task<bool> {
-            AsyncPostgresClient<> client(sched);
+            AsyncPostgresClient client(sched);
 
             // 1) IP-SAN 127.0.0.1 kVerifyFull (empty ssl_server_name) + >16 KB TLS result set
             PostgresConfig cfg1 = PostgresConfig::create("127.0.0.1", target_port, "pguser", "secret", "pgdb");
@@ -1665,7 +1665,7 @@ void test_tls_key_update_deferred_encrypt_close_and_wrap()
         auto* scheduler = runtime.get_io_scheduler(0);
         auto wrap_coro_fn = [&]() -> galay::kernel::Task<bool> {
             // Test close() when m_is_closed == true & socket handle is valid
-            AsyncPostgresClient<> closed_client(scheduler);
+            AsyncPostgresClient closed_client(scheduler);
             closed_client.socket() = galay::async::AsyncTcpSocket(::GHandle{.fd = close_fds[0]});
             if (!closed_client.socket().option().handle_non_block()) {
                 co_return false;
@@ -1680,7 +1680,7 @@ void test_tls_key_update_deferred_encrypt_close_and_wrap()
             // Test wrapped ring buffer + reconnect after error
             AsyncPostgresConfig async_cfg = AsyncPostgresConfig::no_timeout();
             async_cfg.buffer_size = 4096;
-            AsyncPostgresClient<> client(scheduler, async_cfg);
+            AsyncPostgresClient client(scheduler, async_cfg);
             PostgresConfig cfg = PostgresConfig::create("127.0.0.1", port, "pguser", "secret", "pgdb");
             cfg.ssl_mode = PostgresSslMode::kDisable;
             auto conn1 = co_await client.connect(cfg);
@@ -1951,7 +1951,7 @@ void test_tls_key_update_deferred_encrypt_close_and_wrap()
     require(runtime.start().has_value(), "postgres KeyUpdate runtime start failed");
     auto* scheduler = runtime.get_io_scheduler(0);
     auto ku_coro_fn = [&]() -> galay::kernel::Task<bool> {
-        AsyncPostgresClient<> client(scheduler);
+        AsyncPostgresClient client(scheduler);
         PostgresConfig cfg = PostgresConfig::create("127.0.0.1", port, "pguser", "secret", "pgdb");
         cfg.ssl_mode = PostgresSslMode::kVerifyFull;
         cfg.ssl_ca_path = ca_path.string();
@@ -1968,7 +1968,7 @@ void test_tls_key_update_deferred_encrypt_close_and_wrap()
         large_sql.append(70000, 'P');
         large_sql.push_back('\'');
 
-        auto spawn_held = [](AsyncPostgresClient<>* c,
+        auto spawn_held = [](AsyncPostgresClient* c,
                              std::string sql,
                              auto waiter) -> galay::kernel::Task<void> {
             waiter->notify(co_await c->query(sql));

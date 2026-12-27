@@ -100,46 +100,17 @@ public:
      */
     std::expected<galay::tcp::ConnectionId, TcpConnectError>
     connect(net::Ipv4Address remote, uint16_t remote_port, uint32_t entropy, EphemeralPorts range = {}) {
-        if (m_port) {
-            const auto local = select_source_port(m_stack, *m_port, m_context.queue_id(),
-                                                  remote, remote_port, entropy, range);
-            if (!local) {
-                return std::unexpected(TcpConnectError{local.error()});
-            }
-            const auto connected = m_stack.connect(remote, remote_port, *local);
-            if (!connected) {
-                return std::unexpected(TcpConnectError{connected.error()});
-            }
-            return make_connect_ok(*connected);
+        const auto local = m_port
+            ? select_source_port(m_stack, *m_port, m_context.queue_id(), remote, remote_port, entropy, range)
+            : select_source_port(m_stack, remote, remote_port, entropy, range);
+        if (!local) {
+            return std::unexpected(TcpConnectError{local.error()});
         }
-        // 未传入 Port 时仅适用于单队列：直接按 entropy 扫描可用临时端口。
-        if (!range.first || range.first > range.last || !remote_port) {
-            return std::unexpected(TcpConnectError{DpdkError{DpdkErrorCode::kParamInvalid, EINVAL}});
+        const auto connected = m_stack.connect(remote, remote_port, *local);
+        if (!connected) {
+            return std::unexpected(TcpConnectError{connected.error()});
         }
-        const uint32_t count = static_cast<uint32_t>(range.last) - range.first + 1;
-        const uint32_t start = entropy % count;
-        std::optional<uint16_t> reusable_tw;
-        for (uint32_t offset = 0; offset < count; ++offset) {
-            const auto candidate = static_cast<uint16_t>(range.first + (start + offset) % count);
-            if (m_stack.port_available(remote, remote_port, candidate)) {
-                const auto connected = m_stack.connect(remote, remote_port, candidate);
-                if (!connected) {
-                    return std::unexpected(TcpConnectError{connected.error()});
-                }
-                return make_connect_ok(*connected);
-            }
-            if (!reusable_tw && m_stack.port_reusable_time_wait(remote, remote_port, candidate)) {
-                reusable_tw = candidate;
-            }
-        }
-        if (reusable_tw) {
-            const auto connected = m_stack.connect(remote, remote_port, *reusable_tw);
-            if (!connected) {
-                return std::unexpected(TcpConnectError{connected.error()});
-            }
-            return make_connect_ok(*connected);
-        }
-        return std::unexpected(TcpConnectError{DpdkError{DpdkErrorCode::kSourcePortUnavailable, EADDRNOTAVAIL}});
+        return make_connect_ok(*connected);
     }
 
     /// @brief 使用预分桶 O(1) SourcePortPool 启动主动连接。

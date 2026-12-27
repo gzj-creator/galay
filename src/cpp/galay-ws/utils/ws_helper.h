@@ -13,9 +13,71 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 
 namespace galay::websocket
 {
+
+namespace detail
+{
+
+constexpr bool is_ws_header_ascii_space(unsigned char ch) noexcept
+{
+    return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '\f' || ch == '\v';
+}
+
+constexpr unsigned char to_ws_ascii_lower(unsigned char ch) noexcept
+{
+    return (ch >= 'A' && ch <= 'Z') ? static_cast<unsigned char>(ch + ('a' - 'A')) : ch;
+}
+
+inline std::string_view trim_ws_header_ascii(std::string_view value) noexcept
+{
+    size_t begin = 0;
+    size_t end = value.size();
+    while (begin < end && is_ws_header_ascii_space(static_cast<unsigned char>(value[begin]))) {
+        ++begin;
+    }
+    while (end > begin && is_ws_header_ascii_space(static_cast<unsigned char>(value[end - 1]))) {
+        --end;
+    }
+    return value.substr(begin, end - begin);
+}
+
+inline bool equals_ws_ascii_ci(std::string_view lhs, std::string_view rhs) noexcept
+{
+    if (lhs.size() != rhs.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < lhs.size(); ++i) {
+        if (to_ws_ascii_lower(static_cast<unsigned char>(lhs[i])) !=
+            to_ws_ascii_lower(static_cast<unsigned char>(rhs[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool ws_header_contains_token_ci(std::string_view raw,
+                                        std::string_view expected_token) noexcept
+{
+    size_t pos = 0;
+    while (pos < raw.size()) {
+        const size_t comma = raw.find(',', pos);
+        const size_t end = (comma == std::string_view::npos) ? raw.size() : comma;
+        const std::string_view token = trim_ws_header_ascii(raw.substr(pos, end - pos));
+        if (!token.empty() && equals_ws_ascii_ci(token, expected_token)) {
+            return true;
+        }
+        if (comma == std::string_view::npos) {
+            break;
+        }
+        pos = comma + 1;
+    }
+    return false;
+}
+
+} // namespace detail
 
 /**
  * @brief Compute the encoded WebSocket frame header length.

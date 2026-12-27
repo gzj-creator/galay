@@ -7,7 +7,12 @@
 #include <cassert>
 #include <filesystem>
 #include <fstream>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #include <galay/cpp/galay-http/server/http_router.h>
+#include <galay/cpp/galay-http/server/http_server.h>
 #include <galay/cpp/galay-http/server/file_settings.h>
 
 using namespace galay::http;
@@ -253,6 +258,93 @@ void test_backward_compatibility() {
     std::cout << "✓ Test 7 passed!" << std::endl;
 }
 
+void test_r1_24_zero_chunk_sizes_and_sendfile_range_bounds() {
+    std::cout << "\n=== Test 8: R1-24 Zero Chunk Size Clamping & SendFile Range Bounds ===" << std::endl;
+
+    StaticFileSetting zero_cfg;
+    zero_cfg.set_chunk_size(0);
+    zero_cfg.set_send_file_chunk_size(0);
+    assert(zero_cfg.get_chunk_size() == 1);
+    assert(zero_cfg.get_send_file_chunk_size() == 1);
+
+    const fs::path base = fs::temp_directory_path() /
+                          ("galay_t9_r1_24_" + std::to_string(::getpid()));
+    std::error_code ec;
+    fs::remove_all(base, ec);
+    fs::create_directories(base, ec);
+    std::ofstream(base / "data.txt", std::ios::binary) << "0123456789ABCDEF";
+
+    const int probe = ::socket(AF_INET, SOCK_STREAM, 0);
+    assert(probe >= 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = 0;
+    (void)::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    assert(::bind(probe, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    socklen_t len = sizeof(addr);
+    assert(::getsockname(probe, reinterpret_cast<sockaddr*>(&addr), &len) == 0);
+    const uint16_t port = ntohs(addr.sin_port);
+    ::close(probe);
+
+    HttpRouter router;
+    StaticFileSetting chunk0;
+    chunk0.set_transfer_mode(FileTransferMode::CHUNK);
+    chunk0.set_chunk_size(0);
+    router.mount("/chunk0", base.string(), chunk0);
+
+    StaticFileSetting sf0;
+    sf0.set_transfer_mode(FileTransferMode::SENDFILE);
+    sf0.set_send_file_chunk_size(0);
+    router.mount("/sf0", base.string(), sf0);
+
+    HttpServer server(HttpServerBuilder<>()
+        .host("127.0.0.1")
+        .port(port)
+        .io_scheduler_count(1)
+        .build_config());
+    server.start(std::move(router));
+    assert(server.is_running());
+
+    auto do_raw_req = [&](const std::string& raw) -> std::string {
+        const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        assert(fd >= 0);
+        timeval tv{2, 0};
+        (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        sockaddr_in sa{};
+        sa.sin_family = AF_INET;
+        sa.sin_port = htons(port);
+        (void)::inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
+        assert(::connect(fd, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) == 0);
+        (void)::send(fd, raw.data(), raw.size(), 0);
+        std::string resp;
+        char buf[1024];
+        while (true) {
+            const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+            if (n <= 0) break;
+            resp.append(buf, static_cast<size_t>(n));
+        }
+        ::close(fd);
+        return resp;
+    };
+
+    const std::string chunk_resp = do_raw_req(
+        "GET /chunk0/data.txt HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    assert(chunk_resp.find("200 OK") != std::string::npos);
+    assert(chunk_resp.find("0\r\n\r\n") != std::string::npos);
+
+    const std::string range_resp = do_raw_req(
+        "GET /sf0/data.txt HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=2-5\r\nConnection: close\r\n\r\n");
+    server.stop();
+    fs::remove_all(base, ec);
+
+    assert(range_resp.find("206 Partial Content") != std::string::npos);
+    const size_t body_pos = range_resp.find("\r\n\r\n");
+    assert(body_pos != std::string::npos);
+    const std::string range_body = range_resp.substr(body_pos + 4);
+    assert(range_body == "2345");
+    std::cout << "✓ Test 8 passed!" << std::endl;
+}
+
 int main() {
     std::cout << "========================================" << std::endl;
     std::cout << "Static File Transfer Modes Tests" << std::endl;
@@ -266,6 +358,7 @@ int main() {
         test_mount_hardly_with_modes();
         test_config_parameters();
         test_backward_compatibility();
+        test_r1_24_zero_chunk_sizes_and_sendfile_range_bounds();
 
         std::cout << "\n========================================" << std::endl;
         std::cout << "All tests passed! ✓" << std::endl;

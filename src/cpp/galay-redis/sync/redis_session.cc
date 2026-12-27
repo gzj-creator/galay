@@ -7,6 +7,19 @@
 
 namespace galay::redis
 {
+    namespace
+    {
+        [[nodiscard]] constexpr bool is_valid_sync_client_name(std::string_view name) noexcept
+        {
+            for (const unsigned char ch : name) {
+                if (ch <= 0x20U || ch == 0x7FU) {
+                    return false;
+                }
+            }
+            return true;
+        }
+    } // namespace
+
     RedisSession::RedisSession(RedisSessionConfig config)
         : m_config(std::move(config))
         , m_connection(std::make_unique<protocol::Connection>())
@@ -24,10 +37,11 @@ namespace galay::redis
                        m_config.username,
                        m_config.password,
                        m_config.db_index,
-                       m_config.version);
+                       m_config.version,
+                       m_config.client_name);
     }
 
-    // redis://[username:password@]host[:port][/db_index][?version=3]
+    // redis://[username:password@]host[:port][/db_index][?version=3&client_name=app]
     std::expected<void, RedisError> RedisSession::connect(const std::string& url)
     {
         auto parsed = detail::parse_redis_url(url, "redis", 6379);
@@ -37,12 +51,16 @@ namespace galay::redis
         }
 
         const int version = parsed->has_version ? parsed->version : m_config.version;
+        const std::string_view client_name = !parsed->client_name.empty()
+            ? std::string_view(parsed->client_name)
+            : std::string_view(m_config.client_name);
         return connect(parsed->host,
                        parsed->port,
                        parsed->username,
                        parsed->password,
                        parsed->db_index,
-                       version);
+                       version,
+                       client_name);
     }
 
     std::expected<void, RedisError> RedisSession::connect(const std::string& ip,
@@ -50,7 +68,7 @@ namespace galay::redis
                                                           const std::string& username,
                                                           const std::string& password)
     {
-        return connect(ip, port, username, password, 0, m_config.version);
+        return connect(ip, port, username, password, 0, m_config.version, m_config.client_name);
     }
 
     std::expected<void, RedisError> RedisSession::connect(const std::string& ip,
@@ -59,7 +77,7 @@ namespace galay::redis
                                                           const std::string& password,
                                                           int32_t db_index)
     {
-        return connect(ip, port, username, password, db_index, m_config.version);
+        return connect(ip, port, username, password, db_index, m_config.version, m_config.client_name);
     }
 
     std::expected<void, RedisError> RedisSession::connect(const std::string& ip,
@@ -67,7 +85,8 @@ namespace galay::redis
                                                           const std::string& username,
                                                           const std::string& password,
                                                           int32_t db_index,
-                                                          int version)
+                                                          int version,
+                                                          std::string_view client_name)
     {
         if (ip.empty()) {
             return std::unexpected(RedisError(RedisErrorType::kHostInvalid, "Redis host is empty"));
@@ -80,6 +99,11 @@ namespace galay::redis
         }
         if (version != 2 && version != 3) {
             return std::unexpected(RedisError(RedisErrorType::kVersionInvalid, "Unsupported RESP version"));
+        }
+        if (!is_valid_sync_client_name(client_name)) {
+            return std::unexpected(RedisError(
+                RedisErrorType::kInvalid,
+                "Redis client_name must not contain whitespace or control characters"));
         }
         if (!m_connection) {
             m_connection = std::make_unique<protocol::Connection>();
@@ -112,11 +136,21 @@ namespace galay::redis
         if (version == 3) {
             std::string hello_cmd;
             const bool has_credentials = !username.empty() || !password.empty();
-            if (has_credentials) {
+            if (has_credentials && !client_name.empty()) {
+                const std::string_view user = username.empty()
+                    ? std::string_view("default")
+                    : std::string_view(username);
+                const std::array<std::string_view, 6> args{
+                    "3", "AUTH", user, password, "SETNAME", client_name};
+                m_encoder.append_command_fast(hello_cmd, "HELLO", std::span<const std::string_view>(args));
+            } else if (has_credentials) {
                 const std::string_view user = username.empty()
                     ? std::string_view("default")
                     : std::string_view(username);
                 const std::array<std::string_view, 4> args{"3", "AUTH", user, password};
+                m_encoder.append_command_fast(hello_cmd, "HELLO", std::span<const std::string_view>(args));
+            } else if (!client_name.empty()) {
+                const std::array<std::string_view, 3> args{"3", "SETNAME", client_name};
                 m_encoder.append_command_fast(hello_cmd, "HELLO", std::span<const std::string_view>(args));
             } else {
                 const std::array<std::string_view, 1> args{"3"};
@@ -138,26 +172,50 @@ namespace galay::redis
                 }
                 return std::unexpected(RedisError(RedisErrorType::kInvalid, error_msg));
             }
-        } else if (!username.empty() || !password.empty()) {
-            std::string auth_cmd;
-            if (username.empty()) {
-                const std::array<std::string_view, 1> args{password};
-                m_encoder.append_command_fast(auth_cmd, "AUTH", std::span<const std::string_view>(args));
-            } else {
-                const std::array<std::string_view, 2> args{username, password};
-                m_encoder.append_command_fast(auth_cmd, "AUTH", std::span<const std::string_view>(args));
+        } else {
+            if (!username.empty() || !password.empty()) {
+                std::string auth_cmd;
+                if (username.empty()) {
+                    const std::array<std::string_view, 1> args{password};
+                    m_encoder.append_command_fast(auth_cmd, "AUTH", std::span<const std::string_view>(args));
+                } else {
+                    const std::array<std::string_view, 2> args{username, password};
+                    m_encoder.append_command_fast(auth_cmd, "AUTH", std::span<const std::string_view>(args));
+                }
+
+                auto auth_reply = redis_command(auth_cmd);
+                if (!auth_reply || auth_reply->is_error()) {
+                    const std::string error_msg = auth_reply
+                        ? auth_reply->to_error()
+                        : auth_reply.error().message();
+                    REDIS_LOG_ERROR("[client]", "[Authentication failure, error is {}]", error_msg);
+                    m_connection->disconnect();
+                    return std::unexpected(RedisError(RedisErrorType::kAuth, error_msg));
+                }
+                REDIS_LOG_INFO("[client]", "[Authentication success]");
             }
 
-            auto auth_reply = redis_command(auth_cmd);
-            if (!auth_reply || auth_reply->is_error()) {
-                const std::string error_msg = auth_reply
-                    ? auth_reply->to_error()
-                    : auth_reply.error().message();
-                REDIS_LOG_ERROR("[client]", "[Authentication failure, error is {}]", error_msg);
-                m_connection->disconnect();
-                return std::unexpected(RedisError(RedisErrorType::kAuth, error_msg));
+            if (!client_name.empty()) {
+                std::string setname_cmd;
+                const std::array<std::string_view, 2> args{"SETNAME", client_name};
+                m_encoder.append_command_fast(
+                    setname_cmd, "CLIENT", std::span<const std::string_view>(args));
+                auto setname_reply = redis_command(setname_cmd);
+                if (!setname_reply) {
+                    m_connection->disconnect();
+                    return std::unexpected(setname_reply.error());
+                }
+                if (setname_reply->is_error()) {
+                    const std::string error_msg = setname_reply->to_error();
+                    m_connection->disconnect();
+                    return std::unexpected(RedisError(RedisErrorType::kInvalid, error_msg));
+                }
+                if (setname_reply->is_null() || !setname_reply->is_status()) {
+                    m_connection->disconnect();
+                    return std::unexpected(
+                        RedisError(RedisErrorType::kParse, "Unexpected CLIENT SETNAME response"));
+                }
             }
-            REDIS_LOG_INFO("[client]", "[Authentication success]");
         }
 
         // Database selection

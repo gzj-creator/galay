@@ -1,13 +1,5 @@
 #include "http_helper.h"
 #include "../builder/http_builder.h"
-#include "../../galay-utils/crypto/sha1.hpp"
-#include "../../galay-utils/encoding/base64.hpp"
-
-// WebSocket 相关功能已经拆到独立 ws 模块。
-// TODO: WebSocket 将在单独的仓库实现
-#ifdef ENABLE_WEBSOCKET
-#include "../../galay-ws/protoc/ws_base.h"
-#endif
 
 namespace galay::http 
 {
@@ -37,7 +29,7 @@ HttpResponse build_bodiless_response(HttpStatusCode code, bool with_zero_content
 
     HttpRequest HttpHelper::default_get(std::string_view uri)
     {
-        return Http1_1RequestBuilder::get(std::string(uri))
+        return Http1_1RequestBuilder::get(uri)
             .user_agent(SERVER_NAME)
             .header("Accept", "*/*")
             .build_move();
@@ -45,7 +37,7 @@ HttpResponse build_bodiless_response(HttpStatusCode code, bool with_zero_content
 
     HttpRequest HttpHelper::default_post(std::string_view uri, std::string&& body)
     {
-        auto builder = Http1_1RequestBuilder::post(std::string(uri));
+        auto builder = Http1_1RequestBuilder::post(uri);
         builder.user_agent(SERVER_NAME).header("Accept", "*/*");
         if (!body.empty()) {
             builder.content_type("application/x-www-form-urlencoded").body(std::move(body));
@@ -55,7 +47,7 @@ HttpResponse build_bodiless_response(HttpStatusCode code, bool with_zero_content
 
     HttpRequest HttpHelper::default_put(std::string_view uri, std::string&& body)
     {
-        auto builder = Http1_1RequestBuilder::put(std::string(uri));
+        auto builder = Http1_1RequestBuilder::put(uri);
         builder.user_agent(SERVER_NAME).header("Accept", "*/*");
         if (!body.empty()) {
             builder.content_type("application/x-www-form-urlencoded").body(std::move(body));
@@ -65,7 +57,7 @@ HttpResponse build_bodiless_response(HttpStatusCode code, bool with_zero_content
 
     HttpRequest HttpHelper::default_delete(std::string_view uri)
     {
-        return Http1_1RequestBuilder::del(std::string(uri))
+        return Http1_1RequestBuilder::del(uri)
             .user_agent(SERVER_NAME)
             .header("Accept", "*/*")
             .build_move();
@@ -73,7 +65,7 @@ HttpResponse build_bodiless_response(HttpStatusCode code, bool with_zero_content
 
     HttpRequest HttpHelper::default_patch(std::string_view uri, std::string&& body)
     {
-        auto builder = Http1_1RequestBuilder::patch(std::string(uri));
+        auto builder = Http1_1RequestBuilder::patch(uri);
         builder.user_agent(SERVER_NAME).header("Accept", "*/*");
         if (!body.empty()) {
             builder.content_type("application/x-www-form-urlencoded").body(std::move(body));
@@ -83,7 +75,7 @@ HttpResponse build_bodiless_response(HttpStatusCode code, bool with_zero_content
 
     HttpRequest HttpHelper::default_head(std::string_view uri)
     {
-        return Http1_1RequestBuilder::head(std::string(uri))
+        return Http1_1RequestBuilder::head(uri)
             .user_agent(SERVER_NAME)
             .header("Accept", "*/*")
             .build_move();
@@ -91,7 +83,7 @@ HttpResponse build_bodiless_response(HttpStatusCode code, bool with_zero_content
 
     HttpRequest HttpHelper::default_options(std::string_view uri)
     {
-        return Http1_1RequestBuilder::options(std::string(uri))
+        return Http1_1RequestBuilder::options(uri)
             .user_agent(SERVER_NAME)
             .header("Accept", "*/*")
             .build_move();
@@ -557,40 +549,4 @@ HttpResponse build_bodiless_response(HttpStatusCode code, bool with_zero_content
                 return default_internal_server_error();
         }
     }
-
-#ifdef ENABLE_WEBSOCKET
-    // WebSocket 相关实现
-    std::string HttpHelper::generate_web_socket_accept_key(const std::string& clientKey)
-    {
-        const std::string combined = clientKey + WS_MAGIC_STRING;
-        const auto digest = galay::utils::SHA1::hash(
-            reinterpret_cast<const uint8_t*>(combined.data()), combined.size());
-        return galay::utils::Base64Util::base64_encode(
-            reinterpret_cast<const unsigned char*>(digest.data()), digest.size());
-    }
-
-    HttpResponse HttpHelper::create_web_socket_upgrade_response(const std::string& clientKey)
-    {
-        return Http1_1ResponseBuilder()
-            .status(HttpStatusCode::SwitchingProtocol_101)
-            .header("Upgrade", "websocket")
-            .header("Connection", "Upgrade")
-            .header("Sec-WebSocket-Accept", generate_web_socket_accept_key(clientKey))
-            .header("Server", GALAY_SERVER)
-            .build_move();
-    }
-#else
-    // WebSocket 功能禁用时的占位实现
-    std::string HttpHelper::generate_web_socket_accept_key(const std::string& clientKey)
-    {
-        (void)clientKey;
-        return "";
-    }
-
-    HttpResponse HttpHelper::create_web_socket_upgrade_response(const std::string& clientKey)
-    {
-        (void)clientKey;
-        return default_not_implemented();
-    }
-#endif
 }

@@ -41,18 +41,12 @@ concept HasProtocolSendAwaitable = requires { typename T::ProtocolSendAwaitable;
 template <typename T>
 concept HasProtocolRecvAwaitable = requires { typename T::ProtocolRecvAwaitable; };
 
-using DefaultMysqlClient = AsyncMysqlClient<>;
-using VectorMysqlClient = AsyncMysqlClient<RingBufferBackendStrategy::Vector>;
-using DefaultMysqlConnectAwaitable = MysqlConnectAwaitable<>;
-using DefaultMysqlQueryAwaitable = MysqlQueryAwaitable<>;
-using DefaultMysqlPrepareAwaitable = MysqlPrepareAwaitable<>;
-using DefaultMysqlStmtExecuteAwaitable = MysqlStmtExecuteAwaitable<>;
-using DefaultMysqlPipelineAwaitable = MysqlPipelineAwaitable<>;
-using VectorMysqlConnectAwaitable = MysqlConnectAwaitable<RingBufferBackendStrategy::Vector>;
-using VectorMysqlQueryAwaitable = MysqlQueryAwaitable<RingBufferBackendStrategy::Vector>;
-using VectorMysqlPrepareAwaitable = MysqlPrepareAwaitable<RingBufferBackendStrategy::Vector>;
-using VectorMysqlStmtExecuteAwaitable = MysqlStmtExecuteAwaitable<RingBufferBackendStrategy::Vector>;
-using VectorMysqlPipelineAwaitable = MysqlPipelineAwaitable<RingBufferBackendStrategy::Vector>;
+using DefaultMysqlClient = AsyncMysqlClient;
+using DefaultMysqlConnectAwaitable = MysqlConnectAwaitable;
+using DefaultMysqlQueryAwaitable = MysqlQueryAwaitable;
+using DefaultMysqlPrepareAwaitable = MysqlPrepareAwaitable;
+using DefaultMysqlStmtExecuteAwaitable = MysqlStmtExecuteAwaitable;
+using DefaultMysqlPipelineAwaitable = MysqlPipelineAwaitable;
 
 static_assert(!std::derived_from<DefaultMysqlConnectAwaitable, galay::kernel::SequenceAwaitableBase>);
 static_assert(!HasProtocolConnectAwaitable<DefaultMysqlConnectAwaitable>);
@@ -84,16 +78,6 @@ static_assert(requires(DefaultMysqlClient& client, MysqlConfig config) {
                          std::declval<std::span<const std::optional<std::string>>>(),
                          std::declval<std::span<const uint8_t>>()) } -> std::same_as<DefaultMysqlStmtExecuteAwaitable>;
     { client.batch(std::declval<std::span<const protocol::MysqlCommandView>>()) } -> std::same_as<DefaultMysqlPipelineAwaitable>;
-});
-
-static_assert(requires(VectorMysqlClient& client, MysqlConfig config) {
-    { client.connect(config) } -> std::same_as<VectorMysqlConnectAwaitable>;
-    { client.query("SELECT 1") } -> std::same_as<VectorMysqlQueryAwaitable>;
-    { client.prepare("SELECT ?") } -> std::same_as<VectorMysqlPrepareAwaitable>;
-    { client.stmt_execute(1u,
-                         std::declval<std::span<const std::optional<std::string>>>(),
-                         std::declval<std::span<const uint8_t>>()) } -> std::same_as<VectorMysqlStmtExecuteAwaitable>;
-    { client.batch(std::declval<std::span<const protocol::MysqlCommandView>>()) } -> std::same_as<VectorMysqlPipelineAwaitable>;
     { client.ring_buffer() } -> std::same_as<RingBuffer<RingBufferBackendStrategy::Vector, std::dynamic_extent>&>;
 });
 

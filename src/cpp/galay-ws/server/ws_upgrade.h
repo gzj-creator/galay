@@ -18,14 +18,12 @@
 namespace galay::websocket
 {
 
-using namespace galay::http;
-
 /**
  * @brief WebSocket 握手升级结果
  */
 struct WsUpgradeResult
 {
-    HttpResponse response;
+    galay::http::HttpResponse response;
     std::string error_message;
     bool success = false;
 };
@@ -45,7 +43,7 @@ public:
      * @param selector 可选的子协议协商回调；传入空回调时若客户端请求多个逗号分隔子协议则按 RFC 6455 仅选取首个非空项
      * @return WsUpgradeResult 升级结果
      */
-    static WsUpgradeResult handle_upgrade(HttpRequest& request,
+    static WsUpgradeResult handle_upgrade(galay::http::HttpRequest& request,
                                          const SubprotocolSelector& selector = {});
 
     /**
@@ -58,14 +56,14 @@ public:
      * 2. 计算 SHA-1 哈希
      * 3. Base64 编码
      */
-    static std::string generate_accept_key(const std::string& key);
+    static std::string generate_accept_key(std::string_view key);
 
     /**
      * @brief 验证请求头是否包含必需的 WebSocket 升级字段
      * @param request HTTP 请求
      * @return 验证结果和错误信息
      */
-    static std::pair<bool, std::string> validate_upgrade_request(HttpRequest& request);
+    static std::pair<bool, std::string> validate_upgrade_request(galay::http::HttpRequest& request);
 
     /**
      * @brief 创建 101 Switching Protocols 响应
@@ -73,7 +71,7 @@ public:
      * @param subprotocol 可选的子协议
      * @return HTTP 响应
      */
-    static HttpResponse create_upgrade_response(
+    static galay::http::HttpResponse create_upgrade_response(
         const std::string& accept_key,
         const std::string& subprotocol = "");
 

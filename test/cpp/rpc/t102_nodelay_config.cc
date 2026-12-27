@@ -169,18 +169,6 @@ int read_tcp_no_delay(int fd)
     return value;
 }
 
-void wait_for_non_block(int fd, const char* message)
-{
-    for (int i = 0; i < 100; ++i) {
-        const int flags = ::fcntl(fd, F_GETFL, 0);
-        if (flags >= 0 && (flags & O_NONBLOCK) != 0) {
-            return;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    }
-    fail(message);
-}
-
 int observe_rpc_client_tcp_no_delay(bool tcp_no_delay)
 {
     Runtime runtime = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
@@ -279,28 +267,22 @@ void test_failed_drain_keeps_pipeline_alive()
 
 int observe_rpc_stream_server_accepted_tcp_no_delay(bool tcp_no_delay)
 {
-    RpcStreamServerConfig config = RpcStreamServerBuilder().tcp_no_delay(tcp_no_delay).build_config();
-    RpcStreamServer server(config);
-    server.m_bound_port.store(config.port, std::memory_order_release);
-
-    Runtime runtime = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
-    auto start_result = runtime.start();
-    require(start_result.has_value(), "runtime should start for RpcStreamServer handleConnection probe");
-    auto* scheduler = runtime.get_next_io_scheduler();
-    require(scheduler != nullptr, "runtime should provide an IO scheduler");
-
+    auto server = RpcStreamServerBuilder().tcp_no_delay(tcp_no_delay).host("127.0.0.1")
+        .port(0).io_scheduler_count(1).parallel_scheduler_count(0).build();
+    require(server.start().has_value(), "start RPC stream server on its own I/O scheduler");
     AcceptedTcpPair pair;
     const int server_fd = pair.release_server_fd();
-    require(schedule_task(scheduler, server.handle_connection(GHandle{server_fd})),
-            "RpcStreamServer handleConnection probe should schedule");
-
-    wait_for_non_block(server_fd, "RpcStreamServer handleConnection did not configure accepted socket");
-    const int observed = read_tcp_no_delay(server_fd);
-
+    auto observe = [&]() -> Task<int> {
+        auto* owner = galay::kernel::detail::current_scheduler();
+        require(schedule_task_immediately(owner, server.handle_connection(GHandle{server_fd})),
+                "schedule accepted stream connection on its owner");
+        co_return read_tcp_no_delay(server_fd);
+    };
+    auto observed = server.runtime().block_on_io(observe());
+    require(observed.has_value(), "observe stream socket after registration");
     pair.close_client();
-    server.m_bound_port.store(0, std::memory_order_release);
-    runtime.stop();
-    return observed;
+    server.stop();
+    return *observed;
 }
 
 void test_builder_config_surface()

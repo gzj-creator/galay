@@ -103,7 +103,11 @@ public:
         register_method("echo", &TlsEchoService::echo);
         register_method("echo_meta", &TlsEchoService::echo_meta);
         register_method("slow", &TlsEchoService::slow);
+        register_method("hold_drain", &TlsEchoService::hold_drain);
     }
+
+    std::atomic<bool> drain_entered{false};
+    std::atomic<bool> drain_release{false};
 
     galay::kernel::Task<void> echo(galay::rpc::RpcContext& ctx) {
         const auto& req = ctx.request();
@@ -125,6 +129,17 @@ public:
     galay::kernel::Task<void> slow(galay::rpc::RpcContext& ctx) {
         co_await galay::kernel::sleep(std::chrono::milliseconds(200));
         const std::string reply = "tls:slow";
+        ctx.response().payload(reply.data(), reply.size());
+        co_return;
+    }
+
+    galay::kernel::Task<void> hold_drain(galay::rpc::RpcContext& ctx) {
+        drain_entered.store(true, std::memory_order_release);
+        drain_entered.notify_all();
+        while (!drain_release.load(std::memory_order_acquire)) {
+            co_await galay::kernel::sleep(std::chrono::milliseconds(5));
+        }
+        const std::string reply = "tls:held";
         ctx.response().payload(reply.data(), reply.size());
         co_return;
     }
@@ -521,6 +536,11 @@ int main()
     const auto stop_begin = std::chrono::steady_clock::now();
     server.stop();
     const auto stop_elapsed = std::chrono::steady_clock::now() - stop_begin;
+    if (server.is_running() || server.bound_port() != 0) {
+        std::cerr << "RpcTlsServer::stop() failed to reset running state or bound_port\n";
+        client_rt.stop();
+        return 1;
+    }
 
     auto idle_close = client_rt.spawn_io(close_idle_tls_client(&idle_client));
     if (idle_close.has_value()) {
@@ -531,10 +551,75 @@ int main()
             return 1;
         }
     }
-    client_rt.stop();
 
     if (stop_elapsed >= std::chrono::seconds(2)) {
+        client_rt.stop();
         std::cerr << "RpcTlsServer::stop() hung or exceeded 2s with idle client\n";
+        return 1;
+    }
+
+    // R1-05 & R1-37 regression: While an active TLS handler is draining after request_stop(),
+    // start() must reject with kUnavailable instead of replacing m_ssl_ctx (SSL_CTX UAF).
+    auto restarted = server.start();
+    if (!restarted || server.bound_port() == 0) {
+        client_rt.stop();
+        std::cerr << "RpcTlsServer restart failed\n";
+        return 1;
+    }
+    const uint16_t restarted_port = server.bound_port();
+    echo_service.drain_entered.store(false, std::memory_order_release);
+    echo_service.drain_release.store(false, std::memory_order_release);
+
+    auto hold_client_join = client_rt.spawn_io(
+        [](uint16_t target_port, std::string ca) -> galay::kernel::Task<void> {
+            galay::rpc::RpcTlsConfig tls_cfg;
+            tls_cfg.enabled = true;
+            tls_cfg.ca_path = std::move(ca);
+            tls_cfg.verify_peer = true;
+            galay::rpc::RpcTlsClient cli(tls_cfg);
+            if (auto c = co_await cli.connect("127.0.0.1", target_port); c && *c) {
+                [[maybe_unused]] auto r = co_await cli.call("TlsEcho", "hold_drain", "x");
+            }
+            [[maybe_unused]] auto cl = co_await cli.close();
+            co_return;
+        }(restarted_port, files.cert_path.string()));
+    assert(hold_client_join.has_value());
+
+    echo_service.drain_entered.wait(false, std::memory_order_acquire);
+    assert(server.request_stop());
+    if (server.is_running() || server.bound_port() != 0) {
+        echo_service.drain_release.store(true, std::memory_order_release);
+        (void)hold_client_join->join();
+        server.stop();
+        client_rt.stop();
+        std::cerr << "RpcTlsServer::request_stop() did not reset bound_port atomically\n";
+        return 1;
+    }
+
+    auto premature_start = server.start();
+    const bool rejected_during_drain =
+        !premature_start.has_value() &&
+        premature_start.error().code() == galay::rpc::RpcErrorCode::kUnavailable;
+
+    echo_service.drain_release.store(true, std::memory_order_release);
+    (void)hold_client_join->join();
+    server.stop();
+    client_rt.stop();
+
+    if (!rejected_during_drain) {
+        std::cerr << "RpcTlsServer::start() did not reject with kUnavailable while active TLS tasks were draining\n";
+        return 1;
+    }
+
+    // After full drain, start() + stop() must succeed cleanly again.
+    auto clean_restart = server.start();
+    if (!clean_restart || server.bound_port() == 0) {
+        std::cerr << "RpcTlsServer start() after full drain failed\n";
+        return 1;
+    }
+    server.stop();
+    if (server.bound_port() != 0) {
+        std::cerr << "RpcTlsServer bound_port() not reset after final stop()\n";
         return 1;
     }
 #endif

@@ -50,7 +50,7 @@ struct MysqlPoolAwaitableTraits;
 
 struct MysqlSlotPoolPolicy
 {
-    using Client = AsyncMysqlClient<>;
+    using Client = AsyncMysqlClient;
     using ConnectConfig = MysqlConfig;
     using AsyncConfig = AsyncMysqlConfig;
     using PoolConfig = MysqlConnectionPoolConfig;
@@ -58,6 +58,8 @@ struct MysqlSlotPoolPolicy
     using IOScheduler = galay::kernel::IOScheduler;
     using Waker = galay::kernel::Waker;
     using DeferredWaker = galay::kernel::detail::DeferredWaker;
+    using TimeoutTimerPtr = galay::kernel::TimeoutTimer::ptr;
+    using IOControllerPtr = galay::kernel::IOController*;
     using TaskVoid = galay::kernel::Task<void>;
     using TaskRef = galay::kernel::TaskRef;
 
@@ -113,6 +115,51 @@ struct MysqlSlotPoolPolicy
                !client.has_in_flight_io();
     }
 
+    static bool has_open_handle(Client& client) noexcept
+    {
+        return client.socket().handle() != GHandle::invalid();
+    }
+
+    static bool has_waiter_timeout_timer(const TimeoutTimerPtr& timer) noexcept
+    {
+        return timer != nullptr;
+    }
+
+    static void reset_waiter_timeout_timer(TimeoutTimerPtr& timer) noexcept
+    {
+        timer.reset();
+    }
+
+    static bool is_waiter_timed_out(const TimeoutTimerPtr& timer) noexcept
+    {
+        return timer != nullptr && timer->timeouted();
+    }
+
+    static bool try_complete_waiter_timer(const TimeoutTimerPtr& timer) noexcept
+    {
+        return timer == nullptr || timer->try_complete_operation();
+    }
+
+    template <typename WaiterT>
+    static void wake_waiter(WaiterT& waiter) noexcept
+    {
+        if (waiter.timeout_timer != nullptr) {
+            (void)waiter.timeout_timer->completion_waker().request_wake();
+            return;
+        }
+        (void)waiter.waker.request_wake();
+    }
+
+    static std::optional<std::chrono::milliseconds>
+    waiter_timeout_budget(const TimeoutTimerPtr& timer) noexcept
+    {
+        if (timer == nullptr) {
+            return std::nullopt;
+        }
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::nanoseconds(timer->get_delay()));
+    }
+
     static Error make_missing_slot_error()
     {
         return MysqlError(MysqlErrorType::kInternal, "Missing MySQL pool slot");
@@ -153,22 +200,22 @@ public:
     MysqlPoolLease& operator=(const MysqlPoolLease&) = delete;
     ~MysqlPoolLease();
 
-    AsyncMysqlClient<>* get() const noexcept;
-    AsyncMysqlClient<>& operator*() const noexcept;
-    AsyncMysqlClient<>* operator->() const noexcept;
+    AsyncMysqlClient* get() const noexcept;
+    AsyncMysqlClient& operator*() const noexcept;
+    AsyncMysqlClient* operator->() const noexcept;
     explicit operator bool() const noexcept;
     void release() noexcept;
-    AsyncMysqlClient<>* dismiss() noexcept;
+    AsyncMysqlClient* dismiss() noexcept;
 
 private:
     friend class MysqlConnectionPool;
     friend struct detail::MysqlPoolAwaitableTraits;
 
     MysqlPoolLease(std::shared_ptr<detail::MysqlPoolSharedState> pool_state,
-                   AsyncMysqlClient<>* client) noexcept;
+                   AsyncMysqlClient* client) noexcept;
 
     std::shared_ptr<detail::MysqlPoolSharedState> m_pool_state;
-    AsyncMysqlClient<>* m_client = nullptr;
+    AsyncMysqlClient* m_client = nullptr;
 };
 
 /**
@@ -190,7 +237,7 @@ public:
 
     AcquireAwaitable acquire();
     LeaseAwaitable acquire_lease();
-    void release(AsyncMysqlClient<>* client);
+    void release(AsyncMysqlClient* client);
 
     size_t size() const { return m_state ? m_state->size() : 0; }
     size_t idle_count() const;

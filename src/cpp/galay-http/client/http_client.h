@@ -15,6 +15,8 @@
 #include "../common/http_log.h"
 #include "../../galay-kernel/async/async_dns.h"
 #include "../../galay-kernel/async/async_tcp.h"
+#include "../../galay-kernel/async/async_waiter.h"
+#include "../../galay-kernel/core/scheduler.hpp"
 #include "../../galay-kernel/core/task.h"
 #include "../protoc/http_header.h"
 #include <algorithm>
@@ -26,12 +28,9 @@
 #include <memory>
 #include <string>
 #include <system_error>
+#include <type_traits>
 #include <optional>
-
-namespace galay::websocket {
-    template<typename SocketType, ::galay::utils::RingBufferBackendStrategy Strategy>
-    class WsConnImpl;
-}
+#include <utility>
 
 namespace galay::http
 {
@@ -217,82 +216,77 @@ class HttpClientImpl
 public:
     HttpClientImpl(const HttpClientConfig& config = HttpClientConfig())
         : m_socket(nullptr)
+        , m_owner_scheduler(nullptr)
         , m_config(config)
     {
     }
 
     HttpClientImpl(SocketType&& socket, const HttpClientConfig& config = HttpClientConfig())
         : m_socket(std::make_unique<SocketType>(std::move(socket)))
+        , m_owner_scheduler(nullptr)
         , m_config(config)
     {
+        if (m_socket) {
+            if (auto* ctrl = m_socket->controller(); ctrl != nullptr) {
+                ctrl->m_track_owner_scheduler = true;
+            }
+            m_owner_scheduler = resolve_socket_owner_scheduler(*m_socket);
+            if (m_owner_scheduler == nullptr) {
+                if (auto* cur = galay::kernel::detail::current_scheduler();
+                    cur != nullptr && cur->type() == kIOScheduler) {
+                    m_owner_scheduler = cur;
+                }
+            }
+        }
     }
 
     ~HttpClientImpl() = default;
 
     HttpClientImpl(const HttpClientImpl&) = delete;
     HttpClientImpl& operator=(const HttpClientImpl&) = delete;
-    HttpClientImpl(HttpClientImpl&&) noexcept = default;
-    HttpClientImpl& operator=(HttpClientImpl&&) noexcept = default;
+    HttpClientImpl(HttpClientImpl&& other) noexcept
+        : m_socket(std::move(other.m_socket))
+        , m_owner_scheduler(std::exchange(other.m_owner_scheduler, nullptr))
+        , m_config(std::move(other.m_config))
+        , m_url(std::move(other.m_url))
+    {
+    }
+    HttpClientImpl& operator=(HttpClientImpl&& other) noexcept
+    {
+        if (this != &other) {
+            m_socket = std::move(other.m_socket);
+            m_owner_scheduler = std::exchange(other.m_owner_scheduler, nullptr);
+            m_config = std::move(other.m_config);
+            m_url = std::move(other.m_url);
+        }
+        return *this;
+    }
 
     /**
-     * @brief 解析 URL 并发起 TCP 连接
+     * @brief 解析 URL 并发起明文 TCP 连接
      * @param url 形如 `http://host[:port][/path]` 的目标地址
      * @return 连接任务；成功后可通过 `url()` 读取解析结果
      * @note 对明文 `HttpClient` 而言只接受 `http://`；若传入 `https://` 请改用 `HttpsClient`
      */
     Task<std::expected<void, IOError>> connect(
         const std::string& url,
-        std::optional<std::chrono::milliseconds> connect_timeout = std::nullopt) {
+        std::optional<std::chrono::milliseconds> connect_timeout = std::nullopt)
+        requires std::is_same_v<SocketType, AsyncTcpSocket>
+    {
         auto parsed_url = HttpUrl::parse(url);
-        if (!parsed_url) {
-            co_return std::unexpected(IOError(kParamInvalid, 0));
+        if (parsed_url && parsed_url->is_secure) {
+            parsed_url.reset();
         }
 
-        m_url = parsed_url.value();
-
-        if constexpr (std::is_same_v<SocketType, AsyncTcpSocket>) {
-            if (m_url.is_secure) {
-                co_return std::unexpected(IOError(kParamInvalid, 0));
-            }
-        }
-
-        auto resolved = co_await galay::kernel::async_resolve_host(
-            m_url.host, static_cast<uint16_t>(m_url.port));
-        if (!resolved) {
-            co_return std::unexpected(resolved.error());
-        }
-
-        const IPType ip_type = resolved->is_ipv6() ? IPType::IPV6 : IPType::IPV4;
-        m_socket.reset(::galay::utils::make_raw_nothrow<SocketType>(ip_type));
-        if (!m_socket || m_socket->handle().fd < 0) {
-            m_socket.reset();
-            co_return std::unexpected(IOError(kOpenFailed, errno));
-        }
-
-        auto nonblock_result = m_socket->option().handle_non_block();
-        if (!nonblock_result) {
-            (void)co_await m_socket->close();
-            m_socket.reset();
-            co_return std::unexpected(nonblock_result.error());
-        }
-        if (m_config.tcp_no_delay) {
-            auto nodelay_result = m_socket->option().handle_tcp_no_delay();
-            if (!nodelay_result) {
-                (void)co_await m_socket->close();
-                m_socket.reset();
-                co_return std::unexpected(nodelay_result.error());
-            }
-        }
-
-        auto connect_result = connect_timeout.has_value()
-            ? co_await m_socket->connect(*resolved).timeout(*connect_timeout)
-            : co_await m_socket->connect(*resolved);
-        if (!connect_result) {
-            (void)co_await m_socket->close();
-            m_socket.reset();
-            co_return std::unexpected(connect_result.error());
-        }
-        co_return std::expected<void, IOError>{};
+        return connect_common(
+            std::move(parsed_url),
+            connect_timeout,
+            [](IPType ip_type) {
+                return std::unique_ptr<SocketType>(::galay::utils::make_raw_nothrow<SocketType>(ip_type));
+            },
+            [](SocketType&) -> std::expected<void, IOError> {
+                return {};
+            });
     }
 
     /**
@@ -316,14 +310,46 @@ public:
 
     /**
      * @brief 主动关闭底层 socket
-     * @return 底层 socket 的 close awaitable
+     * @return 底层 socket 的关闭任务
      * @note 如果已经通过 `release_socket()` 转移所有权，则不应再调用该函数
      */
     Task<std::expected<void, IOError>> close() {
         if (!m_socket) {
             co_return std::unexpected(IOError(kNotReady, 0));
         }
-        co_return co_await m_socket->close();
+        auto sock = std::move(m_socket);
+        Scheduler* owner = resolve_socket_owner_scheduler(*sock);
+        m_owner_scheduler = nullptr;
+
+        auto* current = galay::kernel::detail::current_scheduler();
+        if (owner == nullptr) {
+            if (current != nullptr && current->type() == kIOScheduler) {
+                co_return co_await sock->close();
+            }
+            const bool had_valid_fd = (sock->handle() != GHandle::invalid());
+            sock.reset();
+            if (!had_valid_fd) {
+                co_return std::unexpected(IOError(kClosed, 0));
+            }
+            co_return std::expected<void, IOError>{};
+        }
+
+        if (current == owner) {
+            co_return co_await sock->close();
+        }
+
+        AsyncWaiter<std::expected<void, IOError>> waiter;
+        auto state = std::make_shared<CrossSchedulerCloseState>();
+        state->sock = std::move(sock);
+        state->waiter = &waiter;
+        if (!schedule_task(owner, close_on_owner_task(std::move(state)))) {
+            HTTP_LOG_DEBUG("[client] [close-fallback]", "owner scheduler unavailable; closed inline");
+        }
+        auto waited = co_await waiter.wait();
+        if (!waited) {
+            co_return std::unexpected(waited.error());
+        }
+        co_return *waited;
     }
 
     std::expected<std::reference_wrapper<SocketType>, HttpError> socket() {
@@ -339,12 +365,131 @@ public:
      * @return 一个 `unique_ptr<SocketType>`；调用后客户端不再拥有 socket
      * @details 用于 HTTP -> WebSocket 等协议升级，调用方需负责后续关闭与生命周期管理
      */
-    std::unique_ptr<SocketType> release_socket() { return std::move(m_socket); }
+    std::unique_ptr<SocketType> release_socket() {
+        m_owner_scheduler = nullptr;
+        return std::move(m_socket);
+    }
 
 protected:
+    template <typename SocketFactory, typename PreConnectHook>
+    Task<std::expected<void, IOError>> connect_common(
+        std::optional<HttpUrl> parsed_url,
+        std::optional<std::chrono::milliseconds> connect_timeout,
+        SocketFactory make_socket,
+        PreConnectHook pre_connect)
+    {
+        if (!parsed_url) {
+            co_return std::unexpected(IOError(kParamInvalid, 0));
+        }
+
+        if (m_socket) {
+            (void)co_await close();
+        }
+
+        m_url = std::move(*parsed_url);
+
+        auto resolved = co_await galay::kernel::async_resolve_host(
+            m_url.host, static_cast<uint16_t>(m_url.port));
+        if (!resolved) {
+            co_return std::unexpected(resolved.error());
+        }
+
+        const IPType ip_type = resolved->is_ipv6() ? IPType::IPV6 : IPType::IPV4;
+        errno = 0;
+        std::unique_ptr<SocketType> sock = make_socket(ip_type);
+        if (!sock || sock->handle().fd < 0) {
+            const int saved_errno = !sock ? ENOMEM : errno;
+            sock.reset();
+            co_return std::unexpected(IOError(kOpenFailed, saved_errno));
+        }
+        if (auto* ctrl = sock->controller(); ctrl != nullptr) {
+            ctrl->m_track_owner_scheduler = true;
+        }
+        m_socket = std::move(sock);
+        if (auto* cur = galay::kernel::detail::current_scheduler();
+            cur != nullptr && cur->type() == kIOScheduler) {
+            m_owner_scheduler = cur;
+        }
+
+        auto nonblock_result = m_socket->option().handle_non_block();
+        if (!nonblock_result) {
+            (void)co_await close();
+            co_return std::unexpected(nonblock_result.error());
+        }
+        if (m_config.tcp_no_delay) {
+            auto nodelay_result = m_socket->option().handle_tcp_no_delay();
+            if (!nodelay_result) {
+                (void)co_await close();
+                co_return std::unexpected(nodelay_result.error());
+            }
+        }
+
+        auto pre_result = pre_connect(*m_socket);
+        if (!pre_result) {
+            (void)co_await close();
+            co_return std::unexpected(pre_result.error());
+        }
+
+        auto connect_result = connect_timeout.has_value()
+            ? co_await m_socket->connect(*resolved).timeout(*connect_timeout)
+            : co_await m_socket->connect(*resolved);
+        if (!connect_result) {
+            (void)co_await close();
+            co_return std::unexpected(connect_result.error());
+        }
+        m_owner_scheduler = resolve_socket_owner_scheduler(*m_socket);
+        co_return std::expected<void, IOError>{};
+    }
+
+    Scheduler* resolve_socket_owner_scheduler(SocketType& sock) const noexcept
+    {
+        if (auto* ctrl = sock.controller(); ctrl != nullptr) {
+            if (auto* tracked = ctrl->m_owner_scheduler.load(std::memory_order_acquire);
+                tracked != nullptr && tracked->type() == kIOScheduler) {
+                return tracked;
+            }
+#ifdef USE_IOURING
+            if (auto* uring_owner = ctrl->m_uring_multishot_scheduler;
+                uring_owner != nullptr) {
+                return uring_owner;
+            }
+#endif
+        }
+        return m_owner_scheduler;
+    }
+
     std::unique_ptr<SocketType> m_socket;
+    Scheduler* m_owner_scheduler = nullptr;
     HttpClientConfig m_config;
     HttpUrl m_url;
+
+private:
+    struct CrossSchedulerCloseState {
+        std::unique_ptr<SocketType> sock;
+        AsyncWaiter<std::expected<void, IOError>>* waiter = nullptr;
+        bool completed = false;
+
+        ~CrossSchedulerCloseState() {
+            if (!completed) {
+                const bool had_valid_fd = (sock && sock->handle() != GHandle::invalid());
+                sock.reset();
+                if (waiter != nullptr) {
+                    (void)waiter->notify(had_valid_fd
+                        ? std::expected<void, IOError>{}
+                        : std::unexpected(IOError(kClosed, 0)));
+                }
+            }
+        }
+    };
+
+    static Task<void> close_on_owner_task(std::shared_ptr<CrossSchedulerCloseState> state)
+    {
+        auto close_res = co_await state->sock->close();
+        state->sock.reset();
+        state->completed = true;
+        (void)state->waiter->notify(std::move(close_res));
+        co_return;
+    }
 };
 
 // 类型别名 - HTTP (AsyncTcpSocket)
@@ -432,70 +577,30 @@ public:
     Task<std::expected<void, IOError>> connect(
         const std::string& url,
         std::optional<std::chrono::milliseconds> connect_timeout = std::nullopt) {
-        auto parsed_url = HttpUrl::parse(url);
-        if (!parsed_url) {
-            co_return std::unexpected(IOError(kParamInvalid, 0));
-        }
-
-        m_url = parsed_url.value();
-
-        if (!m_ssl_context_ready) {
-            co_return std::unexpected(IOError(kParamInvalid, 0));
-        }
-
-        if (!m_url.is_secure) {
+        auto parsed_url = m_ssl_context_ready ? HttpUrl::parse(url) : std::nullopt;
+        if (parsed_url && !parsed_url->is_secure) {
             HTTP_LOG_WARN("[connect] [scheme]", "non-secure URL used with HttpsClient");
         }
 
-        auto resolved = co_await galay::kernel::async_resolve_host(
-            m_url.host, static_cast<uint16_t>(m_url.port));
-        if (!resolved) {
-            co_return std::unexpected(resolved.error());
-        }
-
-        const IPType ip_type = resolved->is_ipv6() ? IPType::IPV6 : IPType::IPV4;
-        m_socket.reset(new (std::nothrow) galay::ssl::SslSocket(&m_ssl_ctx, ip_type));
-        if (!m_socket || m_socket->handle().fd < 0) {
-            m_socket.reset();
-            co_return std::unexpected(IOError(kOpenFailed, errno));
-        }
-
-        auto nonblock_result = m_socket->option().handle_non_block();
-        if (!nonblock_result) {
-            (void)co_await m_socket->close();
-            m_socket.reset();
-            co_return std::unexpected(nonblock_result.error());
-        }
-        if (m_https_config.tcp_no_delay) {
-            auto nodelay_result = m_socket->option().handle_tcp_no_delay();
-            if (!nodelay_result) {
-                (void)co_await m_socket->close();
-                m_socket.reset();
-                co_return std::unexpected(nodelay_result.error());
-            }
-        }
-
-        // 统一对域名与 IP 字面量配置证书身份校验（SslEngine::set_hostname 内部对 IP 仅设置 IP SAN 校验而不发 SNI）
-        auto hostname_result = m_socket->set_hostname(m_url.host);
-        if (!hostname_result) {
-            if (m_https_config.verify_peer) {
-                HTTP_LOG_ERROR("[connect] [hostname-verify] [fail]", "host={}", m_url.host);
-                (void)co_await m_socket->close();
-                m_socket.reset();
-                co_return std::unexpected(IOError(kConnectFailed, EINVAL));
-            }
-            HTTP_LOG_WARN("[connect] [sni] [fail]", "host={}", m_url.host);
-        }
-
-        auto connect_result = connect_timeout.has_value()
-            ? co_await m_socket->connect(*resolved).timeout(*connect_timeout)
-            : co_await m_socket->connect(*resolved);
-        if (!connect_result) {
-            (void)co_await m_socket->close();
-            m_socket.reset();
-            co_return std::unexpected(connect_result.error());
-        }
-        co_return std::expected<void, IOError>{};
+        return this->connect_common(
+            std::move(parsed_url),
+            connect_timeout,
+            [this](IPType ip_type) {
+                return std::unique_ptr<galay::ssl::SslSocket>(
+                    new (std::nothrow) galay::ssl::SslSocket(&m_ssl_ctx, ip_type));
+            },
+            [this](galay::ssl::SslSocket& sock) -> std::expected<void, IOError> {
+                // 统一对域名与 IP 字面量配置证书身份校验（SslEngine::set_hostname 内部对 IP 仅设置 IP SAN 校验而不发 SNI）
+                auto hostname_result = sock.set_hostname(this->m_url.host);
+                if (!hostname_result) {
+                    if (m_https_config.verify_peer) {
+                        HTTP_LOG_ERROR("[connect] [hostname-verify] [fail]", "host={}", this->m_url.host);
+                        return std::unexpected(IOError(kConnectFailed, EINVAL));
+                    }
+                    HTTP_LOG_WARN("[connect] [sni] [fail]", "host={}", this->m_url.host);
+                }
+                return {};
+            });
     }
 
     /**

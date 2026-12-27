@@ -1,59 +1,12 @@
 #include "etcd_cluster_client.h"
-#include "../../galay-utils/common/defn.hpp"
+#include "../base/etcd_slot_pool.h"
 
 #include <algorithm>
-#include <atomic>
-#include <limits>
 #include <thread>
 #include <utility>
-#include <galay/thirdparty/concurrentqueue/moodycamel/concurrentqueue.h>
 
 namespace galay::etcd
 {
-
-namespace
-{
-
-inline void spin_pause() noexcept
-{
-#if defined(__x86_64__) || defined(__i386__)
-    __builtin_ia32_pause();
-#elif defined(__aarch64__) || defined(__arm__)
-    asm volatile("yield" ::: "memory");
-#endif
-}
-
-struct SpinFlagGuard
-{
-    std::atomic_flag& flag;
-
-    explicit SpinFlagGuard(std::atomic_flag& f) noexcept
-        : flag(f)
-    {
-        while (flag.test_and_set(std::memory_order_acquire)) {
-            spin_pause();
-        }
-    }
-
-    ~SpinFlagGuard() noexcept
-    {
-        flag.clear(std::memory_order_release);
-    }
-
-    SpinFlagGuard(const SpinFlagGuard&) = delete;
-    SpinFlagGuard& operator=(const SpinFlagGuard&) = delete;
-};
-
-EtcdProductionConfig normalize_production_for_pool(const EtcdConfig& config)
-{
-    EtcdProductionConfig prod = config.production;
-    if (prod.endpoints.empty() && !config.endpoint.empty()) {
-        prod.endpoints.push_back(config.endpoint);
-    }
-    return prod;
-}
-
-} // namespace
 
 EtcdClusterState::EtcdClusterState(EtcdProductionConfig production)
     : m_production(std::move(production))
@@ -300,219 +253,33 @@ bool EtcdClusterState::has_alternative_endpoint(size_t excluded_index) const
 namespace details
 {
 
-struct EndpointSyncClientSlot
-{
-    std::unique_ptr<EtcdClient> client;
-    size_t endpoint_index = 0;
-};
-
-struct EndpointSyncQueue
-{
-    explicit EndpointSyncQueue(size_t capacity)
-        : queue(std::max<size_t>(1, capacity))
-    {
-    }
-
-    moodycamel::ConcurrentQueue<EndpointSyncClientSlot*> queue;
-};
-
-struct EtcdClientPoolState
+struct EtcdClientPoolState : EtcdSlotPoolCore<EtcdClient>
 {
     explicit EtcdClientPoolState(EtcdConfig config)
-        : cluster_state(normalize_production_for_pool(config))
+        : EtcdSlotPoolCore<EtcdClient>(
+              config,
+              "sync",
+              [](EtcdConfig client_config) {
+                  return std::make_unique<EtcdClient>(std::move(client_config));
+              })
     {
-        std::vector<std::string> endpoints = config.production.endpoints;
-        if (endpoints.empty() && !config.endpoint.empty()) {
-            endpoints.push_back(config.endpoint);
-        }
-        if (endpoints.empty()) {
-            init_error.emplace(
-                EtcdErrorType::kInvalidEndpoint,
-                "cluster endpoints are empty");
-            return;
-        }
-
-        const size_t per_endpoint = config.production.connections_per_endpoint;
-        if (per_endpoint == 0) {
-            init_error.emplace(
-                EtcdErrorType::kInvalidParam,
-                "connections_per_endpoint must be greater than zero");
-            return;
-        }
-        if (endpoints.size() > std::numeric_limits<size_t>::max() / per_endpoint) {
-            init_error.emplace(
-                EtcdErrorType::kInvalidParam,
-                "configured client pool size overflows size_t");
-            return;
-        }
-
-        const size_t total = endpoints.size() * per_endpoint;
-        slots.reserve(total);
-        endpoint_queues.reserve(endpoints.size());
-
-        for (size_t ep_idx = 0; ep_idx < endpoints.size(); ++ep_idx) {
-            auto eq = std::make_unique<EndpointSyncQueue>(per_endpoint);
-            for (size_t index = 0; index < per_endpoint; ++index) {
-                EtcdConfig client_config = config;
-                client_config.endpoint = endpoints[ep_idx];
-                EndpointSyncClientSlot slot;
-                slot.client = std::make_unique<EtcdClient>(std::move(client_config));
-                slot.endpoint_index = ep_idx;
-                slots.push_back(std::move(slot));
-                EndpointSyncClientSlot* slot_ptr = &slots.back();
-                if (!eq->queue.enqueue(slot_ptr)) {
-                    queue_failed.store(true, std::memory_order_release);
-                    init_error.emplace(
-                        EtcdErrorType::kInternal,
-                        "failed to initialize sync client pool queue");
-                    return;
-                }
-            }
-            endpoint_queues.push_back(std::move(eq));
-        }
     }
-
-    [[nodiscard]] EndpointSyncClientSlot* find_slot(const EtcdClient* client) noexcept
-    {
-        for (auto& slot : slots) {
-            if (slot.client.get() == client) {
-                return &slot;
-            }
-        }
-        return nullptr;
-    }
-
-    void release(EtcdClient* client) noexcept
-    {
-        if (client == nullptr) {
-            return;
-        }
-        EndpointSyncClientSlot* slot = find_slot(client);
-        if (slot == nullptr || slot->endpoint_index >= endpoint_queues.size()) {
-            queue_failed.store(true, std::memory_order_release);
-            return;
-        }
-        const bool enqueued = endpoint_queues[slot->endpoint_index]->queue.enqueue(slot);
-        if (!enqueued) {
-            queue_failed.store(true, std::memory_order_release);
-            return;
-        }
-        borrowed_count.fetch_sub(1, std::memory_order_acq_rel);
-    }
-
-    [[nodiscard]] EndpointSyncClientSlot* try_dequeue_preferred(
-        std::optional<size_t> excluded_endpoint)
-    {
-        if (endpoint_queues.empty()) {
-            return nullptr;
-        }
-
-        const size_t n = endpoint_queues.size();
-        size_t preferred = 0;
-        std::vector<uint8_t> unhealthy(n, 0);
-        {
-            SpinFlagGuard lock(policy_lock);
-            preferred = cluster_state.select_endpoint().value_or(0) % n;
-            const auto& snaps = cluster_state.get_endpoint_snapshots();
-            for (size_t i = 0; i < std::min(n, snaps.size()); ++i) {
-                if (snaps[i].state == EtcdEndpointHealthState::Unhealthy) {
-                    unhealthy[i] = 1;
-                }
-            }
-        }
-
-        auto try_ep = [&](size_t ep_idx) -> EndpointSyncClientSlot* {
-            EndpointSyncClientSlot* slot = nullptr;
-            if (endpoint_queues[ep_idx]->queue.try_dequeue(slot) && slot != nullptr) {
-                borrowed_count.fetch_add(1, std::memory_order_acq_rel);
-                return slot;
-            }
-            return nullptr;
-        };
-
-        // Pass 1: healthy endpoints starting from preferred (skipping excluded_endpoint if possible)
-        for (size_t offset = 0; offset < n; ++offset) {
-            const size_t idx = (preferred + offset) % n;
-            if (unhealthy[idx] != 0) {
-                continue;
-            }
-            if (excluded_endpoint.has_value() && idx == *excluded_endpoint) {
-                continue;
-            }
-            if (auto* s = try_ep(idx); s != nullptr) {
-                return s;
-            }
-        }
-
-        // Pass 2: excluded_endpoint if it is healthy
-        if (excluded_endpoint.has_value() &&
-            *excluded_endpoint < n &&
-            unhealthy[*excluded_endpoint] == 0) {
-            if (auto* s = try_ep(*excluded_endpoint); s != nullptr) {
-                return s;
-            }
-        }
-
-        // Pass 3: unhealthy endpoints (skipping excluded_endpoint first, then excluded_endpoint)
-        for (size_t offset = 0; offset < n; ++offset) {
-            const size_t idx = (preferred + offset) % n;
-            if (unhealthy[idx] == 0) {
-                continue;
-            }
-            if (excluded_endpoint.has_value() && idx == *excluded_endpoint) {
-                continue;
-            }
-            if (auto* s = try_ep(idx); s != nullptr) {
-                return s;
-            }
-        }
-        if (excluded_endpoint.has_value() &&
-            *excluded_endpoint < n &&
-            unhealthy[*excluded_endpoint] != 0) {
-            if (auto* s = try_ep(*excluded_endpoint); s != nullptr) {
-                return s;
-            }
-        }
-
-        return nullptr;
-    }
-
-    [[nodiscard]] EndpointSyncClientSlot* try_dequeue_exact_endpoint(size_t ep_idx)
-    {
-        if (ep_idx >= endpoint_queues.size()) {
-            return nullptr;
-        }
-        EndpointSyncClientSlot* slot = nullptr;
-        if (endpoint_queues[ep_idx]->queue.try_dequeue(slot) && slot != nullptr) {
-            borrowed_count.fetch_add(1, std::memory_order_acq_rel);
-            return slot;
-        }
-        return nullptr;
-    }
-
-    alignas(::galay::utils::kCacheLineSize)
-        std::atomic<size_t> borrowed_count{0};
-    alignas(::galay::utils::kCacheLineSize)
-        std::atomic<bool> queue_failed{false};
-    mutable std::atomic_flag policy_lock = ATOMIC_FLAG_INIT;
-    EtcdClusterState cluster_state;
-    std::optional<EtcdError> init_error;
-    std::vector<EndpointSyncClientSlot> slots;
-    std::vector<std::unique_ptr<EndpointSyncQueue>> endpoint_queues;
 };
 
 } // namespace details
 
 EtcdClientLease::EtcdClientLease(
     std::shared_ptr<details::EtcdClientPoolState> state,
-    EtcdClient* client) noexcept
+    details::EtcdEndpointClientSlot<EtcdClient>* slot) noexcept
     : m_state(std::move(state))
-    , m_client(client)
+    , m_slot(slot)
+    , m_client(slot != nullptr ? slot->client.get() : nullptr)
 {
 }
 
 EtcdClientLease::EtcdClientLease(EtcdClientLease&& other) noexcept
     : m_state(std::move(other.m_state))
+    , m_slot(std::exchange(other.m_slot, nullptr))
     , m_client(std::exchange(other.m_client, nullptr))
 {
 }
@@ -522,6 +289,7 @@ EtcdClientLease& EtcdClientLease::operator=(EtcdClientLease&& other) noexcept
     if (this != &other) {
         release();
         m_state = std::move(other.m_state);
+        m_slot = std::exchange(other.m_slot, nullptr);
         m_client = std::exchange(other.m_client, nullptr);
     }
     return *this;
@@ -554,10 +322,11 @@ EtcdClientLease::operator bool() const noexcept
 
 void EtcdClientLease::release() noexcept
 {
-    EtcdClient* const client = std::exchange(m_client, nullptr);
+    m_client = nullptr;
+    details::EtcdEndpointClientSlot<EtcdClient>* const slot = std::exchange(m_slot, nullptr);
     auto state = std::move(m_state);
-    if (state != nullptr && client != nullptr) {
-        state->release(client);
+    if (state != nullptr && slot != nullptr) {
+        state->release_slot(slot);
     }
 }
 
@@ -613,65 +382,45 @@ EtcdClusterClient::EtcdClusterClient(EtcdConfig config)
 
 bool EtcdClusterClient::is_endpoint_unhealthy_error(const EtcdError& error) noexcept
 {
-    switch (error.type()) {
-    case EtcdErrorType::kConnection:
-    case EtcdErrorType::kTimeout:
-    case EtcdErrorType::kSend:
-    case EtcdErrorType::kRecv:
-    case EtcdErrorType::kNotConnected:
-        return true;
-    default:
-        return false;
-    }
+    return details::is_etcd_endpoint_unhealthy_error(error);
+}
+
+bool EtcdClusterClient::has_unhealthy_endpoints() const noexcept
+{
+    return m_state != nullptr && m_state->has_unhealthy_endpoints();
 }
 
 size_t EtcdClusterClient::max_retry_attempts() const noexcept
 {
-    if (m_state == nullptr) {
-        return 1;
-    }
-    SpinFlagGuard lock(m_state->policy_lock);
-    return m_state->cluster_state.max_attempts();
+    return m_state == nullptr ? 1 : m_state->max_retry_attempts();
 }
 
 std::chrono::milliseconds EtcdClusterClient::retry_backoff_for_attempt(size_t attempt) const noexcept
 {
-    if (m_state == nullptr) {
-        return std::chrono::milliseconds(0);
-    }
-    SpinFlagGuard lock(m_state->policy_lock);
-    return m_state->cluster_state.backoff_for_attempt(attempt);
+    return m_state == nullptr
+        ? std::chrono::milliseconds(0)
+        : m_state->retry_backoff_for_attempt(attempt);
 }
 
 void EtcdClusterClient::probe_due_endpoints()
 {
-    if (m_state == nullptr || m_state->init_error.has_value()) {
+    if (m_state == nullptr) {
         return;
     }
 
-    std::vector<size_t> due;
-    {
-        SpinFlagGuard lock(m_state->policy_lock);
-        due = m_state->cluster_state.collect_due_probes();
-    }
-
+    const std::vector<size_t> due = m_state->collect_due_probes();
     for (size_t ep_idx : due) {
         auto* slot = m_state->try_dequeue_exact_endpoint(ep_idx);
         if (slot == nullptr) {
             continue;
         }
-        EtcdClientLease probe_lease(m_state, slot->client.get());
+        EtcdClientLease probe_lease(m_state, slot);
         if (probe_lease->connected()) {
             // 强制关闭池内可能残留的陈旧连接，确保探测执行真实 TCP 建连验证。
             [[maybe_unused]] auto close_res = probe_lease->close();
         }
         auto connected = probe_lease->connect();
-        SpinFlagGuard lock(m_state->policy_lock);
-        if (connected.has_value()) {
-            m_state->cluster_state.mark_probe_success(ep_idx);
-        } else {
-            m_state->cluster_state.mark_probe_failure(ep_idx, connected.error());
-        }
+        m_state->record_probe_result(ep_idx, connected);
     }
 }
 
@@ -684,39 +433,24 @@ EtcdClientAcquireResult EtcdClusterClient::acquire_for_attempt(
         return std::unexpected(
             EtcdError(EtcdErrorType::kInternal, "sync client pool is moved from"));
     }
-    if (m_state->init_error.has_value()) {
-        return std::unexpected(*m_state->init_error);
+    auto slot_res = m_state->acquire_slot(
+        true,
+        is_retry,
+        excluded_endpoint,
+        "sync client pool queue failed",
+        "no idle sync EtcdClient");
+    if (!slot_res.has_value()) {
+        return std::unexpected(slot_res.error());
     }
-    if (m_state->queue_failed.load(std::memory_order_acquire)) {
-        return std::unexpected(
-            EtcdError(EtcdErrorType::kInternal, "sync client pool queue failed"));
-    }
-
-    auto* slot = m_state->try_dequeue_preferred(excluded_endpoint);
-    if (slot == nullptr) {
-        return std::unexpected(
-            EtcdError(EtcdErrorType::kPoolExhausted, "no idle sync EtcdClient"));
-    }
-
-    out_endpoint_index = slot->endpoint_index;
-    {
-        SpinFlagGuard lock(m_state->policy_lock);
-        if (is_retry) {
-            m_state->cluster_state.record_retry();
-        } else {
-            m_state->cluster_state.record_request();
-        }
-    }
-    return EtcdClientLease(m_state, slot->client.get());
+    out_endpoint_index = (*slot_res)->endpoint_index;
+    return EtcdClientLease(m_state, *slot_res);
 }
 
 void EtcdClusterClient::record_attempt_success(size_t endpoint_index)
 {
-    if (m_state == nullptr) {
-        return;
+    if (m_state != nullptr) {
+        m_state->record_attempt_success(endpoint_index);
     }
-    SpinFlagGuard lock(m_state->policy_lock);
-    m_state->cluster_state.mark_success(endpoint_index);
 }
 
 EtcdRetryDecision EtcdClusterClient::record_attempt_failure(
@@ -728,9 +462,7 @@ EtcdRetryDecision EtcdClusterClient::record_attempt_failure(
     if (m_state == nullptr) {
         return EtcdRetryDecision::FailFast;
     }
-    SpinFlagGuard lock(m_state->policy_lock);
-    m_state->cluster_state.mark_failure(endpoint_index, error, endpoint_unhealthy);
-    return m_state->cluster_state.classify_retry(error, attempt);
+    return m_state->record_attempt_failure(endpoint_index, error, endpoint_unhealthy, attempt);
 }
 
 EtcdClientAcquireResult EtcdClusterClient::try_acquire()
@@ -739,25 +471,23 @@ EtcdClientAcquireResult EtcdClusterClient::try_acquire()
         return std::unexpected(
             EtcdError(EtcdErrorType::kInternal, "sync client pool is moved from"));
     }
-    if (m_state->init_error.has_value()) {
-        return std::unexpected(*m_state->init_error);
+    auto slot_res = m_state->acquire_slot(
+        false,
+        false,
+        std::nullopt,
+        "sync client pool queue failed",
+        "no idle sync EtcdClient");
+    if (!slot_res.has_value()) {
+        return std::unexpected(slot_res.error());
     }
-    if (m_state->queue_failed.load(std::memory_order_acquire)) {
-        return std::unexpected(
-            EtcdError(EtcdErrorType::kInternal, "sync client pool queue failed"));
-    }
-
-    auto* slot = m_state->try_dequeue_preferred(std::nullopt);
-    if (slot == nullptr) {
-        return std::unexpected(
-            EtcdError(EtcdErrorType::kPoolExhausted, "no idle sync EtcdClient"));
-    }
-    return EtcdClientLease(m_state, slot->client.get());
+    return EtcdClientLease(m_state, *slot_res);
 }
 
 EtcdClientAcquireResult EtcdClusterClient::acquire_connected()
 {
-    probe_due_endpoints();
+    if (has_unhealthy_endpoints()) {
+        probe_due_endpoints();
+    }
     const size_t attempts = max_retry_attempts();
     std::optional<size_t> excluded_endpoint = std::nullopt;
     EtcdError last_error(EtcdErrorType::kConnection, "connect failed");
@@ -866,36 +596,22 @@ EtcdPipelineResult EtcdClusterClient::pipeline(std::vector<PipelineOp> operation
 
 EtcdClientStats EtcdClusterClient::get_stats() const
 {
-    if (m_state == nullptr) {
-        return {};
-    }
-    SpinFlagGuard lock(m_state->policy_lock);
-    return m_state->cluster_state.get_stats();
+    return m_state == nullptr ? EtcdClientStats{} : m_state->get_stats();
 }
 
 std::vector<EtcdEndpointHealthSnapshot> EtcdClusterClient::get_endpoint_snapshots() const
 {
-    if (m_state == nullptr) {
-        return {};
-    }
-    SpinFlagGuard lock(m_state->policy_lock);
-    return m_state->cluster_state.get_endpoint_snapshots();
+    return m_state == nullptr ? std::vector<EtcdEndpointHealthSnapshot>{} : m_state->get_endpoint_snapshots();
 }
 
 size_t EtcdClusterClient::size() const noexcept
 {
-    return m_state == nullptr ? 0 : m_state->slots.size();
+    return m_state == nullptr ? 0 : m_state->size();
 }
 
 size_t EtcdClusterClient::idle_count() const noexcept
 {
-    if (m_state == nullptr) {
-        return 0;
-    }
-    const size_t borrowed = m_state->borrowed_count.load(std::memory_order_acquire);
-    return borrowed >= m_state->slots.size()
-        ? 0
-        : m_state->slots.size() - borrowed;
+    return m_state == nullptr ? 0 : m_state->idle_count();
 }
 
 } // namespace galay::etcd

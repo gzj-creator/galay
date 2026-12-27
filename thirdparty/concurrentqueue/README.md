@@ -20,7 +20,8 @@ helpers are referenced by exported queue templates. The affected helpers are:
 - `moodycamel::details::swap_relaxed`
 - `moodycamel::details::nomove`
 - `moodycamel::details::deref_noexcept`
-- the `invalid_thread_id` definition on the affected platform branch
+- `moodycamel::details::thread_id`, `invalid_thread_id`, and `invalid_thread_id2` across all platform branches
+- explicit `#include <new>` in `concurrentqueue.h` for self-contained placement-new declarations in module interfaces
 
 Only the linkage spelling of those helpers is changed from internal linkage to
 ordinary `inline` linkage. No queue algorithm, layout, synchronization rule,

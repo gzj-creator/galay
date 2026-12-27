@@ -32,8 +32,8 @@ namespace galay::rpc
 {
 
 using namespace galay::kernel;
-using ::galay::utils::RingBufferBackendStrategy;
 using ::galay::utils::RingBuffer;
+using RpcRingBuffer = RingBuffer<::galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>;
 
 namespace detail {
 
@@ -64,8 +64,7 @@ inline void prepare_progressive_oversized_buffer(
  * @param read_iov_count 输出的iovec数量
  * @return 是否有可写空间
  */
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
-inline bool prepare_ring_buffer_read_window(RingBuffer<Strategy, std::dynamic_extent>& ring_buffer,
+inline bool prepare_ring_buffer_read_window(RpcRingBuffer& ring_buffer,
                                         std::array<struct iovec, 2>& read_iovecs,
                                         size_t& read_iov_count)
 {
@@ -99,13 +98,12 @@ inline RpcError map_rpc_read_error(const IOError& io_error,
  *          包括准备读取窗口、处理接收错误和对端关闭事件。
  * @tparam ResultT 结果类型，默认为std::expected<bool, RpcError>
  */
-template<typename ResultT = std::expected<bool, RpcError>,
-         RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
+template<typename ResultT = std::expected<bool, RpcError>>
 class RpcRingBufferReadStateBase
 {
 public:
     using ResultType = ResultT;
-    using RingBufferType = RingBuffer<Strategy, std::dynamic_extent>;
+    using RingBufferType = RpcRingBuffer;
 
     /**
      * @brief 构造读取状态基类

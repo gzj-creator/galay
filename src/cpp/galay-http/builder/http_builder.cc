@@ -32,13 +32,13 @@ Http1_1RequestBuilder& Http1_1RequestBuilder::method(HttpMethod method)
     return *this;
 }
 
-Http1_1RequestBuilder& Http1_1RequestBuilder::uri(const std::string& uri)
+Http1_1RequestBuilder& Http1_1RequestBuilder::uri(std::string_view uri)
 {
-    m_request.header().uri() = uri;
+    m_request.header().uri().assign(uri.data(), uri.size());
     return *this;
 }
 
-Http1_1RequestBuilder& Http1_1RequestBuilder::header(const std::string& key, const std::string& value)
+Http1_1RequestBuilder& Http1_1RequestBuilder::header(std::string_view key, std::string_view value)
 {
     HttpErrorCode add_err = m_request.header().header_pairs().add_header_pair(key, value);
     (void)add_err;
@@ -74,46 +74,40 @@ void append_form_percent_encoded(std::string& out, std::string_view input)
 
 } // namespace
 
-Http1_1RequestBuilder& Http1_1RequestBuilder::host(const std::string& host)
+Http1_1RequestBuilder& Http1_1RequestBuilder::host(std::string_view host)
 {
     (void)m_request.header().header_pairs().set_header_pair("Host", host);
     return *this;
 }
 
-Http1_1RequestBuilder& Http1_1RequestBuilder::content_type(const std::string& content_type)
+Http1_1RequestBuilder& Http1_1RequestBuilder::content_type(std::string_view content_type)
 {
     (void)m_request.header().header_pairs().set_header_pair("Content-Type", content_type);
     return *this;
 }
 
-Http1_1RequestBuilder& Http1_1RequestBuilder::user_agent(const std::string& user_agent)
+Http1_1RequestBuilder& Http1_1RequestBuilder::user_agent(std::string_view user_agent)
 {
     (void)m_request.header().header_pairs().set_header_pair("User-Agent", user_agent);
     return *this;
 }
 
-Http1_1RequestBuilder& Http1_1RequestBuilder::connection(const std::string& connection)
+Http1_1RequestBuilder& Http1_1RequestBuilder::connection(std::string_view connection)
 {
     (void)m_request.header().header_pairs().set_header_pair("Connection", connection);
     return *this;
 }
 
-Http1_1RequestBuilder& Http1_1RequestBuilder::body(const std::string& body)
+Http1_1RequestBuilder& Http1_1RequestBuilder::body(std::string_view body)
 {
-    m_body = body;
+    m_body.assign(body.data(), body.size());
     return *this;
 }
 
-Http1_1RequestBuilder& Http1_1RequestBuilder::body(std::string&& body)
-{
-    m_body = std::move(body);
-    return *this;
-}
-
-Http1_1RequestBuilder& Http1_1RequestBuilder::json(const std::string& json)
+Http1_1RequestBuilder& Http1_1RequestBuilder::json(std::string_view json)
 {
     content_type("application/json; charset=utf-8");
-    m_body = json;
+    m_body.assign(json.data(), json.size());
     return *this;
 }
 
@@ -156,49 +150,49 @@ HttpRequest Http1_1RequestBuilder::build_move()
     return std::move(m_request);
 }
 
-Http1_1RequestBuilder Http1_1RequestBuilder::get(const std::string& uri, HeaderPair::Mode mode)
+Http1_1RequestBuilder Http1_1RequestBuilder::get(std::string_view uri, HeaderPair::Mode mode)
 {
     Http1_1RequestBuilder builder(mode);
     builder.method(HttpMethod::GET).uri(uri);
     return builder;
 }
 
-Http1_1RequestBuilder Http1_1RequestBuilder::post(const std::string& uri, HeaderPair::Mode mode)
+Http1_1RequestBuilder Http1_1RequestBuilder::post(std::string_view uri, HeaderPair::Mode mode)
 {
     Http1_1RequestBuilder builder(mode);
     builder.method(HttpMethod::POST).uri(uri);
     return builder;
 }
 
-Http1_1RequestBuilder Http1_1RequestBuilder::put(const std::string& uri, HeaderPair::Mode mode)
+Http1_1RequestBuilder Http1_1RequestBuilder::put(std::string_view uri, HeaderPair::Mode mode)
 {
     Http1_1RequestBuilder builder(mode);
     builder.method(HttpMethod::PUT).uri(uri);
     return builder;
 }
 
-Http1_1RequestBuilder Http1_1RequestBuilder::del(const std::string& uri, HeaderPair::Mode mode)
+Http1_1RequestBuilder Http1_1RequestBuilder::del(std::string_view uri, HeaderPair::Mode mode)
 {
     Http1_1RequestBuilder builder(mode);
     builder.method(HttpMethod::DELETE).uri(uri);
     return builder;
 }
 
-Http1_1RequestBuilder Http1_1RequestBuilder::patch(const std::string& uri, HeaderPair::Mode mode)
+Http1_1RequestBuilder Http1_1RequestBuilder::patch(std::string_view uri, HeaderPair::Mode mode)
 {
     Http1_1RequestBuilder builder(mode);
     builder.method(HttpMethod::PATCH).uri(uri);
     return builder;
 }
 
-Http1_1RequestBuilder Http1_1RequestBuilder::head(const std::string& uri, HeaderPair::Mode mode)
+Http1_1RequestBuilder Http1_1RequestBuilder::head(std::string_view uri, HeaderPair::Mode mode)
 {
     Http1_1RequestBuilder builder(mode);
     builder.method(HttpMethod::HEAD).uri(uri);
     return builder;
 }
 
-Http1_1RequestBuilder Http1_1RequestBuilder::options(const std::string& uri, HeaderPair::Mode mode)
+Http1_1RequestBuilder Http1_1RequestBuilder::options(std::string_view uri, HeaderPair::Mode mode)
 {
     Http1_1RequestBuilder builder(mode);
     builder.method(HttpMethod::OPTIONS).uri(uri);
@@ -231,7 +225,7 @@ Http1_1ResponseBuilder& Http1_1ResponseBuilder::status(HttpStatusCode code)
     return *this;
 }
 
-Http1_1ResponseBuilder& Http1_1ResponseBuilder::header(const std::string& key, const std::string& value)
+Http1_1ResponseBuilder& Http1_1ResponseBuilder::header(std::string_view key, std::string_view value)
 {
     (void)m_response.header().header_pairs().add_header_pair(key, value);
     return *this;
@@ -245,42 +239,36 @@ Http1_1ResponseBuilder& Http1_1ResponseBuilder::headers(const std::map<std::stri
     return *this;
 }
 
-Http1_1ResponseBuilder& Http1_1ResponseBuilder::content_type(const std::string& content_type)
+Http1_1ResponseBuilder& Http1_1ResponseBuilder::content_type(std::string_view content_type)
 {
     (void)m_response.header().header_pairs().set_header_pair("Content-Type", content_type);
     return *this;
 }
 
-Http1_1ResponseBuilder& Http1_1ResponseBuilder::body(const std::string& body)
+Http1_1ResponseBuilder& Http1_1ResponseBuilder::body(std::string_view body)
 {
-    m_body = body;
+    m_body.assign(body.data(), body.size());
     return *this;
 }
 
-Http1_1ResponseBuilder& Http1_1ResponseBuilder::body(std::string&& body)
-{
-    m_body = std::move(body);
-    return *this;
-}
-
-Http1_1ResponseBuilder& Http1_1ResponseBuilder::json(const std::string& json)
+Http1_1ResponseBuilder& Http1_1ResponseBuilder::json(std::string_view json)
 {
     content_type("application/json; charset=utf-8");
-    m_body = json;
+    m_body.assign(json.data(), json.size());
     return *this;
 }
 
-Http1_1ResponseBuilder& Http1_1ResponseBuilder::html(const std::string& html)
+Http1_1ResponseBuilder& Http1_1ResponseBuilder::html(std::string_view html)
 {
     content_type("text/html; charset=utf-8");
-    m_body = html;
+    m_body.assign(html.data(), html.size());
     return *this;
 }
 
-Http1_1ResponseBuilder& Http1_1ResponseBuilder::text(const std::string& text)
+Http1_1ResponseBuilder& Http1_1ResponseBuilder::text(std::string_view text)
 {
     content_type("text/plain; charset=utf-8");
-    m_body = text;
+    m_body.assign(text.data(), text.size());
     return *this;
 }
 

@@ -17,7 +17,7 @@ struct MysqlPoolAwaitableTraits
           MysqlSlotPoolPolicy,
           MysqlConnectionPool,
           MysqlPoolLease,
-          MysqlConnectAwaitable<>>
+          MysqlConnectAwaitable>
 {
     static PoolStatePtr pool_state(Pool& pool) noexcept
     {
@@ -75,7 +75,7 @@ namespace galay::mysql
 class MysqlConnectionPool::AcquireAwaitable
     : public galay::utils::detail::ConnectionPoolAcquireAwaitable<
           detail::MysqlPoolAwaitableTraits>
-    , public galay::kernel::TimeoutSupport<MysqlConnectionPool::AcquireAwaitable>
+    , public galay::kernel::TimeoutMethods<MysqlConnectionPool::AcquireAwaitable>
 {
 public:
     using Base = galay::utils::detail::ConnectionPoolAcquireAwaitable<
@@ -87,7 +87,7 @@ public:
 class MysqlConnectionPool::LeaseAwaitable
     : public galay::utils::detail::ConnectionPoolLeaseAwaitable<
           detail::MysqlPoolAwaitableTraits>
-    , public galay::kernel::TimeoutSupport<MysqlConnectionPool::LeaseAwaitable>
+    , public galay::kernel::TimeoutMethods<MysqlConnectionPool::LeaseAwaitable>
 {
 public:
     using Base = galay::utils::detail::ConnectionPoolLeaseAwaitable<

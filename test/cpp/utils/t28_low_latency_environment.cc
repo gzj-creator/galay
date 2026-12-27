@@ -85,7 +85,15 @@ bool test_claim_bitmap_and_prefault()
     buffer.back() = std::byte{0x3c};
     const auto empty_res = Memory::prefault({});
     const auto full_res = Memory::prefault(buffer);
+    CpuAffinityGuard idle_cpu_guard;
+    CpuAffinityGuard other_cpu_guard;
+    idle_cpu_guard = std::move(other_cpu_guard);
+    galay::utils::NumaThreadGuard idle_numa_guard;
+    galay::utils::NumaThreadGuard other_numa_guard;
+    idle_numa_guard = std::move(other_numa_guard);
     return check(empty_res.has_value() && full_res.has_value() &&
+                 idle_cpu_guard.restore().has_value() && !idle_cpu_guard.active() &&
+                 idle_numa_guard.restore().has_value() && !idle_numa_guard.active() &&
                  buffer.front() == std::byte{0x5a} &&
                  buffer[*page] == std::byte{0xa5} &&
                  buffer.back() == std::byte{0x3c},

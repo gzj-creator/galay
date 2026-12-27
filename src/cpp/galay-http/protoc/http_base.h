@@ -13,7 +13,6 @@
 
 #include "../common/macro.hpp"
 
-#include <atomic>
 #include <cstddef>
 #include <string>
 #include <string_view>
@@ -39,10 +38,6 @@ namespace galay::http
         return value;
     }
     } // namespace detail
-
-    inline std::atomic_int32_t gHttpMaxBodySize = DEFAULT_HTTP_MAX_BODY_SIZE;       ///< 全局 HTTP body 最大长度（线程安全）
-    inline std::atomic_int32_t gHttpMaxUriSize = DEFAULT_HTTP_MAX_URI_LEN;           ///< 全局 URI 最大长度（线程安全）
-    inline std::atomic_int32_t gHttpMaxVersionSize = DEFAULT_HTTP_MAX_VERSION_SIZE;  ///< 全局版本字符串最大长度（线程安全）
 
 
     /**

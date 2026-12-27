@@ -302,6 +302,14 @@ public:
     bool is_write_corrupted() const noexcept { return m_write_corrupted; }
 
     /**
+     * @brief 刷新 TLS 1.3 后握手控制帧（如待回发的 KeyUpdate 响应）到 wbio
+     * @param failure_code 失败时使用的错误码
+     * @return 成功或无需刷新返回 void，失败返回 SslError
+     */
+    [[nodiscard]] std::expected<void, SslError> flush_post_handshake_control(
+        SslErrorCode failure_code = SslErrorCode::kWriteFailed);
+
+    /**
      * @brief 暂存部分明文交付后延迟上报的读错误
      */
     void set_deferred_read_error(SslError error) noexcept { m_deferred_read_error = std::move(error); }
@@ -317,7 +325,6 @@ public:
 
 private:
     SSL* m_ssl;                         ///< OpenSSL SSL 对象
-    SslContext* m_ctx;                  ///< SSL 上下文（不拥有）
     BIO* m_rbio = nullptr;             ///< read BIO（网络密文 → SSL）
     BIO* m_wbio = nullptr;             ///< write BIO（SSL → 网络密文）
     SslHandshakeState m_handshakeState; ///< 握手状态

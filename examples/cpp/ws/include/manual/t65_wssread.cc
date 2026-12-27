@@ -19,14 +19,14 @@ int main() {
     WsReaderSetting setting;
 
     galay::ssl::SslSocket ssl_socket(nullptr);
-    WsReaderImpl<galay::ssl::SslSocket> wss_reader(ring, setting, ssl_socket, true, false);
+    WsReaderImpl<galay::ssl::SslSocket> wss_reader(ring, setting, ssl_socket, true);
     if (!wss_reader.message_fast_path_enabled()) {
         std::cerr << "[T65] WSS reader should keep message fast path enabled\n";
         return 1;
     }
 
     AsyncTcpSocket tcp_socket;
-    WsReaderImpl<AsyncTcpSocket> ws_reader(ring, setting, tcp_socket, true, false);
+    WsReaderImpl<AsyncTcpSocket> ws_reader(ring, setting, tcp_socket, true);
     if (!ws_reader.message_fast_path_enabled()) {
         std::cerr << "[T65] WS reader should keep message fast path enabled\n";
         return 1;

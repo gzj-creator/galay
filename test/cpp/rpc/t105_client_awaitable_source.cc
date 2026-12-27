@@ -81,7 +81,7 @@ int main()
         return 1;
     }
     if (contains(*client, "ExpectedRpcResponseReadState :") ||
-        !contains(*implementation, "ExpectedRpcResponseReadState<Strategy>::")) {
+        !contains(*implementation, "ExpectedRpcResponseReadState::")) {
         std::cerr << "RPC response read state implementation must live in details/client_awaitable.inl\n";
         return 1;
     }

@@ -98,12 +98,6 @@ public:
     }
 
 private:
-    struct Message
-    {
-        char type = 0;
-        std::string payload;
-    };
-
     static constexpr size_t kRecvBufferCapacity = 256 * 1024;
 
     PostgresVoidResult connect_socket(const PostgresConfig& config);
@@ -111,9 +105,10 @@ private:
     PostgresVoidResult send_all(std::string_view data);
     PostgresVoidResult send_allv(std::span<const struct iovec> iovecs);
     PostgresVoidResult recv_into_ring_buffer();
-    std::expected<std::optional<Message>, PostgresError> try_extract_message();
-    std::expected<Message, PostgresError> recv_message();
-    PostgresVoidResult consume_async_message(const Message& message);
+    std::expected<std::optional<protocol::MessageView>, PostgresError> peek_message();
+    void consume_extracted_message(const protocol::MessageView& message) noexcept;
+    std::expected<protocol::MessageView, PostgresError> recv_message();
+    PostgresVoidResult consume_async_message(const protocol::MessageView& message);
     PostgresResult receive_result_until_ready();
     PostgresVoidResult run_simple_statement(std::string_view sql);
 

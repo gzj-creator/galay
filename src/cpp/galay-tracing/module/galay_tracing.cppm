@@ -49,8 +49,11 @@ using ::galay::tracing::BatchSpanProcessor;
 using ::galay::tracing::BatchSpanProcessorConfig;
 using ::galay::tracing::BatchSpanScheduleMode;
 using ::galay::tracing::ConsoleSink;
+using ::galay::tracing::ContextEventLogger;
+using ::galay::tracing::ContextLogger;
 using ::galay::tracing::ExportResult;
 using ::galay::tracing::FileSpanExporter;
+using ::galay::tracing::GalayHttpOtlpTransportConfig;
 using ::galay::tracing::InstrumentationScopeConfig;
 using ::galay::tracing::KernelTraceContextScope;
 using ::galay::tracing::LogLevel;
@@ -60,6 +63,7 @@ using ::galay::tracing::LogFieldValue;
 using ::galay::tracing::LogContext;
 using ::galay::tracing::LogRecord;
 using ::galay::tracing::LogSink;
+using ::galay::tracing::LogWriter;
 using ::galay::tracing::Logger;
 using ::galay::tracing::OtlpHttpExporter;
 using ::galay::tracing::OtlpHttpExporterConfig;
@@ -108,19 +112,27 @@ using ::galay::tracing::inject_trace_context_to_headers;
 using ::galay::tracing::inject_traceparent;
 using ::galay::tracing::inject_tracestate;
 using ::galay::tracing::log;
+using ::galay::tracing::log_at;
 using ::galay::tracing::log_debug;
 using ::galay::tracing::log_debug_at;
+using ::galay::tracing::log_debug_with_context_at;
 using ::galay::tracing::log_error;
 using ::galay::tracing::log_error_at;
+using ::galay::tracing::log_error_with_context_at;
 using ::galay::tracing::log_info;
 using ::galay::tracing::log_info_at;
+using ::galay::tracing::log_info_with_context_at;
 using ::galay::tracing::log_level_name;
 using ::galay::tracing::log_trace;
 using ::galay::tracing::log_trace_at;
+using ::galay::tracing::log_trace_with_context_at;
 using ::galay::tracing::log_warn;
 using ::galay::tracing::log_warn_at;
+using ::galay::tracing::log_warn_with_context_at;
+using ::galay::tracing::log_with_context_at;
 using ::galay::tracing::make_log_context;
 using ::galay::tracing::set_current_context;
+using ::galay::tracing::set_default_log_writer;
 using ::galay::tracing::set_default_logger;
 using ::galay::tracing::set_sampler;
 using ::galay::tracing::set_span_processor;
@@ -130,7 +142,12 @@ using ::galay::tracing::span_timing_policy;
 using ::galay::tracing::start_server_span;
 using ::galay::tracing::start_span;
 #if defined(GALAY_TRACING_ENABLE_OTLP_HTTP)
-using ::galay::tracing::GalayHttpOtlpTransportConfig;
 using ::galay::tracing::make_galay_http_otlp_transport;
 #endif
 } // namespace galay::tracing
+
+export namespace galay::tracing::base_log {
+using ::galay::tracing::base_log::Slot;
+using ::galay::tracing::base_log::get;
+using ::galay::tracing::base_log::set;
+} // namespace galay::tracing::base_log

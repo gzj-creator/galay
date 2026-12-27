@@ -135,6 +135,7 @@ int observe_wss_client_tcp_no_delay(bool tcp_no_delay)
     require(ip && std::string_view(ip) == "127.0.0.1", "TLS must bind the expected address");
     OPENSSL_free(ip);
     require(!SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name), "IP addresses must not set SNI");
+    require(!client.is_handshake_completed(), "WssClient must report handshake incomplete before handshake()");
     const int observed = read_tcp_no_delay(socket->handle().fd);
 
     auto close_result = runtime.block_on_io(client.close());
@@ -172,6 +173,12 @@ void test_plain_client_applies_config_to_connected_socket()
 }
 
 #ifdef GALAY_SSL_FEATURE_ENABLED
+static_assert(![]<typename T = WsClientImpl<galay::ssl::SslSocket>> {
+    return requires(T& base) { base.connect("wss://127.0.0.1/ws"); };
+}());
+static_assert(&WssClient::is_handshake_completed ==
+              &WsClientImpl<galay::ssl::SslSocket>::is_handshake_completed);
+
 void test_wss_client_applies_config_to_connected_socket()
 {
     const int default_nodelay = observe_wss_client_tcp_no_delay(true);
@@ -191,6 +198,52 @@ int main()
 #ifdef GALAY_SSL_FEATURE_ENABLED
     test_wss_client_applies_config_to_connected_socket();
 #endif
+
+    // R1-35: Reconnect closes previous unshared socket cleanly; shared session survives client destruction/reconnect
+    {
+        Runtime runtime = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
+        LoopbackListener listener;
+        const std::string url = "ws://127.0.0.1:" + std::to_string(listener.port()) + "/ws";
+
+        auto check_task = [&]() -> Task<void> {
+            WsClient client = WsClientBuilder().build();
+            auto c1 = co_await client.connect(url);
+            require(c1.has_value(), "initial WsClient connect should succeed");
+            // Reconnect while use_count() == 1 -> closes previous socket on reactor without leaking
+            auto c2 = co_await client.connect(url);
+            require(c2.has_value(), "reconnect WsClient connect should succeed");
+
+            auto sess_res = client.get_session(WsWriterSetting::by_client());
+            require(sess_res.has_value(), "get_session after reconnect should succeed");
+            auto session = std::move(*sess_res);
+
+            // Reconnecting client again while session is alive must NOT destroy session's socket
+            auto c3 = co_await client.connect(url);
+            require(c3.has_value(), "third connect while session co-owns previous socket should succeed");
+            require(!session->is_upgraded(), "surviving session remains addressable without UAF");
+
+            auto closed = co_await client.close();
+            require(closed.has_value(), "WsClient close should succeed");
+            require(client.get_socket() == nullptr, "WsClient close must clear m_socket");
+            require(!client.get_session(WsWriterSetting::by_client()).has_value(),
+                    "get_session after close must fail");
+
+            // Destroy client before session; session still co-owns its shared_ptr<AsyncTcpSocket>
+            {
+                WsClient transient = WsClientBuilder().build();
+                auto ct = co_await transient.connect(url);
+                require(ct.has_value(), "transient client connect should succeed");
+                auto s2 = transient.get_session(WsWriterSetting::by_client());
+                require(s2.has_value(), "transient get_session should succeed");
+                session = std::move(*s2);
+            }
+            // Cleanly close session's co-owned socket on the IO scheduler before destroying session
+            (void)co_await session->send_ping("probe");
+        };
+        auto ran = runtime.block_on_io(check_task());
+        require(ran.has_value(), "R1-35 WsClient ownership & reconnect checks should run");
+        runtime.stop();
+    }
 
     std::cout << "T88-WsClientNoDelayConfig PASS\n";
     return 0;

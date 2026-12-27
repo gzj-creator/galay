@@ -16,7 +16,6 @@
 #include "../kernel/stream_manager.h"
 #include "../details/h2_client_awaitable.h"
 #include "../../galay-http/common/http_log.h"
-#include "../../galay-http/common/iovec_utils.h"
 #include "../protoc/http2_base.h"
 #include "../protoc/http2_frame.h"
 #include "../../galay-kernel/async/async_dns.h"
@@ -28,6 +27,7 @@
 #include "../../galay-ssl/async/ssl_socket.h"
 #include "../../galay-ssl/ssl/ssl_context.h"
 #endif
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <cstring>
@@ -40,38 +40,21 @@ namespace galay::http2
 
 #ifdef GALAY_SSL_FEATURE_ENABLED
 using namespace galay::kernel;
-using ::galay::utils::Bytes;
 using ::galay::utils::RingBuffer;
-using ::galay::utils::RingBufferBackendStrategy;
 
-struct H2ClientConfig
+struct H2ClientConfig : Http2ClientConfigBase
 {
-    bool tcp_no_delay = true;
-    uint32_t max_concurrent_streams = 100;
-    uint32_t initial_window_size = 65535;
-    uint32_t max_frame_size = 16384;
-    uint32_t max_header_list_size = 8192;
     bool verify_peer = false;
     std::string ca_path;
 };
 
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 class H2Client;
 
 namespace detail
 {
-template<RingBufferBackendStrategy Strategy>
-inline bool parse_frame_from_ring_buffer(RingBuffer<Strategy, std::dynamic_extent>& ring_buffer,
-                                     uint32_t max_frame_size,
-                                     std::optional<Http2ErrorCode>& error,
-                                     std::vector<uint8_t>& scratch,
-                                     Http2Frame::uptr& frame);
-
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 class H2StreamRequestAwaitable;
 
-template<RingBufferBackendStrategy Strategy>
-auto build_request_operation(H2Client<Strategy>& client, Http2Request&& request);
+auto build_request_operation(H2Client& client, Http2Request&& request);
 
 } // namespace detail
 
@@ -79,22 +62,14 @@ auto build_request_operation(H2Client<Strategy>& client, Http2Request&& request)
  * @brief HTTP/2 over TLS 客户端 builder
  * @details 负责收集连接前的协议参数与 TLS 验证策略，不直接建立网络连接。
  */
-class H2ClientBuilder {
+class H2ClientBuilder : public Http2ClientBuilderBase<H2ClientBuilder, H2ClientConfig> {
 public:
-    H2ClientBuilder& tcp_no_delay(bool v)              { m_config.tcp_no_delay = v; return *this; }
-    H2ClientBuilder& max_concurrent_streams(uint32_t v)  { m_config.max_concurrent_streams = v; return *this; }
-    H2ClientBuilder& initial_window_size(uint32_t v)    { m_config.initial_window_size = v; return *this; }
-    H2ClientBuilder& max_frame_size(uint32_t v)         { m_config.max_frame_size = v; return *this; }
-    H2ClientBuilder& max_header_list_size(uint32_t v)    { m_config.max_header_list_size = v; return *this; }
-    H2ClientBuilder& verify_peer(bool v)               { m_config.verify_peer = v; return *this; }
-    H2ClientBuilder& ca_path(std::string v)            { m_config.ca_path = std::move(v); return *this; }
-    H2Client<> build() const;
-    H2ClientConfig build_config() const {
-        return Http2Conn::normalize_settings_config(m_config);
-    }
-
-private:
-    H2ClientConfig m_config;
+    H2ClientBuilder() = default;
+    explicit H2ClientBuilder(H2ClientConfig config)
+        : Http2ClientBuilderBase<H2ClientBuilder, H2ClientConfig>(std::move(config)) {}
+    H2ClientBuilder& verify_peer(bool v)               { this->m_config.verify_peer = v; return *this; }
+    H2ClientBuilder& ca_path(std::string v)            { this->m_config.ca_path = std::move(v); return *this; }
+    H2Client build() const;
 };
 
 /**
@@ -114,7 +89,6 @@ private:
  * - 客户端独占持有 TLS socket 与 `Http2ConnImpl`
  * - 返回给调用方的 `Http2Stream::ptr` 共享持有具体流对象，但连接生命周期仍由客户端控制
  */
-template<RingBufferBackendStrategy Strategy>
 class H2Client
 {
 public:
@@ -179,11 +153,9 @@ public:
     }
 
 private:
-    template<RingBufferBackendStrategy>
     friend class detail::H2StreamRequestAwaitable;
-    template<RingBufferBackendStrategy RequestStrategy>
     friend auto detail::build_request_operation(
-        H2Client<RequestStrategy>& client,
+        H2Client& client,
         Http2Request&& request);
 
     H2ClientConfig m_config;
@@ -198,7 +170,7 @@ private:
     galay::ssl::SslContext m_ssl_ctx;
     bool m_ssl_context_ready = false;
     std::unique_ptr<galay::ssl::SslSocket> m_socket;
-    std::unique_ptr<Http2ConnImpl<galay::ssl::SslSocket, Strategy>> m_conn;
+    std::unique_ptr<Http2ConnImpl<galay::ssl::SslSocket>> m_conn;
     std::expected<bool, Http2ErrorCode> m_close_result{true};
 
     bool ensure_active_stream_manager();
@@ -207,86 +179,13 @@ private:
 namespace detail
 {
 
-template<RingBufferBackendStrategy Strategy>
-inline bool parse_frame_from_ring_buffer(RingBuffer<Strategy, std::dynamic_extent>& ring_buffer,
-                                     uint32_t max_frame_size,
-                                     std::optional<Http2ErrorCode>& error,
-                                     std::vector<uint8_t>& scratch,
-                                     Http2Frame::uptr& frame)
-{
-    std::array<iovec, 2> read_iovecs{};
-    const size_t iov_count = ring_buffer.get_read_iovecs(read_iovecs.data(), read_iovecs.size());
-    if (iov_count == 0) {
-        return false;
-    }
-
-    const size_t available = IoVecBytes::sum(read_iovecs, iov_count);
-    if (available < kHttp2FrameHeaderLength) {
-        return false;
-    }
-
-    uint8_t header_buf[kHttp2FrameHeaderLength];
-    if (IoVecBytes::copy_prefix(read_iovecs, iov_count, header_buf, kHttp2FrameHeaderLength)
-        < kHttp2FrameHeaderLength) {
-        return false;
-    }
-
-    const Http2FrameHeader header = Http2FrameHeader::deserialize(header_buf);
-    if (header.length > max_frame_size) {
-        error = Http2ErrorCode::kFrameSizeError;
-        return false;
-    }
-
-    const size_t frame_size = kHttp2FrameHeaderLength + static_cast<size_t>(header.length);
-    if (available < frame_size) {
-        return false;
-    }
-
-    const iovec* first_segment = IoVecWindow::first_non_empty(read_iovecs, iov_count);
-    if (first_segment != nullptr && first_segment->iov_len >= frame_size) {
-        const auto* frame_data = static_cast<const uint8_t*>(first_segment->iov_base);
-        auto frame_result = Http2FrameParser::parse_frame(frame_data, frame_size);
-        ring_buffer.consume(frame_size);
-        if (!frame_result.has_value()) {
-            error = frame_result.error();
-            return false;
-        }
-        if (!frame_result.value()) {
-            return parse_frame_from_ring_buffer(ring_buffer, max_frame_size, error, scratch, frame);
-        }
-        frame = std::move(frame_result.value());
-        return true;
-    }
-
-    if (scratch.size() < frame_size) {
-        scratch.resize(frame_size);
-    }
-
-    if (IoVecBytes::copy_prefix(read_iovecs, iov_count, scratch.data(), frame_size) < frame_size) {
-        return false;
-    }
-
-    auto frame_result = Http2FrameParser::parse_frame(scratch.data(), frame_size);
-    ring_buffer.consume(frame_size);
-    if (!frame_result.has_value()) {
-        error = frame_result.error();
-        return false;
-    }
-    if (!frame_result.value()) {
-        return parse_frame_from_ring_buffer(ring_buffer, max_frame_size, error, scratch, frame);
-    }
-    frame = std::move(frame_result.value());
-    return true;
-}
-
-template<RingBufferBackendStrategy Strategy>
 class H2StreamRequestAwaitable
-    : public galay::kernel::TimeoutSupport<H2StreamRequestAwaitable<Strategy>>
+    : public galay::kernel::TimeoutSupport<H2StreamRequestAwaitable>
 {
 public:
     using result_type = std::expected<std::optional<Http2Response>, Http2ErrorCode>;
 
-    H2StreamRequestAwaitable(H2Client<Strategy>& client, Http2Request request)
+    H2StreamRequestAwaitable(H2Client& client, Http2Request request)
         : m_client(&client)
     {
         if (!client.ensure_active_stream_manager()) {
@@ -302,16 +201,39 @@ public:
         auto stream = manager->allocate_stream();
         client.m_next_stream_id = manager->next_local_stream_id_value();
         if (!stream) {
-            m_error = Http2ErrorCode::kInternalError;
+            m_error = Http2ErrorCode::kRefusedStream;
             return;
         }
+        stream->set_frame_queue_enabled(false);
 
         std::vector<Http2HeaderField> headers;
-        headers.reserve(4 + request.headers.size());
+        headers.reserve(8 + request.headers.size());
         headers.push_back({":method", request.method.empty() ? "GET" : request.method});
         headers.push_back({":scheme", request.scheme.empty() ? "https" : request.scheme});
         headers.push_back({":authority", request.authority.empty() ? client.m_authority : request.authority});
         headers.push_back({":path", request.path.empty() ? "/" : request.path});
+        constexpr std::array<Http2RequestCommonHeaderIndex, 4> kCommonIndices{
+            Http2RequestCommonHeaderIndex::ContentLength,
+            Http2RequestCommonHeaderIndex::ContentType,
+            Http2RequestCommonHeaderIndex::AcceptEncoding,
+            Http2RequestCommonHeaderIndex::UserAgent,
+        };
+        for (const auto idx : kCommonIndices) {
+            const auto val = request.common_header_view(idx);
+            if (!val.has_value()) {
+                continue;
+            }
+            const auto name = http2_request_common_header_name(idx);
+            const bool already_in_headers = std::any_of(
+                request.headers.begin(),
+                request.headers.end(),
+                [name](const Http2HeaderField& field) {
+                    return equals_lower_ascii(field.name, name);
+                });
+            if (!already_in_headers) {
+                headers.push_back({std::string(name), std::string(*val)});
+            }
+        }
         for (const auto& header : request.headers) {
             headers.push_back(header);
         }
@@ -392,27 +314,25 @@ public:
             }
             return std::unexpected(Http2ErrorCode::kStreamClosed);
         }
-        return std::optional<Http2Response>(m_stream->response().clone());
+        return std::optional<Http2Response>(std::move(m_stream->response()));
     }
 
 private:
-    H2Client<Strategy>* m_client = nullptr;
+    H2Client* m_client = nullptr;
     Http2Stream::ptr m_stream;
     std::optional<Http2Stream::CompletionAwaitable> m_wait_op;
     std::optional<Http2ErrorCode> m_error;
     bool m_timed_out = false;
 };
 
-template<RingBufferBackendStrategy Strategy>
-inline auto build_request_operation(H2Client<Strategy>& client, Http2Request&& request) {
-    return H2StreamRequestAwaitable<Strategy>(client, std::move(request));
+inline auto build_request_operation(H2Client& client, Http2Request&& request) {
+    return H2StreamRequestAwaitable(client, std::move(request));
 }
 
 } // namespace detail
 
-template<RingBufferBackendStrategy Strategy>
-inline H2Client<Strategy>::H2Client(const H2ClientConfig& config)
-    : m_config(Http2ConnImpl<galay::ssl::SslSocket, Strategy>::normalize_settings_config(config))
+inline H2Client::H2Client(const H2ClientConfig& config)
+    : m_config(Http2ConnImpl<galay::ssl::SslSocket>::normalize_settings_config(config))
     , m_connected(false)
     , m_next_stream_id(1)
     , m_ssl_ctx(galay::ssl::SslMethod::TLS_Client)
@@ -444,8 +364,7 @@ inline H2Client<Strategy>::H2Client(const H2ClientConfig& config)
     m_ssl_context_ready = true;
 }
 
-template<RingBufferBackendStrategy Strategy>
-inline typename H2Client<Strategy>::ConnectAwaitable H2Client<Strategy>::connect(
+inline H2Client::ConnectAwaitable H2Client::connect(
     const std::string& host,
     uint16_t port) {
     const auto discard_socket = [](std::unique_ptr<galay::ssl::SslSocket>& socket) {
@@ -467,16 +386,17 @@ inline typename H2Client<Strategy>::ConnectAwaitable H2Client<Strategy>::connect
             return false;
         }
 
-        m_conn = std::make_unique<Http2ConnImpl<galay::ssl::SslSocket, Strategy>>(std::move(*m_socket));
+        m_conn = std::make_unique<Http2ConnImpl<galay::ssl::SslSocket>>(std::move(*m_socket));
         m_socket.reset();
         m_conn->set_is_client(true);
-        auto local_settings = Http2ConnImpl<galay::ssl::SslSocket, Strategy>::make_settings_frame_from_config(
+        auto local_settings = Http2ConnImpl<galay::ssl::SslSocket>::make_settings_frame_from_config(
             m_config,
             0);
         if (m_conn->apply_local_settings(local_settings) != Http2ErrorCode::kNoError) {
             m_conn.reset();
             return false;
         }
+        m_conn->runtime_config().from(m_config);
         m_conn->mark_settings_sent();
         m_connected = true;
         return true;
@@ -578,7 +498,7 @@ inline typename H2Client<Strategy>::ConnectAwaitable H2Client<Strategy>::connect
     }
 
     std::string preface(kHttp2ConnectionPreface.begin(), kHttp2ConnectionPreface.end());
-    auto settings = Http2ConnImpl<galay::ssl::SslSocket, Strategy>::make_settings_frame_from_config(
+    auto settings = Http2ConnImpl<galay::ssl::SslSocket>::make_settings_frame_from_config(
         m_config,
         0);
     settings.header().stream_id = 0;
@@ -602,7 +522,7 @@ inline typename H2Client<Strategy>::ConnectAwaitable H2Client<Strategy>::connect
         offset += send_result.value();
     }
 
-    if (!finalize_transport()) {
+    if (!finalize_transport() || !ensure_active_stream_manager()) {
         discard_transport();
         co_return std::unexpected(Http2ErrorCode::kConnectError);
     }
@@ -611,13 +531,11 @@ inline typename H2Client<Strategy>::ConnectAwaitable H2Client<Strategy>::connect
     co_return std::expected<bool, Http2ErrorCode>(true);
 }
 
-template<RingBufferBackendStrategy Strategy>
-inline auto H2Client<Strategy>::request(Http2Request request) {
+inline auto H2Client::request(Http2Request request) {
     return detail::build_request_operation(*this, std::move(request));
 }
 
-template<RingBufferBackendStrategy Strategy>
-inline bool H2Client<Strategy>::ensure_active_stream_manager() {
+inline bool H2Client::ensure_active_stream_manager() {
     if (!m_connected || !m_conn ||
         m_scheduler != galay::kernel::detail::current_scheduler()) {
         return false;
@@ -652,8 +570,7 @@ inline bool H2Client<Strategy>::ensure_active_stream_manager() {
     return true;
 }
 
-template<RingBufferBackendStrategy Strategy>
-inline Http2Stream::ptr H2Client<Strategy>::get(const std::string& path) {
+inline Http2Stream::ptr H2Client::get(const std::string& path) {
     if (!ensure_active_stream_manager()) {
         HTTP_LOG_ERROR("[h2] [get]", "client not ready");
         return nullptr;
@@ -662,6 +579,9 @@ inline Http2Stream::ptr H2Client<Strategy>::get(const std::string& path) {
     auto* manager = m_conn->stream_manager();
     auto stream = manager->allocate_stream();
     m_next_stream_id = manager->next_local_stream_id_value();
+    if (!stream) {
+        return nullptr;
+    }
     std::vector<Http2HeaderField> headers;
     headers.reserve(4);
     headers.emplace_back(":method", "GET");
@@ -675,8 +595,7 @@ inline Http2Stream::ptr H2Client<Strategy>::get(const std::string& path) {
     return stream;
 }
 
-template<RingBufferBackendStrategy Strategy>
-inline Http2Stream::ptr H2Client<Strategy>::post(const std::string& path,
+inline Http2Stream::ptr H2Client::post(const std::string& path,
                                                  const std::string& body,
                                                  const std::string& content_type) {
     if (!ensure_active_stream_manager()) {
@@ -687,6 +606,9 @@ inline Http2Stream::ptr H2Client<Strategy>::post(const std::string& path,
     auto* manager = m_conn->stream_manager();
     auto stream = manager->allocate_stream();
     m_next_stream_id = manager->next_local_stream_id_value();
+    if (!stream) {
+        return nullptr;
+    }
     std::vector<Http2HeaderField> headers;
     headers.reserve(5);
     headers.emplace_back(":method", "POST");
@@ -707,8 +629,7 @@ inline Http2Stream::ptr H2Client<Strategy>::post(const std::string& path,
     return stream;
 }
 
-template<RingBufferBackendStrategy Strategy>
-inline Task<std::expected<bool, Http2ErrorCode>> H2Client<Strategy>::close() {
+inline Task<std::expected<bool, Http2ErrorCode>> H2Client::close() {
     if (m_scheduler && m_scheduler != galay::kernel::detail::current_scheduler()) {
         co_return std::unexpected(Http2ErrorCode::kConnectError);
     }
@@ -744,8 +665,8 @@ inline Task<std::expected<bool, Http2ErrorCode>> H2Client<Strategy>::close() {
     co_return m_close_result;
 }
 
-inline H2Client<> H2ClientBuilder::build() const {
-    return H2Client<>(Http2Conn::normalize_settings_config(m_config));
+inline H2Client H2ClientBuilder::build() const {
+    return H2Client(Http2Conn::normalize_settings_config(m_config));
 }
 
 #endif // GALAY_SSL_FEATURE_ENABLED

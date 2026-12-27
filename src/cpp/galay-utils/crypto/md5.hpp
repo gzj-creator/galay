@@ -11,6 +11,7 @@
 #ifndef GALAY_UTILS_MD5_H
 #define GALAY_UTILS_MD5_H
 
+#include "../common/string.hpp"
 #include <string>
 #include <cstring>
 #include <cstdint>
@@ -149,7 +150,6 @@ namespace galay::utils
         // Utility functions
         static void encode(uint8_t* output, const uint32_t* input, size_t length);
         static void decode(uint32_t* output, const uint8_t* input, size_t length);
-        static std::string to_hex_string(const uint8_t* data, size_t length);
     };
 
     // Implementation
@@ -334,21 +334,6 @@ namespace galay::utils
         }
     }
 
-    inline std::string MD5Util::to_hex_string(const uint8_t* data, size_t length)
-    {
-        static const char hexChars[] = "0123456789abcdef";
-        std::string result;
-        result.reserve(length * 2);
-
-        for (size_t i = 0; i < length; ++i)
-        {
-            result.push_back(hexChars[data[i] >> 4]);
-            result.push_back(hexChars[data[i] & 0x0F]);
-        }
-
-        return result;
-    }
-
     inline std::array<uint8_t, 16> MD5Util::md5_raw(const unsigned char* data, size_t length)
     {
         Context ctx;
@@ -368,8 +353,8 @@ namespace galay::utils
 
     inline std::string MD5Util::md5(const unsigned char* data, size_t length)
     {
-        auto digest = md5_raw(data, length);
-        return to_hex_string(digest.data(), digest.size());
+        const auto digest = md5_raw(data, length);
+        return detail::bytes_to_hex(digest.data(), digest.size());
     }
 
     inline std::string MD5Util::md5(const std::string& input)

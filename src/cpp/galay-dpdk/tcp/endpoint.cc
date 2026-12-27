@@ -44,12 +44,15 @@ void release_dpdk_mbuf(void* raw) noexcept {
 } // namespace
 
 galay::tcp::TcpPayload retain_input(Mbuf& packet, std::span<const std::byte> payload) noexcept {
-    if (payload.empty()) {
+    if (payload.empty() || !packet) {
         return {};
     }
     const uint32_t truesize = packet.buffer_length();
     const uint16_t queue_id = packet.queue();
     rte_mbuf* raw = packet.release();
+    if (!raw) {
+        return {};
+    }
     raw->hash.txadapter.txq = queue_id;
     return galay::tcp::TcpPayload::adopt(
         payload, raw, &retain_dpdk_mbuf, &release_dpdk_mbuf, truesize);

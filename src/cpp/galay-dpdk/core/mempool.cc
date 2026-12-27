@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdint>
+#include <limits>
 #include <utility>
 #include <rte_cycles.h>
 #include <rte_errno.h>
@@ -65,6 +67,9 @@ std::expected<Mbuf, DpdkError> Mempool::allocate_from(rte_mempool* pool, size_t 
     if (!pool) {
         return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
     }
+    if (headroom > std::numeric_limits<uint16_t>::max() || length > std::numeric_limits<uint16_t>::max()) {
+        return std::unexpected(DpdkError{DpdkErrorCode::kMbufBounds, ENOSPC});
+    }
     auto* raw = rte_pktmbuf_alloc(pool);
     if (!raw) {
         return std::unexpected(DpdkError{DpdkErrorCode::kMbufAllocFailed, ENOBUFS});
@@ -86,25 +91,29 @@ std::expected<Mbuf, DpdkError> Mempool::allocate_from(rte_mempool* pool, size_t 
 std::expected<void, DpdkError> Mempool::allocate_bulk_from(rte_mempool* pool, std::span<rte_mbuf*> out,
                                                            size_t headroom, size_t length,
                                                            uint16_t port) noexcept {
-    if (!pool) {
+    if (!pool || out.size() > std::numeric_limits<unsigned>::max()) {
         return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
+    }
+    if (headroom > std::numeric_limits<uint16_t>::max() || length > std::numeric_limits<uint16_t>::max()) {
+        return std::unexpected(DpdkError{DpdkErrorCode::kMbufBounds, ENOSPC});
     }
     if (out.empty()) {
         return {};
     }
-    if (rte_pktmbuf_alloc_bulk(pool, out.data(), static_cast<unsigned>(out.size())) != 0) {
+    const auto count = static_cast<unsigned>(out.size());
+    if (rte_pktmbuf_alloc_bulk(pool, out.data(), count) != 0) {
         return std::unexpected(DpdkError{DpdkErrorCode::kMbufAllocFailed, ENOBUFS});
     }
     for (auto* raw : out) {
         const size_t effective_headroom = std::max(headroom, static_cast<size_t>(raw->data_off));
         if (effective_headroom > raw->buf_len || length > raw->buf_len - effective_headroom) {
-            rte_pktmbuf_free_bulk(out.data(), static_cast<unsigned>(out.size()));
+            rte_pktmbuf_free_bulk(out.data(), count);
             return std::unexpected(DpdkError{DpdkErrorCode::kMbufBounds, ENOSPC});
         }
         raw->data_off = static_cast<uint16_t>(effective_headroom);
         raw->port = port;
         if (!rte_pktmbuf_append(raw, static_cast<uint16_t>(length))) {
-            rte_pktmbuf_free_bulk(out.data(), static_cast<unsigned>(out.size()));
+            rte_pktmbuf_free_bulk(out.data(), count);
             return std::unexpected(DpdkError{DpdkErrorCode::kMbufBounds, ENOSPC});
         }
     }
@@ -113,8 +122,11 @@ std::expected<void, DpdkError> Mempool::allocate_bulk_from(rte_mempool* pool, st
 
 /// @brief 批量释放紧凑数组中的原始 mbuf。
 void Mempool::free_bulk(std::span<rte_mbuf*> packets) noexcept {
-    if (!packets.empty()) {
-        rte_pktmbuf_free_bulk(packets.data(), static_cast<unsigned>(packets.size()));
+    constexpr size_t kMaxChunk = std::numeric_limits<unsigned>::max();
+    while (!packets.empty()) {
+        const size_t chunk = std::min(packets.size(), kMaxChunk);
+        rte_pktmbuf_free_bulk(packets.data(), static_cast<unsigned>(chunk));
+        packets = packets.subspan(chunk);
     }
 }
 

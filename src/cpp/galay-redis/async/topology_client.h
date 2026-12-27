@@ -146,43 +146,6 @@ namespace galay::redis
         };
 
         /**
-         * @brief 仅用于低频拓扑快照发布串行化的轻量写侧锁（读路径真无锁，禁止在锁内构造客户端）。
-         */
-        class TopologyWriterLock
-        {
-        public:
-            class Guard
-            {
-            public:
-                explicit Guard(TopologyWriterLock& lock) noexcept
-                    : m_lock(&lock)
-                {
-                    while (m_lock->m_flag.test_and_set(std::memory_order_acquire)) {
-#if defined(__x86_64__) || defined(__i386__)
-                        __builtin_ia32_pause();
-#elif defined(__aarch64__) || defined(__arm__)
-                        asm volatile("yield" ::: "memory");
-#endif
-                    }
-                }
-
-                Guard(const Guard&) = delete;
-                Guard& operator=(const Guard&) = delete;
-
-                ~Guard() noexcept
-                {
-                    m_lock->m_flag.clear(std::memory_order_release);
-                }
-
-            private:
-                TopologyWriterLock* m_lock;
-            };
-
-        private:
-            std::atomic_flag m_flag = ATOMIC_FLAG_INIT;
-        };
-
-        /**
          * @brief 真无锁侵入式快照单元（替代 libstdc++ 非无锁 std::atomic<std::shared_ptr<T>>）
          */
         template <typename SnapshotT>
@@ -228,9 +191,7 @@ namespace galay::redis
                 void reset() noexcept
                 {
                     if (const SnapshotT* ptr = std::exchange(m_ptr, nullptr); ptr != nullptr) {
-                        if (ptr->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                            delete ptr;
-                        }
+                        release_snapshot_ref(ptr);
                     }
                 }
 
@@ -256,40 +217,127 @@ namespace galay::redis
             ~LockFreeSnapshotCell() noexcept
             {
                 publish(nullptr);
+                if (const SnapshotT* list = m_retired.exchange(nullptr, std::memory_order_acq_rel);
+                    list != nullptr) {
+                    reclaim_chain(list);
+                }
             }
 
             [[nodiscard]] Lease load() const noexcept
             {
-                m_pin_count.fetch_add(1, std::memory_order_acq_rel);
-                const SnapshotT* snap = m_ptr.load(std::memory_order_acquire);
+                m_pin_count.fetch_add(1, std::memory_order_seq_cst);
+                const SnapshotT* snap = m_ptr.load(std::memory_order_seq_cst);
                 if (snap != nullptr) {
-                    snap->refs.fetch_add(1, std::memory_order_relaxed);
+                    snap->refs.fetch_add(1, std::memory_order_acq_rel);
                 }
-                m_pin_count.fetch_sub(1, std::memory_order_release);
+                if (m_pin_count.fetch_sub(1, std::memory_order_seq_cst) == 1 &&
+                    m_retired.load(std::memory_order_acquire) != nullptr) {
+                    try_reclaim_retired();
+                }
                 return Lease(snap);
             }
 
             void publish(const SnapshotT* next) noexcept
             {
-                const SnapshotT* old = m_ptr.exchange(next, std::memory_order_acq_rel);
-                if (old == nullptr) {
-                    return;
+                const SnapshotT* old = m_ptr.exchange(next, std::memory_order_seq_cst);
+                retire_snapshot(old);
+            }
+
+            [[nodiscard]] bool compare_and_publish(const SnapshotT* expected,
+                                                   const SnapshotT* next) noexcept
+            {
+                const SnapshotT* observed = expected;
+                if (!m_ptr.compare_exchange_strong(
+                        observed,
+                        next,
+                        std::memory_order_seq_cst,
+                        std::memory_order_seq_cst)) {
+                    return false;
                 }
-                while (m_pin_count.fetch_add(0, std::memory_order_acq_rel) != 0) {
-#if defined(__x86_64__) || defined(__i386__)
-                    __builtin_ia32_pause();
-#elif defined(__aarch64__) || defined(__arm__)
-                    asm volatile("yield" ::: "memory");
-#endif
-                }
-                if (old->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                    delete old;
-                }
+                retire_snapshot(expected);
+                return true;
             }
 
         private:
+            static void release_snapshot_ref(const SnapshotT* ptr) noexcept
+            {
+                if (ptr->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    delete ptr;
+                }
+            }
+
+            static void reclaim_chain(const SnapshotT* list) noexcept
+            {
+                while (list != nullptr) {
+                    const SnapshotT* next = list->retired_next;
+                    list->retired_next = nullptr;
+                    release_snapshot_ref(list);
+                    list = next;
+                }
+            }
+
+            void push_retired_chain(const SnapshotT* head, const SnapshotT* tail) const noexcept
+            {
+                const SnapshotT* cur_head = m_retired.load(std::memory_order_relaxed);
+                do {
+                    tail->retired_next = cur_head;
+                } while (!m_retired.compare_exchange_weak(
+                    cur_head,
+                    head,
+                    std::memory_order_seq_cst,
+                    std::memory_order_relaxed));
+            }
+
+            void retire_snapshot(const SnapshotT* old) const noexcept
+            {
+                if (old == nullptr) {
+                    if (m_retired.load(std::memory_order_acquire) != nullptr &&
+                        m_pin_count.load(std::memory_order_seq_cst) == 0) {
+                        try_reclaim_retired();
+                    }
+                    return;
+                }
+                if (m_pin_count.load(std::memory_order_seq_cst) == 0) {
+                    release_snapshot_ref(old);
+                    if (m_retired.load(std::memory_order_acquire) != nullptr) {
+                        try_reclaim_retired();
+                    }
+                    return;
+                }
+                push_retired_chain(old, old);
+                if (m_pin_count.load(std::memory_order_seq_cst) == 0) {
+                    try_reclaim_retired();
+                }
+            }
+
+            void try_reclaim_retired() const noexcept
+            {
+                while (m_retired.load(std::memory_order_acquire) != nullptr) {
+                    if (m_pin_count.load(std::memory_order_seq_cst) != 0) {
+                        return;
+                    }
+                    const SnapshotT* list = m_retired.exchange(nullptr, std::memory_order_seq_cst);
+                    if (list == nullptr) {
+                        return;
+                    }
+                    if (m_pin_count.load(std::memory_order_seq_cst) == 0) {
+                        reclaim_chain(list);
+                        continue;
+                    }
+                    const SnapshotT* tail = list;
+                    while (tail->retired_next != nullptr) {
+                        tail = tail->retired_next;
+                    }
+                    push_retired_chain(list, tail);
+                    if (m_pin_count.load(std::memory_order_seq_cst) != 0) {
+                        return;
+                    }
+                }
+            }
+
             std::atomic<const SnapshotT*> m_ptr{nullptr};
             mutable std::atomic<size_t> m_pin_count{0};
+            mutable std::atomic<const SnapshotT*> m_retired{nullptr};
         };
 
         template <typename ClientT>
@@ -315,6 +363,7 @@ namespace galay::redis
                 , sentinels(other.sentinels)
                 , sentinel_master_name(other.sentinel_master_name)
                 , refs(1)
+                , retired_next(nullptr)
             {
             }
 
@@ -324,6 +373,7 @@ namespace galay::redis
             std::vector<std::shared_ptr<NodeHandle>> sentinels;
             std::string sentinel_master_name = "mymaster";
             mutable std::atomic<size_t> refs{1};
+            mutable const MasterSlaveTopologySnapshot* retired_next = nullptr;
         };
 
         template <typename ClientT>
@@ -333,7 +383,6 @@ namespace galay::redis
             using Snapshot = MasterSlaveTopologySnapshot<ClientT>;
             using SnapshotLease = typename LockFreeSnapshotCell<Snapshot>::Lease;
 
-            TopologyWriterLock writer_lock;
             LockFreeSnapshotCell<Snapshot> snapshot;
             std::atomic<size_t> read_cursor{0};
             std::atomic<size_t> auto_retry_attempts{2};
@@ -371,12 +420,16 @@ namespace galay::redis
 
             ClusterTopologySnapshot(const ClusterTopologySnapshot& other)
                 : routes(other.routes)
+                , slot_publish_epoch(other.slot_publish_epoch)
                 , refs(1)
+                , retired_next(nullptr)
             {
             }
 
             std::vector<ClusterNodeRoute<ClientT>> routes;
+            uint64_t slot_publish_epoch = 0;
             mutable std::atomic<size_t> refs{1};
+            mutable const ClusterTopologySnapshot* retired_next = nullptr;
         };
 
         template <typename ClientT>
@@ -387,19 +440,34 @@ namespace galay::redis
             using Snapshot = ClusterTopologySnapshot<ClientT>;
             using SnapshotLease = typename LockFreeSnapshotCell<Snapshot>::Lease;
 
-            static_assert(std::atomic<int16_t>::is_always_lock_free,
+            static_assert(std::atomic<uint64_t>::is_always_lock_free,
                           "Cluster slot owner table must be hardware lock-free");
+
+            [[nodiscard]] static constexpr uint64_t pack_slot_owner(uint64_t epoch, int16_t owner) noexcept
+            {
+                return (epoch << 16) | static_cast<uint64_t>(static_cast<uint16_t>(owner));
+            }
+
+            [[nodiscard]] static constexpr int16_t unpack_slot_owner(uint64_t packed) noexcept
+            {
+                return static_cast<int16_t>(static_cast<uint16_t>(packed & 0xFFFFu));
+            }
+
+            [[nodiscard]] static constexpr uint64_t unpack_slot_epoch(uint64_t packed) noexcept
+            {
+                return packed >> 16;
+            }
 
             ClusterTopologyState() noexcept
             {
                 for (auto& slot : slot_owner) {
-                    slot.store(-1, std::memory_order_relaxed);
+                    slot.store(pack_slot_owner(0, -1), std::memory_order_relaxed);
                 }
             }
 
-            TopologyWriterLock writer_lock;
             LockFreeSnapshotCell<Snapshot> snapshot;
-            std::array<std::atomic<int16_t>, 16384> slot_owner{};
+            std::array<std::atomic<uint64_t>, 16384> slot_owner{};
+            std::atomic<uint64_t> slot_publish_epoch{0};
             std::atomic<size_t> read_cursor{0};
             std::atomic<size_t> max_retry_attempts{2};
             std::atomic<int64_t> auto_refresh_interval_ms{5000};
@@ -578,13 +646,9 @@ namespace galay::redis
                                                size_t max_attempts);
         Task<RedisCommandResult> refresh_sentinel_task();
 
-        bool is_retryable_connection_error(const RedisError& error) const noexcept;
         std::shared_ptr<NodeHandle> ensure_master_node();
         std::shared_ptr<NodeHandle> choose_read_node();
         ClientT* ensure_master();
-        ClientT* choose_available_sentinel();
-        bool parse_master_address_reply(const std::vector<RedisValue>& values, RedisNodeAddress* out_addr) const;
-        bool parse_replica_list_reply(const std::vector<RedisValue>& values, std::vector<RedisNodeAddress>* replicas) const;
 
         IOScheduler* m_scheduler = nullptr;
         AsyncRedisConfig m_config;
@@ -683,15 +747,7 @@ namespace galay::redis
                                                bool allow_auto_refresh,
                                                size_t max_attempts);
 
-        static uint16_t crc16(const uint8_t* data, size_t len);
-        static std::string extract_hash_tag(const std::string& key);
-        static std::optional<RedirectInfo> parse_redirect(const RedisValue& value);
-
-        ClientT* choose_node_by_slot(uint16_t slot) noexcept;
-        ClientT* choose_node_by_key(const std::string& key) noexcept;
         std::shared_ptr<ClusterNode> choose_node_handle_by_slot(uint16_t slot) noexcept;
-        std::shared_ptr<ClusterNode> choose_node_handle_by_key(const std::string& key) noexcept;
-        std::shared_ptr<ClusterNode> find_or_create_node(const std::string& host, int32_t port);
         bool apply_cluster_slots(const std::vector<RedisValue>& values, std::string* error_message);
         bool should_auto_refresh() const noexcept;
 
@@ -704,11 +760,11 @@ namespace galay::redis
         RedisReadPolicy m_read_policy = RedisReadPolicy::PreferReplica;
     };
 
-    using RedisMasterSlaveClient = BasicRedisMasterSlaveClient<RedisClient<>>;
-    using RedisClusterClient = BasicRedisClusterClient<RedisClient<>>;
+    using RedisMasterSlaveClient = BasicRedisMasterSlaveClient<RedisClient>;
+    using RedisClusterClient = BasicRedisClusterClient<RedisClient>;
 
-    extern template class BasicRedisMasterSlaveClient<RedisClient<>>;
-    extern template class BasicRedisClusterClient<RedisClient<>>;
+    extern template class BasicRedisMasterSlaveClient<RedisClient>;
+    extern template class BasicRedisClusterClient<RedisClient>;
 
     class RedisMasterSlaveClientBuilder
         : public detail::BasicTopologyClientBuilderBase<RedisMasterSlaveClientBuilder>

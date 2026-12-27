@@ -21,6 +21,14 @@ namespace galay::postgres
 namespace
 {
 
+#ifdef MSG_NOSIGNAL
+constexpr int kSyncSendFlags = MSG_NOSIGNAL;
+#else
+constexpr int kSyncSendFlags = 0;
+#endif
+
+constexpr size_t kMaxRetainedSyncScratchBytes = 1024 * 1024;
+
 PostgresError system_error(PostgresErrorType type, std::string_view prefix, int error_number)
 {
     return PostgresError(type,
@@ -59,9 +67,9 @@ PostgresError server_error(protocol::ErrorFields fields, PostgresErrorType type)
 }
 
 std::expected<protocol::ErrorFields, PostgresError>
-parse_server_error(const protocol::PostgresParser& parser, std::string_view payload)
+parse_server_error(const protocol::PostgresParser& parser, const char* data, size_t len)
 {
-    auto parsed = parser.parse_error_response(payload.data(), payload.size());
+    auto parsed = parser.parse_error_response(data, len);
     if (!parsed) {
         return std::unexpected(protocol_error("Malformed PostgreSQL ErrorResponse"));
     }
@@ -154,12 +162,34 @@ PostgresVoidResult PostgresClient::connect_socket(const PostgresConfig& config)
     }
 
     const int family = resolved->is_ipv6() ? AF_INET6 : AF_INET;
+#ifdef SOCK_CLOEXEC
+    m_socket_fd = ::socket(family, SOCK_STREAM | SOCK_CLOEXEC, 0);
+#else
     m_socket_fd = ::socket(family, SOCK_STREAM, 0);
+#endif
     if (m_socket_fd < 0) {
         return std::unexpected(system_error(PostgresErrorType::kConnection,
                                             "Failed to create PostgreSQL socket",
                                             errno));
     }
+#ifndef SOCK_CLOEXEC
+    if (::fcntl(m_socket_fd, F_SETFD, FD_CLOEXEC) < 0) {
+        const int saved_errno = errno;
+        close_socket();
+        return std::unexpected(system_error(PostgresErrorType::kConnection,
+                                            "Failed to set close-on-exec on PostgreSQL socket",
+                                            saved_errno));
+    }
+#endif
+#ifdef SO_NOSIGPIPE
+    {
+        const int nosigpipe = 1;
+        // SO_NOSIGPIPE suppresses SIGPIPE on BSD/macOS; send flags handle platforms without it.
+        const int rc = ::setsockopt(
+            m_socket_fd, SOL_SOCKET, SO_NOSIGPIPE, &nosigpipe, sizeof(nosigpipe));
+        (void)rc;
+    }
+#endif
 
     const int original_flags = ::fcntl(m_socket_fd, F_GETFL, 0);
     if (original_flags < 0 || ::fcntl(m_socket_fd, F_SETFL, original_flags | O_NONBLOCK) != 0) {
@@ -289,10 +319,10 @@ void PostgresClient::close_socket() noexcept
     m_backend_key_data.reset();
 }
 
-PostgresVoidResult PostgresClient::consume_async_message(const Message& message)
+PostgresVoidResult PostgresClient::consume_async_message(const protocol::MessageView& message)
 {
     if (message.type == protocol::kMsgParameterStatus) {
-        auto status = m_parser.parse_parameter_status(message.payload.data(), message.payload.size());
+        auto status = m_parser.parse_parameter_status(message.payload, message.payload_len);
         if (!status) {
             close_socket();
             return std::unexpected(protocol_error("Malformed ParameterStatus"));
@@ -301,7 +331,7 @@ PostgresVoidResult PostgresClient::consume_async_message(const Message& message)
         return {};
     }
     if (message.type == protocol::kMsgBackendKeyData) {
-        auto key = m_parser.parse_backend_key_data(message.payload.data(), message.payload.size());
+        auto key = m_parser.parse_backend_key_data(message.payload, message.payload_len);
         if (!key) {
             close_socket();
             return std::unexpected(protocol_error("Malformed BackendKeyData"));
@@ -311,7 +341,7 @@ PostgresVoidResult PostgresClient::consume_async_message(const Message& message)
     }
     if (message.type == protocol::kMsgNotificationResponse) {
         auto notification =
-            m_parser.parse_notification_response(message.payload.data(), message.payload.size());
+            m_parser.parse_notification_response(message.payload, message.payload_len);
         if (!notification) {
             close_socket();
             return std::unexpected(protocol_error("Malformed NotificationResponse"));
@@ -374,10 +404,16 @@ PostgresVoidResult PostgresClient::connect(const PostgresConfig& config)
             close_socket();
             return std::unexpected(message_result.error());
         }
-        Message message = std::move(*message_result);
+        const protocol::MessageView message = *message_result;
+        struct ScopedMessageConsume
+        {
+            PostgresClient* self;
+            protocol::MessageView msg;
+            ~ScopedMessageConsume() noexcept { self->consume_extracted_message(msg); }
+        } consume_guard{this, message};
         if (message.type == protocol::kMsgAuthentication) {
-            auto auth = m_parser.parse_authentication_request(message.payload.data(),
-                                                              message.payload.size());
+            auto auth = m_parser.parse_authentication_request(message.payload,
+                                                              message.payload_len);
             if (!auth) {
                 close_socket();
                 return std::unexpected(protocol_error("Malformed AuthenticationRequest"));
@@ -544,14 +580,14 @@ PostgresVoidResult PostgresClient::connect(const PostgresConfig& config)
             continue;
         }
         if (message.type == protocol::kMsgErrorResponse) {
-            auto fields = parse_server_error(m_parser, message.payload);
+            auto fields = parse_server_error(m_parser, message.payload, message.payload_len);
             close_socket();
             return fields
                 ? std::unexpected(server_error(std::move(*fields), PostgresErrorType::kAuth))
                 : std::unexpected(fields.error());
         }
         if (message.type == protocol::kMsgReadyForQuery) {
-            auto ready = m_parser.parse_ready_for_query(message.payload.data(), message.payload.size());
+            auto ready = m_parser.parse_ready_for_query(message.payload, message.payload_len);
             if (!ready || !authentication_ok || (scram_started && !scram_verified)) {
                 close_socket();
                 return std::unexpected(PostgresError(
@@ -586,7 +622,7 @@ PostgresVoidResult PostgresClient::send_all(std::string_view data)
         const ssize_t count = ::send(m_socket_fd,
                                      data.data() + sent,
                                      data.size() - sent,
-                                     MSG_NOSIGNAL);
+                                     kSyncSendFlags);
         if (count < 0 && errno == EINTR) {
             continue;
         }
@@ -638,7 +674,7 @@ PostgresVoidResult PostgresClient::send_allv(std::span<const struct iovec> iovec
         msghdr msg{};
         msg.msg_iov = window.data();
         msg.msg_iovlen = window.size();
-        const ssize_t count = ::sendmsg(m_socket_fd, &msg, MSG_NOSIGNAL);
+        const ssize_t count = ::sendmsg(m_socket_fd, &msg, kSyncSendFlags);
         if (count < 0 && errno == EINTR) {
             continue;
         }
@@ -703,8 +739,8 @@ PostgresVoidResult PostgresClient::recv_into_ring_buffer()
     return {};
 }
 
-std::expected<std::optional<PostgresClient::Message>, PostgresError>
-PostgresClient::try_extract_message()
+std::expected<std::optional<protocol::MessageView>, PostgresError>
+PostgresClient::peek_message()
 {
     auto drain_into_large = [this]() {
         std::array<struct iovec, 2> iovecs{};
@@ -742,33 +778,29 @@ PostgresClient::try_extract_message()
     if (m_large_frame_expected != 0) {
         drain_into_large();
         if (m_large_frame_buf.size() < m_large_frame_expected) {
-            return std::optional<Message>{};
+            return std::optional<protocol::MessageView>{};
         }
-        Message msg{
+        const uint32_t payload_len = static_cast<uint32_t>(
+            m_large_frame_expected - protocol::kMessageHeaderSize);
+        return std::optional<protocol::MessageView>(protocol::MessageView{
+            .payload = m_large_frame_buf.data() + protocol::kMessageHeaderSize,
+            .consumed = 0,
+            .payload_len = payload_len,
             .type = m_large_frame_buf[0],
-            .payload = std::string(
-                m_large_frame_buf.data() + protocol::kMessageHeaderSize,
-                m_large_frame_expected - protocol::kMessageHeaderSize),
-        };
-        m_large_frame_buf.clear();
-        m_large_frame_expected = 0;
-        if (m_large_frame_buf.capacity() > 1024 * 1024) {
-            m_large_frame_buf.shrink_to_fit();
-        }
-        return std::optional<Message>(std::move(msg));
+        });
     }
 
     std::array<struct iovec, 2> iovecs{};
     const size_t count = m_recv_ring_buffer.get_read_iovecs(iovecs);
     if (count == 0) {
-        return std::optional<Message>{};
+        return std::optional<protocol::MessageView>{};
     }
 
     const size_t first_len = iovecs[0].iov_len;
     const size_t second_len = count > 1 ? iovecs[1].iov_len : 0;
     const size_t total_readable = first_len + second_len;
     if (total_readable < protocol::kMessageHeaderSize) {
-        return std::optional<Message>{};
+        return std::optional<protocol::MessageView>{};
     }
 
     const char* first_ptr = static_cast<const char*>(iovecs[0].iov_base);
@@ -805,52 +837,84 @@ PostgresClient::try_extract_message()
         m_large_frame_buf.reserve(std::min<size_t>(total_length, 1ULL << 20));
         drain_into_large();
         if (m_large_frame_buf.size() < total_length) {
-            return std::optional<Message>{};
+            return std::optional<protocol::MessageView>{};
         }
-        Message msg{
+        return std::optional<protocol::MessageView>(protocol::MessageView{
+            .payload = m_large_frame_buf.data() + protocol::kMessageHeaderSize,
+            .consumed = 0,
+            .payload_len = payload_len,
             .type = m_large_frame_buf[0],
-            .payload = std::string(
-                m_large_frame_buf.data() + protocol::kMessageHeaderSize,
-                total_length - protocol::kMessageHeaderSize),
-        };
-        m_large_frame_buf.clear();
-        m_large_frame_expected = 0;
-        return std::optional<Message>(std::move(msg));
+        });
     }
 
     if (total_readable < total_length) {
-        return std::optional<Message>{};
+        return std::optional<protocol::MessageView>{};
     }
 
-    Message message{.type = header->type, .payload = {}};
-    message.payload.reserve(payload_len);
     if (first_len >= total_length) {
-        message.payload.assign(first_ptr + protocol::kMessageHeaderSize, payload_len);
-    } else if (first_len < protocol::kMessageHeaderSize) {
-        const size_t second_offset = protocol::kMessageHeaderSize - first_len;
-        message.payload.assign(
-            static_cast<const char*>(iovecs[1].iov_base) + second_offset, payload_len);
-    } else {
-        const size_t first_payload = first_len - protocol::kMessageHeaderSize;
-        if (first_payload > 0) {
-            message.payload.append(first_ptr + protocol::kMessageHeaderSize, first_payload);
-        }
-        message.payload.append(static_cast<const char*>(iovecs[1].iov_base),
-                               static_cast<size_t>(payload_len) - first_payload);
+        return std::optional<protocol::MessageView>(protocol::MessageView{
+            .payload = first_ptr + protocol::kMessageHeaderSize,
+            .consumed = total_length,
+            .payload_len = payload_len,
+            .type = header->type,
+        });
     }
-    m_recv_ring_buffer.consume(total_length);
-    return std::optional<Message>(std::move(message));
+    if (first_len < protocol::kMessageHeaderSize) {
+        const size_t second_offset = protocol::kMessageHeaderSize - first_len;
+        return std::optional<protocol::MessageView>(protocol::MessageView{
+            .payload = static_cast<const char*>(iovecs[1].iov_base) + second_offset,
+            .consumed = total_length,
+            .payload_len = payload_len,
+            .type = header->type,
+        });
+    }
+
+    const size_t first_payload = first_len - protocol::kMessageHeaderSize;
+    m_parse_scratch.clear();
+    m_parse_scratch.reserve(payload_len);
+    if (first_payload > 0) {
+        m_parse_scratch.append(first_ptr + protocol::kMessageHeaderSize, first_payload);
+    }
+    m_parse_scratch.append(static_cast<const char*>(iovecs[1].iov_base),
+                           static_cast<size_t>(payload_len) - first_payload);
+    return std::optional<protocol::MessageView>(protocol::MessageView{
+        .payload = m_parse_scratch.data(),
+        .consumed = total_length,
+        .payload_len = payload_len,
+        .type = header->type,
+    });
 }
 
-std::expected<PostgresClient::Message, PostgresError> PostgresClient::recv_message()
+void PostgresClient::consume_extracted_message(const protocol::MessageView& message) noexcept
+{
+    if (message.consumed != 0) {
+        if (m_recv_ring_buffer.readable() >= message.consumed) {
+            m_recv_ring_buffer.consume(message.consumed);
+        }
+        if (!m_parse_scratch.empty()) {
+            m_parse_scratch.clear();
+            if (m_parse_scratch.capacity() > kMaxRetainedSyncScratchBytes) {
+                std::string().swap(m_parse_scratch);
+            }
+        }
+    } else if (m_large_frame_expected != 0) {
+        m_large_frame_buf.clear();
+        m_large_frame_expected = 0;
+        if (m_large_frame_buf.capacity() > kMaxRetainedSyncScratchBytes) {
+            std::string().swap(m_large_frame_buf);
+        }
+    }
+}
+
+std::expected<protocol::MessageView, PostgresError> PostgresClient::recv_message()
 {
     while (true) {
-        auto parsed = try_extract_message();
+        auto parsed = peek_message();
         if (!parsed) {
             return std::unexpected(parsed.error());
         }
         if (parsed->has_value()) {
-            return std::move(parsed->value());
+            return parsed->value();
         }
         auto received = recv_into_ring_buffer();
         if (!received) {
@@ -869,14 +933,20 @@ PostgresResult PostgresClient::receive_result_until_ready()
         if (!received) {
             return std::unexpected(received.error());
         }
-        Message message = std::move(*received);
+        const protocol::MessageView message = *received;
+        struct ScopedMessageConsume
+        {
+            PostgresClient* self;
+            protocol::MessageView msg;
+            ~ScopedMessageConsume() noexcept { self->consume_extracted_message(msg); }
+        } consume_guard{this, message};
         switch (message.type) {
         case protocol::kMsgRowDescription: {
             if (command_completed) {
                 result.clear_for_next_result();
                 command_completed = false;
             }
-            auto fields = m_parser.parse_row_description(message.payload.data(), message.payload.size());
+            auto fields = m_parser.parse_row_description(message.payload, message.payload_len);
             if (!fields) {
                 close_socket();
                 return std::unexpected(protocol_error("Malformed RowDescription"));
@@ -902,7 +972,7 @@ PostgresResult PostgresClient::receive_result_until_ready()
                 command_completed = false;
             }
             auto parsed = m_parser.parse_data_row_into_result(
-                message.payload.data(), message.payload.size(), result);
+                message.payload, message.payload_len, result);
             if (!parsed) {
                 close_socket();
                 return std::unexpected(protocol_error("Malformed DataRow"));
@@ -913,8 +983,8 @@ PostgresResult PostgresClient::receive_result_until_ready()
             if (command_completed) {
                 result.clear_for_next_result();
             }
-            auto complete = m_parser.parse_command_complete(message.payload.data(),
-                                                            message.payload.size());
+            auto complete = m_parser.parse_command_complete(message.payload,
+                                                            message.payload_len);
             if (!complete) {
                 close_socket();
                 return std::unexpected(protocol_error("Malformed CommandComplete"));
@@ -931,7 +1001,7 @@ PostgresResult PostgresClient::receive_result_until_ready()
             command_completed = true;
             break;
         case protocol::kMsgParameterDescription: {
-            if (!m_parser.parse_parameter_description(message.payload.data(), message.payload.size())) {
+            if (!m_parser.parse_parameter_description(message.payload, message.payload_len)) {
                 close_socket();
                 return std::unexpected(protocol_error("Malformed ParameterDescription"));
             }
@@ -952,7 +1022,7 @@ PostgresResult PostgresClient::receive_result_until_ready()
             }
             break;
         case protocol::kMsgErrorResponse: {
-            auto fields = parse_server_error(m_parser, message.payload);
+            auto fields = parse_server_error(m_parser, message.payload, message.payload_len);
             if (!fields) {
                 close_socket();
                 return std::unexpected(fields.error());
@@ -963,7 +1033,7 @@ PostgresResult PostgresClient::receive_result_until_ready()
             break;
         }
         case protocol::kMsgReadyForQuery: {
-            auto ready = m_parser.parse_ready_for_query(message.payload.data(), message.payload.size());
+            auto ready = m_parser.parse_ready_for_query(message.payload, message.payload_len);
             if (!ready) {
                 close_socket();
                 return std::unexpected(protocol_error("Malformed ReadyForQuery"));
@@ -1096,10 +1166,16 @@ PostgresClient::prepare(std::string_view name,
         if (!received) {
             return std::unexpected(received.error());
         }
-        Message message = std::move(*received);
+        const protocol::MessageView message = *received;
+        struct ScopedMessageConsume
+        {
+            PostgresClient* self;
+            protocol::MessageView msg;
+            ~ScopedMessageConsume() noexcept { self->consume_extracted_message(msg); }
+        } consume_guard{this, message};
         switch (message.type) {
         case protocol::kMsgParseComplete:
-            if (!m_parser.parse_parse_complete(message.payload.data(), message.payload.size())) {
+            if (!m_parser.parse_parse_complete(message.payload, message.payload_len)) {
                 close_socket();
                 return std::unexpected(protocol_error("Malformed ParseComplete"));
             }
@@ -1115,8 +1191,8 @@ PostgresClient::prepare(std::string_view name,
             }
             break;
         case protocol::kMsgParameterDescription: {
-            auto parameters = m_parser.parse_parameter_description(message.payload.data(),
-                                                                   message.payload.size());
+            auto parameters = m_parser.parse_parameter_description(message.payload,
+                                                                   message.payload_len);
             if (!parameters) {
                 close_socket();
                 return std::unexpected(protocol_error("Malformed ParameterDescription"));
@@ -1125,7 +1201,7 @@ PostgresClient::prepare(std::string_view name,
             break;
         }
         case protocol::kMsgRowDescription: {
-            auto fields = m_parser.parse_row_description(message.payload.data(), message.payload.size());
+            auto fields = m_parser.parse_row_description(message.payload, message.payload_len);
             if (!fields) {
                 close_socket();
                 return std::unexpected(protocol_error("Malformed prepared RowDescription"));
@@ -1143,7 +1219,7 @@ PostgresClient::prepare(std::string_view name,
             break;
         }
         case protocol::kMsgErrorResponse: {
-            auto fields = parse_server_error(m_parser, message.payload);
+            auto fields = parse_server_error(m_parser, message.payload, message.payload_len);
             if (!fields) {
                 close_socket();
                 return std::unexpected(fields.error());
@@ -1154,7 +1230,7 @@ PostgresClient::prepare(std::string_view name,
             break;
         }
         case protocol::kMsgReadyForQuery: {
-            auto ready = m_parser.parse_ready_for_query(message.payload.data(), message.payload.size());
+            auto ready = m_parser.parse_ready_for_query(message.payload, message.payload_len);
             if (!ready) {
                 close_socket();
                 return std::unexpected(protocol_error("Malformed ReadyForQuery"));

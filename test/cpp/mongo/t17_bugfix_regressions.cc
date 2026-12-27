@@ -406,7 +406,7 @@ bool serve_one_op_msg(int fd, bool mismatch = false)
         (static_cast<int32_t>(static_cast<uint8_t>(len_bytes[1])) <<  8) |
         (static_cast<int32_t>(static_cast<uint8_t>(len_bytes[2])) << 16) |
         (static_cast<int32_t>(static_cast<uint8_t>(len_bytes[3])) << 24);
-    if (msg_len < 16 || msg_len > 1024 * 1024) {
+    if (msg_len < 16 || msg_len > 4 * 1024 * 1024) {
         return false;
     }
     std::string raw(static_cast<size_t>(msg_len), '\0');
@@ -1198,6 +1198,247 @@ bool test_p2_uri_percent_decode_auth_db_and_double_conversion_bounds()
     return true;
 }
 
+bool test_r1_50_61_pool_sizing_rotation_destructor_drain_and_scratch()
+{
+    // 1. R1-50 capacity sizing: unset (0/0) -> 16; mongo.pool.max_size = 1 -> 1;
+    //    explicit max_connections = 16 overrides mongo.pool.max_size = 4 -> 16
+    {
+        MongoConnectionPool default_pool(nullptr, MongoConnectionPoolConfig{});
+        if (default_pool.available_permits() != 16) {
+            return fail_check("R1-50: default MongoConnectionPoolConfig must resolve to 16 permits");
+        }
+
+        MongoConnectionPoolConfig size_one_cfg;
+        size_one_cfg.mongo.pool.max_size = 1;
+        MongoConnectionPool size_one_pool(nullptr, size_one_cfg);
+        if (size_one_pool.available_permits() != 1) {
+            return fail_check("R1-50: mongo.pool.max_size = 1 must resolve to 1 permit");
+        }
+
+        MongoConnectionPoolConfig explicit_16_cfg;
+        explicit_16_cfg.max_connections = 16;
+        explicit_16_cfg.mongo.pool.max_size = 4;
+        MongoConnectionPool explicit_16_pool(nullptr, explicit_16_cfg);
+        if (explicit_16_pool.available_permits() != 16) {
+            return fail_check("R1-50: explicit max_connections = 16 must override mongo.pool.max_size = 4");
+        }
+    }
+
+    // Spin up loopback mock MongoDB server tracking live open server-side sockets
+    const int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (listen_fd < 0) {
+        return fail_check("R1-50/61: socket() failed");
+    }
+    int reuse = 1;
+    (void)::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    if (::bind(listen_fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0 ||
+        ::listen(listen_fd, 16) != 0) {
+        ::close(listen_fd);
+        return fail_check("R1-50/61: bind/listen failed");
+    }
+    socklen_t addr_len = sizeof(addr);
+    if (::getsockname(listen_fd, reinterpret_cast<sockaddr*>(&addr), &addr_len) != 0) {
+        ::close(listen_fd);
+        return fail_check("R1-50/61: getsockname failed");
+    }
+    const uint16_t port = ntohs(addr.sin_port);
+
+    std::atomic<bool> stop_server{false};
+    std::atomic<int> accepted_total{0};
+    std::atomic<int> active_peer_sockets{0};
+    std::thread server([&] {
+        std::vector<std::thread> handlers;
+        while (!stop_server.load(std::memory_order_acquire)) {
+            pollfd pfd{.fd = listen_fd, .events = POLLIN, .revents = 0};
+            const int pr = ::poll(&pfd, 1, 10);
+            if (pr <= 0 || (pfd.revents & POLLIN) == 0) {
+                continue;
+            }
+            const int cfd = ::accept(listen_fd, nullptr, nullptr);
+            if (cfd < 0) {
+                continue;
+            }
+            accepted_total.fetch_add(1, std::memory_order_acq_rel);
+            active_peer_sockets.fetch_add(1, std::memory_order_acq_rel);
+            handlers.emplace_back([cfd, &stop_server, &active_peer_sockets] {
+                while (!stop_server.load(std::memory_order_acquire)) {
+                    pollfd cp{.fd = cfd, .events = POLLIN, .revents = 0};
+                    const int r = ::poll(&cp, 1, 15);
+                    if (r < 0) {
+                        if (errno == EINTR) continue;
+                        break;
+                    }
+                    if (r == 0) {
+                        continue;
+                    }
+                    if (!serve_one_op_msg(cfd, false)) {
+                        break;
+                    }
+                }
+                ::close(cfd);
+                active_peer_sockets.fetch_sub(1, std::memory_order_acq_rel);
+            });
+        }
+        for (auto& t : handlers) {
+            if (t.joinable()) {
+                t.join();
+            }
+        }
+    });
+
+    auto rt = galay::kernel::RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
+    if (!rt.start().has_value()) {
+        stop_server.store(true, std::memory_order_release);
+        ::close(listen_fd);
+        server.join();
+        return fail_check("R1-50/61: runtime.start() failed");
+    }
+    auto* sched0 = rt.get_io_scheduler(0);
+
+    auto run_checks = [&]() -> Task<bool> {
+        // 2. R1-50 bounded rotation in evict_expired_idle(): 1 expired + 1 fresh -> evicts 1, keeps 1 reusable
+        {
+            MongoConnectionPoolConfig rot_cfg;
+            rot_cfg.max_connections = 2;
+            rot_cfg.mongo.host = "127.0.0.1";
+            rot_cfg.mongo.port = port;
+            rot_cfg.mongo.pool.max_idle_time = std::chrono::milliseconds(60);
+            MongoConnectionPool rot_pool(sched0, rot_cfg);
+
+            auto l1 = co_await rot_pool.acquire();
+            auto l2 = co_await rot_pool.acquire();
+            if (!l1 || !*l1 || !l2 || !*l2) {
+                co_return false;
+            }
+            (*l1)->release(); // enters m_idle at t=0
+            co_await galay::kernel::sleep(std::chrono::milliseconds(75));
+            (*l2)->release(); // enters m_idle at t=75ms (still fresh!)
+
+            auto evicted = co_await rot_pool.evict_expired_idle();
+            if (!evicted || *evicted != 1 || rot_pool.idle_count() != 1) {
+                co_return false;
+            }
+            const int before_reuse = accepted_total.load(std::memory_order_acquire);
+            auto reused = co_await rot_pool.acquire();
+            if (!reused || !*reused ||
+                accepted_total.load(std::memory_order_acquire) != before_reuse) {
+                co_return false;
+            }
+            (*reused)->release();
+            (void)co_await rot_pool.close();
+        }
+
+        // 3. R1-50 ~MongoConnectionPool() drains idle sockets immediately even while a lease outlives the pool
+        {
+            MongoConnectionPoolConfig drain_cfg;
+            drain_cfg.max_connections = 2;
+            drain_cfg.mongo.host = "127.0.0.1";
+            drain_cfg.mongo.port = port;
+            auto pool_holder = std::make_unique<MongoConnectionPool>(sched0, drain_cfg);
+
+            auto l1 = co_await pool_holder->acquire();
+            auto l2 = co_await pool_holder->acquire();
+            if (!l1 || !*l1 || !l2 || !*l2) {
+                co_return false;
+            }
+            for (int i = 0; i < 100 && active_peer_sockets.load(std::memory_order_acquire) < 2; ++i) {
+                co_await galay::kernel::sleep(std::chrono::milliseconds(5));
+            }
+            (*l1)->release(); // l1 sits in m_idle; l2 remains checked out!
+            if (pool_holder->idle_count() != 1) {
+                co_return false;
+            }
+
+            // Destroy pool while l2 is still checked out -> l1 MUST close promptly!
+            pool_holder.reset();
+            for (int i = 0; i < 100 && active_peer_sockets.load(std::memory_order_acquire) != 1; ++i) {
+                co_await galay::kernel::sleep(std::chrono::milliseconds(5));
+            }
+            if (active_peer_sockets.load(std::memory_order_acquire) != 1) {
+                co_return false;
+            }
+
+            // Checked-out l2 remains usable, and releasing l2 closes the last socket
+            MongoDocument ping_doc;
+            ping_doc.append("ping", int32_t{1});
+            ping_doc.append("marker", int32_t{77});
+            auto cmd_res = co_await (*l2)->get()->command("admin", std::move(ping_doc));
+            if (!cmd_res || !*cmd_res) {
+                co_return false;
+            }
+            (*l2)->release();
+            for (int i = 0; i < 100 && active_peer_sockets.load(std::memory_order_acquire) != 0; ++i) {
+                co_await galay::kernel::sleep(std::chrono::milliseconds(5));
+            }
+            if (active_peer_sockets.load(std::memory_order_acquire) != 0) {
+                co_return false;
+            }
+        }
+
+        // 4. R1-61: AsyncMongoClient with send_timeout & recv_timeout exercises inlined writev/readv,
+        //    non-ping command + pipeline + >1 MiB command reuse encode_scratch and close() caps it
+        {
+            AsyncMongoClient timed_cli = AsyncMongoClientBuilder()
+                                             .scheduler(sched0)
+                                             .send_timeout(std::chrono::milliseconds(2000))
+                                             .recv_timeout(std::chrono::milliseconds(2000))
+                                             .build();
+            auto conn = co_await timed_cli.connect("127.0.0.1", port, "admin");
+            if (!conn || !*conn || !**conn) {
+                co_return false;
+            }
+
+            MongoDocument big_cmd;
+            big_cmd.append("insert", std::string("items"));
+            big_cmd.append("marker", int32_t{99});
+            big_cmd.append("payload", std::string(1150 * 1024, 'M'));
+            auto big_res = co_await timed_cli.command("admin", std::move(big_cmd));
+            if (!big_res || !*big_res ||
+                (*big_res)->document().get_int32("echo_marker") != 99) {
+                co_return false;
+            }
+
+            std::vector<MongoDocument> batch_cmds;
+            for (int i = 0; i < 3; ++i) {
+                MongoDocument d;
+                d.append("find", std::string("items"));
+                d.append("marker", int32_t{200 + i});
+                batch_cmds.push_back(std::move(d));
+            }
+            auto pipe_res = co_await timed_cli.pipeline("admin", batch_cmds);
+            if (!pipe_res || !*pipe_res || (*pipe_res)->size() != 3) {
+                co_return false;
+            }
+            for (int i = 0; i < 3; ++i) {
+                const auto& item = (**pipe_res)[static_cast<size_t>(i)];
+                if (!item.ok() || item.reply->document().get_int32("echo_marker") != 200 + i) {
+                    co_return false;
+                }
+            }
+
+            auto cl = co_await timed_cli.close();
+            if (!cl.has_value()) {
+                co_return false;
+            }
+        }
+        co_return true;
+    };
+
+    auto checked = rt.block_on_io(run_checks());
+    rt.stop();
+    stop_server.store(true, std::memory_order_release);
+    ::close(listen_fd);
+    server.join();
+    if (!checked.has_value() || !*checked) {
+        return fail_check("R1-50/61 async pool & scratch regressions failed");
+    }
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -1210,6 +1451,7 @@ int main()
     if (!test_async_mutex_pool_timeouts_and_off_scheduler_close()) return 6;
     if (!test_p1_concurrent_close_vs_inflight_io_and_sync_replica_deadline()) return 7;
     if (!test_p2_uri_percent_decode_auth_db_and_double_conversion_bounds()) return 8;
+    if (!test_r1_50_61_pool_sizing_rotation_destructor_drain_and_scratch()) return 9;
 
     std::cout << "T17-MongoBugfixRegressions PASS\n";
     return 0;

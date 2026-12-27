@@ -81,77 +81,52 @@ protected:
     bool m_set{false};
 };
 
-/**
- * @brief 类型安全的命令行选项
- * @tparam T 取值类型，支持 bool、整数、浮点、`std::string`
- * @details 通过链式方法配置，解析后用 `value()` 取值；
- *          `multi()` 模式下用 `values()` 取全部出现过的取值。
- */
-template<typename T>
-class Opt final : public ArgBase {
+namespace detail {
+
+template<typename T, typename Derived>
+class TypedArgBase : public ArgBase {
 public:
     using ValueType = T;
 
-    Opt(std::string name, char shortName, std::string description)
+    TypedArgBase(std::string name, char shortName, std::string description)
         : ArgBase(std::move(name), shortName, std::move(description)) {}
 
     /// 设置默认值
-    /// @param value 待设置或处理的值
-    /// @return 当前对象引用
-    Opt& def(T value) {
+    Derived& def(T value) {
         m_default = std::move(value);
         m_value = *m_default;
-        return *this;
+        return derived();
     }
 
     /// 标记为必选
-    /// @param value 是否启用该选项
-    /// @return 当前对象引用
-    Opt& required(bool value = true) {
+    Derived& required(bool value = true) {
         m_required = value;
-        return *this;
-    }
-
-    /// 允许重复出现并累积取值
-    /// @param value 是否启用该选项
-    /// @return 当前对象引用
-    Opt& multi(bool value = true) {
-        m_multi = value;
-        return *this;
+        return derived();
     }
 
     /// 限定候选取值集合
-    /// @param values 值集合
-    /// @return 当前对象引用
-    Opt& choices(std::vector<std::string> values) {
+    Derived& choices(std::vector<std::string> values) {
         m_choices = std::move(values);
-        return *this;
+        return derived();
     }
 
     /// 绑定外部变量，解析完成后自动写回
-    /// @param target 目标对象
-    /// @return 当前对象引用
-    Opt& bind(T* target) {
+    Derived& bind(T* target) {
         m_bound = target;
-        return *this;
+        return derived();
     }
 
-    /// 绑定外部 vector，`multi()` 模式下写回全部取值
-    /// @param target 目标对象
-    /// @return 当前对象引用
-    Opt& bind_all(std::vector<T>* target) {
-        m_boundAll = target;
-        return *this;
+    /// 绑定外部 vector，多值模式下写回全部取值
+    Derived& bind_all(std::vector<T>* target) {
+        m_bound_all = target;
+        return derived();
     }
 
     /// 取当前值：命令行未提供时为默认值
-    /// @return const T& 只读引用
     [[nodiscard]] const T& value() const noexcept { return m_value; }
-    /// 取全部取值，仅 `multi()` 模式下有多个元素
-    /// @return const std::vector<T>& 只读引用
+    /// 取全部取值，多值模式下包含多个元素
     [[nodiscard]] const std::vector<T>& values() const noexcept { return m_values; }
 
-    [[nodiscard]] bool is_flag() const noexcept override { return std::is_same_v<T, bool>; }
     [[nodiscard]] bool is_multi() const noexcept override { return m_multi; }
     [[nodiscard]] std::string_view type_name() const noexcept override { return CliValue<T>::type_name(); }
     [[nodiscard]] const std::vector<std::string>& choices() const noexcept override { return m_choices; }
@@ -185,15 +160,6 @@ public:
         return {};
     }
 
-    std::expected<void, std::string> assign_flag(bool negated) override {
-        if constexpr (std::is_same_v<T, bool>) {
-            store(!negated);
-            return {};
-        } else {
-            return std::unexpected(std::string("option requires a value"));
-        }
-    }
-
     void reset() override {
         clear_set();
         m_values.clear();
@@ -204,25 +170,64 @@ public:
         if (m_bound != nullptr) {
             *m_bound = m_value;
         }
-        if (m_boundAll != nullptr) {
-            *m_boundAll = m_values;
+        if (m_bound_all != nullptr) {
+            *m_bound_all = m_values;
         }
     }
 
-private:
+protected:
+    Derived& derived() noexcept { return static_cast<Derived&>(*this); }
+
+    void set_multi(bool value) noexcept { m_multi = value; }
+
     void store(T parsed) {
         m_value = parsed;
         m_values.push_back(std::move(parsed));
         mark_set();
     }
 
+private:
     T m_value{};
     std::optional<T> m_default{};
     std::vector<T> m_values{};
     std::vector<std::string> m_choices{};
     T* m_bound{nullptr};
-    std::vector<T>* m_boundAll{nullptr};
+    std::vector<T>* m_bound_all{nullptr};
     bool m_multi{false};
+};
+
+} // namespace detail
+
+/**
+ * @brief 类型安全的命令行选项
+ * @tparam T 取值类型，支持 bool、整数、浮点、`std::string`
+ * @details 通过链式方法配置，解析后用 `value()` 取值；
+ *          `multi()` 模式下用 `values()` 取全部出现过的取值。
+ */
+template<typename T>
+class Opt final : public detail::TypedArgBase<T, Opt<T>> {
+public:
+    Opt(std::string name, char shortName, std::string description)
+        : detail::TypedArgBase<T, Opt<T>>(std::move(name), shortName, std::move(description)) {}
+
+    /// 允许重复出现并累积取值
+    /// @param value 是否启用该选项
+    /// @return 当前对象引用
+    Opt& multi(bool value = true) {
+        this->set_multi(value);
+        return *this;
+    }
+
+    [[nodiscard]] bool is_flag() const noexcept override { return std::is_same_v<T, bool>; }
+
+    std::expected<void, std::string> assign_flag(bool negated) override {
+        if constexpr (std::is_same_v<T, bool>) {
+            this->store(!negated);
+            return {};
+        } else {
+            return std::unexpected(std::string("option requires a value"));
+        }
+    }
 };
 
 } // namespace galay::utils

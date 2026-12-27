@@ -31,8 +31,15 @@ std::expected<uint16_t, DpdkError>
 rss_queue(const galay::tcp::TcpFlow& flow, std::span<const uint8_t> key, std::span<const uint16_t> reta,
           RssHashMode mode = RssHashMode::kSymmetricKeyToeplitz) noexcept;
 
+/** @brief 单队列无 RSS 场景下，从 entropy 指定的起点循环扫描 range，优先选择空闲源端口，耗尽时复用可安全回收的 TIME_WAIT 端口。
+ *  @return 成功返回选中的端口（不占用它）；参数错误或找不到可用端口时返回 DpdkError。
+ */
+std::expected<uint16_t, DpdkError>
+select_source_port(const galay::tcp::TcpStack& stack, net::Ipv4Address remote, uint16_t remote_port,
+                   uint32_t entropy, EphemeralPorts range = {}) noexcept;
+
 /** @brief 从 entropy 指定的起点循环扫描 range，选择未占用且回复会落到本队列的源端口。
- *  @details 单队列端口只检查四元组及本地端口是否可用，不计算 RSS。
+ *  @details 单队列端口直接委托无 RSS 扫描路径，不计算 RSS。
  *  @return 成功返回选中的端口（不占用它）；参数错误或找不到匹配端口时返回 DpdkError。
  */
 std::expected<uint16_t, DpdkError>

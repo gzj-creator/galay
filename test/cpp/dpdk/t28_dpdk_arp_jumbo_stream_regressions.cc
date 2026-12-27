@@ -145,6 +145,163 @@ int test_arp_and_router_security(dpdk::QueueContext& local, dpdk::QueueContext& 
     local.set_now_tsc(tsc);
     resolver.on_tick(local);
     CHECK(local.flush().sent == 1 && peer.receive(reply_rx) == 1);
+
+    // 7) R1-17: Pre-refresh unicast solicitation reply arriving across the 60.0s TTL boundary MUST be accepted,
+    // and post-pending solicitation reply arriving in (1.0s, 1.75s) MUST be accepted without re-soliciting!
+    {
+        constexpr net::Ipv4Address kRefreshPeerIp{192, 0, 2, 31};
+        constexpr net::Ipv4Address kLatePeerIp{192, 0, 2, 32};
+        constexpr net::Ipv4Address kExpiredSolicitIp{192, 0, 2, 33};
+        const uint64_t r_hz = 1000000;
+        stack::Ipv4Router<void, void> r_router{kLocalIp, kLocalMac, r_hz, nullptr};
+        const auto deliver_at = [&](uint64_t at_tsc, dpdk::Mbuf&& frame) {
+            if (!frame || !peer.send(std::move(frame)) || peer.flush().sent != 1) {
+                return false;
+            }
+            std::array<dpdk::Mbuf, 1> rx_batch;
+            if (local.receive(rx_batch) != 1) {
+                return false;
+            }
+            local.set_now_tsc(at_tsc);
+            r_router.on_packets(local, rx_batch);
+            return true;
+        };
+
+        uint64_t r_tsc = 1000000;
+        local.set_now_tsc(r_tsc);
+        CHECK(r_router.arp().learn(local, kRefreshPeerIp, kMac1));
+
+        // At 59.9s (age >= 45s, < 60s), resolve_for_tx emits unicast pre-refresh and records m_solicitations window.
+        r_tsc += 59 * r_hz + (r_hz * 9) / 10;
+        local.set_now_tsc(r_tsc);
+        const auto pre = r_router.arp().resolve_for_tx(local, kRefreshPeerIp);
+        CHECK(pre.mac == kMac1 && pre.should_refresh);
+        CHECK(local.flush().sent == 1 && peer.receive(reply_rx) == 1);
+
+        // Tick at 59.95s (still in ArpTable) and 60.02s (expired from ArpTable): must retain window & NOT re-solicit!
+        local.set_now_tsc(1000000 + 59 * r_hz + (r_hz * 95) / 100);
+        r_router.on_tick(local, local.now_tsc());
+        CHECK(local.flush().sent == 0);
+        local.set_now_tsc(1000000 + 60 * r_hz + (r_hz * 2) / 100);
+        r_router.on_tick(local, local.now_tsc());
+        CHECK(local.flush().sent == 0);
+
+        // At 60.05s (past 60.0s TTL, within 1.0s of 59.9s pre-refresh), unicast ARP Reply MUST be accepted!
+        const uint64_t t_refresh_reply = 1000000 + 60 * r_hz + (r_hz * 5) / 100;
+        CHECK(deliver_at(t_refresh_reply, make_arp_frame(60, kLocalMac, arp::ArpOperation::kReply,
+                                                         kMac2, kRefreshPeerIp, kLocalMac, kLocalIp)));
+        CHECK(r_router.arp().lookup(kRefreshPeerIp, t_refresh_reply) == kMac2);
+
+        // Post-pending window (1.0s, 1.75s): solicit at 0, 250ms, 500ms, 750ms; pending drops at 1.0s; reply at 1.3s!
+        const uint64_t u0 = 100 * r_hz;
+        local.set_now_tsc(u0);
+        auto late_pkt = local.allocate(0, 60);
+        CHECK(late_pkt && r_router.arp().transmit(local, kLatePeerIp, std::move(*late_pkt)) && local.flush().sent == 1);
+        CHECK(peer.receive(reply_rx) == 1);
+        for (int i = 1; i <= 3; ++i) {
+            local.set_now_tsc(u0 + static_cast<uint64_t>(i) * (r_hz / 4));
+            r_router.on_tick(local, local.now_tsc());
+            CHECK(local.flush().sent == 1 && peer.receive(reply_rx) == 1);
+        }
+        // At u0 + 1.0s, pending packet expires (m_pending becomes empty), no new ARP request is sent.
+        local.set_now_tsc(u0 + r_hz);
+        r_router.on_tick(local, local.now_tsc());
+        CHECK(r_router.arp().pending_drops() == 1 && !r_router.arp().has_pending() && local.flush().sent == 0);
+
+        // At u0 + 1.3s (< 0.75s + 1.0s), late unicast ARP Reply MUST be accepted!
+        const uint64_t t_late_reply = u0 + (r_hz * 13) / 10;
+        CHECK(deliver_at(t_late_reply, make_arp_frame(60, kLocalMac, arp::ArpOperation::kReply,
+                                                      kMac1, kLatePeerIp, kLocalMac, kLocalIp)));
+        CHECK(r_router.arp().lookup(kLatePeerIp, t_late_reply) == kMac1);
+
+        // At >= 1.75s (>= 0.75s + 1.0s), late unicast ARP Reply MUST be rejected!
+        const uint64_t v0 = 200 * r_hz;
+        local.set_now_tsc(v0);
+        auto exp_pkt = local.allocate(0, 60);
+        CHECK(exp_pkt && r_router.arp().transmit(local, kExpiredSolicitIp, std::move(*exp_pkt)) && local.flush().sent == 1);
+        CHECK(peer.receive(reply_rx) == 1);
+        for (int i = 1; i <= 3; ++i) {
+            local.set_now_tsc(v0 + static_cast<uint64_t>(i) * (r_hz / 4));
+            r_router.on_tick(local, local.now_tsc());
+            CHECK(local.flush().sent == 1 && peer.receive(reply_rx) == 1);
+        }
+        local.set_now_tsc(v0 + r_hz);
+        r_router.on_tick(local, local.now_tsc());
+        CHECK(!r_router.arp().has_pending() && local.flush().sent == 0);
+        const uint64_t t_too_late = v0 + (r_hz * 175) / 100;
+        CHECK(deliver_at(t_too_late, make_arp_frame(60, kLocalMac, arp::ArpOperation::kReply,
+                                                    kMac1, kExpiredSolicitIp, kLocalMac, kLocalIp)));
+        CHECK(!r_router.arp().lookup(kExpiredSolicitIp, t_too_late).has_value());
+    }
+
+    // 8) R1-17 + R1-90: Unconditional m_solicitations pruning in learn(), update_existing(), and on_tick() fanout learn
+    // even when m_pending is empty, plus ArpFanout broadcast dedup verification.
+    {
+        auto fanout = stack::ArpFanout::create("galay_r1_17_fanout", 2);
+        CHECK(fanout.has_value());
+        const uint64_t p_hz = 1000000;
+        const stack::Ipv4RouteConfig wide_route{.netmask = {255, 255, 0, 0}};
+        stack::ArpResolver r0{{10, 99, 0, 1}, kLocalMac, p_hz, &*fanout, wide_route};
+        const auto evict_lru = [&](stack::ArpResolver& target_resolver, uint64_t at_tsc) {
+            local.set_now_tsc(at_tsc);
+            for (uint32_t idx = 0; idx < 256; ++idx) {
+                const net::Ipv4Address filler{10, 99, static_cast<uint8_t>(10 + (idx >> 8)),
+                                              static_cast<uint8_t>(idx & 0xff)};
+                if (!target_resolver.learn(local, filler, kMac1)) {
+                    return false;
+                }
+            }
+            while (fanout->receive(1).has_value()) {}
+            return true;
+        };
+
+        // Case A: learn() with empty m_pending prunes m_solicitations & broadcasts via fanout.
+        constexpr net::Ipv4Address kTargetA{10, 99, 1, 1};
+        local.set_now_tsc(10 * p_hz);
+        CHECK(r0.learn(local, kTargetA, kMac1));
+        const auto fan_a = fanout->receive(1);
+        CHECK(fan_a && fan_a->address == kTargetA && fan_a->mac == kMac1);
+        local.set_now_tsc(60 * p_hz);
+        CHECK(r0.resolve_for_tx(local, kTargetA).should_refresh);
+        CHECK(local.flush().sent == 1 && peer.receive(reply_rx) == 1);
+        local.set_now_tsc(60 * p_hz + 10000);
+        CHECK(!r0.has_pending() && r0.learn(local, kTargetA, kMac2));
+        CHECK(evict_lru(r0, 60 * p_hz + 20000));
+        CHECK(!r0.lookup(kTargetA, 60 * p_hz + 20000).has_value());
+        CHECK(!r0.is_solicited_or_known(kTargetA, 60 * p_hz + 20000));
+
+        // Case B: update_existing() with empty m_pending prunes m_solicitations & broadcasts via fanout.
+        constexpr net::Ipv4Address kTargetB{10, 99, 1, 2};
+        local.set_now_tsc(100 * p_hz);
+        CHECK(r0.learn(local, kTargetB, kMac1));
+        while (fanout->receive(1).has_value()) {}
+        local.set_now_tsc(150 * p_hz);
+        CHECK(r0.resolve_for_tx(local, kTargetB).should_refresh);
+        CHECK(local.flush().sent == 1 && peer.receive(reply_rx) == 1);
+        local.set_now_tsc(150 * p_hz + 10000);
+        CHECK(!r0.has_pending() && r0.update_existing(local, kTargetB, kMac2));
+        const auto fan_b = fanout->receive(1);
+        CHECK(fan_b && fan_b->address == kTargetB && fan_b->mac == kMac2);
+        CHECK(evict_lru(r0, 150 * p_hz + 20000));
+        CHECK(!r0.lookup(kTargetB, 150 * p_hz + 20000).has_value());
+        CHECK(!r0.is_solicited_or_known(kTargetB, 150 * p_hz + 20000));
+
+        // Case C: on_tick() fanout learn prunes m_solicitations even when m_pending is empty.
+        constexpr net::Ipv4Address kTargetC{10, 99, 1, 3};
+        local.set_now_tsc(200 * p_hz);
+        CHECK(r0.learn(local, kTargetC, kMac1));
+        while (fanout->receive(1).has_value()) {}
+        local.set_now_tsc(250 * p_hz);
+        CHECK(r0.resolve_for_tx(local, kTargetC).should_refresh);
+        CHECK(local.flush().sent == 1 && peer.receive(reply_rx) == 1);
+        CHECK(fanout->publish(1, {kTargetC, kMac2}) == 0);
+        local.set_now_tsc(250 * p_hz + 10000);
+        r0.on_tick(local);
+        CHECK(r0.lookup(kTargetC, 250 * p_hz + 10000) == kMac2);
+        CHECK(evict_lru(r0, 250 * p_hz + 20000));
+        CHECK(!r0.lookup(kTargetC, 250 * p_hz + 20000).has_value());
+        CHECK(!r0.is_solicited_or_known(kTargetC, 250 * p_hz + 20000));
+    }
     return 0;
 }
 
@@ -476,13 +633,17 @@ int main() {
         // Even starting scan at 55000 (entropy=0), free port 55001 must be selected first!
         const auto picked_free = dpdk::tcp::select_source_port(
             *tw_cli, *client_port, 0, fixture::kServerIp, fixture::kServerPort, 0, tiny_range);
-        CHECK(picked_free && *picked_free == 55001);
+        const auto single_free = dpdk::tcp::select_source_port(
+            *tw_cli, fixture::kServerIp, fixture::kServerPort, 0, tiny_range);
+        CHECK(picked_free && *picked_free == 55001 && single_free && *single_free == 55001);
         CHECK(tw_cli->connect(fixture::kServerIp, fixture::kServerPort, 55001).has_value());
 
-        // Now 55001 is active SYN_SENT and 55000 is aged TIME_WAIT -> both select_source_port & SourcePortPool reuse 55000!
+        // Now 55001 is active SYN_SENT and 55000 is aged TIME_WAIT -> both select_source_port overloads & SourcePortPool reuse 55000!
         const auto picked_tw = dpdk::tcp::select_source_port(
             *tw_cli, *client_port, 0, fixture::kServerIp, fixture::kServerPort, 0, tiny_range);
-        CHECK(picked_tw && *picked_tw == 55000);
+        const auto single_tw = dpdk::tcp::select_source_port(
+            *tw_cli, fixture::kServerIp, fixture::kServerPort, 0, tiny_range);
+        CHECK(picked_tw && *picked_tw == 55000 && single_tw && *single_tw == 55000);
         const auto pooled_tw = port_pool->acquire(*tw_cli);
         CHECK(pooled_tw && *pooled_tw == 55000);
     }

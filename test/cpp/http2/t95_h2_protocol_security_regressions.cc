@@ -11,11 +11,17 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <optional>
+#include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -26,14 +32,26 @@
 #include <galay/cpp/galay-http2/builder/http2_frame_builder.h>
 #include <galay/cpp/galay-http2/server/h2_static_file.h>
 #include <galay/cpp/galay-http2/protoc/http2_hpack.h>
+#include <galay/cpp/galay-kernel/async/async_dns.h>
 #include <galay/cpp/galay-kernel/core/runtime.h>
 #include <galay/cpp/galay-http/server/http_server.h>
+#include <galay/cpp/galay-http/plugin/common/defn.h>
 #include <galay/cpp/galay-http/builder/http_builder.h>
+#ifdef GALAY_SSL_FEATURE_ENABLED
+#include <galay/cpp/galay-ssl/async/ssl_await.h>
+#include <galay/cpp/galay-ssl/async/ssl_socket.h>
+#include <galay/cpp/galay-ssl/ssl/ssl_context.h>
+#endif
+#define protected public
 #define private public
 #include <galay/cpp/galay-http2/kernel/stream_manager.h>
-#undef private
 #include <galay/cpp/galay-http2/client/h2c_client.h>
+#ifdef GALAY_SSL_FEATURE_ENABLED
+#include <galay/cpp/galay-http2/client/h2_client.h>
+#endif
 #include <galay/cpp/galay-http2/server/http2_server.h>
+#undef private
+#undef protected
 
 using namespace galay::http2;
 using namespace galay::async;
@@ -201,6 +219,106 @@ void test_rfc9113_frame_and_continuation_guards()
         require(has_goaway_with_code(mgr, Http2ErrorCode::kProtocolError),
                 "WINDOW_UPDATE on idle stream must trigger ProtocolError GOAWAY");
     }
+
+    // 5. R1-27: Wire-parsed stream-level WINDOW_UPDATE(stream_id > 0, increment == 0) must emit RST_STREAM
+    //    without killing multiplexed streams, while stream_id == 0 with increment == 0 remains connection GOAWAY
+    {
+        AsyncTcpSocket sock(GHandle{-1});
+        Http2Conn conn(std::move(sock));
+        Http2StreamManager mgr(conn);
+
+        HpackEncoder enc;
+        const std::string hdr1 = enc.encode({
+            {":method", "POST"}, {":scheme", "http"}, {":authority", "localhost"}, {":path", "/s1"}});
+        const std::string hdr3 = enc.encode({
+            {":method", "POST"}, {":scheme", "http"}, {":authority", "localhost"}, {":path", "/s3"}});
+        const std::string zero_inc_payload("\0\0\0\0", 4);
+
+        const std::string wire =
+            raw_frame(Http2FrameType::Headers, Http2FrameFlags::kEndHeaders, 1, hdr1) +
+            raw_frame(Http2FrameType::Headers, Http2FrameFlags::kEndHeaders, 3, hdr3) +
+            raw_frame(Http2FrameType::WindowUpdate, 0, 1, zero_inc_payload);
+        conn.feed_data(wire.data(), wire.size());
+
+        auto parsed = conn.parse_buffered_frames(8);
+        require(parsed.has_value() && parsed->size() == 3,
+                "R1-27: raw parser must allow stream-level WINDOW_UPDATE(increment=0) through to StreamManager");
+        const bool keep_running = mgr.process_parsed_frame_batch(*parsed);
+        mgr.process_pending_actions();
+        mgr.drain_retired_streams();
+
+        require(keep_running && !mgr.m_fatal_connection_error,
+                "R1-27: stream-level WINDOW_UPDATE(increment=0) must NOT kill connection");
+        require(conn.get_stream(1) == nullptr && conn.get_stream(3) != nullptr &&
+                    conn.get_stream(3)->state() == Http2StreamState::Open,
+                "R1-27: stream 1 must be retired while multiplexed stream 3 stays Open");
+
+        bool saw_rst_s1 = false;
+        bool saw_goaway = false;
+        while (auto item = mgr.m_send_channel.try_recv()) {
+            const std::string out = item->flatten();
+            const auto fh = Http2FrameHeader::deserialize(reinterpret_cast<const uint8_t*>(out.data()));
+            if (fh.type == Http2FrameType::RstStream && fh.stream_id == 1) {
+                auto f = Http2FrameParser::parse_frame(reinterpret_cast<const uint8_t*>(out.data()), out.size());
+                if (f && *f && (*f)->as_rst_stream()->error_code() == Http2ErrorCode::kProtocolError) {
+                    saw_rst_s1 = true;
+                }
+            } else if (fh.type == Http2FrameType::GoAway) {
+                saw_goaway = true;
+            }
+        }
+        require(saw_rst_s1 && !saw_goaway,
+                "R1-27: stream-level WINDOW_UPDATE(increment=0) must emit RST_STREAM(PROTOCOL_ERROR) and no GOAWAY");
+
+        // Closed stream 1 receiving another zero WINDOW_UPDATE must also emit RST_STREAM(PROTOCOL_ERROR), not GOAWAY
+        const std::string closed_wu = raw_frame(Http2FrameType::WindowUpdate, 0, 1, zero_inc_payload);
+        conn.feed_data(closed_wu.data(), closed_wu.size());
+        auto parsed_closed = conn.parse_buffered_frame_views(4);
+        require(parsed_closed.has_value() && parsed_closed->size() == 1,
+                "R1-27: frame view batch must parse closed-stream zero WINDOW_UPDATE");
+        require(mgr.process_server_frame_view_batch(*parsed_closed) && !mgr.m_fatal_connection_error,
+                "R1-27: frame view dispatch of stream-level zero WINDOW_UPDATE must not trigger GOAWAY");
+        mgr.process_pending_actions();
+
+        // Connection-level WINDOW_UPDATE(stream_id == 0, increment == 0) must still fail raw parsing with kProtocolError
+        const std::string conn_zero_wu = raw_frame(Http2FrameType::WindowUpdate, 0, 0, zero_inc_payload);
+        auto conn_parsed = Http2FrameParser::parse_frame(
+            reinterpret_cast<const uint8_t*>(conn_zero_wu.data()), conn_zero_wu.size());
+        require(!conn_parsed.has_value() && conn_parsed.error() == Http2ErrorCode::kProtocolError,
+                "R1-27: connection-level WINDOW_UPDATE(stream_id=0, increment=0) must fail with kProtocolError");
+    }
+
+    // 6. R1-30: Valid HEADERS(Stream 1) followed by trailing malformed frame in same buffer must update
+    //    last_peer_stream_id to 1 before GOAWAY is emitted on the trailing error
+    {
+        AsyncTcpSocket sock(GHandle{-1});
+        Http2Conn conn(std::move(sock));
+        Http2StreamManager mgr(conn);
+
+        HpackEncoder enc;
+        const std::string hdr1 = enc.encode({
+            {":method", "GET"}, {":scheme", "http"}, {":authority", "localhost"}, {":path", "/ok"}});
+        const std::string wire =
+            raw_frame(Http2FrameType::Headers,
+                      Http2FrameFlags::kEndHeaders | Http2FrameFlags::kEndStream,
+                      1,
+                      hdr1) +
+            raw_frame(Http2FrameType::Continuation, Http2FrameFlags::kEndHeaders, 1, "x");
+        conn.feed_data(wire.data(), wire.size());
+
+        auto batch1 = conn.parse_buffered_frames(8);
+        require(batch1.has_value() && batch1->size() == 1,
+                "R1-30: first batch parse must return valid Stream 1 HEADERS before stray CONTINUATION");
+        require(mgr.process_parsed_frame_batch(*batch1) && conn.last_peer_stream_id() == 1,
+                "R1-30: Stream 1 must be processed and advance last_peer_stream_id to 1");
+
+        auto batch2 = conn.parse_buffered_frames(8);
+        require(!batch2.has_value() && batch2.error() == Http2ErrorCode::kProtocolError,
+                "R1-30: second batch parse must surface trailing stray CONTINUATION error");
+        require(!mgr.should_continue_after_parse_error(batch2.error()) &&
+                    conn.goaway_last_stream_id() == 1,
+                "R1-30: GOAWAY must advertise last_stream_id == 1 rather than 0");
+    }
 }
 
 void test_h2c_upgrade_priorknowledge_and_fallback()
@@ -258,7 +376,7 @@ void test_h2c_upgrade_priorknowledge_and_fallback()
     // A. Upgrade: h2c -> Stream 1 upgraded + subsequent request uses Stream 3 cleanly
     std::atomic<bool> upgrade_ok{false};
     auto j1 = rt.spawn_io([](uint16_t p, std::atomic<bool>* ok_flag) -> Task<void> {
-        H2cClient<> client(H2cClientBuilder().build());
+        H2cClient client(H2cClientBuilder().build());
         auto c = co_await client.connect("localhost", p);
         if (!c || !*c) co_return;
         auto up = co_await client.upgrade("/up");
@@ -279,7 +397,7 @@ void test_h2c_upgrade_priorknowledge_and_fallback()
     // B. 0-RTT Prior-Knowledge via connect("localhost", port, true) + get() on Stream 1
     std::atomic<bool> pk_ok{false};
     auto j2 = rt.spawn_io([](uint16_t p, std::atomic<bool>* ok_flag) -> Task<void> {
-        H2cClient<> client(H2cClientBuilder().build());
+        H2cClient client(H2cClientBuilder().build());
         auto c = co_await client.connect("localhost", p, true);
         if (!c || !*c) co_return;
         auto s1 = client.get("/pk");
@@ -659,41 +777,47 @@ void test_p1_h2_protocol_flow_control_hpack_and_lifecycle_regressions()
                 "P1-36: connection-level GOAWAY error must immediately abort remaining frames in batch");
     }
 
-    // 3. P1-40: send_frame_batch_internal must enforce connection & stream send windows without dropping DATA
+    // 3. P1-40: outbound DATA must enforce connection & stream send windows without dropping DATA
     {
         auto s = Http2Stream::create(1);
-        std::vector<Http2OutgoingFrame> out_q;
+        auto out_ch = std::make_shared<galay::mpsc::UnboundedChannel<Http2OutgoingFrame>>();
         HpackEncoder enc;
         HpackDecoder dec;
         int32_t conn_send_win = 10;
-        s->attach_io(&out_q, &enc, &dec, &conn_send_win, 16384, 65536);
+        s->attach_io(out_ch, &enc, &dec, &conn_send_win, 16384, 65536);
         s->m_send_window = 100;
         s->set_state(Http2StreamState::Open);
 
-        std::vector<Http2Frame::uptr> frames;
-        frames.push_back(Http2FrameBuilder::data(1, "0123456789ABCDEF", true)); // 16B > 10B conn_send_win
-        auto waiter = std::make_shared<Http2OutgoingFrame::Waiter>();
-        s->send_frame_batch_internal(std::move(frames), waiter);
+        auto wait = s->reply_data(std::string("0123456789ABCDEF"), true); // 16B > 10B conn_send_win
+        std::vector<Http2OutgoingFrame> out_q;
+        while (auto item = out_ch->try_recv()) {
+            out_q.push_back(std::move(*item));
+        }
 
         require(conn_send_win == 0 &&
                     s->send_window() == 90 &&
                     out_q.size() == 1 &&
                     !s->m_pending_data.empty() &&
-                    !s->is_end_stream_sent(),
-                "P1-40: send_frame_batch_internal must respect conn_send_window and queue remaining 6B in m_pending_data");
+                    !s->is_end_stream_sent() &&
+                    !wait.m_waiter->is_ready(),
+                "P1-40: reply_data must respect conn_send_window and queue remaining 6B in m_pending_data");
 
         // Replenish conn_send_win and flush remaining 6B + END_STREAM
         conn_send_win = 20;
         require(s->flush_pending_data(), "P1-40: flush_pending_data must send remaining 6B after window update");
+        while (auto item = out_ch->try_recv()) {
+            out_q.push_back(std::move(*item));
+        }
         require(conn_send_win == 14 &&
                     s->send_window() == 84 &&
                     out_q.size() == 2 &&
+                    out_q[1].waiter == wait.m_waiter &&
                     s->m_pending_data.empty() &&
                     s->is_end_stream_sent(),
                 "P1-40: remaining DATA bytes and END_STREAM must flush cleanly without loss");
     }
 
-    // 3b. P1-40b: Trailer HEADERS(END_STREAM) must NOT overtake flow-control-blocked DATA in batch or sequential send
+    // 3b. P1-40b: Trailer HEADERS(END_STREAM) must NOT overtake flow-control-blocked DATA
     {
         auto parse_frame_type = [](const Http2OutgoingFrame& item) -> Http2FrameType {
             std::string wire;
@@ -702,65 +826,75 @@ void test_p1_h2_protocol_flow_control_hpack_and_lifecycle_regressions()
             return Http2FrameParser::parse_header(reinterpret_cast<const uint8_t*>(wire.data())).type;
         };
 
-        // Case 1: send_frame_batch_internal([DATA(16B, end_stream=false), HEADERS(trailers, end_stream=true)])
+        // Case 1: send_data(16B, false) followed by reply_header(trailers, true) while window-blocked
         {
             auto s = Http2Stream::create(1);
-            std::vector<Http2OutgoingFrame> out_q;
+            auto out_ch = std::make_shared<galay::mpsc::UnboundedChannel<Http2OutgoingFrame>>();
             HpackEncoder enc;
             HpackDecoder dec;
             int32_t conn_send_win = 10;
-            s->attach_io(&out_q, &enc, &dec, &conn_send_win, 16384, 65536);
+            s->attach_io(out_ch, &enc, &dec, &conn_send_win, 16384, 65536);
             s->m_send_window = 100;
             s->set_state(Http2StreamState::Open);
 
-            const std::string trailer_block = enc.encode({{"x-trailer", "done"}});
-            std::vector<Http2Frame::uptr> frames;
-            frames.push_back(Http2FrameBuilder::data(1, "0123456789ABCDEF", false));
-            frames.push_back(Http2FrameBuilder::headers(1, trailer_block, true, true));
-            auto waiter = std::make_shared<Http2OutgoingFrame::Waiter>();
-            s->send_frame_batch_internal(std::move(frames), waiter);
+            s->send_data("0123456789ABCDEF", false);
+            auto wait = s->reply_header({{"x-trailer", "done"}}, true, true);
+            std::vector<Http2OutgoingFrame> out_q;
+            while (auto item = out_ch->try_recv()) {
+                out_q.push_back(std::move(*item));
+            }
 
             require(out_q.size() == 1 &&
                         parse_frame_type(out_q[0]) == Http2FrameType::Data &&
                         out_q[0].waiter == nullptr &&
                         !s->is_end_stream_sent() &&
                         s->state() == Http2StreamState::Open &&
-                        !waiter->wait().await_ready(),
-                    "P1-40b: trailer HEADERS(END_STREAM) in batch must wait behind window-blocked DATA");
+                        !wait.m_waiter->wait().await_ready(),
+                    "P1-40b: trailer reply_header(END_STREAM) must wait behind window-blocked DATA");
 
             conn_send_win = 20;
             require(s->flush_pending_data(), "P1-40b: flush_pending_data must flush remaining DATA + trailer HEADERS");
+            while (auto item = out_ch->try_recv()) {
+                out_q.push_back(std::move(*item));
+            }
             require(out_q.size() == 3 &&
                         parse_frame_type(out_q[1]) == Http2FrameType::Data &&
                         out_q[1].waiter == nullptr &&
                         parse_frame_type(out_q[2]) == Http2FrameType::Headers &&
-                        out_q[2].waiter == waiter &&
+                        out_q[2].waiter == wait.m_waiter &&
                         s->is_end_stream_sent() &&
                         s->state() == Http2StreamState::HalfClosedLocal,
                     "P1-40b: remaining DATA must emit before trailer HEADERS(END_STREAM)");
         }
 
-        // Case 2: sequential send_data(..., false) followed by send_headers(trailers, true) while window-blocked
+        // Case 2: sequential send_data(..., false) followed by send_encoded_headers(trailers, true) while window-blocked
         {
             auto s = Http2Stream::create(3);
-            std::vector<Http2OutgoingFrame> out_q;
+            auto out_ch = std::make_shared<galay::mpsc::UnboundedChannel<Http2OutgoingFrame>>();
             HpackEncoder enc;
             HpackDecoder dec;
             int32_t conn_send_win = 10;
-            s->attach_io(&out_q, &enc, &dec, &conn_send_win, 16384, 65536);
+            s->attach_io(out_ch, &enc, &dec, &conn_send_win, 16384, 65536);
             s->m_send_window = 100;
             s->set_state(Http2StreamState::Open);
 
             s->send_data("0123456789ABCDEF", false);
-            s->send_headers({{"x-seq-trailer", "ok"}}, true, true);
+            s->send_encoded_headers(enc.encode({{"x-seq-trailer", "ok"}}), true, true);
+            std::vector<Http2OutgoingFrame> out_q;
+            while (auto item = out_ch->try_recv()) {
+                out_q.push_back(std::move(*item));
+            }
             require(out_q.size() == 1 &&
                         parse_frame_type(out_q[0]) == Http2FrameType::Data &&
                         !s->is_end_stream_sent() &&
                         s->state() == Http2StreamState::Open,
-                    "P1-40b: sequential send_headers(trailers) must queue behind window-blocked DATA");
+                    "P1-40b: sequential send_encoded_headers(trailers) must queue behind window-blocked DATA");
 
             conn_send_win = 20;
             require(s->flush_pending_data(), "P1-40b: flush_pending_data must flush sequential DATA + trailer HEADERS");
+            while (auto item = out_ch->try_recv()) {
+                out_q.push_back(std::move(*item));
+            }
             require(out_q.size() == 3 &&
                         parse_frame_type(out_q[1]) == Http2FrameType::Data &&
                         parse_frame_type(out_q[2]) == Http2FrameType::Headers &&
@@ -1075,6 +1209,898 @@ void test_p2_h2_unknown_frame_trailers_and_decode_target_regressions()
     }
 }
 
+bool has_rst_with_code(Http2StreamManager& mgr, uint32_t stream_id, Http2ErrorCode expected)
+{
+    for (const auto& act : mgr.m_pending_actions) {
+        if (act.type == PendingAction::Type::SendRstStream &&
+            act.stream_id == stream_id &&
+            act.error_code == expected) {
+            return true;
+        }
+    }
+    while (auto item = mgr.m_send_channel.try_recv()) {
+        const std::string bytes = item->flatten();
+        size_t off = 0;
+        while (off + kHttp2FrameHeaderLength <= bytes.size()) {
+            const auto hdr = Http2FrameHeader::deserialize(
+                reinterpret_cast<const uint8_t*>(bytes.data() + off));
+            if (off + kHttp2FrameHeaderLength + hdr.length > bytes.size()) {
+                break;
+            }
+            if (hdr.type == Http2FrameType::RstStream && hdr.stream_id == stream_id) {
+                auto parsed = Http2FrameParser::parse_frame(
+                    reinterpret_cast<const uint8_t*>(bytes.data() + off),
+                    kHttp2FrameHeaderLength + hdr.length);
+                if (parsed && *parsed && (*parsed)->as_rst_stream()->error_code() == expected) {
+                    return true;
+                }
+            }
+            off += kHttp2FrameHeaderLength + hdr.length;
+        }
+    }
+    return false;
+}
+
+std::string send_raw_http1_and_read(uint16_t port, std::string_view raw_req)
+{
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    require(fd >= 0, "raw http1 socket failed");
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    (void)::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    require(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0,
+            "raw http1 connect failed");
+    require(::send(fd, raw_req.data(), raw_req.size(), 0) == static_cast<ssize_t>(raw_req.size()),
+            "raw http1 send failed");
+    std::string resp;
+    char buf[1024];
+    while (true) {
+        const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n <= 0) {
+            break;
+        }
+        resp.append(buf, static_cast<size_t>(n));
+    }
+    ::close(fd);
+    return resp;
+}
+
+uint16_t listener_bound_port(int fd)
+{
+    sockaddr_in addr{};
+    socklen_t len = sizeof(addr);
+    require(::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) == 0,
+            "getsockname on server listener failed");
+    return ntohs(addr.sin_port);
+}
+
+class GreetingIoAcceptPlugin final : public galay::http::plugin::AcceptPlugin<AsyncTcpSocket> {
+public:
+    explicit GreetingIoAcceptPlugin(std::atomic<Scheduler*>* plugin_scheduler)
+        : m_plugin_scheduler(plugin_scheduler) {}
+
+    Task<bool> handle(Runtime&, AsyncTcpSocket& socket, const Host&) override {
+        m_plugin_scheduler->store(galay::kernel::detail::current_scheduler(), std::memory_order_release);
+        char token = '\0';
+        auto r = co_await socket.recv(&token, 1);
+        if (!r || *r != 1 || token != 'G') {
+            co_return false;
+        }
+        co_return true;
+    }
+
+private:
+    std::atomic<Scheduler*>* m_plugin_scheduler;
+};
+
+class NoIoAcceptPlugin final : public galay::http::plugin::AcceptPlugin<AsyncTcpSocket> {
+public:
+    Task<bool> handle(Runtime&, AsyncTcpSocket&, const Host&) override {
+        co_return true;
+    }
+};
+
+void test_r1_32_header_content_length_host_upgrade_and_plugin_regressions()
+{
+    // 1. Server RFC 9113 §8.1.1 / §8.3.1: content-length & host/:authority validation
+    {
+        auto check_server_rst_on_wire = [](const std::string& wire, uint32_t sid, bool use_view_batch) {
+            AsyncTcpSocket sock(GHandle{-1});
+            Http2Conn conn(std::move(sock));
+            conn.set_is_client(false);
+            Http2StreamManager mgr(conn);
+            conn.feed_data(wire.data(), wire.size());
+            if (use_view_batch) {
+                auto views = conn.parse_buffered_frame_views(16);
+                require(views.has_value(), "R1-32: frame views must parse");
+                require(mgr.process_server_frame_view_batch(*views),
+                        "R1-32: stream-level header/data error must not abort connection");
+            } else {
+                auto frames = conn.parse_buffered_frames(16);
+                require(frames.has_value(), "R1-32: frames must parse");
+                require(mgr.process_parsed_frame_batch(*frames),
+                        "R1-32: stream-level header/data error must not abort connection");
+            }
+            require(has_rst_with_code(mgr, sid, Http2ErrorCode::kProtocolError),
+                    "R1-32: expected RST_STREAM(PROTOCOL_ERROR)");
+        };
+
+        for (bool use_views : {true, false}) {
+            // a) Invalid content-length syntax ("abc")
+            {
+                HpackEncoder enc;
+                const std::string blk = enc.encode({
+                    {":method", "POST"}, {":scheme", "http"}, {":authority", "localhost"},
+                    {":path", "/bad-cl"}, {"content-length", "abc"}});
+                check_server_rst_on_wire(
+                    raw_frame(Http2FrameType::Headers, Http2FrameFlags::kEndHeaders, 1, blk),
+                    1, use_views);
+            }
+            // b) Conflicting duplicate content-length ("5" and "6")
+            {
+                HpackEncoder enc;
+                const std::string blk = enc.encode({
+                    {":method", "POST"}, {":scheme", "http"}, {":authority", "localhost"},
+                    {":path", "/dup-cl"}, {"content-length", "5"}, {"content-length", "6"}});
+                check_server_rst_on_wire(
+                    raw_frame(Http2FrameType::Headers, Http2FrameFlags::kEndHeaders, 1, blk),
+                    1, use_views);
+            }
+            // c) Non-zero content-length on HEADERS(END_STREAM=1)
+            {
+                HpackEncoder enc;
+                const std::string blk = enc.encode({
+                    {":method", "POST"}, {":scheme", "http"}, {":authority", "localhost"},
+                    {":path", "/cl-es"}, {"content-length", "5"}});
+                check_server_rst_on_wire(
+                    raw_frame(Http2FrameType::Headers,
+                              Http2FrameFlags::kEndHeaders | Http2FrameFlags::kEndStream,
+                              1, blk),
+                    1, use_views);
+            }
+            // d) DATA underflow on END_STREAM (content-length: 5, DATA: 3B + END_STREAM)
+            {
+                HpackEncoder enc;
+                const std::string blk = enc.encode({
+                    {":method", "POST"}, {":scheme", "http"}, {":authority", "localhost"},
+                    {":path", "/short"}, {"content-length", "5"}});
+                const std::string wire =
+                    raw_frame(Http2FrameType::Headers, Http2FrameFlags::kEndHeaders, 1, blk) +
+                    raw_frame(Http2FrameType::Data, Http2FrameFlags::kEndStream, 1, "abc");
+                check_server_rst_on_wire(wire, 1, use_views);
+            }
+            // e) DATA overflow mid-stream (content-length: 3, DATA: 5B without END_STREAM)
+            {
+                HpackEncoder enc;
+                const std::string blk = enc.encode({
+                    {":method", "POST"}, {":scheme", "http"}, {":authority", "localhost"},
+                    {":path", "/long"}, {"content-length", "3"}});
+                const std::string wire =
+                    raw_frame(Http2FrameType::Headers, Http2FrameFlags::kEndHeaders, 1, blk) +
+                    raw_frame(Http2FrameType::Data, 0, 1, "abcde");
+                check_server_rst_on_wire(wire, 1, use_views);
+            }
+            // f) DATA underflow completed by trailer HEADERS(END_STREAM=1)
+            {
+                HpackEncoder enc;
+                const std::string blk = enc.encode({
+                    {":method", "POST"}, {":scheme", "http"}, {":authority", "localhost"},
+                    {":path", "/trl"}, {"content-length", "5"}});
+                const std::string trl = enc.encode({{"x-checksum", "deadbeef"}});
+                const std::string wire =
+                    raw_frame(Http2FrameType::Headers, Http2FrameFlags::kEndHeaders, 1, blk) +
+                    raw_frame(Http2FrameType::Data, 0, 1, "abc") +
+                    raw_frame(Http2FrameType::Headers,
+                              Http2FrameFlags::kEndHeaders | Http2FrameFlags::kEndStream,
+                              1, trl);
+                check_server_rst_on_wire(wire, 1, use_views);
+            }
+            // g) Mismatched host vs :authority
+            {
+                HpackEncoder enc;
+                const std::string blk = enc.encode({
+                    {":method", "GET"}, {":scheme", "http"}, {":authority", "a.example"},
+                    {":path", "/smuggle"}, {"host", "b.example"}});
+                check_server_rst_on_wire(
+                    raw_frame(Http2FrameType::Headers,
+                              Http2FrameFlags::kEndHeaders | Http2FrameFlags::kEndStream,
+                              1, blk),
+                    1, use_views);
+            }
+            // h) Forbidden host or content-length in trailers
+            {
+                HpackEncoder enc;
+                const std::string blk = enc.encode({
+                    {":method", "POST"}, {":scheme", "http"}, {":authority", "localhost"},
+                    {":path", "/trl-host"}});
+                const std::string trl = enc.encode({{"host", "localhost"}});
+                const std::string wire =
+                    raw_frame(Http2FrameType::Headers, Http2FrameFlags::kEndHeaders, 1, blk) +
+                    raw_frame(Http2FrameType::Headers,
+                              Http2FrameFlags::kEndHeaders | Http2FrameFlags::kEndStream,
+                              1, trl);
+                check_server_rst_on_wire(wire, 1, use_views);
+            }
+        }
+    }
+
+    // 2. Client RFC 9113 §8.1 / §8.3.2: DATA before final response headers, 1xx with END_STREAM,
+    //    response trailers without END_STREAM, and response content-length mismatch
+    {
+        auto check_client_rst = [](auto setup_and_feed) {
+            AsyncTcpSocket sock(GHandle{-1});
+            Http2Conn conn(std::move(sock));
+            conn.set_is_client(true);
+            conn.init_stream_manager();
+            auto* mgr = conn.stream_manager();
+            auto s1 = mgr->allocate_stream();
+            require(s1 != nullptr && s1->stream_id() == 1, "R1-32: client stream 1 allocation failed");
+            s1->send_headers({{":method", "GET"}, {":scheme", "https"},
+                              {":authority", "localhost"}, {":path", "/"}},
+                             true, true);
+            while (mgr->m_send_channel.try_recv().has_value()) {}
+
+            const std::string wire = setup_and_feed();
+            conn.feed_data(wire.data(), wire.size());
+            auto frames = conn.parse_buffered_frames(16);
+            require(frames.has_value(), "R1-32: client inbound frames must parse");
+            require(mgr->process_parsed_frame_batch(*frames),
+                    "R1-32: client stream error must not kill connection");
+            require(has_rst_with_code(*mgr, 1, Http2ErrorCode::kProtocolError) &&
+                        s1->has_go_away_error() &&
+                        s1->go_away_error()->error_code == Http2ErrorCode::kProtocolError,
+                    "R1-32: client must emit RST_STREAM(PROTOCOL_ERROR) and record kProtocolError");
+        };
+
+        // a) DATA before any response HEADERS
+        check_client_rst([] {
+            return raw_frame(Http2FrameType::Data, Http2FrameFlags::kEndStream, 1, "early");
+        });
+        // b) DATA after 100 Continue (before final >=200 HEADERS)
+        check_client_rst([] {
+            HpackEncoder enc;
+            const std::string h100 = enc.encode({{":status", "100"}});
+            return raw_frame(Http2FrameType::Headers, Http2FrameFlags::kEndHeaders, 1, h100) +
+                   raw_frame(Http2FrameType::Data, 0, 1, "before-200");
+        });
+        // c) 100 Continue with END_STREAM=1
+        check_client_rst([] {
+            HpackEncoder enc;
+            const std::string h100 = enc.encode({{":status", "100"}});
+            return raw_frame(Http2FrameType::Headers,
+                             Http2FrameFlags::kEndHeaders | Http2FrameFlags::kEndStream, 1, h100);
+        });
+        // d) Response trailers without END_STREAM
+        check_client_rst([] {
+            HpackEncoder enc;
+            const std::string h200 = enc.encode({{":status", "200"}});
+            const std::string trl = enc.encode({{"x-trl", "1"}});
+            return raw_frame(Http2FrameType::Headers, Http2FrameFlags::kEndHeaders, 1, h200) +
+                   raw_frame(Http2FrameType::Headers, Http2FrameFlags::kEndHeaders, 1, trl);
+        });
+        // e) Response content-length mismatch on DATA(END_STREAM=1)
+        check_client_rst([] {
+            HpackEncoder enc;
+            const std::string h200 = enc.encode({{":status", "200"}, {"content-length", "10"}});
+            return raw_frame(Http2FrameType::Headers, Http2FrameFlags::kEndHeaders, 1, h200) +
+                   raw_frame(Http2FrameType::Data, Http2FrameFlags::kEndStream, 1, "short");
+        });
+
+        // f) Valid 304 Not Modified with non-zero content-length and END_STREAM=1 must succeed!
+        {
+            AsyncTcpSocket sock(GHandle{-1});
+            Http2Conn conn(std::move(sock));
+            conn.set_is_client(true);
+            conn.init_stream_manager();
+            auto* mgr = conn.stream_manager();
+            auto s1 = mgr->allocate_stream();
+            s1->send_headers({{":method", "GET"}, {":scheme", "https"},
+                              {":authority", "localhost"}, {":path", "/cached"}},
+                             true, true);
+            while (mgr->m_send_channel.try_recv().has_value()) {}
+            HpackEncoder enc;
+            const std::string h304 = enc.encode({{":status", "304"}, {"content-length", "42"}});
+            const std::string wire = raw_frame(
+                Http2FrameType::Headers,
+                Http2FrameFlags::kEndHeaders | Http2FrameFlags::kEndStream,
+                1, h304);
+            conn.feed_data(wire.data(), wire.size());
+            auto frames = conn.parse_buffered_frames(4);
+            require(frames.has_value() && mgr->process_parsed_frame_batch(*frames),
+                    "R1-32: 304 response frames must succeed");
+            require(!s1->has_invalid_response_headers() &&
+                        !s1->has_go_away_error() &&
+                        s1->is_response_completed() &&
+                        s1->response().status == 304,
+                    "R1-32: 304 Not Modified with content-length and END_STREAM=1 must succeed");
+        }
+    }
+
+    // 3. Router Host deduplication + H2cServer::detect_protocol HTTP/1.1 smuggling/chunked guards
+    {
+        const uint16_t port = pick_port();
+        require(port != 0, "pick_port failed");
+
+        galay::http::HttpRouter router;
+        router.add_request_handler<galay::http::HttpMethod::GET>(
+            "/host-check",
+            [](galay::http::HttpRequest req) -> Task<galay::http::HttpResponseResult> {
+                size_t host_count = 0;
+                std::string host_val;
+                req.header().header_pairs().for_each_header(
+                    [&](std::string_view k, std::string_view v) {
+                        if (galay::http2::detail::equals_lower_ascii(k, "host")) {
+                            ++host_count;
+                            host_val.assign(v.data(), v.size());
+                        }
+                    });
+                const std::string payload =
+                    std::to_string(host_count) + ":" + host_val;
+                co_return galay::http::Http1_1ResponseBuilder::ok().text(payload).build();
+            });
+
+        std::atomic<int> fallback_hits{0};
+        H2cServer server(
+            H2cServerBuilder<>()
+                .host("127.0.0.1")
+                .port(port)
+                .io_scheduler_count(1)
+                .parallel_scheduler_count(0)
+                .build_config(),
+            std::move(router));
+        require(server.m_router_mode, "R1-58: H2cServer(config, router) must enable m_router_mode");
+        server.set_http1_fallback([&](galay::http::HttpConnImpl<AsyncTcpSocket> conn,
+                                      galay::http::HttpRequestHeader) -> Task<void> {
+            fallback_hits.fetch_add(1, std::memory_order_release);
+            auto resp = galay::http::Http1_1ResponseBuilder::ok().text("http1-fallback").build();
+            auto writer = conn.get_writer();
+            (void)co_await writer.send_response(resp);
+            (void)co_await conn.close();
+        });
+
+        require(server.start().has_value(), "R1-32 router H2cServer start failed");
+
+        // a) Matching :authority + host must deduplicate Host in HttpRouter!
+        Runtime rt = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
+        require(rt.start().has_value(), "Runtime start failed");
+        auto host_dedup_ok = rt.block_on_io([](uint16_t p) -> Task<bool> {
+            H2cClient client(H2cClientBuilder().build());
+            auto c = co_await client.connect("127.0.0.1", p, true);
+            if (!c || !*c) {
+                co_return false;
+            }
+            auto* mgr = client.get_conn()->stream_manager();
+            auto s1 = mgr->allocate_stream();
+            if (!s1) {
+                (void)co_await client.shutdown();
+                co_return false;
+            }
+            const std::string auth = "localhost:" + std::to_string(p);
+            s1->send_headers({
+                {":method", "GET"},
+                {":scheme", "http"},
+                {":authority", auth},
+                {":path", "/host-check"},
+                {"host", "LOCALHOST:" + std::to_string(p)},
+            }, true, true);
+            auto done = co_await s1->wait_response_complete();
+            const bool ok = done.has_value() &&
+                            s1->response().status == 200 &&
+                            s1->response().body == ("1:" + auth);
+            (void)co_await client.shutdown();
+            co_return ok;
+        }(port));
+        rt.stop();
+        require(host_dedup_ok.has_value() && *host_dedup_ok,
+                "R1-32: matching :authority and host must produce single deduplicated Host header in HttpRouter");
+
+        // b) Conflicting Transfer-Encoding + Content-Length -> 400 Bad Request
+        const std::string te_cl_resp = send_raw_http1_and_read(
+            port,
+            "POST /smuggle HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Transfer-Encoding: chunked\r\n"
+            "Content-Length: 4\r\n\r\n"
+            "0\r\n\r\n");
+        require(te_cl_resp.find("400 Bad Request") != std::string::npos,
+                "R1-32: H2cServer must reject Transfer-Encoding + Content-Length with 400 Bad Request");
+
+        // c) Conflicting duplicate Content-Length -> 400 Bad Request
+        const std::string dup_cl_resp = send_raw_http1_and_read(
+            port,
+            "POST /smuggle HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Content-Length: 4\r\n"
+            "Content-Length: 5\r\n\r\n"
+            "abcd");
+        require(dup_cl_resp.find("400 Bad Request") != std::string::npos,
+                "R1-32: H2cServer must reject duplicate Content-Length with 400 Bad Request");
+
+        // d) Chunked Upgrade: h2c -> must decline 101 Switching Protocols and fall back to HTTP/1.1
+        const std::string chunked_upg_resp = send_raw_http1_and_read(
+            port,
+            "POST /chunked-up HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Connection: Upgrade, HTTP2-Settings, close\r\n"
+            "Upgrade: h2c\r\n"
+            "HTTP2-Settings: AAMAAABkAAQCAAAAAAIAAAAA\r\n"
+            "Transfer-Encoding: chunked\r\n\r\n"
+            "0\r\n\r\n");
+        server.stop();
+        require(chunked_upg_resp.find("101 Switching Protocols") == std::string::npos &&
+                    chunked_upg_resp.find("http1-fallback") != std::string::npos &&
+                    fallback_hits.load(std::memory_order_acquire) == 1,
+                "R1-32: H2cServer must decline Upgrade: h2c on chunked requests and fall back to HTTP/1.1");
+    }
+
+    // 4. Post-plugin socket migration guard across 2 IO schedulers with single listener (port 0)
+    {
+        std::atomic<Scheduler*> plugin_sched{nullptr};
+        std::atomic<int> wrong_sched_count{0};
+        std::atomic<int> handled_streams{0};
+
+        H2cServer io_plugin_server(H2cServerBuilder<>()
+            .host("127.0.0.1")
+            .port(0)
+            .io_scheduler_count(2)
+            .parallel_scheduler_count(0)
+            .stream_handler([&](Http2Stream::ptr stream) -> Task<void> {
+                if (galay::kernel::detail::current_scheduler() !=
+                    plugin_sched.load(std::memory_order_acquire)) {
+                    wrong_sched_count.fetch_add(1, std::memory_order_relaxed);
+                }
+                auto done = co_await stream->wait_request_complete();
+                if (!done) {
+                    co_return;
+                }
+                handled_streams.fetch_add(1, std::memory_order_release);
+                (void)co_await stream->reply_headers_and_data(
+                    Http2Headers().status(200).content_type("text/plain").content_length(2),
+                    "ok");
+            })
+            .build_config());
+        require(io_plugin_server.add_accept_plugin(
+                    std::make_unique<GreetingIoAcceptPlugin>(&plugin_sched)),
+                "R1-32: GreetingIoAcceptPlugin registration failed");
+        require(io_plugin_server.start().has_value(), "R1-32: io_plugin_server start failed");
+        require(io_plugin_server.m_listeners.size() == 1,
+                "R1-32: port(0) server must create a single listener");
+        const uint16_t bound_p = listener_bound_port(io_plugin_server.m_listeners[0].handle().fd);
+
+        for (int i = 0; i < 4; ++i) {
+            const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+            require(fd >= 0, "R1-32: plugin client socket failed");
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_port = htons(bound_p);
+            (void)::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+            require(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0,
+                    "R1-32: plugin client connect failed");
+            // Let GreetingIoAcceptPlugin suspend on socket.recv(&token, 1) and register on reactor!
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            HpackEncoder enc;
+            const std::string hdr = enc.encode({
+                {":method", "GET"},
+                {":scheme", "http"},
+                {":authority", "localhost"},
+                {":path", "/sched"},
+            });
+            std::string wire = "G";
+            wire.append(kHttp2ConnectionPreface);
+            wire += Http2SettingsFrame{}.serialize();
+            wire += raw_frame(Http2FrameType::Headers,
+                              Http2FrameFlags::kEndHeaders | Http2FrameFlags::kEndStream,
+                              1, hdr);
+            require(::send(fd, wire.data(), wire.size(), 0) == static_cast<ssize_t>(wire.size()),
+                    "R1-32: plugin client send failed");
+            bool saw_data = false;
+            std::string rx;
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (!saw_data && std::chrono::steady_clock::now() < deadline) {
+                char buf[1024];
+                const ssize_t n = ::recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
+                if (n > 0) {
+                    rx.append(buf, static_cast<size_t>(n));
+                    size_t off = 0;
+                    while (off + kHttp2FrameHeaderLength <= rx.size()) {
+                        const auto fh = Http2FrameParser::parse_header(
+                            reinterpret_cast<const uint8_t*>(rx.data() + off));
+                        if (off + kHttp2FrameHeaderLength + fh.length > rx.size()) {
+                            break;
+                        }
+                        if (fh.type == Http2FrameType::Data && fh.stream_id == 1) {
+                            saw_data = true;
+                        }
+                        off += kHttp2FrameHeaderLength + fh.length;
+                    }
+                } else {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+            }
+            ::close(fd);
+            require(saw_data, "R1-32: connection after async-I/O AcceptPlugin must complete HTTP/2 response");
+        }
+        io_plugin_server.stop();
+        require(handled_streams.load(std::memory_order_acquire) == 4 &&
+                    wrong_sched_count.load(std::memory_order_acquire) == 0,
+                "R1-32: socket registered on listener reactor by AcceptPlugin must NOT migrate to another IO scheduler");
+
+        // Conversely, a non-I/O AcceptPlugin with 1 listener and 2 IO schedulers MUST still round-robin across both!
+        std::atomic<Scheduler*> first_sched{nullptr};
+        std::atomic<bool> saw_second_sched{false};
+        H2cServer non_io_plugin_server(H2cServerBuilder<>()
+            .host("127.0.0.1")
+            .port(0)
+            .io_scheduler_count(2)
+            .parallel_scheduler_count(0)
+            .stream_handler([&](Http2Stream::ptr stream) -> Task<void> {
+                auto* cur = galay::kernel::detail::current_scheduler();
+                Scheduler* expected = nullptr;
+                if (!first_sched.compare_exchange_strong(expected, cur)) {
+                    if (expected != cur) {
+                        saw_second_sched.store(true, std::memory_order_release);
+                    }
+                }
+                auto done = co_await stream->wait_request_complete();
+                if (!done) co_return;
+                (void)co_await stream->reply_header(
+                    Http2Headers().status(200).content_length(0), true);
+            })
+            .build_config());
+        require(non_io_plugin_server.add_accept_plugin(std::make_unique<NoIoAcceptPlugin>()),
+                "NoIoAcceptPlugin registration failed");
+        require(non_io_plugin_server.start().has_value(), "non_io_plugin_server start failed");
+        const uint16_t non_io_port =
+            listener_bound_port(non_io_plugin_server.m_listeners[0].handle().fd);
+
+        Runtime rt = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
+        require(rt.start().has_value(), "rt start failed");
+        for (int i = 0; i < 4; ++i) {
+            auto ok = rt.block_on_io([](uint16_t p) -> Task<bool> {
+                H2cClient client(H2cClientBuilder().build());
+                auto c = co_await client.connect("127.0.0.1", p, true);
+                if (!c || !*c) co_return false;
+                auto s = client.get("/rr");
+                if (!s) {
+                    (void)co_await client.shutdown();
+                    co_return false;
+                }
+                auto done = co_await s->wait_response_complete();
+                (void)co_await client.shutdown();
+                co_return done.has_value() && s->response().status == 200;
+            }(non_io_port));
+            require(ok.has_value() && *ok, "non-IO plugin h2c request failed");
+        }
+        rt.stop();
+        non_io_plugin_server.stop();
+        require(saw_second_sched.load(std::memory_order_acquire),
+                "R1-32: non-I/O AcceptPlugin must still balance unregistered sockets across IO schedulers");
+    }
+
+#ifdef GALAY_SSL_FEATURE_ENABLED
+    // 5. H2Client::request(Http2Request) must serialize m_common_headers without duplication
+    {
+        const uint16_t port = pick_port();
+        require(port != 0, "pick_port failed");
+        H2Server server(H2ServerBuilder<>()
+            .host("127.0.0.1")
+            .port(port)
+            .cert_path("test/cpp/http2/test.crt")
+            .key_path("test/cpp/http2/test.key")
+            .io_scheduler_count(1)
+            .parallel_scheduler_count(0)
+            .stream_handler([](Http2Stream::ptr stream) -> Task<void> {
+                auto done = co_await stream->wait_request_complete();
+                if (!done) co_return;
+                auto& req = stream->request();
+                const std::string summary =
+                    "ct=" + req.get_header("content-type") +
+                    "|ua=" + req.get_header("user-agent") +
+                    "|ae=" + req.get_header("accept-encoding") +
+                    "|cl=" + req.get_header("content-length") +
+                    "|body=" + req.coalesced_body();
+                (void)co_await stream->reply_headers_and_data(
+                    Http2Headers().status(200).content_type("text/plain").content_length(summary.size()),
+                    summary);
+            })
+            .build_config());
+        require(server.start().has_value(), "R1-32 H2Server start failed");
+
+        Runtime rt = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
+        auto ok = rt.block_on_io([port]() -> Task<bool> {
+            H2Client client(H2ClientBuilder().verify_peer(false).build());
+            auto c = co_await client.connect("127.0.0.1", port);
+            if (!c || !*c) co_return false;
+
+            Http2Request req;
+            req.method = "POST";
+            req.scheme = "https";
+            req.authority = "127.0.0.1";
+            req.path = "/common-hdrs";
+            req.body.append(std::string_view("payload7"));
+            req.set_common_header(galay::http2::detail::Http2RequestCommonHeaderIndex::ContentType, "application/json");
+            req.set_common_header(galay::http2::detail::Http2RequestCommonHeaderIndex::UserAgent, "galay-r1-32/1.0");
+            req.set_common_header(galay::http2::detail::Http2RequestCommonHeaderIndex::AcceptEncoding, "gzip");
+            req.set_common_header(galay::http2::detail::Http2RequestCommonHeaderIndex::ContentLength, "8");
+
+            auto aw = client.request(std::move(req));
+            if (!aw.m_stream || aw.m_stream->is_frame_queue_enabled()) {
+                (void)co_await client.close();
+                co_return false;
+            }
+            auto resp = co_await std::move(aw);
+            (void)co_await client.close();
+            co_return resp.has_value() && resp->has_value() &&
+                      (*resp)->status == 200 &&
+                      (*resp)->body == "ct=application/json|ua=galay-r1-32/1.0|ae=gzip|cl=8|body=payload7";
+        }());
+        rt.stop();
+        server.stop();
+        require(ok.has_value() && *ok,
+                "R1-32/R1-58: H2Client::request must serialize common headers and disable stream frame queue");
+    }
+#endif
+}
+
+void test_r1_52_server_start_error_propagation_and_auto_affinity()
+{
+    // 1. Occupied port: start(stream_handler) and start(active_conn_handler) must return ApiResult error
+    const int blocker_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    require(blocker_fd >= 0, "blocker socket failed");
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = 0;
+    (void)::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    require(::bind(blocker_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0,
+            "blocker bind failed");
+    require(::listen(blocker_fd, 4) == 0, "blocker listen failed");
+    const uint16_t occupied_port = listener_bound_port(blocker_fd);
+
+    {
+        H2cServer server(H2cServerBuilder<>()
+            .host("127.0.0.1")
+            .port(occupied_port)
+            .io_scheduler_count(1)
+            .parallel_scheduler_count(0)
+            .active_conn_handler([](Http2ConnContext&) -> Task<void> { co_return; })
+            .build_config());
+        const auto res = server.start([](Http2Stream::ptr) -> Task<void> { co_return; });
+        require(!res.has_value() &&
+                    res.error().code == galay::api::ApiErrorCode::kTransportError &&
+                    !server.m_active_conn_handler &&
+                    !server.m_config.active_conn_handler,
+                "R1-52: start(stream_handler) on occupied port must return kTransportError and clear active_conn_handler");
+    }
+    {
+        H2cServer server(H2cServerBuilder<>()
+            .host("127.0.0.1")
+            .port(occupied_port)
+            .io_scheduler_count(1)
+            .parallel_scheduler_count(0)
+            .stream_handler([](Http2Stream::ptr) -> Task<void> { co_return; })
+            .build_config());
+        const auto res = server.start([](Http2ConnContext&) -> Task<void> { co_return; });
+        require(!res.has_value() &&
+                    res.error().code == galay::api::ApiErrorCode::kTransportError &&
+                    !server.m_stream_handler &&
+                    !server.m_config.stream_handler,
+                "R1-52: start(active_conn_handler) on occupied port must return kTransportError and clear stream_handler");
+    }
+    ::close(blocker_fd);
+
+    // 2. custom_affinity with GALAY_RUNTIME_SCHEDULER_COUNT_AUTO
+    const size_t hw = std::thread::hardware_concurrency();
+    const size_t resolved = hw > 0 ? hw : 4;
+    std::vector<uint32_t> auto_cpus(resolved, 0);
+    std::vector<uint32_t> wrong_cpus(resolved + 1, 0);
+
+    H2cServerBuilder<> h2c_auto_builder;
+    require(!h2c_auto_builder.custom_affinity(wrong_cpus, auto_cpus),
+            "R1-52: H2cServerBuilder::custom_affinity must reject wrong CPU vector length under AUTO");
+    require(h2c_auto_builder.custom_affinity(auto_cpus, auto_cpus),
+            "R1-52: H2cServerBuilder::custom_affinity must resolve GALAY_RUNTIME_SCHEDULER_COUNT_AUTO");
+
+#ifdef GALAY_SSL_FEATURE_ENABLED
+    H2ServerBuilder<> h2_auto_builder;
+    require(!h2_auto_builder.custom_affinity(auto_cpus, wrong_cpus),
+            "R1-52: H2ServerBuilder::custom_affinity must reject wrong CPU vector length under AUTO");
+    require(h2_auto_builder.custom_affinity(auto_cpus, auto_cpus),
+            "R1-52: H2ServerBuilder::custom_affinity must resolve GALAY_RUNTIME_SCHEDULER_COUNT_AUTO");
+#endif
+}
+
+void test_r1_58_max_body_size_and_single_copy_frame_queue_disable()
+{
+    // 1. Server max_body_size = 64 resets oversized stream with RST_STREAM(kRefusedStream)
+    //    before buffering past 64B, while sibling stream on the same connection succeeds!
+    {
+        const uint16_t port = pick_port();
+        require(port != 0, "pick_port failed");
+        std::atomic<size_t> max_observed_handler_body{0};
+
+        H2cServer server(H2cServerBuilder<>()
+            .host("127.0.0.1")
+            .port(port)
+            .io_scheduler_count(1)
+            .parallel_scheduler_count(0)
+            .max_body_size(64)
+            .stream_handler([&](Http2Stream::ptr stream) -> Task<void> {
+                require(stream->is_frame_queue_enabled(),
+                        "R1-58: stream_handler mode must retain stream frame queue");
+                auto done = co_await stream->wait_request_complete();
+                if (!done || stream->is_frame_queue_closed() || !stream->is_end_stream_received()) {
+                    co_return;
+                }
+                const size_t sz = stream->request().body.size();
+                size_t prev = max_observed_handler_body.load(std::memory_order_relaxed);
+                while (sz > prev &&
+                       !max_observed_handler_body.compare_exchange_weak(prev, sz)) {}
+                const std::string reply = "len=" + std::to_string(sz);
+                (void)co_await stream->reply_headers_and_data(
+                    Http2Headers().status(200).content_type("text/plain").content_length(reply.size()),
+                    reply);
+            })
+            .build_config());
+        require(server.start().has_value(), "R1-58 H2cServer start failed");
+
+        Runtime rt = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
+        require(rt.start().has_value(), "rt start failed");
+        auto ok = rt.block_on_io([port]() -> Task<bool> {
+            H2cClient client(H2cClientBuilder().build());
+            auto c = co_await client.connect("127.0.0.1", port, true);
+            if (!c || !*c) co_return false;
+
+            // Stream 1 exceeds 64B (40B + 40B = 80B) -> must receive RST_STREAM(kRefusedStream)
+            auto* mgr = client.get_conn()->stream_manager();
+            auto s1 = mgr->allocate_stream();
+            if (!s1) {
+                (void)co_await client.shutdown();
+                co_return false;
+            }
+            s1->send_headers({
+                {":method", "POST"},
+                {":scheme", "http"},
+                {":authority", "localhost"},
+                {":path", "/too-big"},
+            }, false, true);
+            s1->send_data(std::string(40, 'A'), false);
+            s1->send_data(std::string(40, 'B'), true);
+            (void)co_await s1->wait_response_complete();
+            const bool s1_refused =
+                s1->has_go_away_error() &&
+                s1->go_away_error()->error_code == Http2ErrorCode::kRefusedStream;
+
+            // Stream 3 on the SAME connection with 32B body must succeed!
+            auto s3 = client.post("/fits", std::string(32, 'C'), "text/plain");
+            if (!s3) {
+                (void)co_await client.shutdown();
+                co_return false;
+            }
+            auto done3 = co_await s3->wait_response_complete();
+            const bool s3_ok = done3.has_value() &&
+                               s3->response().status == 200 &&
+                               s3->response().body == "len=32";
+            (void)co_await client.shutdown();
+            co_return s1_refused && s3_ok;
+        }());
+        rt.stop();
+        server.stop();
+        require(ok.has_value() && *ok && max_observed_handler_body.load() <= 64,
+                "R1-58: server max_body_size must reset oversized stream with REFUSED_STREAM without killing sibling streams");
+    }
+
+    // 2. max_body_size = 0 (unlimited) allows bodies > 64B, and router connection disables stream frame queue
+    {
+        AsyncTcpSocket sock(GHandle{-1});
+        Http2Conn conn(std::move(sock));
+        conn.set_is_client(false);
+        conn.runtime_config().max_body_size = 0;
+        conn.runtime_config().stream_frame_queue_enabled = false;
+        Http2StreamManager mgr(conn);
+
+        HpackEncoder enc;
+        const std::string hdr = enc.encode({
+            {":method", "POST"},
+            {":scheme", "http"},
+            {":authority", "localhost"},
+            {":path", "/unlimited"},
+        });
+        const std::string body(1024, 'U');
+        const std::string wire =
+            raw_frame(Http2FrameType::Headers, Http2FrameFlags::kEndHeaders, 1, hdr) +
+            raw_frame(Http2FrameType::Data, Http2FrameFlags::kEndStream, 1, body);
+        conn.feed_data(wire.data(), wire.size());
+        auto frames = conn.parse_buffered_frames(8);
+        require(frames.has_value() && mgr.process_parsed_frame_batch(*frames),
+                "R1-58: unlimited max_body_size=0 frame processing failed");
+        auto s1 = conn.get_stream(1);
+        require(s1 != nullptr &&
+                    !s1->is_frame_queue_enabled() &&
+                    !s1->m_frame_channel.try_recv().has_value() &&
+                    s1->request().body.size() == 1024,
+                "R1-58: router stream must disable m_frame_channel double-buffering while assembling body");
+    }
+
+    // 3. Client max_body_size = 64 resets oversized response DATA with RST_STREAM(kRefusedStream)
+    {
+        AsyncTcpSocket sock(GHandle{-1});
+        Http2Conn conn(std::move(sock));
+        conn.set_is_client(true);
+        conn.runtime_config().max_body_size = 64;
+        conn.init_stream_manager();
+        auto* mgr = conn.stream_manager();
+        auto s1 = mgr->allocate_stream();
+        s1->set_frame_queue_enabled(false);
+        s1->send_headers({
+            {":method", "GET"},
+            {":scheme", "https"},
+            {":authority", "localhost"},
+            {":path", "/big-resp"},
+        }, true, true);
+        while (mgr->m_send_channel.try_recv().has_value()) {}
+
+        HpackEncoder enc;
+        const std::string h200 = enc.encode({{":status", "200"}});
+        const std::string wire =
+            raw_frame(Http2FrameType::Headers, Http2FrameFlags::kEndHeaders, 1, h200) +
+            raw_frame(Http2FrameType::Data, Http2FrameFlags::kEndStream, 1, std::string(65, 'R'));
+        conn.feed_data(wire.data(), wire.size());
+        auto frames = conn.parse_buffered_frames(8);
+        require(frames.has_value() && mgr->process_parsed_frame_batch(*frames),
+                "R1-58: client max_body_size frame batch must not kill connection");
+        require(s1->response().body.empty() &&
+                    has_rst_with_code(*mgr, 1, Http2ErrorCode::kRefusedStream) &&
+                    s1->has_go_away_error() &&
+                    s1->go_away_error()->error_code == Http2ErrorCode::kRefusedStream,
+                "R1-58: client max_body_size must reject oversized response before buffering with RST_STREAM(REFUSED_STREAM)");
+    }
+
+    // 4. R1-92: Unified Http2ClientConfigBase / Http2ClientBuilderBase parity across H2cClientBuilder & H2ClientBuilder
+    {
+        static_assert(std::is_base_of_v<Http2ClientConfigBase, H2cClientConfig>);
+        const auto h2c_cfg = H2cClientBuilder()
+            .ping_enabled(false)
+            .ping_interval(std::chrono::milliseconds(1500))
+            .ping_timeout(std::chrono::milliseconds(500))
+            .settings_ack_timeout(std::chrono::milliseconds(2000))
+            .graceful_shutdown_rtt(std::chrono::milliseconds(50))
+            .graceful_shutdown_timeout(std::chrono::milliseconds(2500))
+            .flow_control_target_window(131072)
+            .prior_knowledge(true)
+            .build_config();
+        require(!h2c_cfg.ping_enabled &&
+                    h2c_cfg.ping_interval == std::chrono::milliseconds(1500) &&
+                    h2c_cfg.flow_control_target_window == 131072 &&
+                    h2c_cfg.prior_knowledge,
+                "R1-92: H2cClientBuilder must populate shared Http2ClientConfigBase fields");
+#ifdef GALAY_SSL_FEATURE_ENABLED
+        static_assert(std::is_base_of_v<Http2ClientConfigBase, H2ClientConfig>);
+        const auto h2_cfg = H2ClientBuilder()
+            .ping_enabled(false)
+            .ping_interval(std::chrono::milliseconds(1500))
+            .ping_timeout(std::chrono::milliseconds(500))
+            .settings_ack_timeout(std::chrono::milliseconds(2000))
+            .graceful_shutdown_rtt(std::chrono::milliseconds(50))
+            .graceful_shutdown_timeout(std::chrono::milliseconds(2500))
+            .flow_control_target_window(131072)
+            .verify_peer(true)
+            .ca_path("/tmp/ca.pem")
+            .build_config();
+        require(!h2_cfg.ping_enabled &&
+                    h2_cfg.ping_interval == std::chrono::milliseconds(1500) &&
+                    h2_cfg.ping_timeout == std::chrono::milliseconds(500) &&
+                    h2_cfg.settings_ack_timeout == std::chrono::milliseconds(2000) &&
+                    h2_cfg.graceful_shutdown_rtt == std::chrono::milliseconds(50) &&
+                    h2_cfg.graceful_shutdown_timeout == std::chrono::milliseconds(2500) &&
+                    h2_cfg.flow_control_target_window == 131072 &&
+                    h2_cfg.verify_peer &&
+                    h2_cfg.ca_path == "/tmp/ca.pem",
+                "R1-92: H2ClientBuilder must expose all shared runtime/flow-control settings from Http2ClientBuilderBase");
+#endif
+    }
+}
+
 } // namespace
 
 int main()
@@ -1084,6 +2110,9 @@ int main()
     test_p0_batch_waiter_static_canonical_range_cache_and_h2c_limit();
     test_p1_h2_protocol_flow_control_hpack_and_lifecycle_regressions();
     test_p2_h2_unknown_frame_trailers_and_decode_target_regressions();
+    test_r1_32_header_content_length_host_upgrade_and_plugin_regressions();
+    test_r1_52_server_start_error_propagation_and_auto_affinity();
+    test_r1_58_max_body_size_and_single_copy_frame_queue_disable();
     std::cout << "T95-H2ProtocolSecurityRegressions PASS\n";
     return 0;
 }

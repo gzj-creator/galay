@@ -30,14 +30,13 @@ inline std::chrono::milliseconds compute_configured_op_timeout(
 
 // ======================== MysqlConnectAwaitable ========================
 
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 class MysqlConnectAwaitable
-    : public galay::kernel::TimeoutSupport<MysqlConnectAwaitable<Strategy>>
+    : public galay::kernel::TimeoutMethods<MysqlConnectAwaitable>
 {
 public:
     using Result = std::expected<std::optional<bool>, MysqlError>;
 
-    MysqlConnectAwaitable(AsyncMysqlClient<Strategy>& client, MysqlConfig config);
+    MysqlConnectAwaitable(AsyncMysqlClient& client, MysqlConfig config);
     MysqlConnectAwaitable(MysqlConnectAwaitable&& other) noexcept;
     MysqlConnectAwaitable& operator=(MysqlConnectAwaitable&& other) noexcept;
     MysqlConnectAwaitable(const MysqlConnectAwaitable&) = delete;
@@ -50,14 +49,14 @@ public:
     {
         m_explicit_timeout = t;
         m_cfg_timeout.disable();
-        return galay::kernel::WithTimeout<MysqlConnectAwaitable<Strategy>>{std::move(*this), t};
+        return galay::kernel::WithTimeout<MysqlConnectAwaitable>{std::move(*this), t};
     }
 
     [[nodiscard]] auto timeout(std::chrono::milliseconds t) &
     {
         m_explicit_timeout = t;
         m_cfg_timeout.disable();
-        return galay::kernel::WithTimeout<MysqlConnectAwaitable<Strategy>>{std::move(*this), t};
+        return galay::kernel::WithTimeout<MysqlConnectAwaitable>{std::move(*this), t};
     }
 
     bool await_ready();
@@ -71,8 +70,7 @@ public:
     bool owns_io_registration() noexcept;
     galay::kernel::IOController* io_registration_controller() noexcept;
     uint8_t owned_io_slot_mask() noexcept;
-    void bind_timeout_timer(galay::kernel::TimeoutTimer* timer) noexcept;
-    void bind_inline_timeout_timer(galay::kernel::InlineIoTimeoutTimer* timer) noexcept;
+    void bind_timeout_timer(const galay::kernel::TimeoutTimer::ptr& timer) noexcept;
     void cancel_bound_timeout_timer() noexcept;
 
 private:
@@ -90,9 +88,9 @@ private:
     };
 
     struct SharedState {
-        explicit SharedState(AsyncMysqlClient<Strategy>& client, MysqlConfig config);
+        explicit SharedState(AsyncMysqlClient& client, MysqlConfig config);
 
-        AsyncMysqlClient<Strategy>* client = nullptr;
+        AsyncMysqlClient* client = nullptr;
         MysqlConfig config;
         galay::kernel::Host host;
         protocol::HandshakeV10 handshake;
@@ -107,7 +105,6 @@ private:
         Phase phase = Phase::Connect;
         AuthStage auth_stage = AuthStage::InitialResponse;
         bool host_resolved = false;
-        bool tls_handshake_want_read = false;
         bool connected = false;
     };
 
@@ -146,36 +143,21 @@ private:
     using InnerAwaitable = galay::kernel::StateMachineAwaitable<Machine>;
 
     struct PreResolvedTag {};
-    MysqlConnectAwaitable(AsyncMysqlClient<Strategy>& client,
+    MysqlConnectAwaitable(AsyncMysqlClient& client,
                           MysqlConfig config,
                           const galay::kernel::Host& pre_resolved,
                           PreResolvedTag);
 
-    struct SlowDnsBridge
-    {
-        static constexpr uint8_t kPending = 0;
-        static constexpr uint8_t kCompleted = 1;
-        static constexpr uint8_t kCancelled = 2;
-
-        std::atomic<uint8_t> state{kPending};
-        galay::kernel::detail::DeferredWaker waker{};
-        std::unique_ptr<AsyncMysqlClient<Strategy>> connected_client;
-        std::optional<Result> result;
-    };
-
-    static galay::kernel::Task<void> run_slow_dns_connect(
-        std::shared_ptr<SlowDnsBridge> bridge,
-        IOScheduler* client_scheduler,
-        AsyncMysqlConfig client_async_config,
-        MysqlConfig config,
-        std::chrono::milliseconds timeout_ms);
+    using SlowDnsBridge =
+        galay::kernel::detail::SlowDnsConnectBridge<AsyncMysqlClient, Result>;
 
     void cancel_slow_bridge() noexcept;
 
     std::optional<InnerAwaitable> m_inner;
     std::optional<SharedState> m_pending_state;
     std::shared_ptr<SlowDnsBridge> m_slow_bridge;
-    AsyncMysqlClient<Strategy>* m_slow_target_client = nullptr;
+    AsyncMysqlClient* m_slow_target_client = nullptr;
+    galay::kernel::TimeoutTimer::ptr m_bound_timeout_timer{};
     std::optional<std::chrono::milliseconds> m_explicit_timeout;
     galay::kernel::detail::ConfiguredTimeoutBinder m_cfg_timeout{};
     bool m_timed_out = false;
@@ -183,21 +165,20 @@ private:
 
 // ============= MysqlQueryAwaitable ========================
 
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 class MysqlQueryAwaitable
-    : public galay::kernel::ForwardingAwaitable<MysqlQueryAwaitable<Strategy>>
-    , public galay::kernel::TimeoutSupport<MysqlQueryAwaitable<Strategy>>
+    : public galay::kernel::ForwardingAwaitable<MysqlQueryAwaitable>
+    , public galay::kernel::TimeoutSupport<MysqlQueryAwaitable>
 {
 public:
     static constexpr bool kSupportsPostSuspendTimeoutBind = true;
-    friend class galay::kernel::ForwardingAwaitable<MysqlQueryAwaitable<Strategy>>;
+    friend class galay::kernel::ForwardingAwaitable<MysqlQueryAwaitable>;
     using Result = std::expected<std::optional<MysqlResultSet>, MysqlError>;
 
-    MysqlQueryAwaitable(AsyncMysqlClient<Strategy>& client,
+    MysqlQueryAwaitable(AsyncMysqlClient& client,
                         std::string_view sql,
                         MysqlRowViewCallback row_view_callback = {});
 
-    static MysqlQueryAwaitable from_encoded(AsyncMysqlClient<Strategy>& client,
+    static MysqlQueryAwaitable from_encoded(AsyncMysqlClient& client,
                                             std::string encoded_cmd,
                                             bool expect_response = true);
     MysqlQueryAwaitable(MysqlQueryAwaitable&&) noexcept = default;
@@ -210,13 +191,13 @@ public:
     [[nodiscard]] auto timeout(std::chrono::milliseconds t) &&
     {
         m_cfg_timeout.disable();
-        return galay::kernel::WithTimeout<MysqlQueryAwaitable<Strategy>>{std::move(*this), t};
+        return galay::kernel::WithTimeout<MysqlQueryAwaitable>{std::move(*this), t};
     }
 
     [[nodiscard]] auto timeout(std::chrono::milliseconds t) &
     {
         m_cfg_timeout.disable();
-        return galay::kernel::WithTimeout<MysqlQueryAwaitable<Strategy>>{std::move(*this), t};
+        return galay::kernel::WithTimeout<MysqlQueryAwaitable>{std::move(*this), t};
     }
 
     template <typename Promise>
@@ -249,7 +230,7 @@ public:
 private:
     struct EncodedCommandTag {};
 
-    MysqlQueryAwaitable(AsyncMysqlClient<Strategy>& client,
+    MysqlQueryAwaitable(AsyncMysqlClient& client,
                         EncodedCommandTag,
                         std::string encoded_cmd,
                         bool expect_response);
@@ -265,15 +246,15 @@ private:
     };
 
     struct SharedState {
-        SharedState(AsyncMysqlClient<Strategy>& client,
+        SharedState(AsyncMysqlClient& client,
                     std::string_view sql,
                     MysqlRowViewCallback row_view_callback = {});
-        SharedState(AsyncMysqlClient<Strategy>& client,
+        SharedState(AsyncMysqlClient& client,
                     EncodedCommandTag,
                     std::string encoded_cmd_in,
                     bool expect_response_in);
 
-        AsyncMysqlClient<Strategy>* client = nullptr;
+        AsyncMysqlClient* client = nullptr;
         std::string encoded_cmd;
         MysqlResultSet result_set;
         MysqlResultSet drain_result;
@@ -327,14 +308,13 @@ private:
 
 // ======================== MysqlPrepareAwaitable ========================
 
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 class MysqlPrepareAwaitable
-    : public galay::kernel::ForwardingAwaitable<MysqlPrepareAwaitable<Strategy>>
-    , public galay::kernel::TimeoutSupport<MysqlPrepareAwaitable<Strategy>>
+    : public galay::kernel::ForwardingAwaitable<MysqlPrepareAwaitable>
+    , public galay::kernel::TimeoutSupport<MysqlPrepareAwaitable>
 {
 public:
     static constexpr bool kSupportsPostSuspendTimeoutBind = true;
-    friend class galay::kernel::ForwardingAwaitable<MysqlPrepareAwaitable<Strategy>>;
+    friend class galay::kernel::ForwardingAwaitable<MysqlPrepareAwaitable>;
 
     struct PrepareResult {
         PrepareResult() = default;
@@ -378,7 +358,7 @@ public:
     };
     using Result = std::expected<std::optional<PrepareResult>, MysqlError>;
 
-    MysqlPrepareAwaitable(AsyncMysqlClient<Strategy>& client, std::string_view sql);
+    MysqlPrepareAwaitable(AsyncMysqlClient& client, std::string_view sql);
     MysqlPrepareAwaitable(MysqlPrepareAwaitable&&) noexcept = default;
     MysqlPrepareAwaitable& operator=(MysqlPrepareAwaitable&&) noexcept = default;
     MysqlPrepareAwaitable(const MysqlPrepareAwaitable&) = delete;
@@ -389,13 +369,13 @@ public:
     [[nodiscard]] auto timeout(std::chrono::milliseconds t) &&
     {
         m_cfg_timeout.disable();
-        return galay::kernel::WithTimeout<MysqlPrepareAwaitable<Strategy>>{std::move(*this), t};
+        return galay::kernel::WithTimeout<MysqlPrepareAwaitable>{std::move(*this), t};
     }
 
     [[nodiscard]] auto timeout(std::chrono::milliseconds t) &
     {
         m_cfg_timeout.disable();
-        return galay::kernel::WithTimeout<MysqlPrepareAwaitable<Strategy>>{std::move(*this), t};
+        return galay::kernel::WithTimeout<MysqlPrepareAwaitable>{std::move(*this), t};
     }
 
     template <typename Promise>
@@ -438,9 +418,9 @@ private:
     };
 
     struct SharedState {
-        SharedState(AsyncMysqlClient<Strategy>& client, std::string_view sql);
+        SharedState(AsyncMysqlClient& client, std::string_view sql);
 
-        AsyncMysqlClient<Strategy>* client = nullptr;
+        AsyncMysqlClient* client = nullptr;
         std::string encoded_cmd;
         PrepareResult prepare_result;
         std::array<struct iovec, 2> read_iovecs{};
@@ -490,17 +470,16 @@ private:
 
 // ======================== MysqlStmtExecuteAwaitable ========================
 
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 class MysqlStmtExecuteAwaitable
-    : public galay::kernel::ForwardingAwaitable<MysqlStmtExecuteAwaitable<Strategy>>
-    , public galay::kernel::TimeoutSupport<MysqlStmtExecuteAwaitable<Strategy>>
+    : public galay::kernel::ForwardingAwaitable<MysqlStmtExecuteAwaitable>
+    , public galay::kernel::TimeoutSupport<MysqlStmtExecuteAwaitable>
 {
 public:
     static constexpr bool kSupportsPostSuspendTimeoutBind = true;
-    friend class galay::kernel::ForwardingAwaitable<MysqlStmtExecuteAwaitable<Strategy>>;
+    friend class galay::kernel::ForwardingAwaitable<MysqlStmtExecuteAwaitable>;
     using Result = std::expected<std::optional<MysqlResultSet>, MysqlError>;
 
-    MysqlStmtExecuteAwaitable(AsyncMysqlClient<Strategy>& client, std::string encoded_cmd);
+    MysqlStmtExecuteAwaitable(AsyncMysqlClient& client, std::string encoded_cmd);
     MysqlStmtExecuteAwaitable(MysqlStmtExecuteAwaitable&&) noexcept = default;
     MysqlStmtExecuteAwaitable& operator=(MysqlStmtExecuteAwaitable&&) noexcept = default;
     MysqlStmtExecuteAwaitable(const MysqlStmtExecuteAwaitable&) = delete;
@@ -511,13 +490,13 @@ public:
     [[nodiscard]] auto timeout(std::chrono::milliseconds t) &&
     {
         m_cfg_timeout.disable();
-        return galay::kernel::WithTimeout<MysqlStmtExecuteAwaitable<Strategy>>{std::move(*this), t};
+        return galay::kernel::WithTimeout<MysqlStmtExecuteAwaitable>{std::move(*this), t};
     }
 
     [[nodiscard]] auto timeout(std::chrono::milliseconds t) &
     {
         m_cfg_timeout.disable();
-        return galay::kernel::WithTimeout<MysqlStmtExecuteAwaitable<Strategy>>{std::move(*this), t};
+        return galay::kernel::WithTimeout<MysqlStmtExecuteAwaitable>{std::move(*this), t};
     }
 
     template <typename Promise>
@@ -559,9 +538,9 @@ private:
     };
 
     struct SharedState {
-        SharedState(AsyncMysqlClient<Strategy>& client, std::string encoded_cmd);
+        SharedState(AsyncMysqlClient& client, std::string encoded_cmd);
 
-        AsyncMysqlClient<Strategy>* client = nullptr;
+        AsyncMysqlClient* client = nullptr;
         std::string encoded_cmd;
         MysqlResultSet result_set;
         MysqlResultSet drain_result;
@@ -613,20 +592,19 @@ private:
 
 // ======================== MysqlPipelineAwaitable ========================
 
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 class MysqlPipelineAwaitable
-    : public galay::kernel::ForwardingAwaitable<MysqlPipelineAwaitable<Strategy>>
-    , public galay::kernel::TimeoutSupport<MysqlPipelineAwaitable<Strategy>>
+    : public galay::kernel::ForwardingAwaitable<MysqlPipelineAwaitable>
+    , public galay::kernel::TimeoutSupport<MysqlPipelineAwaitable>
 {
 public:
     static constexpr bool kSupportsPostSuspendTimeoutBind = true;
-    friend class galay::kernel::ForwardingAwaitable<MysqlPipelineAwaitable<Strategy>>;
-    friend class AsyncMysqlClient<Strategy>;
+    friend class galay::kernel::ForwardingAwaitable<MysqlPipelineAwaitable>;
+    friend class AsyncMysqlClient;
     using Result = std::expected<std::optional<std::vector<MysqlResultSet>>, MysqlError>;
 
-    MysqlPipelineAwaitable(AsyncMysqlClient<Strategy>& client,
+    MysqlPipelineAwaitable(AsyncMysqlClient& client,
                            std::span<const protocol::MysqlCommandView> commands);
-    MysqlPipelineAwaitable(AsyncMysqlClient<Strategy>& client,
+    MysqlPipelineAwaitable(AsyncMysqlClient& client,
                            protocol::MysqlEncodedBatch batch);
     MysqlPipelineAwaitable(MysqlPipelineAwaitable&&) noexcept = default;
     MysqlPipelineAwaitable& operator=(MysqlPipelineAwaitable&&) noexcept = default;
@@ -638,13 +616,13 @@ public:
     [[nodiscard]] auto timeout(std::chrono::milliseconds t) &&
     {
         m_cfg_timeout.disable();
-        return galay::kernel::WithTimeout<MysqlPipelineAwaitable<Strategy>>{std::move(*this), t};
+        return galay::kernel::WithTimeout<MysqlPipelineAwaitable>{std::move(*this), t};
     }
 
     [[nodiscard]] auto timeout(std::chrono::milliseconds t) &
     {
         m_cfg_timeout.disable();
-        return galay::kernel::WithTimeout<MysqlPipelineAwaitable<Strategy>>{std::move(*this), t};
+        return galay::kernel::WithTimeout<MysqlPipelineAwaitable>{std::move(*this), t};
     }
 
     template <typename Promise>
@@ -691,12 +669,12 @@ private:
     };
 
     struct SharedState {
-        SharedState(AsyncMysqlClient<Strategy>& client,
+        SharedState(AsyncMysqlClient& client,
                     std::span<const protocol::MysqlCommandView> commands);
-        SharedState(AsyncMysqlClient<Strategy>& client,
+        SharedState(AsyncMysqlClient& client,
                     protocol::MysqlEncodedBatch batch);
 
-        AsyncMysqlClient<Strategy>* client = nullptr;
+        AsyncMysqlClient* client = nullptr;
         size_t expected_results = 0;
         std::string encoded_buffer;
         std::vector<EncodedSlice> encoded_slices;
@@ -758,26 +736,30 @@ private:
     galay::kernel::detail::ConfiguredTimeoutBinder m_cfg_timeout{};
 };
 
-template<RingBufferBackendStrategy Strategy>
 template<typename Promise>
-bool MysqlConnectAwaitable<Strategy>::await_suspend(std::coroutine_handle<Promise> handle)
+bool MysqlConnectAwaitable::await_suspend(std::coroutine_handle<Promise> handle)
 {
     if (m_timed_out) {
+        m_bound_timeout_timer.reset();
         return false;
     }
     if (m_inner.has_value()) {
+        m_bound_timeout_timer.reset();
         return m_cfg_timeout.suspend_with_optional_timeout(*m_inner, handle);
     }
     if (!m_pending_state.has_value()) {
+        m_bound_timeout_timer.reset();
         return false;
     }
     if (m_pending_state->result.has_value()) {
+        m_bound_timeout_timer.reset();
         return false;
     }
 
     galay::kernel::Waker waker(handle);
     auto* sched = waker.get_scheduler();
     if (sched == nullptr || sched->type() != galay::kernel::kIOScheduler) {
+        m_bound_timeout_timer.reset();
         m_pending_state->result = std::unexpected(
             MysqlError(MysqlErrorType::kInternal,
                        IOError(galay::kernel::kNotRunningOnIOScheduler, 0).message()));
@@ -786,6 +768,7 @@ bool MysqlConnectAwaitable<Strategy>::await_suspend(std::coroutine_handle<Promis
     }
 
     if (m_pending_state->client->has_in_flight_io()) {
+        m_bound_timeout_timer.reset();
         m_pending_state->result = std::unexpected(
             MysqlError(MysqlErrorType::kInternal,
                        IOError(galay::kernel::kNotReady, 0).message()));
@@ -794,13 +777,16 @@ bool MysqlConnectAwaitable<Strategy>::await_suspend(std::coroutine_handle<Promis
     }
 
     auto bridge = std::make_shared<SlowDnsBridge>();
-    bridge->waker.set_waker(std::move(waker));
+    bridge->timeout_timer = std::move(m_bound_timeout_timer);
+    if (bridge->timeout_timer == nullptr) {
+        bridge->waker.set_waker(std::move(waker));
+    }
     m_slow_bridge = bridge;
 
     const auto timeout_ms = m_explicit_timeout.has_value()
         ? *m_explicit_timeout
         : (m_cfg_timeout.enabled() ? m_cfg_timeout.default_timeout : std::chrono::milliseconds(-1));
-    AsyncMysqlClient<Strategy>* client_ptr = m_pending_state->client;
+    AsyncMysqlClient* client_ptr = m_pending_state->client;
     m_slow_target_client = client_ptr;
     auto* io_sched = static_cast<IOScheduler*>(sched);
     IOScheduler* client_sched =
@@ -809,13 +795,32 @@ bool MysqlConnectAwaitable<Strategy>::await_suspend(std::coroutine_handle<Promis
     MysqlConfig cfg_copy = std::move(m_pending_state->config);
     m_pending_state.reset();
 
+    auto make_dns_err = [](const IOError& io_err) {
+        const MysqlErrorType err_type =
+            IOError::contains(io_err.code(), galay::kernel::kTimeout)
+                ? MysqlErrorType::kTimeout
+                : MysqlErrorType::kConnection;
+        return MysqlError(err_type, "MySQL DNS resolve failed: " + io_err.message());
+    };
+    auto make_fast_connect = [](AsyncMysqlClient& tmp,
+                                MysqlConfig cfg,
+                                const galay::kernel::Host& resolved_host) {
+        return MysqlConnectAwaitable(
+            tmp, std::move(cfg), resolved_host, PreResolvedTag{});
+    };
+
     if (!galay::kernel::schedule_task(
             io_sched,
-            run_slow_dns_connect(bridge,
-                                 client_sched,
-                                 std::move(client_async_cfg),
-                                 std::move(cfg_copy),
-                                 timeout_ms))) {
+            galay::kernel::detail::run_slow_dns_connect<AsyncMysqlClient, Result>(
+                bridge,
+                client_sched,
+                std::move(client_async_cfg),
+                std::move(cfg_copy),
+                timeout_ms,
+                make_dns_err,
+                make_fast_connect))) {
+        bridge->timeout_timer.reset();
+        bridge->waker.clear_waker();
         m_slow_bridge.reset();
         m_slow_target_client = nullptr;
         m_pending_state.emplace(*client_ptr, MysqlConfig{});
@@ -824,7 +829,7 @@ bool MysqlConnectAwaitable<Strategy>::await_suspend(std::coroutine_handle<Promis
         m_pending_state->phase = Phase::Invalid;
         return false;
     }
-    return bridge->waker.arm();
+    return bridge->arm_suspend();
 }
 
 } // namespace galay::mysql::details

@@ -52,12 +52,13 @@ int main() {
                    "frame state should bind first segment without losing writable capacity")) {
             return 1;
         }
-        if (!check(!state.m_recv_staged, "frame state should avoid SSL staging scratch on wrapped window")) {
+        if (!check(buffer == static_cast<char*>(iovs[0].iov_base),
+                   "frame state should bind directly into ring buffer write segment without staging")) {
             return 1;
         }
-        if (!check(state.m_ssl_recv_scratch.empty(), "frame state should not allocate SSL scratch on wrapped window")) {
-            return 1;
-        }
+        static_assert(![]<typename T = decltype(state)> {
+            return requires(T s) { s.m_recv_staged; } || requires(T s) { s.m_ssl_recv_scratch; };
+        }());
     }
 
     {
@@ -70,7 +71,7 @@ int main() {
         std::string message;
         WsOpcode opcode = WsOpcode::Close;
         galay::websocket::detail::WsMessageReadState state(
-            ring, setting, message, opcode, true, false, nullptr);
+            ring, setting, message, opcode, true);
         char* buffer = nullptr;
         size_t length = 0;
         if (!check(state.prepare_recv_window(buffer, length), "message state should expose recv window")) {
@@ -85,12 +86,13 @@ int main() {
                    "message state should bind first segment without losing writable capacity")) {
             return 1;
         }
-        if (!check(!state.m_recv_staged, "message state should avoid SSL staging scratch on wrapped window")) {
+        if (!check(buffer == static_cast<char*>(iovs[0].iov_base),
+                   "message state should bind directly into ring buffer write segment without staging")) {
             return 1;
         }
-        if (!check(state.m_ssl_recv_scratch.empty(), "message state should not allocate SSL scratch on wrapped window")) {
-            return 1;
-        }
+        static_assert(![]<typename T = decltype(state)> {
+            return requires(T s) { s.m_recv_staged; } || requires(T s) { s.m_ssl_recv_scratch; };
+        }());
     }
 
     std::cout << "T66-WssReaderRecvWindowNoStaging PASS\n";

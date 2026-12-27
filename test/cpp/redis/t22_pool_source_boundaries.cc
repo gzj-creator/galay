@@ -110,6 +110,51 @@ int main()
     const auto waiter_state_header = read_file(root / "src/cpp/galay-redis/async/conn_pool_waiter_state.h");
     const auto pool_source = read_file(root / "src/cpp/galay-redis/async/conn_pool.cc");
     const auto session_source = read_file(root / "src/cpp/galay-redis/sync/redis_session.cc");
+    const auto topology_header = read_file(root / "src/cpp/galay-redis/async/topology_client.h");
+    const auto topology_source = read_file(root / "src/cpp/galay-redis/async/topology_client.cc");
+
+    if (contains(topology_header, "TopologyWriterLock") ||
+        contains(topology_source, "TopologyWriterLock") ||
+        contains(topology_header, "__builtin_ia32_pause") ||
+        contains(topology_header, "asm volatile(\"yield\"")) {
+        std::cerr << "topology_client must be lock-free without spin-wait loops\n";
+        return 1;
+    }
+    if (!contains(topology_header, "compare_and_publish") ||
+        !contains(topology_header, "m_retired") ||
+        !contains(topology_header, "slot_publish_epoch")) {
+        std::cerr << "topology_client must use retired Treiber list + compare_and_publish + slot_publish_epoch\n";
+        return 1;
+    }
+
+    if (contains(client_source, "parse_buffer")) {
+        std::cerr << "RedissClientImpl must not retain dead parse_buffer field\n";
+        return 1;
+    }
+    if (!contains(client_awaitable_header, "struct RedisHandshakeProtocolState") ||
+        !contains(client_awaitable_header, "struct RedisExchangeProtocolCore")) {
+        std::cerr << "awaitable.h must share RedisHandshakeProtocolState and RedisExchangeProtocolCore\n";
+        return 1;
+    }
+
+    for (const auto* forbidden_pool_reset : {
+             "m_owner_active_delta.store(0",
+             "m_shared_active_delta.store(0",
+             "m_live_connections.store(0",
+         }) {
+        if (contains(pool_source, forbidden_pool_reset)) {
+            std::cerr << "conn_pool.cc shutdown must not blindly zero active/live counters: "
+                      << forbidden_pool_reset << "\n";
+            return 1;
+        }
+    }
+    const auto schedule_close_body =
+        body_after(pool_source, "RedisPoolState<ClientT, ConfigT>::schedule_client_close");
+    if (contains(schedule_close_body, "set_closed(") ||
+        !contains(schedule_close_body, "shutdown_socket()")) {
+        std::cerr << "schedule_client_close fallback must use shutdown_socket() without off-owner set_closed\n";
+        return 1;
+    }
 
     if (std::filesystem::exists(root / "src/cpp/galay-redis/async/redis_client.h") ||
         std::filesystem::exists(root / "src/cpp/galay-redis/async/redis_client.cc") ||
@@ -142,13 +187,12 @@ int main()
 
     if (contains(client_header, "struct RedisExchangeMachine") ||
         contains(client_header, "struct RedisConnectMachine") ||
-        contains(client_source, "RedisExchangeMachine<Strategy>::advance") ||
-        contains(client_source, "RedisExchangeMachine<Strategy, ResultT>::advance") ||
-        contains(client_source, "RedisConnectMachine<Strategy>::advance") ||
+        contains(client_source, "RedisExchangeMachine<ResultT>::advance") ||
+        contains(client_source, "RedisConnectMachine::advance") ||
         !contains(client_awaitable_header, "struct RedisExchangeMachine") ||
         !contains(client_awaitable_header, "struct RedisConnectMachine") ||
-        !contains(client_awaitable_inline, "RedisExchangeMachine<Strategy, ResultT>::advance") ||
-        !contains(client_awaitable_inline, "RedisConnectMachine<Strategy>::advance")) {
+        !contains(client_awaitable_inline, "RedisExchangeMachine<ResultT>::advance") ||
+        !contains(client_awaitable_inline, "RedisConnectMachine::advance")) {
         std::cerr << "redis client awaitable declarations/definitions must live in details/awaitable files\n";
         return 1;
     }

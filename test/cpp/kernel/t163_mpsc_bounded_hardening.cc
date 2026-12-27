@@ -383,10 +383,20 @@ bool run_concurrent_per_producer_rings()
 bool run_active_waiter_accounting()
 {
     galay::mpsc::BoundedChannel<int> recvChannel(2);
+    galay::mpsc::bounded_detail::ChannelWaiterPtr<int> nullWaiter;
+    if (galay::mpsc::BoundedChannelTestAccess::enqueue_recv_waiter(
+            recvChannel, nullWaiter) ||
+        galay::mpsc::BoundedChannelTestAccess::recv_waiter_count(recvChannel) !=
+            0) {
+        return false;
+    }
+
     auto recvWaiter =
         galay::mpsc::bounded_detail::ChannelWaiterPtr<int>::make_heap(
             galay::kernel::Waker());
     if (!galay::mpsc::BoundedChannelTestAccess::enqueue_recv_waiter(
+            recvChannel, recvWaiter) ||
+        !galay::mpsc::BoundedChannelTestAccess::enqueue_recv_waiter(
             recvChannel, recvWaiter) ||
         galay::mpsc::BoundedChannelTestAccess::recv_waiter_count(recvChannel) !=
             1 ||
@@ -400,7 +410,52 @@ bool run_active_waiter_accounting()
         return false;
     }
 
+    constexpr int kBurstWaiters = 4;
+    std::array<galay::mpsc::bounded_detail::ChannelWaiterPtr<int>, kBurstWaiters>
+        recvBurst;
+    for (int i = 0; i < kBurstWaiters; ++i) {
+        recvBurst[static_cast<size_t>(i)] =
+            galay::mpsc::bounded_detail::ChannelWaiterPtr<int>::make_heap(
+                galay::kernel::Waker());
+        if (!galay::mpsc::BoundedChannelTestAccess::enqueue_recv_waiter(
+                recvChannel, recvBurst[static_cast<size_t>(i)])) {
+            return false;
+        }
+    }
+    if (galay::mpsc::BoundedChannelTestAccess::recv_waiter_count(recvChannel) !=
+        static_cast<size_t>(kBurstWaiters)) {
+        return false;
+    }
+    for (int i = 0; i < kBurstWaiters; ++i) {
+        if (!recvChannel.try_send(100 + i)) {
+            return false;
+        }
+    }
+    if (galay::mpsc::BoundedChannelTestAccess::recv_waiter_count(recvChannel) !=
+        0) {
+        return false;
+    }
+    int recvSum = 0;
+    for (int i = 0; i < kBurstWaiters; ++i) {
+        const auto& w = recvBurst[static_cast<size_t>(i)];
+        if (w->state.load(std::memory_order_acquire) !=
+                galay::kernel::detail::ChannelWaiterState::kFulfilled ||
+            !w->value.has_value()) {
+            return false;
+        }
+        recvSum += *w->value;
+    }
+    if (recvSum != (100 + 101 + 102 + 103)) {
+        return false;
+    }
+
     galay::mpsc::BoundedChannel<int> sendChannel(2);
+    if (galay::mpsc::BoundedChannelTestAccess::enqueue_send_waiter(
+            sendChannel, nullWaiter) ||
+        galay::mpsc::BoundedChannelTestAccess::send_waiter_count(sendChannel) !=
+            0) {
+        return false;
+    }
     if (!sendChannel.try_send(31) || !sendChannel.try_send(32)) {
         return false;
     }
@@ -409,6 +464,8 @@ bool run_active_waiter_accounting()
             galay::kernel::Waker());
     sendWaiter->value.emplace(33);
     if (!galay::mpsc::BoundedChannelTestAccess::enqueue_send_waiter(
+            sendChannel, sendWaiter) ||
+        !galay::mpsc::BoundedChannelTestAccess::enqueue_send_waiter(
             sendChannel, sendWaiter) ||
         galay::mpsc::BoundedChannelTestAccess::send_waiter_count(sendChannel) !=
             1) {

@@ -353,6 +353,138 @@ int main() {
         }
     }
 
+    // R1-33: WsEchoMachine must honor conn.m_write_mutex during Stage::kWrite and poison on partial write
+    {
+        AsyncTcpSocket socket;
+        WsConn conn(std::move(socket), true);
+        if (!check(conn.ensure_write_mutex()->try_lock(), "manual lock on conn write_mutex")) {
+            return 1;
+        }
+        std::string message;
+        WsOpcode opcode = WsOpcode::Close;
+        galay::websocket::detail::WsEchoMachine<AsyncTcpSocket> contended_machine(
+            &conn, WsReaderSetting(), WsWriterSetting::by_server(), message, opcode, false);
+        const auto first = contended_machine.advance();
+        const auto encoded = encode_masked_frame(WsOpcode::Text, "lock-check");
+        if (!check(first.signal == MachineSignal::kWaitReadv &&
+                   write_all(first.iovecs, first.iov_count, encoded),
+                   "seed contended echo read failed")) {
+            return 1;
+        }
+        contended_machine.on_read(std::expected<size_t, galay::kernel::IOError>(encoded.size()));
+        const auto blocked = contended_machine.advance();
+        conn.m_write_mutex->unlock();
+        if (!check(blocked.signal == MachineSignal::kComplete &&
+                   blocked.result.has_value() && !blocked.result->has_value() &&
+                   blocked.result->error().code() == kWsSendError,
+                   "WsEchoMachine must reject concurrent write when m_write_mutex is held")) {
+            return 1;
+        }
+
+        // Partial write abort poisons conn for subsequent writers
+        AsyncTcpSocket socket2;
+        WsConn conn2(std::move(socket2), true);
+        std::string msg2;
+        WsOpcode op2 = WsOpcode::Close;
+        galay::websocket::detail::WsEchoMachine<AsyncTcpSocket> partial_machine(
+            &conn2, WsReaderSetting(), WsWriterSetting::by_server(), msg2, op2, false);
+        const auto r1 = partial_machine.advance();
+        const auto enc2 = encode_masked_frame(WsOpcode::Text, "partial-echo-payload");
+        if (!check(r1.signal == MachineSignal::kWaitReadv &&
+                   write_all(r1.iovecs, r1.iov_count, enc2),
+                   "seed partial echo read failed")) {
+            return 1;
+        }
+        partial_machine.on_read(std::expected<size_t, galay::kernel::IOError>(enc2.size()));
+        const auto w1 = partial_machine.advance();
+        if (!check(w1.signal == MachineSignal::kWaitWritev, "partial echo should enter writev")) {
+            return 1;
+        }
+        partial_machine.on_write(std::expected<size_t, galay::kernel::IOError>(3)); // partial frame written!
+        partial_machine.on_write(std::unexpected(galay::kernel::IOError(galay::kernel::kTimeout, 0)));
+        const auto wfail = partial_machine.advance();
+        auto follow_writer = conn2.get_writer(WsWriterSetting::by_server());
+        auto follow_op = follow_writer.send_text("after-partial-echo");
+        if (!check(wfail.signal == MachineSignal::kComplete &&
+                   follow_writer.is_write_poisoned() &&
+                   follow_op.m_immediate_error.has_value() &&
+                   follow_op.m_immediate_error->code() == kWsSendError,
+                   "partial echo timeout must poison connection write stream")) {
+            return 1;
+        }
+    }
+
+    // R1-76: Unified WsEchoCore TCP 0-byte write close handling on m_writer (preserve) path
+    static_assert(std::is_same_v<
+        galay::websocket::detail::WsEchoMachine<AsyncTcpSocket>,
+        galay::websocket::detail::WsEchoCore<AsyncTcpSocket>>);
+    static_assert(std::is_same_v<
+        galay::websocket::detail::WsEchoLoopMachine<AsyncTcpSocket>,
+        galay::websocket::detail::WsEchoLoopCore<AsyncTcpSocket>>);
+    {
+        // 1. 0-byte write before any bytes sent fails immediately with kWsSendError without poisoning
+        AsyncTcpSocket sock_zero;
+        WsConn conn_zero(std::move(sock_zero), true);
+        std::string msg_zero;
+        WsOpcode op_zero = WsOpcode::Close;
+        galay::websocket::detail::WsEchoMachine<AsyncTcpSocket> zero_machine(
+            &conn_zero, WsReaderSetting(), WsWriterSetting::by_server(), msg_zero, op_zero, true);
+        const auto rz = zero_machine.advance();
+        const auto enc_zero = encode_masked_frame(WsOpcode::Text, "zero-write-check");
+        if (!check(rz.signal == MachineSignal::kWaitReadv &&
+                   write_all(rz.iovecs, rz.iov_count, enc_zero),
+                   "seed zero-write echo read failed")) {
+            return 1;
+        }
+        zero_machine.on_read(std::expected<size_t, galay::kernel::IOError>(enc_zero.size()));
+        const auto wz = zero_machine.advance();
+        if (!check(wz.signal == MachineSignal::kWaitWritev, "preserve echo should enter writev")) {
+            return 1;
+        }
+        zero_machine.on_write(std::expected<size_t, galay::kernel::IOError>(size_t{0}));
+        const auto done_zero = zero_machine.advance();
+        auto probe_writer = conn_zero.get_writer(WsWriterSetting::by_server());
+        if (!check(done_zero.signal == MachineSignal::kComplete &&
+                   done_zero.result.has_value() && !done_zero.result->has_value() &&
+                   done_zero.result->error().code() == kWsSendError &&
+                   !conn_zero.m_write_mutex->is_locked() &&
+                   !probe_writer.is_write_poisoned(),
+                   "0-byte TCP write on m_writer path must fail with kWsSendError without poisoning unstarted frame")) {
+            return 1;
+        }
+
+        // 2. 0-byte write after partial frame bytes poisons the connection write stream
+        AsyncTcpSocket sock_pzero;
+        WsConn conn_pzero(std::move(sock_pzero), true);
+        std::string msg_pzero;
+        WsOpcode op_pzero = WsOpcode::Close;
+        galay::websocket::detail::WsEchoMachine<AsyncTcpSocket> pzero_machine(
+            &conn_pzero, WsReaderSetting(), WsWriterSetting::by_server(), msg_pzero, op_pzero, true);
+        const auto rp = pzero_machine.advance();
+        if (!check(rp.signal == MachineSignal::kWaitReadv &&
+                   write_all(rp.iovecs, rp.iov_count, enc_zero),
+                   "seed partial zero-write echo read failed")) {
+            return 1;
+        }
+        pzero_machine.on_read(std::expected<size_t, galay::kernel::IOError>(enc_zero.size()));
+        if (!check(pzero_machine.advance().signal == MachineSignal::kWaitWritev,
+                   "partial zero-write echo should enter writev")) {
+            return 1;
+        }
+        pzero_machine.on_write(std::expected<size_t, galay::kernel::IOError>(size_t{2}));
+        pzero_machine.on_write(std::expected<size_t, galay::kernel::IOError>(size_t{0}));
+        const auto done_pzero = pzero_machine.advance();
+        auto poisoned_writer = conn_pzero.get_writer(WsWriterSetting::by_server());
+        if (!check(done_pzero.signal == MachineSignal::kComplete &&
+                   done_pzero.result.has_value() && !done_pzero.result->has_value() &&
+                   done_pzero.result->error().code() == kWsSendError &&
+                   !conn_pzero.m_write_mutex->is_locked() &&
+                   poisoned_writer.is_write_poisoned(),
+                   "0-byte TCP write after partial frame progress must poison write stream")) {
+            return 1;
+        }
+    }
+
     std::cout << "T62-WsEchoFewerWakeups PASS\n";
     return 0;
 }

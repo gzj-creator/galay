@@ -101,6 +101,7 @@ std::string format_openssl_error(unsigned long err) {
 
 SslContext::SslContext(SslMethod method)
     : m_ctx(nullptr)
+    , m_is_server(is_server_method(method))
 {
     initialize_open_ssl();
 
@@ -118,7 +119,7 @@ SslContext::SslContext(SslMethod method)
     SSL_CTX_set_mode(m_ctx, SSL_MODE_RELEASE_BUFFERS);
 
     // 仅在服务端启用 Session 缓存（保留自动过期清理）；客户端不被动入表
-    const long target_cache_mode = is_server_method(method)
+    const long target_cache_mode = m_is_server
         ? SSL_SESS_CACHE_SERVER
         : SSL_SESS_CACHE_OFF;
     SSL_CTX_set_session_cache_mode(m_ctx, target_cache_mode);
@@ -130,7 +131,7 @@ SslContext::SslContext(SslMethod method)
     // Default server contexts prioritize steady-state throughput and avoid
     // post-handshake TLS 1.3 session ticket traffic on long-lived connections,
     // while initializing session_id_context so stateful session resumption works out of the box.
-    if (is_server_method(method)) {
+    if (m_is_server) {
         static constexpr unsigned char kDefaultSessionIdCtx[] = "galay-ssl";
         if (SSL_CTX_set_session_id_context(
                 m_ctx, kDefaultSessionIdCtx, sizeof(kDefaultSessionIdCtx) - 1) != 1) {
@@ -185,8 +186,10 @@ SslContext::~SslContext()
 SslContext::SslContext(SslContext&& other) noexcept
     : m_ctx(other.m_ctx)
     , m_error(std::move(other.m_error))
+    , m_is_server(other.m_is_server)
 {
     other.m_ctx = nullptr;
+    other.m_is_server = false;
 }
 
 SslContext& SslContext::operator=(SslContext&& other) noexcept
@@ -197,7 +200,9 @@ SslContext& SslContext::operator=(SslContext&& other) noexcept
         }
         m_ctx = other.m_ctx;
         m_error = std::move(other.m_error);
+        m_is_server = other.m_is_server;
         other.m_ctx = nullptr;
+        other.m_is_server = false;
     }
     return *this;
 }
@@ -391,27 +396,6 @@ std::expected<void, SslError> SslContext::set_ciphersuites(const std::string& ci
     return {};
 }
 
-std::expected<void, SslError> SslContext::set_session_tickets(bool enabled, size_t num_tickets)
-{
-    if (!m_ctx) {
-        return std::unexpected(SslError(SslErrorCode::kContextCreateFailed));
-    }
-
-    if (enabled) {
-        SSL_CTX_clear_options(m_ctx, SSL_OP_NO_TICKET);
-        if (SSL_CTX_set_num_tickets(m_ctx, num_tickets) != 1) {
-            return std::unexpected(SslError::from_open_ssl(SslErrorCode::kUnknown));
-        }
-    } else {
-        SSL_CTX_set_options(m_ctx, SSL_OP_NO_TICKET);
-        if (SSL_CTX_set_num_tickets(m_ctx, 0) != 1) {
-            return std::unexpected(SslError::from_open_ssl(SslErrorCode::kUnknown));
-        }
-    }
-
-    return {};
-}
-
 std::expected<void, SslError> SslContext::set_session_id_context(std::string_view context)
 {
     if (!m_ctx) {
@@ -583,26 +567,34 @@ void SslContext::flush_sessions(long tm)
     }
 }
 
-void SslContext::disable_session_tickets()
+std::expected<void, SslError> SslContext::disable_session_tickets()
 {
-    if (m_ctx) {
-        SSL_CTX_set_options(m_ctx, SSL_OP_NO_TICKET);
-        if (SSL_CTX_set_num_tickets(m_ctx, 0) != 1) {
-            m_error = SslError::from_open_ssl(SslErrorCode::kUnknown);
-            SSL_LOG_WARN("[context] [disable-tickets]", "SSL_CTX_set_num_tickets(0) failed");
-        }
+    if (!m_ctx) {
+        return std::unexpected(SslError(SslErrorCode::kContextCreateFailed));
     }
+    SSL_CTX_set_options(m_ctx, SSL_OP_NO_TICKET);
+    ERR_clear_error();
+    if (SSL_CTX_set_num_tickets(m_ctx, 0) != 1) {
+        auto err = SslError::from_open_ssl(SslErrorCode::kUnknown);
+        SSL_LOG_WARN("[context] [disable-tickets]", "SSL_CTX_set_num_tickets(0) failed");
+        return std::unexpected(std::move(err));
+    }
+    return {};
 }
 
-void SslContext::enable_session_tickets(size_t num_tickets)
+std::expected<void, SslError> SslContext::enable_session_tickets(size_t num_tickets)
 {
-    if (m_ctx) {
-        SSL_CTX_clear_options(m_ctx, SSL_OP_NO_TICKET);
-        if (SSL_CTX_set_num_tickets(m_ctx, num_tickets) != 1) {
-            m_error = SslError::from_open_ssl(SslErrorCode::kUnknown);
-            SSL_LOG_WARN("[context] [enable-tickets]", "SSL_CTX_set_num_tickets({}) failed", num_tickets);
-        }
+    if (!m_ctx) {
+        return std::unexpected(SslError(SslErrorCode::kContextCreateFailed));
     }
+    ERR_clear_error();
+    if (SSL_CTX_set_num_tickets(m_ctx, num_tickets) != 1) {
+        auto err = SslError::from_open_ssl(SslErrorCode::kUnknown);
+        SSL_LOG_WARN("[context] [enable-tickets]", "SSL_CTX_set_num_tickets({}) failed", num_tickets);
+        return std::unexpected(std::move(err));
+    }
+    SSL_CTX_clear_options(m_ctx, SSL_OP_NO_TICKET);
+    return {};
 }
 
 std::expected<void, SslError> SslContext::enable_ktls([[maybe_unused]] bool enable_tx_zerocopy_sendfile)

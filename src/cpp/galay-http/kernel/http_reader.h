@@ -77,34 +77,150 @@ inline constexpr bool is_ssl_socket_v = is_ssl_socket<T>::value;
 
 namespace detail {
 
+template<typename Derived>
+struct HttpRingReadStateBase {
+    using RingBufferType = RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>;
+
+    HttpRingReadStateBase(RingBufferType& ring_buffer,
+                          const HttpReaderSetting& setting,
+                          size_t initial_received = 0) noexcept
+        : m_ring_buffer(&ring_buffer)
+        , m_setting(&setting)
+        , m_total_received(initial_received) {}
+
+    static HttpError make_ring_full_error() { return HttpError(kHeaderTooLarge); }
+
+    bool prepare_recv_window() {
+        m_write_iovecs = borrow_write_iovecs(*m_ring_buffer);
+        if (m_write_iovecs.empty()) {
+            set_parse_error(Derived::make_ring_full_error());
+            return false;
+        }
+        return true;
+    }
+
+    bool prepare_recv_window(char*& buffer, size_t& length) {
+        if (!prepare_recv_window()) {
+            buffer = nullptr;
+            length = 0;
+            return false;
+        }
+        if (!IoVecWindow::bind_first_non_empty(m_write_iovecs, buffer, length)) {
+            buffer = nullptr;
+            length = 0;
+            set_parse_error(Derived::make_ring_full_error());
+            return false;
+        }
+        return true;
+    }
+
+    const struct iovec* recv_iovecs_data() const { return m_write_iovecs.data(); }
+    size_t recv_iovecs_count() const { return m_write_iovecs.size(); }
+
+    void on_disconnect_error() { static_cast<Derived*>(this)->on_peer_closed(); }
+
+    void set_recv_error(const IOError& io_error) {
+        if (IOError::contains(io_error.code(), kTimeout)) {
+            m_http_error = HttpError(kRecvTimeOut, io_error.message());
+            return;
+        }
+        if (IOError::contains(io_error.code(), kDisconnectError)) {
+            static_cast<Derived*>(this)->on_disconnect_error();
+            return;
+        }
+        m_http_error = HttpError(kRecvError, io_error.message());
+    }
+
+#ifdef GALAY_SSL_FEATURE_ENABLED
+    void set_ssl_recv_error(const galay::ssl::SslError& error) {
+        if (error.code() == galay::ssl::SslErrorCode::kPeerClosed) {
+            static_cast<Derived*>(this)->on_peer_closed();
+            return;
+        }
+        m_http_error = HttpError(error);
+    }
+#endif
+
+    void on_peer_closed() {
+        if (m_ring_buffer != nullptr && m_ring_buffer->readable() > 0) {
+            if (static_cast<Derived*>(this)->parse_from_ring_buffer()) {
+                return;
+            }
+        }
+        m_http_error = HttpError(kConnectionClose);
+    }
+
+    void on_bytes_received(size_t recv_bytes) {
+        m_ring_buffer->produce(recv_bytes);
+        m_total_received += recv_bytes;
+    }
+
+    void set_parse_error(HttpError&& error) { m_http_error = std::move(error); }
+
+    template<typename HeaderT>
+    bool check_body_limit_exceeded(HeaderT& header, const std::string& body) {
+        const size_t max_body_size = m_setting->get_max_body_size();
+        if (max_body_size == 0) {
+            return false;
+        }
+
+        const auto* transfer_encoding =
+            detail::get_header_value_ptr_loose(header.header_pairs(), "transfer-encoding");
+        const bool is_chunked =
+            transfer_encoding != nullptr &&
+            detail::header_value_contains_token(*transfer_encoding, "chunked");
+
+        if (!is_chunked) {
+            const auto* content_length =
+                detail::get_header_value_ptr_loose(header.header_pairs(), "content-length");
+            if (content_length != nullptr && !content_length->empty()) {
+                auto parsed_length = detail::parse_size_t_strict(*content_length);
+                if (parsed_length.has_value() && *parsed_length > max_body_size) {
+                    set_parse_error(HttpError(kRequestEntityTooLarge, "Content-Length exceeds max body size"));
+                    return true;
+                }
+            }
+        }
+
+        if (body.size() > max_body_size) {
+            set_parse_error(HttpError(kRequestEntityTooLarge, "HTTP body exceeds max body size"));
+            return true;
+        }
+
+        return false;
+    }
+
+    RingBufferType* m_ring_buffer;
+    const HttpReaderSetting* m_setting;
+    size_t m_total_received = 0;
+    BorrowedIovecs<2> m_write_iovecs;
+    std::optional<HttpError> m_http_error;
+};
+
 /**
  * @brief HTTP 请求读取状态
  * @details 管理 RingBuffer 中 HTTP 请求的读取与解析过程，
  *          跟踪接收字节数、解析进度和错误状态。
  */
-struct HttpRequestReadState {
+struct HttpRequestReadState : HttpRingReadStateBase<HttpRequestReadState> {
     using ResultType = std::expected<bool, HttpError>; ///< 结果类型
 
-    /**
-     * @brief 构造函数
-     * @param ring_buffer 环形缓冲区引用
-     * @param setting 读取器配置
-     * @param request 待填充的 HTTP 请求对象
-     */
-    HttpRequestReadState(RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>& ring_buffer,
+    HttpRequestReadState(RingBufferType& ring_buffer,
                          const HttpReaderSetting& setting,
                          HttpRequest& request)
-        : m_ring_buffer(&ring_buffer)
-        , m_setting(&setting)
-        , m_request(&request)
-        , m_total_received(ring_buffer.readable()) {}
+        : HttpRingReadStateBase(ring_buffer, setting, ring_buffer.readable())
+        , m_request(&request) {}
 
-    /**
-     * @brief 重置状态用于下一次读取
-     * @param request 新的 HTTP 请求对象
-     * @return 无返回值
-     */
-    void reset_for_next_read(HttpRequest& request) {
+    void reset_for_next_read(
+        HttpRequest& request,
+        const HttpReaderSetting* setting = nullptr,
+        RingBufferType* ring_buffer = nullptr) {
+        if (ring_buffer != nullptr) {
+            m_ring_buffer = ring_buffer;
+        }
+        if (setting != nullptr) {
+            m_setting = setting;
+        }
         m_request = &request;
         m_request->reset();
         m_total_received = m_ring_buffer != nullptr ? m_ring_buffer->readable() : 0;
@@ -115,10 +231,6 @@ struct HttpRequestReadState {
         ++m_generation;
     }
 
-    /**
-     * @brief 从 RingBuffer 中尝试解析 HTTP 请求
-     * @return 解析完成返回 true，数据不足返回 false，出错时也返回 true（通过 take_result 获取错误）
-     */
     bool parse_from_ring_buffer() {
         auto read_iovecs = borrow_read_iovecs(*m_ring_buffer);
         if (read_iovecs.empty()) {
@@ -173,117 +285,6 @@ struct HttpRequestReadState {
         return true;
     }
 
-    bool check_body_limit_exceeded(HttpRequestHeader& header, const std::string& body) {
-        const size_t max_body_size = m_setting->get_max_body_size();
-        if (max_body_size == 0) {
-            return false;
-        }
-
-        const auto* transfer_encoding =
-            detail::get_header_value_ptr_loose(header.header_pairs(), "transfer-encoding");
-        const bool is_chunked =
-            transfer_encoding != nullptr &&
-            detail::header_value_contains_token(*transfer_encoding, "chunked");
-
-        if (!is_chunked) {
-            const auto* content_length =
-                detail::get_header_value_ptr_loose(header.header_pairs(), "content-length");
-            if (content_length != nullptr && !content_length->empty()) {
-                auto parsed_length = detail::parse_size_t_strict(*content_length);
-                if (parsed_length.has_value() && *parsed_length > max_body_size) {
-                    set_parse_error(HttpError(kRequestEntityTooLarge, "Content-Length exceeds max body size"));
-                    return true;
-                }
-            }
-        }
-
-        if (body.size() > max_body_size) {
-            set_parse_error(HttpError(kRequestEntityTooLarge, "HTTP body exceeds max body size"));
-            return true;
-        }
-
-        return false;
-    }
-
-    /**
-     * @brief 准备接收窗口（用于 readv）
-     * @return 成功返回 true，缓冲区满返回 false
-     */
-    bool prepare_recv_window() {
-        m_write_iovecs = borrow_write_iovecs(*m_ring_buffer);
-        if (m_write_iovecs.empty()) {
-            set_parse_error(HttpError(kHeaderTooLarge));
-            return false;
-        }
-        return true;
-    }
-
-    bool prepare_recv_window(char*& buffer, size_t& length) {
-        if (!prepare_recv_window()) {
-            buffer = nullptr;
-            length = 0;
-            return false;
-        }
-        if (!IoVecWindow::bind_first_non_empty(m_write_iovecs, buffer, length)) {
-            set_parse_error(HttpError(kHeaderTooLarge));
-            return false;
-        }
-        return true;
-    }
-
-    const struct iovec* recv_iovecs_data() const { return m_write_iovecs.data(); }
-    size_t recv_iovecs_count() const { return m_write_iovecs.size(); }
-
-    void set_recv_error(const IOError& io_error) {
-        if (IOError::contains(io_error.code(), kTimeout)) {
-            m_http_error = HttpError(kRecvTimeOut, io_error.message());
-            return;
-        }
-        if (IOError::contains(io_error.code(), kDisconnectError)) {
-            m_http_error = HttpError(kConnectionClose);
-            return;
-        }
-        m_http_error = HttpError(kRecvError, io_error.message());
-    }
-
-#ifdef GALAY_SSL_FEATURE_ENABLED
-    /**
-     * @brief 设置 SSL 接收错误
-     * @param error SSL 错误
-     * @return 无返回值
-     */
-    void set_ssl_recv_error(const galay::ssl::SslError& error) {
-        m_http_error = HttpError(error);
-    }
-#endif
-
-    /**
-     * @brief 对端关闭连接
-     * @return 无返回值
-     */
-    void on_peer_closed() { m_http_error = HttpError(kConnectionClose); }
-
-    /**
-     * @brief 处理接收到的字节数
-     * @param recv_bytes 接收字节数
-     * @return 无返回值
-     */
-    void on_bytes_received(size_t recv_bytes) {
-        m_ring_buffer->produce(recv_bytes);
-        m_total_received += recv_bytes;
-    }
-
-    /**
-     * @brief 设置解析错误
-     * @param error 错误信息
-     * @return 无返回值
-     */
-    void set_parse_error(HttpError&& error) { m_http_error = std::move(error); }
-
-    /**
-     * @brief 获取读取结果
-     * @return std::expected<bool, HttpError>；成功值为 true，失败时 error() 为 HttpError
-     */
     ResultType take_result() {
         if (m_http_error.has_value()) {
             return std::unexpected(std::move(*m_http_error));
@@ -291,13 +292,8 @@ struct HttpRequestReadState {
         return true;
     }
 
-    RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>* m_ring_buffer;                        ///< 环形缓冲区指针
-    const HttpReaderSetting* m_setting;                 ///< 读取器配置指针
     HttpRequest* m_request;                             ///< HTTP 请求对象指针
-    size_t m_total_received = 0;                        ///< 已接收总字节数
     std::vector<iovec> m_parse_iovecs;                  ///< 解析用 iovec 缓冲
-    BorrowedIovecs<2> m_write_iovecs;                   ///< 接收窗口 iovec
-    std::optional<HttpError> m_http_error;              ///< HTTP 解析错误
     uint64_t m_generation = 0;                           ///< 状态复用代数，用于识别陈旧 awaitable
     bool m_read_active = false;                         ///< 是否有正在执行的读取协程
 };
@@ -306,28 +302,17 @@ struct HttpRequestReadState {
  * @brief HTTP 响应读取状态
  * @details 管理 RingBuffer 中 HTTP 响应的读取与解析过程
  */
-struct HttpResponseReadState {
+struct HttpResponseReadState : HttpRingReadStateBase<HttpResponseReadState> {
     using ResultType = std::expected<bool, HttpError>; ///< 结果类型
 
-    /**
-     * @brief 构造函数
-     * @param ring_buffer 环形缓冲区引用
-     * @param setting 读取器配置
-     * @param response 待填充的 HTTP 响应对象
-     */
-    HttpResponseReadState(RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>& ring_buffer,
+    HttpResponseReadState(RingBufferType& ring_buffer,
                           const HttpReaderSetting& setting,
                           HttpResponse& response,
                           HttpMethod request_method = HttpMethod::GET)
-        : m_ring_buffer(&ring_buffer)
-        , m_setting(&setting)
+        : HttpRingReadStateBase(ring_buffer, setting)
         , m_response(&response)
         , m_request_method(request_method) {}
 
-    /**
-     * @brief 从 RingBuffer 中尝试解析 HTTP 响应
-     * @return 解析完成返回 true，数据不足返回 false
-     */
     bool parse_from_ring_buffer() {
         while (true) {
             auto read_iovecs = borrow_read_iovecs(*m_ring_buffer);
@@ -388,117 +373,8 @@ struct HttpResponseReadState {
         }
     }
 
-    bool check_body_limit_exceeded(HttpResponseHeader& header, const std::string& body) {
-        const size_t max_body_size = m_setting->get_max_body_size();
-        if (max_body_size == 0) {
-            return false;
-        }
+    void on_disconnect_error() { m_http_error = HttpError(kConnectionClose); }
 
-        const auto* transfer_encoding =
-            detail::get_header_value_ptr_loose(header.header_pairs(), "transfer-encoding");
-        const bool is_chunked =
-            transfer_encoding != nullptr &&
-            detail::header_value_contains_token(*transfer_encoding, "chunked");
-
-        if (!is_chunked) {
-            const auto* content_length =
-                detail::get_header_value_ptr_loose(header.header_pairs(), "content-length");
-            if (content_length != nullptr && !content_length->empty()) {
-                auto parsed_length = detail::parse_size_t_strict(*content_length);
-                if (parsed_length.has_value() && *parsed_length > max_body_size) {
-                    set_parse_error(HttpError(kRequestEntityTooLarge, "Content-Length exceeds max body size"));
-                    return true;
-                }
-            }
-        }
-
-        if (body.size() > max_body_size) {
-            set_parse_error(HttpError(kRequestEntityTooLarge, "HTTP body exceeds max body size"));
-            return true;
-        }
-
-        return false;
-    }
-
-    /**
-     * @brief 准备接收窗口
-     * @return 成功返回 true
-     */
-    bool prepare_recv_window() {
-        m_write_iovecs = borrow_write_iovecs(*m_ring_buffer);
-        if (m_write_iovecs.empty()) {
-            set_parse_error(HttpError(kHeaderTooLarge));
-            return false;
-        }
-        return true;
-    }
-
-    /**
-     * @brief 准备 SSL 接收窗口
-     * @param[out] buffer 输出缓冲区指针
-     * @param[out] length 输出缓冲区长度
-     * @return 成功返回 true
-     */
-    bool prepare_recv_window(char*& buffer, size_t& length) {
-        if (!prepare_recv_window()) {
-            buffer = nullptr;
-            length = 0;
-            return false;
-        }
-        if (!IoVecWindow::bind_first_non_empty(m_write_iovecs, buffer, length)) {
-            set_parse_error(HttpError(kHeaderTooLarge));
-            return false;
-        }
-        return true;
-    }
-
-    /**
-     * @brief 获取接收 iovec 数据指针
-     * @return const struct iovec* 指针
-     */
-    const struct iovec* recv_iovecs_data() const { return m_write_iovecs.data(); }
-    /**
-     * @brief 获取接收 iovec 数量
-     * @return 对应的大小或数量
-     */
-    size_t recv_iovecs_count() const { return m_write_iovecs.size(); }
-
-    /**
-     * @brief 设置 TCP 接收错误
-     * @param io_error IO 错误
-     * @return 无返回值
-     */
-    void set_recv_error(const IOError& io_error) {
-        if (IOError::contains(io_error.code(), kTimeout)) {
-            m_http_error = HttpError(kRecvTimeOut, io_error.message());
-            return;
-        }
-        if (IOError::contains(io_error.code(), kDisconnectError)) {
-            m_http_error = HttpError(kConnectionClose);
-            return;
-        }
-        m_http_error = HttpError(kRecvError, io_error.message());
-    }
-
-#ifdef GALAY_SSL_FEATURE_ENABLED
-    /**
-     * @brief 设置 SSL 接收错误
-     * @param error SSL 错误
-     * @return 无返回值
-     */
-    void set_ssl_recv_error(const galay::ssl::SslError& error) {
-        if (error.code() == galay::ssl::SslErrorCode::kPeerClosed) {
-            on_peer_closed();
-            return;
-        }
-        m_http_error = HttpError(error);
-    }
-#endif
-
-    /**
-     * @brief 对端关闭连接
-     * @return 无返回值
-     */
     void on_peer_closed() {
         if (m_ring_buffer->readable() > 0) {
             if (parse_from_ring_buffer()) {
@@ -512,27 +388,6 @@ struct HttpResponseReadState {
         m_http_error = HttpError(kConnectionClose);
     }
 
-    /**
-     * @brief 处理接收到的字节数
-     * @param recv_bytes 接收字节数
-     * @return 无返回值
-     */
-    void on_bytes_received(size_t recv_bytes) {
-        m_ring_buffer->produce(recv_bytes);
-        m_total_received += recv_bytes;
-    }
-
-    /**
-     * @brief 设置解析错误
-     * @param error 错误信息
-     * @return 无返回值
-     */
-    void set_parse_error(HttpError&& error) { m_http_error = std::move(error); }
-
-    /**
-     * @brief 获取读取结果
-     * @return std::expected<bool, HttpError>；成功值为 true，失败时 error() 为 HttpError
-     */
     ResultType take_result() {
         if (m_http_error.has_value()) {
             return std::unexpected(std::move(*m_http_error));
@@ -540,14 +395,9 @@ struct HttpResponseReadState {
         return true;
     }
 
-    RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>* m_ring_buffer;                        ///< 环形缓冲区指针
-    const HttpReaderSetting* m_setting;                 ///< 读取器配置指针
     HttpResponse* m_response;                           ///< HTTP 响应对象指针
     HttpMethod m_request_method = HttpMethod::GET;      ///< 关联请求方法（用于 HEAD 抑制正文）
-    size_t m_total_received = 0;                        ///< 已接收总字节数
     std::vector<iovec> m_parse_iovecs;                  ///< 解析用 iovec 缓冲
-    BorrowedIovecs<2> m_write_iovecs;                   ///< 接收窗口 iovec
-    std::optional<HttpError> m_http_error;              ///< HTTP 解析错误
 };
 
 /**
@@ -555,14 +405,15 @@ struct HttpResponseReadState {
  * @details 只消费响应头，已同批收到的 body 字节留在 RingBuffer 中，
  *          便于 SSE、协议升级等长连接消费者继续增量读取。
  */
-struct HttpResponseHeaderReadState {
+struct HttpResponseHeaderReadState : HttpRingReadStateBase<HttpResponseHeaderReadState> {
     using ResultType = std::expected<bool, HttpError>;
 
     HttpResponseHeaderReadState(
-        RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>& ring_buffer,
+        RingBufferType& ring_buffer,
         const HttpReaderSetting& setting,
         HttpResponseHeader& header)
-        : m_ring_buffer(&ring_buffer), m_setting(&setting), m_header(&header) {}
+        : HttpRingReadStateBase(ring_buffer, setting)
+        , m_header(&header) {}
 
     bool parse_from_ring_buffer() {
         auto read_iovecs = borrow_read_iovecs(*m_ring_buffer);
@@ -592,87 +443,34 @@ struct HttpResponseHeaderReadState {
         return m_header->is_header_complete();
     }
 
-    bool prepare_recv_window() {
-        m_write_iovecs = borrow_write_iovecs(*m_ring_buffer);
-        if (m_write_iovecs.empty()) {
-            m_http_error = HttpError(kHeaderTooLarge);
-            return false;
-        }
-        return true;
-    }
-
-    bool prepare_recv_window(char*& buffer, size_t& length) {
-        if (!prepare_recv_window() ||
-            !IoVecWindow::bind_first_non_empty(m_write_iovecs, buffer, length)) {
-            buffer = nullptr;
-            length = 0;
-            m_http_error = HttpError(kHeaderTooLarge);
-            return false;
-        }
-        return true;
-    }
-
-    const struct iovec* recv_iovecs_data() const { return m_write_iovecs.data(); }
-    size_t recv_iovecs_count() const { return m_write_iovecs.size(); }
-    void set_recv_error(const IOError& error) {
-        m_http_error = IOError::contains(error.code(), kTimeout)
-            ? HttpError(kRecvTimeOut, error.message())
-            : HttpError(kRecvError, error.message());
-    }
-#ifdef GALAY_SSL_FEATURE_ENABLED
-    void set_ssl_recv_error(const galay::ssl::SslError& error) {
-        m_http_error = HttpError(error);
-    }
-#endif
-    void on_peer_closed() { m_http_error = HttpError(kConnectionClose); }
-    void on_bytes_received(size_t bytes) {
-        m_ring_buffer->produce(bytes);
-        m_total_received += bytes;
-    }
     ResultType take_result() {
         if (m_http_error) return std::unexpected(std::move(*m_http_error));
         return true;
     }
 
-    RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>* m_ring_buffer;
-    const HttpReaderSetting* m_setting;
     HttpResponseHeader* m_header;
-    size_t m_total_received = 0;
     std::vector<iovec> m_parse_iovecs;
-    BorrowedIovecs<2> m_write_iovecs;
-    std::optional<HttpError> m_http_error;
 };
 
 /**
  * @brief HTTP Chunked 传输编码读取状态
  * @details 管理 HTTP chunked 编码数据的读取与解析
  */
-struct HttpChunkReadState {
+struct HttpChunkReadState : HttpRingReadStateBase<HttpChunkReadState> {
     using ResultType = std::expected<bool, HttpError>; ///< 结果类型
 
-    /**
-     * @brief 构造函数
-     * @param ring_buffer 环形缓冲区引用
-     * @param setting 读取器配置
-     * @param chunk_data 用于存储 chunk 数据的字符串引用
-     * @param parser 解析器
-     * @param emitAvailable 是否输出当前可用的 chunk 数据
-     */
-    HttpChunkReadState(RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>& ring_buffer,
+    HttpChunkReadState(RingBufferType& ring_buffer,
                        const HttpReaderSetting& setting,
                        std::string& chunk_data,
                        ChunkParser* parser = nullptr,
                        bool emitAvailable = false)
-        : m_ring_buffer(&ring_buffer)
-        , m_setting(&setting)
+        : HttpRingReadStateBase(ring_buffer, setting)
         , m_chunk_data(&chunk_data)
         , m_parser(parser)
         , m_emit_available(emitAvailable) {}
 
-    /**
-     * @brief 从 RingBuffer 中尝试解析 chunked 数据
-     * @return 最后一个 chunk 解析完成返回 true
-     */
+    static HttpError make_ring_full_error() { return HttpError(kRecvError, "RingBuffer is full"); }
+
     bool parse_from_ring_buffer() {
         auto read_iovecs = borrow_read_iovecs(*m_ring_buffer);
         if (read_iovecs.empty()) {
@@ -699,14 +497,14 @@ struct HttpChunkReadState {
 
         auto [is_last, consumed] = result.value();
         m_ring_buffer->consume(consumed);
-        if (check_body_limit_exceeded()) {
+        if (check_chunk_limit_exceeded()) {
             return true;
         }
         m_is_last = is_last;
         return m_emit_available ? (is_last || !m_chunk_data->empty()) : is_last;
     }
 
-    bool check_body_limit_exceeded() {
+    bool check_chunk_limit_exceeded() {
         const size_t max_body_size = m_setting->get_max_body_size();
         if (max_body_size == 0 || m_chunk_data->size() <= max_body_size) {
             return false;
@@ -716,95 +514,6 @@ struct HttpChunkReadState {
         return true;
     }
 
-    /**
-     * @brief 准备接收窗口
-     * @return 成功返回 true
-     */
-    bool prepare_recv_window() {
-        m_write_iovecs = borrow_write_iovecs(*m_ring_buffer);
-        if (m_write_iovecs.empty()) {
-            set_parse_error(HttpError(kRecvError, "RingBuffer is full"));
-            return false;
-        }
-        return true;
-    }
-
-    /**
-     * @brief 准备 SSL 接收窗口
-     * @param[out] buffer 输出缓冲区指针
-     * @param[out] length 输出缓冲区长度
-     * @return 成功返回 true
-     */
-    bool prepare_recv_window(char*& buffer, size_t& length) {
-        if (!prepare_recv_window()) {
-            buffer = nullptr;
-            length = 0;
-            return false;
-        }
-        if (!IoVecWindow::bind_first_non_empty(m_write_iovecs, buffer, length)) {
-            set_parse_error(HttpError(kRecvError, "RingBuffer is full"));
-            return false;
-        }
-        return true;
-    }
-
-    /**
-     * @brief 获取接收 iovec 数据指针
-     * @return const struct iovec* 指针
-     */
-    const struct iovec* recv_iovecs_data() const { return m_write_iovecs.data(); }
-    /**
-     * @brief 获取接收 iovec 数量
-     * @return 对应的大小或数量
-     */
-    size_t recv_iovecs_count() const { return m_write_iovecs.size(); }
-
-    void set_recv_error(const IOError& io_error) {
-        if (IOError::contains(io_error.code(), kTimeout)) {
-            m_http_error = HttpError(kRecvTimeOut, io_error.message());
-            return;
-        }
-        if (IOError::contains(io_error.code(), kDisconnectError)) {
-            m_http_error = HttpError(kConnectionClose);
-            return;
-        }
-        m_http_error = HttpError(kRecvError, io_error.message());
-    }
-
-#ifdef GALAY_SSL_FEATURE_ENABLED
-    /**
-     * @brief 设置 SSL 接收错误
-     * @param error SSL 错误
-     * @return 无返回值
-     */
-    void set_ssl_recv_error(const galay::ssl::SslError& error) {
-        m_http_error = HttpError(error);
-    }
-#endif
-
-    /**
-     * @brief 对端关闭连接
-     * @return 无返回值
-     */
-    void on_peer_closed() { m_http_error = HttpError(kConnectionClose); }
-    /**
-     * @brief 处理接收到的字节数
-     * @param recv_bytes 收到的字节数
-     * @return 无返回值
-     */
-    void on_bytes_received(size_t recv_bytes) { m_ring_buffer->produce(recv_bytes); }
-    /**
-     * @brief 设置解析错误
-     * @param error 错误信息
-     * @return 无返回值
-     */
-    void set_parse_error(HttpError&& error) { m_http_error = std::move(error); }
-
-    /**
-     * @brief 获取读取结果
-     * @return std::expected<bool, HttpError>；成功值表示是否为最后一个 chunk，
-     *         失败时 error() 为 HttpError
-     */
     ResultType take_result() {
         if (m_http_error.has_value()) {
             return std::unexpected(std::move(*m_http_error));
@@ -812,15 +521,11 @@ struct HttpChunkReadState {
         return m_is_last;
     }
 
-    RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>* m_ring_buffer;                        ///< 环形缓冲区指针
-    const HttpReaderSetting* m_setting;                 ///< 读取器配置指针
     std::string* m_chunk_data;                          ///< chunk 数据输出
     ChunkParser m_chunk_parser;                         ///< chunked body 增量解析状态
     ChunkParser* m_parser = nullptr;                    ///< 外部持有的增量解析器
     bool m_emit_available = false;                      ///< 产生 payload 时立即返回
     std::vector<iovec> m_parse_iovecs;                  ///< 解析用 iovec 缓冲
-    BorrowedIovecs<2> m_write_iovecs;                   ///< 接收窗口 iovec
-    std::optional<HttpError> m_http_error;              ///< HTTP 解析错误
     bool m_is_last = false;                             ///< 是否为最后一个 chunk
 };
 
@@ -835,39 +540,6 @@ concept HttpChunkViewVisitor =
     std::invocable<Visitor&, const HttpChunkView&> &&
     (std::is_void_v<std::invoke_result_t<Visitor&, const HttpChunkView&>> ||
      std::convertible_to<std::invoke_result_t<Visitor&, const HttpChunkView&>, bool>);
-
-inline bool is_valid_http_chunk_trailer_tchar(unsigned char c) noexcept {
-    if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
-        return true;
-    }
-    switch (c) {
-    case '!': case '#': case '$': case '%': case '&': case '\'':
-    case '*': case '+': case '-': case '.': case '^': case '_':
-    case '`': case '|': case '~':
-        return true;
-    default:
-        return false;
-    }
-}
-
-inline bool is_valid_http_chunk_trailer_line(std::string_view line) noexcept {
-    const size_t colon = line.find(':');
-    if (colon == std::string_view::npos || colon == 0 || colon > 256) {
-        return false;
-    }
-    for (size_t i = 0; i < colon; ++i) {
-        if (!is_valid_http_chunk_trailer_tchar(static_cast<unsigned char>(line[i]))) {
-            return false;
-        }
-    }
-    for (size_t i = colon + 1; i < line.size(); ++i) {
-        const auto ch = static_cast<unsigned char>(line[i]);
-        if (ch == '\0' || ch == '\r' || ch == '\n') {
-            return false;
-        }
-    }
-    return true;
-}
 
 inline bool try_parse_one_chunk_contiguous(const char* data,
                                            size_t len,
@@ -973,7 +645,7 @@ inline bool try_parse_one_chunk_contiguous(const char* data,
                 out_err = kNoError;
                 return true;
             }
-            if (++trailer_lines > kMaxTrailerLines || !is_valid_http_chunk_trailer_line(tr_line)) {
+            if (++trailer_lines > kMaxTrailerLines || !detail::is_valid_chunk_trailer_line(tr_line)) {
                 out_err = kInvalidChunkFormat;
                 return false;
             }
@@ -1001,12 +673,11 @@ inline bool try_parse_one_chunk_contiguous(const char* data,
     return true;
 }
 
-struct HttpBatchRingReadBase {
-    using RingBufferType = RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>;
-
+struct HttpBatchRingReadBase : HttpRingReadStateBase<HttpBatchRingReadBase> {
     HttpBatchRingReadBase(RingBufferType& ring_buffer, const HttpReaderSetting& setting) noexcept
-        : m_ring_buffer(&ring_buffer)
-        , m_setting(&setting) {}
+        : HttpRingReadStateBase(ring_buffer, setting) {}
+
+    static HttpError make_ring_full_error() { return HttpError(kRecvError, "RingBuffer is full"); }
 
     void drain_ring_to_accum() {
         std::array<struct iovec, 2> iov{};
@@ -1076,58 +747,10 @@ struct HttpBatchRingReadBase {
         return false;
     }
 
-    bool prepare_recv_window() {
-        m_write_iovecs = borrow_write_iovecs(*m_ring_buffer);
-        if (m_write_iovecs.empty()) {
-            m_http_error = HttpError(kRecvError, "RingBuffer is full");
-            return false;
-        }
-        return true;
-    }
-
-    bool prepare_recv_window(char*& buffer, size_t& length) {
-        if (!prepare_recv_window()) {
-            buffer = nullptr;
-            length = 0;
-            return false;
-        }
-        if (!IoVecWindow::bind_first_non_empty(m_write_iovecs, buffer, length)) {
-            m_http_error = HttpError(kRecvError, "RingBuffer is full");
-            return false;
-        }
-        return true;
-    }
-
-    const struct iovec* recv_iovecs_data() const { return m_write_iovecs.data(); }
-    size_t recv_iovecs_count() const { return m_write_iovecs.size(); }
-
-    void set_recv_error(const IOError& io_error) {
-        if (IOError::contains(io_error.code(), kTimeout)) {
-            m_http_error = HttpError(kRecvTimeOut, io_error.message());
-            return;
-        }
-        if (IOError::contains(io_error.code(), kDisconnectError)) {
-            m_http_error = HttpError(kConnectionClose);
-            return;
-        }
-        m_http_error = HttpError(kRecvError, io_error.message());
-    }
-
-#ifdef GALAY_SSL_FEATURE_ENABLED
-    void set_ssl_recv_error(const galay::ssl::SslError& error) {
-        m_http_error = HttpError(error);
-    }
-#endif
-
     void on_peer_closed() { m_http_error = HttpError(kConnectionClose); }
-    void on_bytes_received(size_t recv_bytes) { m_ring_buffer->produce(recv_bytes); }
 
-    RingBufferType* m_ring_buffer;
-    const HttpReaderSetting* m_setting;
     std::string m_linear_scratch;
     std::string m_accum_scratch;
-    BorrowedIovecs<2> m_write_iovecs;
-    std::optional<HttpError> m_http_error;
 };
 
 template<typename Visitor>
@@ -1406,6 +1029,56 @@ public:
         , m_setting(setting)
         , m_socket(&socket) {}
 
+    HttpReaderImpl(const HttpReaderImpl& other)
+        : m_ring_buffer(other.m_ring_buffer)
+        , m_setting(other.m_setting)
+        , m_socket(other.m_socket)
+        , m_request_read_state(nullptr)
+        , m_chunks_accumulated_body_bytes(other.m_chunks_accumulated_body_bytes) {}
+
+    HttpReaderImpl& operator=(const HttpReaderImpl& other) {
+        if (this != &other) {
+            m_ring_buffer = other.m_ring_buffer;
+            m_setting = other.m_setting;
+            m_socket = other.m_socket;
+            m_chunks_accumulated_body_bytes = other.m_chunks_accumulated_body_bytes;
+            if (m_request_read_state && !m_request_read_state->m_read_active) {
+                m_request_read_state->m_ring_buffer = m_ring_buffer;
+                m_request_read_state->m_setting = &m_setting;
+            } else {
+                m_request_read_state.reset();
+            }
+        }
+        return *this;
+    }
+
+    HttpReaderImpl(HttpReaderImpl&& other) noexcept
+        : m_ring_buffer(other.m_ring_buffer)
+        , m_setting(std::move(other.m_setting))
+        , m_socket(other.m_socket)
+        , m_request_read_state(std::move(other.m_request_read_state))
+        , m_chunks_accumulated_body_bytes(other.m_chunks_accumulated_body_bytes) {
+        if (m_request_read_state) {
+            m_request_read_state->m_ring_buffer = m_ring_buffer;
+            m_request_read_state->m_setting = &m_setting;
+        }
+    }
+
+    HttpReaderImpl& operator=(HttpReaderImpl&& other) noexcept {
+        if (this != &other) {
+            m_ring_buffer = other.m_ring_buffer;
+            m_setting = std::move(other.m_setting);
+            m_socket = other.m_socket;
+            m_request_read_state = std::move(other.m_request_read_state);
+            m_chunks_accumulated_body_bytes = other.m_chunks_accumulated_body_bytes;
+            if (m_request_read_state) {
+                m_request_read_state->m_ring_buffer = m_ring_buffer;
+                m_request_read_state->m_setting = &m_setting;
+            }
+        }
+        return *this;
+    }
+
     /**
      * @brief 异步读取一个完整的 HTTP 请求
      * @param request 待填充的 HTTP 请求对象
@@ -1679,7 +1352,7 @@ private:
      */
     std::shared_ptr<detail::HttpRequestReadState> get_reusable_request_read_state(HttpRequest& request) {
         if (m_request_read_state && !m_request_read_state->m_read_active) {
-            m_request_read_state->reset_for_next_read(request);
+            m_request_read_state->reset_for_next_read(request, &m_setting, m_ring_buffer);
             return m_request_read_state;
         }
 

@@ -228,25 +228,9 @@ const char* static_file_read_error_name(StaticFileReadErrorCode code) noexcept
 namespace
 {
 
-StaticFileMetadataResult inspect_blocking(const std::string& filePath)
+StaticFileMetadataResult build_metadata_from_stat(std::string canonical_path,
+                                                  const struct stat& metadata)
 {
-    namespace fs = std::filesystem;
-    std::error_code canonical_error;
-    const fs::path canonical_path = fs::canonical(filePath, canonical_error);
-    if (canonical_error) {
-        return std::unexpected(make_error(StaticFileReadErrorCode::kMetadataFailed,
-                                          0,
-                                          0,
-                                          canonical_error.value()));
-    }
-
-    struct stat metadata{};
-    if (::stat(canonical_path.c_str(), &metadata) != 0) {
-        return std::unexpected(make_error(StaticFileReadErrorCode::kMetadataFailed,
-                                          0,
-                                          0,
-                                          errno));
-    }
     if (!S_ISREG(metadata.st_mode)) {
         return std::unexpected(make_error(StaticFileReadErrorCode::kMetadataFailed,
                                           0,
@@ -270,7 +254,7 @@ StaticFileMetadataResult inspect_blocking(const std::string& filePath)
 #endif
 
     return StaticFileMetadata{
-        .canonical_path = canonical_path.string(),
+        .canonical_path = std::move(canonical_path),
         .file_size = static_cast<size_t>(metadata.st_size),
         .last_modified = metadata.st_mtime,
         .last_modified_nsec = mtime_nsec,
@@ -278,6 +262,43 @@ StaticFileMetadataResult inspect_blocking(const std::string& filePath)
         .status_changed_nsec = ctime_nsec,
         .inode = static_cast<uint64_t>(metadata.st_ino),
     };
+}
+
+StaticFileMetadataResult inspect_blocking(const std::string& filePath)
+{
+    namespace fs = std::filesystem;
+    std::error_code canonical_error;
+    const fs::path canonical_path = fs::canonical(filePath, canonical_error);
+    if (canonical_error) {
+        return std::unexpected(make_error(StaticFileReadErrorCode::kMetadataFailed,
+                                          0,
+                                          0,
+                                          canonical_error.value()));
+    }
+
+    struct stat metadata{};
+    if (::stat(canonical_path.c_str(), &metadata) != 0) {
+        return std::unexpected(make_error(StaticFileReadErrorCode::kMetadataFailed,
+                                          0,
+                                          0,
+                                          errno));
+    }
+    return build_metadata_from_stat(canonical_path.string(), metadata);
+}
+
+StaticFileMetadataResult inspect_canonical_blocking(const std::string& canonicalFilePath)
+{
+    struct stat metadata{};
+    if (::lstat(canonicalFilePath.c_str(), &metadata) != 0) {
+        return std::unexpected(make_error(StaticFileReadErrorCode::kMetadataFailed,
+                                          0,
+                                          0,
+                                          errno));
+    }
+    if (S_ISLNK(metadata.st_mode)) {
+        return inspect_blocking(canonicalFilePath);
+    }
+    return build_metadata_from_stat(canonicalFilePath, metadata);
 }
 
 #if !defined(USE_IOURING)
@@ -424,6 +445,18 @@ galay::kernel::Task<StaticFileMetadataResult> StaticFileReader::inspect(const st
 {
     auto result = co_await run_blocking_operation([filePath]() {
         return inspect_blocking(filePath);
+    });
+    if (!result.has_value()) {
+        co_return std::unexpected(make_error(StaticFileReadErrorCode::kTaskFailed));
+    }
+    co_return std::move(result.value());
+}
+
+galay::kernel::Task<StaticFileMetadataResult> StaticFileReader::inspect_canonical(
+    const std::string& canonicalFilePath)
+{
+    auto result = co_await run_blocking_operation([canonicalFilePath]() {
+        return inspect_canonical_blocking(canonicalFilePath);
     });
     if (!result.has_value()) {
         co_return std::unexpected(make_error(StaticFileReadErrorCode::kTaskFailed));

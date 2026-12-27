@@ -91,6 +91,16 @@ concept HasLastResponseBody = requires(ClientT& client) {
 };
 
 template <typename ClientT>
+concept HasPostJsonInternal = requires(ClientT& client, const std::string& path, const std::string& body) {
+    client.post_json_internal(path, body);
+};
+
+template <typename ClientT>
+concept HasStoreAuthToken = requires(ClientT& client, std::string token) {
+    client.store_auth_token(std::move(token));
+};
+
+template <typename ClientT>
 concept SyncClientReturnsDirectResults = requires(
     ClientT& client,
     const std::string& key,
@@ -157,6 +167,9 @@ static_assert(!HasLastKeyValues<AsyncEtcdClient>);
 static_assert(!HasLastPipelineResults<AsyncEtcdClient>);
 static_assert(!HasLastStatusCode<AsyncEtcdClient>);
 static_assert(!HasLastResponseBody<AsyncEtcdClient>);
+static_assert(!HasPostJsonInternal<EtcdClient>);
+static_assert(!HasPostJsonInternal<AsyncEtcdClient>);
+static_assert(!HasStoreAuthToken<AsyncEtcdClient>);
 
 static_assert(SyncClientReturnsDirectResults<EtcdClient>);
 static_assert(AsyncClientReturnsDirectResults<AsyncEtcdClient>);

@@ -3,6 +3,7 @@
  * @brief SSL Socket 单元测试 (无 GTest 依赖)
  */
 
+#include <galay/cpp/galay-kernel/core/runtime.h>
 #include <galay/cpp/galay-ssl/async/ssl_socket.h>
 #include <galay/cpp/galay-ssl/ssl/ssl_context.h>
 #include <galay/cpp/galay-ssl/ssl/ssl_engine.h>
@@ -10,6 +11,9 @@
 #include <iostream>
 #include <cassert>
 #include <string>
+#include <string_view>
+#include <sys/socket.h>
+#include <unistd.h>
 
 using namespace galay::ssl;
 
@@ -290,6 +294,121 @@ TEST(SslError_PrivateKeyLoadFailed) {
     SslError err(SslErrorCode::kPrivateKeyLoadFailed);
     EXPECT_FALSE(err.is_success());
     EXPECT_FALSE(err.needs_retry());
+}
+
+TEST(SslContext_IsServerRoleAndMove) {
+    SslContext tls_srv(SslMethod::TLS_Server);
+    SslContext tls12_srv(SslMethod::TLS_1_2_Server);
+    SslContext tls13_srv(SslMethod::TLS_1_3_Server);
+    SslContext dtls_srv(SslMethod::DTLS_Server);
+    EXPECT_TRUE(tls_srv.is_server());
+    EXPECT_TRUE(tls12_srv.is_server());
+    EXPECT_TRUE(tls13_srv.is_server());
+    EXPECT_TRUE(dtls_srv.is_server());
+
+    SslContext tls_cli(SslMethod::TLS_Client);
+    SslContext tls12_cli(SslMethod::TLS_1_2_Client);
+    SslContext tls13_cli(SslMethod::TLS_1_3_Client);
+    SslContext dtls_cli(SslMethod::DTLS_Client);
+    EXPECT_FALSE(tls_cli.is_server());
+    EXPECT_FALSE(tls12_cli.is_server());
+    EXPECT_FALSE(tls13_cli.is_server());
+    EXPECT_FALSE(dtls_cli.is_server());
+
+    SslContext moved_srv(std::move(tls_srv));
+    EXPECT_TRUE(moved_srv.is_server());
+    EXPECT_FALSE(tls_srv.is_server());
+
+    tls_cli = std::move(moved_srv);
+    EXPECT_TRUE(tls_cli.is_server());
+    EXPECT_FALSE(moved_srv.is_server());
+}
+
+TEST(SslSocket_RejectsAutoIPTypeAndInvalidBindHost) {
+    SslContext ctx(SslMethod::TLS_Server);
+    EXPECT_TRUE(ctx.is_valid());
+
+    SslSocket auto_sock(&ctx, galay::kernel::IPType::AUTO);
+    EXPECT_EQ(auto_sock.handle(), GHandle::invalid());
+    EXPECT_FALSE(auto_sock.is_valid());
+
+    SslSocket bogus_sock(&ctx, static_cast<galay::kernel::IPType>(99));
+    EXPECT_EQ(bogus_sock.handle(), GHandle::invalid());
+    EXPECT_FALSE(bogus_sock.is_valid());
+
+    SslSocket valid_sock(&ctx, galay::kernel::IPType::IPV4);
+    EXPECT_TRUE(valid_sock.is_valid());
+    galay::kernel::Host invalid_host(galay::kernel::IPType::IPV4, "not-an-ip", 8443);
+    EXPECT_FALSE(invalid_host.valid());
+    const auto bind_res = valid_sock.bind(invalid_host);
+    EXPECT_FALSE(bind_res.has_value());
+    EXPECT_EQ(bind_res.error().code(), galay::kernel::kParamInvalid);
+}
+
+TEST(SslSocket_AdoptedHandleDerivesRoleFromContext) {
+    SslContext srv_ctx(SslMethod::TLS_Server);
+    SslContext cli_ctx(SslMethod::TLS_Client);
+    EXPECT_TRUE(srv_ctx.load_certificate("test/cpp/ssl/certs/server.crt").has_value());
+    EXPECT_TRUE(srv_ctx.load_private_key("test/cpp/ssl/certs/server.key").has_value());
+    srv_ctx.set_verify_mode(SslVerifyMode::None);
+    cli_ctx.set_verify_mode(SslVerifyMode::None);
+
+    SslSocket invalid_handle_sock(&cli_ctx, GHandle::invalid());
+    EXPECT_FALSE(invalid_handle_sock.is_valid());
+    EXPECT_EQ(SSL_get_rbio(invalid_handle_sock.engine()->native()), nullptr);
+
+    int fds[2]{-1, -1};
+    EXPECT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
+
+    SslSocket adopted_client(&cli_ctx, GHandle{.fd = fds[0]});
+    SslSocket adopted_server(&srv_ctx, GHandle{.fd = fds[1]});
+    EXPECT_TRUE(adopted_client.is_valid());
+    EXPECT_TRUE(adopted_server.is_valid());
+    EXPECT_EQ(SSL_is_server(adopted_client.engine()->native()), 0);
+    EXPECT_EQ(SSL_is_server(adopted_server.engine()->native()), 1);
+    EXPECT_TRUE(adopted_client.option().handle_non_block().has_value());
+    EXPECT_TRUE(adopted_server.option().handle_non_block().has_value());
+
+    auto rt = galay::kernel::RuntimeBuilder()
+        .io_scheduler_count(2)
+        .parallel_scheduler_count(0)
+        .build();
+    EXPECT_TRUE(rt.start().has_value());
+
+    auto srv_join = rt.spawn_io([](SslSocket srv) -> galay::kernel::Task<bool> {
+        if (!(co_await srv.handshake()).has_value()) {
+            (void)co_await srv.close();
+            co_return false;
+        }
+        char buf[16]{};
+        auto r = co_await srv.read_exact(buf, 5);
+        const bool ok = r.has_value() && *r == 5 && std::string_view(buf, 5) == "hello";
+        auto w = co_await srv.send("world", 5);
+        (void)co_await srv.shutdown();
+        auto cl = co_await srv.close();
+        co_return ok && w.has_value() && *w == 5 && cl.has_value();
+    }(std::move(adopted_server)));
+    EXPECT_TRUE(srv_join.has_value());
+
+    auto cli_res = rt.block_on_io([](SslSocket cli) -> galay::kernel::Task<bool> {
+        if (!(co_await cli.handshake()).has_value()) {
+            (void)co_await cli.close();
+            co_return false;
+        }
+        auto w = co_await cli.send("hello", 5);
+        char buf[16]{};
+        auto r = co_await cli.read_exact(buf, 5);
+        const bool ok = w.has_value() && *w == 5 && r.has_value() && *r == 5 &&
+                        std::string_view(buf, 5) == "world";
+        (void)co_await cli.shutdown();
+        auto cl = co_await cli.close();
+        co_return ok && cl.has_value();
+    }(std::move(adopted_client)));
+
+    auto srv_res = srv_join->join();
+    rt.stop();
+    EXPECT_TRUE(cli_res.has_value() && *cli_res);
+    EXPECT_TRUE(srv_res.has_value() && *srv_res);
 }
 
 // ==================== 主函数 ====================

@@ -275,10 +275,10 @@ void PostgresResultSet::add_row(PostgresRow row)
     m_rows.push_back(std::move(row));
 }
 
-detail::PostgresResultArena& PostgresResultSet::ensure_arena()
+galay::utils::ResultArena& PostgresResultSet::ensure_arena()
 {
     if (m_arena == nullptr) {
-        m_arena = std::make_unique<detail::PostgresResultArena>();
+        m_arena = std::make_unique<galay::utils::ResultArena>();
     }
     return *m_arena;
 }

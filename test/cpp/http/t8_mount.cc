@@ -11,7 +11,12 @@
 #include <filesystem>
 #include <fstream>
 #include <chrono>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #include <galay/cpp/galay-http/server/http_router.h>
+#include <galay/cpp/galay-http/server/http_server.h>
 #include <galay/cpp/galay-http/kernel/http_conn.h>
 #include <galay/cpp/galay-http/protoc/http_request.h>
 #include <galay/cpp/galay-http/protoc/http_response.h>
@@ -390,6 +395,122 @@ void test_performance_comparison() {
     std::cout << "✓ Test 8 passed!" << std::endl;
 }
 
+uint16_t reserve_mount_test_port() {
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    assert(fd >= 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = 0;
+    (void)::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    assert(::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    socklen_t len = sizeof(addr);
+    assert(::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) == 0);
+    const uint16_t port = ntohs(addr.sin_port);
+    ::close(fd);
+    return port;
+}
+
+std::string send_raw_mount_get(uint16_t port, const std::string& target) {
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    assert(fd >= 0);
+    timeval tv{2, 0};
+    (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    (void)::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    assert(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    const std::string req = "GET " + target + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    (void)::send(fd, req.data(), req.size(), 0);
+    std::string resp;
+    char buf[1024];
+    while (true) {
+        const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n <= 0) {
+            break;
+        }
+        resp.append(buf, static_cast<size_t>(n));
+    }
+    ::close(fd);
+    return resp;
+}
+
+// 测试 9: R1-18 & R1-19 mount_hardly 符号链接越界/环路防护 + 非抛异常 filesystem 校验
+void test_r1_18_mount_hardly_symlink_safety_and_r1_19_non_throwing() {
+    std::cout << "\n=== Test 9: R1-18 & R1-19 Symlink Containment, Cycle & Non-Throwing Checks ===" << std::endl;
+
+    const fs::path base = fs::temp_directory_path() /
+                          ("galay_t8_r1_18_" + std::to_string(::getpid()));
+    std::error_code ec;
+    fs::remove_all(base, ec);
+    const fs::path root_dir = base / "public";
+    const fs::path outside_dir = base / "outside";
+    fs::create_directories(root_dir / "sub", ec);
+    fs::create_directories(outside_dir / "ext_sub", ec);
+
+    std::ofstream(root_dir / "inside.txt") << "inside-safe";
+    std::ofstream(root_dir / "sub" / "nested.txt") << "nested-safe";
+    std::ofstream(outside_dir / "secret.txt") << "OUTSIDE_SECRET_PAYLOAD";
+    std::ofstream(outside_dir / "ext_sub" / "hidden.txt") << "OUTSIDE_DIR_SECRET";
+
+    // R1-19: ELOOP symlink cycle as dirPath and regular file as dirPath must never throw
+    const fs::path loop_a = base / "eloop_a";
+    const fs::path loop_b = base / "eloop_b";
+    fs::create_directory_symlink("eloop_b", loop_a, ec);
+    fs::create_directory_symlink("eloop_a", loop_b, ec);
+    {
+        HttpRouter bad_router;
+        bad_router.mount("/m1", loop_a.string());
+        bad_router.mount_hardly("/m2", loop_a.string());
+        bad_router.try_files("/m3", loop_a.string(), "127.0.0.1", 8080);
+        bad_router.mount("/f1", (root_dir / "inside.txt").string());
+        bad_router.mount_hardly("/f2", (root_dir / "inside.txt").string());
+        bad_router.try_files("/f3", (root_dir / "inside.txt").string(), "127.0.0.1", 8080);
+        assert(bad_router.size() == 0);
+    }
+
+    // R1-18: Directory symlink cycles + escaping file/dir symlinks + valid internal symlink
+    fs::create_directory_symlink("..", root_dir / "sub" / "cycle_up", ec);
+    fs::create_directory_symlink(".", root_dir / "cycle_self", ec);
+    fs::create_symlink(fs::canonical(outside_dir / "secret.txt", ec), root_dir / "escape_file.txt", ec);
+    fs::create_directory_symlink(fs::canonical(outside_dir / "ext_sub", ec), root_dir / "escape_dir", ec);
+    fs::create_symlink("sub/nested.txt", root_dir / "internal_link.txt", ec);
+
+    HttpRouter router;
+    router.mount_hardly("/hard", root_dir.string());
+
+    assert(router.find_handler(HttpMethod::GET, "/hard/inside.txt").handler != nullptr);
+    assert(router.find_handler(HttpMethod::GET, "/hard/sub/nested.txt").handler != nullptr);
+    assert(router.find_handler(HttpMethod::GET, "/hard/internal_link.txt").handler != nullptr);
+    assert(router.find_handler(HttpMethod::GET, "/hard/escape_file.txt").handler == nullptr);
+    assert(router.find_handler(HttpMethod::GET, "/hard/escape_dir/hidden.txt").handler == nullptr);
+
+    const uint16_t port = reserve_mount_test_port();
+    HttpServer server(HttpServerBuilder<>()
+        .host("127.0.0.1")
+        .port(port)
+        .io_scheduler_count(1)
+        .build_config());
+    server.start(std::move(router));
+    assert(server.is_running());
+
+    const std::string ok_resp = send_raw_mount_get(port, "/hard/internal_link.txt");
+    assert(ok_resp.find("200 OK") != std::string::npos);
+    assert(ok_resp.find("nested-safe") != std::string::npos);
+
+    // TOCTOU: Replace registered inside.txt with an escaping symlink after mount_hardly
+    fs::remove(root_dir / "inside.txt", ec);
+    fs::create_symlink(fs::canonical(outside_dir / "secret.txt", ec), root_dir / "inside.txt", ec);
+
+    const std::string forbidden_resp = send_raw_mount_get(port, "/hard/inside.txt");
+    server.stop();
+    fs::remove_all(base, ec);
+
+    assert(forbidden_resp.find("403 Forbidden") != std::string::npos);
+    assert(forbidden_resp.find("OUTSIDE_SECRET_PAYLOAD") == std::string::npos);
+    std::cout << "✓ Test 9 passed!" << std::endl;
+}
+
 int main() {
     std::cout << "========================================" << std::endl;
     std::cout << "HttpRouter mount() and mountHardly() Tests" << std::endl;
@@ -404,6 +525,7 @@ int main() {
         test_nested_directories();
         test_route_prefix_formats();
         test_performance_comparison();
+        test_r1_18_mount_hardly_symlink_safety_and_r1_19_non_throwing();
 
         std::cout << "\n========================================" << std::endl;
         std::cout << "All tests passed! ✓" << std::endl;

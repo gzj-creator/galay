@@ -74,6 +74,7 @@
 #include <cassert>
 #endif
 #include <cstddef>              // for max_align_t
+#include <new>
 #include <cstdint>
 #include <cstdlib>
 #include <type_traits>
@@ -98,7 +99,7 @@ namespace moodycamel { namespace details {
 	typedef std::uint32_t thread_id_t;
 	inline const thread_id_t invalid_thread_id  = 0xFFFFFFFFU;
 	inline const thread_id_t invalid_thread_id2 = 0xFFFFFFFEU;
-	static inline thread_id_t thread_id() { return rl::thread_index(); }
+	inline thread_id_t thread_id() { return rl::thread_index(); }
 } }
 #elif defined(_WIN32) || defined(__WINDOWS__) || defined(__WIN32__)
 // No sense pulling in windows.h in a header, we'll manually declare the function
@@ -109,7 +110,7 @@ namespace moodycamel { namespace details {
 	typedef std::uint32_t thread_id_t;
 	inline const thread_id_t invalid_thread_id  = 0;			// See http://blogs.msdn.com/b/oldnewthing/archive/2004/02/23/78395.aspx
 	inline const thread_id_t invalid_thread_id2 = 0xFFFFFFFFU;	// Not technically guaranteed to be invalid, but is never used in practice. Note that all Win32 thread IDs are presently multiples of 4.
-	static inline thread_id_t thread_id() { return static_cast<thread_id_t>(::GetCurrentThreadId()); }
+	inline thread_id_t thread_id() { return static_cast<thread_id_t>(::GetCurrentThreadId()); }
 } }
 #elif defined(__arm__) || defined(_M_ARM) || defined(__aarch64__) || (defined(__APPLE__) && TARGET_OS_IPHONE) || defined(__MVS__) || defined(MOODYCAMEL_NO_THREAD_LOCAL)
 namespace moodycamel { namespace details {
@@ -121,7 +122,7 @@ namespace moodycamel { namespace details {
 	// Note we don't define a invalid_thread_id2 since std::thread::id doesn't have one; it's
 	// only used if MOODYCAMEL_CPP11_THREAD_LOCAL_SUPPORTED is defined anyway, which it won't
 	// be.
-	static inline thread_id_t thread_id() { return std::this_thread::get_id(); }
+	inline thread_id_t thread_id() { return std::this_thread::get_id(); }
 
 	template<std::size_t> struct thread_id_size { };
 	template<> struct thread_id_size<4> { typedef std::uint32_t numeric_t; };

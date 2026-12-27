@@ -16,7 +16,7 @@ galay::kernel::Task<void> run(galay::kernel::IOScheduler* scheduler,
                               std::atomic<bool>* done,
                               postgres_example::DbConfig config)
 {
-    galay::postgres::AsyncPostgresClient<> client(scheduler);
+    galay::postgres::AsyncPostgresClient client(scheduler);
     auto connected = co_await client.connect(config.host, config.port, config.user,
                                              config.password, config.database);
     if (connected && connected->has_value()) {

@@ -189,11 +189,11 @@ namespace galay::utils
             return ch == '=' || ch == '.';
         }
 
-        static std::expected<void, Base64Error> append_decode_chunk_expected(
+        static std::expected<void, Base64Error> decode_chunk_impl(
             const unsigned char char_array_4[4],
             size_t chars_in_chunk,
-            std::string &ret,
-            bool &saw_padding)
+            std::string* out,
+            bool& saw_padding)
         {
             if (chars_in_chunk == 0) {
                 return {};
@@ -243,66 +243,27 @@ namespace galay::utils
                 }
             }
 
-            ret.push_back(static_cast<std::string::value_type>((pos_of_char_0 << 2) + ((pos_of_char_1 & 0x30) >> 4)));
-            if (emit_second) {
-                ret.push_back(static_cast<std::string::value_type>(((pos_of_char_1 & 0x0f) << 4) + ((pos_of_char_2 & 0x3c) >> 2)));
-            }
-            if (emit_third) {
-                ret.push_back(static_cast<std::string::value_type>(((pos_of_char_2 & 0x03) << 6) + pos_of_char_3));
+            if (out != nullptr) {
+                out->push_back(static_cast<std::string::value_type>((pos_of_char_0 << 2) + ((pos_of_char_1 & 0x30) >> 4)));
+                if (emit_second) {
+                    out->push_back(static_cast<std::string::value_type>(((pos_of_char_1 & 0x0f) << 4) + ((pos_of_char_2 & 0x3c) >> 2)));
+                }
+                if (emit_third) {
+                    out->push_back(static_cast<std::string::value_type>(((pos_of_char_2 & 0x03) << 6) + pos_of_char_3));
+                }
             }
 
             return {};
         }
 
-        static bool can_decode_chunk(
-            const unsigned char char_array_4[4],
-            size_t chars_in_chunk,
-            bool &saw_padding) noexcept
+        static std::expected<void, Base64Error> decode_impl(
+            std::string_view encoded_string, bool remove_linebreaks, std::string* out)
         {
-            if (chars_in_chunk == 0) {
-                return true;
+            if (out != nullptr) {
+                out->clear();
             }
-            if (chars_in_chunk == 1) {
-                return false;
-            }
-
-            const unsigned int first = pos_of_char(char_array_4[0]);
-            const unsigned int second = pos_of_char(char_array_4[1]);
-            if (first == invalid_char || second == invalid_char) {
-                return false;
-            }
-
-            if (chars_in_chunk > 2) {
-                if (is_padding_char(char_array_4[2])) {
-                    if (chars_in_chunk != 4 || char_array_4[3] != char_array_4[2]) {
-                        return false;
-                    }
-                    saw_padding = true;
-                    return true;
-                }
-
-                const unsigned int third = pos_of_char(char_array_4[2]);
-                if (third == invalid_char) {
-                    return false;
-                }
-
-                if (chars_in_chunk > 3) {
-                    if (is_padding_char(char_array_4[3])) {
-                        saw_padding = true;
-                    } else if (pos_of_char(char_array_4[3]) == invalid_char) {
-                        return false;
-                    }
-                }
-            }
-
-            return true;
-        }
-
-        static std::expected<std::string, Base64Error> decode_expected(
-            std::string_view encoded_string, bool remove_linebreaks)
-        {
             if (encoded_string.empty()) {
-                return std::string();
+                return {};
             }
 
             const size_t len = encoded_string.length();
@@ -310,8 +271,9 @@ namespace galay::utils
                 return std::unexpected(Base64Error::kInvalidLength);
             }
 
-            std::string ret;
-            ret.reserve((len / 4) * 3 + 3);
+            if (out != nullptr) {
+                out->reserve((len / 4) * 3 + 3);
+            }
             bool saw_padding = false;
 
             if (!remove_linebreaks) {
@@ -324,13 +286,13 @@ namespace galay::utils
                     for (size_t i = 0; i < chars_in_chunk; ++i) {
                         char_array_4[i] = static_cast<unsigned char>(encoded_string[pos + i]);
                     }
-                    auto appended = append_decode_chunk_expected(
-                        char_array_4, chars_in_chunk, ret, saw_padding);
+                    auto appended = decode_chunk_impl(
+                        char_array_4, chars_in_chunk, out, saw_padding);
                     if (!appended) {
                         return std::unexpected(appended.error());
                     }
                 }
-                return ret;
+                return {};
             }
 
             unsigned char char_array_4[4] = {};
@@ -346,8 +308,8 @@ namespace galay::utils
 
                 char_array_4[chars_in_chunk++] = ch;
                 if (chars_in_chunk == 4) {
-                    auto appended = append_decode_chunk_expected(
-                        char_array_4, chars_in_chunk, ret, saw_padding);
+                    auto appended = decode_chunk_impl(
+                        char_array_4, chars_in_chunk, out, saw_padding);
                     if (!appended) {
                         return std::unexpected(appended.error());
                     }
@@ -355,10 +317,16 @@ namespace galay::utils
                 }
             }
 
-            auto appended = append_decode_chunk_expected(
-                char_array_4, chars_in_chunk, ret, saw_padding);
-            if (!appended) {
-                return std::unexpected(appended.error());
+            return decode_chunk_impl(char_array_4, chars_in_chunk, out, saw_padding);
+        }
+
+        static std::expected<std::string, Base64Error> decode_expected(
+            std::string_view encoded_string, bool remove_linebreaks)
+        {
+            std::string ret;
+            auto status = decode_impl(encoded_string, remove_linebreaks, &ret);
+            if (!status) {
+                return std::unexpected(status.error());
             }
             return ret;
         }
@@ -379,55 +347,7 @@ namespace galay::utils
         template <typename String>
         static bool can_decode(String const &encoded_string, bool remove_linebreaks) noexcept
         {
-            if (encoded_string.empty()) {
-                return true;
-            }
-
-            const size_t length_of_string = encoded_string.length();
-            bool saw_padding = false;
-            if (!remove_linebreaks) {
-                if (length_of_string % 4 == 1) {
-                    return false;
-                }
-
-                for (size_t pos = 0; pos < length_of_string; pos += 4) {
-                    if (saw_padding) {
-                        return false;
-                    }
-                    unsigned char char_array_4[4] = {};
-                    const size_t chars_in_chunk = std::min<size_t>(4, length_of_string - pos);
-                    for (size_t i = 0; i < chars_in_chunk; ++i) {
-                        char_array_4[i] = static_cast<unsigned char>(encoded_string[pos + i]);
-                    }
-                    if (!can_decode_chunk(char_array_4, chars_in_chunk, saw_padding)) {
-                        return false;
-                    }
-                }
-
-                return true;
-            }
-
-            unsigned char char_array_4[4] = {};
-            size_t chars_in_chunk = 0;
-            for (size_t pos = 0; pos < length_of_string; ++pos) {
-                const auto ch = static_cast<unsigned char>(encoded_string[pos]);
-                if (is_decode_whitespace(ch)) {
-                    continue;
-                }
-                if (saw_padding) {
-                    return false;
-                }
-
-                char_array_4[chars_in_chunk++] = ch;
-                if (chars_in_chunk == 4) {
-                    if (!can_decode_chunk(char_array_4, chars_in_chunk, saw_padding)) {
-                        return false;
-                    }
-                    chars_in_chunk = 0;
-                }
-            }
-
-            return can_decode_chunk(char_array_4, chars_in_chunk, saw_padding);
+            return decode_impl(std::string_view(encoded_string), remove_linebreaks, nullptr).has_value();
         }
 
         static std::string insert_linebreaks(std::string str, size_t distance)

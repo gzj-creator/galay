@@ -1,13 +1,37 @@
+#include <galay/cpp/galay-doc/ui_assets.h>
 #include <galay/cpp/galay-http/server/api_contract.h>
 
 #include <array>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
+#include <new>
 #include <string_view>
 #include <unistd.h>
 
+#if !defined(__SANITIZE_ADDRESS__) && (!defined(__has_feature) || !__has_feature(address_sanitizer))
+#define GALAY_DOC_TRACK_PEAK_ALLOC 1
+#else
+#define GALAY_DOC_TRACK_PEAK_ALLOC 0
+#endif
+
 namespace {
+
+#if GALAY_DOC_TRACK_PEAK_ALLOC
+bool g_track_alloc = false;
+std::size_t g_max_alloc = 0;
+
+void* track_allocate(std::size_t size)
+{
+    if (g_track_alloc && size > g_max_alloc) {
+        g_max_alloc = size;
+    }
+    if (void* ptr = std::malloc(size == 0 ? 1 : size)) {
+        return ptr;
+    }
+    std::abort();
+}
+#endif
 
 void require(bool condition, std::string_view message)
 {
@@ -17,6 +41,15 @@ void require(bool condition, std::string_view message)
 }
 
 } // namespace
+
+#if GALAY_DOC_TRACK_PEAK_ALLOC
+void* operator new(std::size_t size) { return track_allocate(size); }
+void* operator new[](std::size_t size) { return track_allocate(size); }
+void operator delete(void* ptr) noexcept { std::free(ptr); }
+void operator delete(void* ptr, std::size_t) noexcept { std::free(ptr); }
+void operator delete[](void* ptr) noexcept { std::free(ptr); }
+void operator delete[](void* ptr, std::size_t) noexcept { std::free(ptr); }
+#endif
 
 int main()
 {
@@ -34,7 +67,16 @@ int main()
     galay::api::router_detail::PreparedRoutes prepared;
     prepared.document = std::make_shared<const std::string>(
         R"({"openapi":"3.1.0","info":{"title":"Embedded","version":"1"},"paths":{}})");
+#if GALAY_DOC_TRACK_PEAK_ALLOC
+    g_max_alloc = 0;
+    g_track_alloc = true;
+#endif
     const auto installed = galay::api::router_detail::install_docs(prepared);
+#if GALAY_DOC_TRACK_PEAK_ALLOC
+    g_track_alloc = false;
+    // Embedded Swagger UI bundle is >1.4 MiB in .rodata; zero-copy Resource must never heap-duplicate it.
+    require(g_max_alloc < 64 * 1024, "embedded Swagger UI assets must reference .rodata zero-copy without heap duplication");
+#endif
     fs::current_path(previous, error);
     require(!error, "restore working directory");
     require(fs::remove(directory.data(), error) && !error, "remove empty deployment directory");

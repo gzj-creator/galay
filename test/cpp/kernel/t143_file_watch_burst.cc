@@ -20,6 +20,7 @@
 #include <fstream>
 #include <string>
 #include <unordered_set>
+#include <vector>
 #include <unistd.h>
 
 using namespace galay::kernel;
@@ -27,6 +28,7 @@ using namespace galay::kernel;
 namespace {
 
 constexpr int kEventCount = 100;
+constexpr int kOrderedMultiReadCount = 200;
 
 Task<void> watch_creates(const std::filesystem::path& dir,
                         std::atomic<int>* create_count,
@@ -50,6 +52,49 @@ Task<void> watch_creates(const std::filesystem::path& dir,
             create_count->store(static_cast<int>(names.size()), std::memory_order_release);
         }
     }
+    done->store(true, std::memory_order_release);
+    co_return;
+}
+
+Task<void> watch_prequeued_fifo_order(const std::filesystem::path& dir,
+                                      std::atomic<bool>* order_ok,
+                                      std::atomic<bool>* done)
+{
+    galay::async::AsyncFileWatcher watcher;
+    auto watch_result = watcher.add_watch(dir.string(), FileWatchEvent::Create);
+    if (!watch_result) {
+        done->store(true, std::memory_order_release);
+        co_return;
+    }
+
+    // Pre-populate > 8 KiB of inotify_event records before the first watch() so a single
+    // EPOLLET wakeup drains 3+ read(..., 4096) batches and exercises causal FIFO ordering.
+    for (int i = 0; i < kOrderedMultiReadCount; ++i) {
+        const auto path = dir / ("ordered_inotify_burst_item_" + std::to_string(i));
+        std::ofstream out(path);
+        out << i << '\n';
+    }
+
+    bool ok = true;
+    int seen = 0;
+    while (seen < kOrderedMultiReadCount) {
+        auto event = co_await watcher.watch();
+        if (!event) {
+            ok = false;
+            break;
+        }
+        if (event->has(FileWatchEvent::Create) && !event->name.empty()) {
+            const std::string expected = "ordered_inotify_burst_item_" + std::to_string(seen);
+            if (event->name != expected) {
+                std::cerr << "FIFO order mismatch at index " << seen
+                          << ": expected " << expected << ", got " << event->name << "\n";
+                ok = false;
+                break;
+            }
+            ++seen;
+        }
+    }
+    order_ok->store(ok && seen == kOrderedMultiReadCount, std::memory_order_release);
     done->store(true, std::memory_order_release);
     co_return;
 }
@@ -97,13 +142,44 @@ int main()
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     producer.join();
+
+    const auto fifo_dir = std::filesystem::temp_directory_path() /
+        ("galay_file_watch_fifo_" + std::to_string(getpid()));
+    std::filesystem::remove_all(fifo_dir, ec);
+    ec.clear();
+    if (!std::filesystem::create_directories(fifo_dir, ec)) {
+        scheduler.stop();
+        std::filesystem::remove_all(dir, ec);
+        std::cerr << "failed to create fifo test directory: " << ec.message() << "\n";
+        return 1;
+    }
+    std::atomic<bool> fifo_order_ok{false};
+    std::atomic<bool> fifo_done{false};
+    if (!schedule_task(scheduler, watch_prequeued_fifo_order(fifo_dir, &fifo_order_ok, &fifo_done))) {
+        scheduler.stop();
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::remove_all(fifo_dir, ec);
+        std::cerr << "failed to schedule fifo order watch task\n";
+        return 1;
+    }
+    const auto fifo_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!fifo_done.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < fifo_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+
     scheduler.stop();
     std::filesystem::remove_all(dir, ec);
+    std::filesystem::remove_all(fifo_dir, ec);
 
     const int observed = create_count.load(std::memory_order_acquire);
     if (observed != kEventCount) {
         std::cerr << "expected " << kEventCount
                   << " create events, observed " << observed << "\n";
+        return 1;
+    }
+    if (!fifo_order_ok.load(std::memory_order_acquire)) {
+        std::cerr << "multi-read inotify EPOLLET FIFO order check failed\n";
         return 1;
     }
 

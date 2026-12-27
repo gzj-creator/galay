@@ -514,17 +514,9 @@ public:
         if (node == nullptr) {
             return false;
         }
-        size_t current = activeCount.load(std::memory_order_seq_cst);
-        while (current != std::numeric_limits<size_t>::max()) {
-            if (activeCount.compare_exchange_weak(current,
-                                                  current + 1,
-                                                  std::memory_order_seq_cst,
-                                                  std::memory_order_seq_cst)) {
-                enqueue_nonnull(*node);
-                return true;
-            }
-        }
-        return false;
+        activeCount.fetch_add(1, std::memory_order_seq_cst);
+        enqueue_nonnull(*node);
+        return true;
     }
 
     bool try_dequeue(WaiterPtr& waiter) noexcept

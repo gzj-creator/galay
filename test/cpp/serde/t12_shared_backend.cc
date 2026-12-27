@@ -1,5 +1,5 @@
 #include <galay/cpp/galay-kernel/core/runtime.h>
-#include <galay/cpp/galay-mcp/common/request_codec.h>
+#include <galay/cpp/galay-mcp/v2/common/protocol.h>
 #include <galay/cpp/galay-etcd/base/etcd_internal.h>
 #include <serde/json/json.hpp>
 #include <serde/reflect/reflect_macros.hpp>
@@ -27,8 +27,10 @@ int main() {
     const auto port = document->at("port").as_int64();
     assert(port);
     assert(*port == config.port);
-    const auto request = galay::mcp::parse_json_rpc_request(
-        R"({"jsonrpc":"2.0","id":1,"method":"configure","params":)" + *text + "}");
+    const auto params = galay::mcp::v2::make_request_params(galay::mcp::v2::RequestMeta{}, *text);
+    assert(params);
+    const auto request = galay::mcp::v2::parse_request(
+        R"({"jsonrpc":"2.0","id":1,"method":"configure","params":)" + *params + "}");
     assert(request);
     const json::Json& object = request->request.params;
     assert(object.is_object());
@@ -36,5 +38,5 @@ int main() {
     assert(mcp_port);
     assert(*mcp_port == config.port);
     assert(*mcp_port == *port);
-    assert(!galay::mcp::parse_json_rpc_request("{"));
+    assert(!galay::mcp::v2::parse_request("{"));
 }

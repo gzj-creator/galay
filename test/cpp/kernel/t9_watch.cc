@@ -6,6 +6,7 @@
  */
 
 #include <galay/cpp/galay-kernel/async/async_file_watcher.h>
+#include <galay/cpp/galay-kernel/common/sleep.hpp>
 #include <galay/cpp/galay-kernel/core/task.h>
 #include "result_writer.h"
 #include "test/cpp/common/stdout_log.h"
@@ -28,6 +29,7 @@ using TestScheduler = galay::kernel::KqueueScheduler;
 #include <atomic>
 #include <cstdio>
 #include <sys/stat.h>
+#include <unistd.h>
 
 using namespace galay::kernel;
 using namespace galay::async;
@@ -131,8 +133,48 @@ Task<void> watch_attrib_only_task([[maybe_unused]] IOScheduler* scheduler, const
     co_return;
 }
 
+// 测试4 (R1-10): 首次挂载后移除主锚点 wd，验证剩余监控在下次 watch() 前发生的事件不丢失
+std::atomic<bool> g_test4_armed{false};
+std::atomic<bool> g_test4_anchor_removed{false};
+std::atomic<bool> g_test4_rebound_ok{false};
+Task<void> watch_remove_anchor_rebind_task(const std::string& anchor_path,
+                                           const std::string& remain_path)
+{
+    AsyncFileWatcher watcher;
+    auto wd1 = watcher.add_watch(anchor_path, FileWatchEvent::Modify);
+    auto wd2 = watcher.add_watch(remain_path, FileWatchEvent::Modify);
+    if (!wd1 || !wd2) {
+        LogError("[Test4] Failed to add watches");
+        co_return;
+    }
+    g_test4_armed.store(true, std::memory_order_release);
+
+    auto first_ev = co_await watcher.watch().timeout(std::chrono::seconds(2));
+    if (!first_ev || !first_ev->has(FileWatchEvent::Modify)) {
+        LogError("[Test4] Failed to observe initial anchor modify");
+        co_return;
+    }
+    if (!watcher.remove_watch(*wd1)) {
+        LogError("[Test4] Failed to remove primary anchor watch");
+        co_return;
+    }
+    g_test4_anchor_removed.store(true, std::memory_order_release);
+
+    // 让操作线程在当前未挂起 watch() 的窗口内修改 remain_path，检验 kqueue 持久重绑缓冲
+    co_await sleep(std::chrono::milliseconds(120));
+    auto second_ev = co_await watcher.watch().timeout(std::chrono::seconds(2));
+    if (second_ev && second_ev->has(FileWatchEvent::Modify)) {
+        g_test4_rebound_ok.store(true, std::memory_order_release);
+    }
+    co_return;
+}
+
 // 模拟文件操作
-void file_operation_thread(const std::string& path1, const std::string& path2, const std::string& path3)
+void file_operation_thread(const std::string& path1,
+                           const std::string& path2,
+                           const std::string& path3,
+                           const std::string& path4a,
+                           const std::string& path4b)
 {
     auto wait_ms = [](int ms) {
         auto start = std::chrono::steady_clock::now();
@@ -148,9 +190,18 @@ void file_operation_thread(const std::string& path1, const std::string& path2, c
 
     // 对所有文件执行写入操作（触发 Modify）
     LogInfo("> Writing to files (triggers Modify)...");
-    for (const auto& path : {path1, path2, path3}) {
+    for (const auto& path : {path1, path2, path3, path4a}) {
         std::ofstream ofs(path);
         ofs << "Hello" << std::endl;
+    }
+    const auto remove_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!g_test4_anchor_removed.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < remove_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    {
+        std::ofstream ofs(path4b, std::ios::app);
+        ofs << "AfterAnchorRemoved" << std::endl;
     }
     wait_ms(300);
 
@@ -217,6 +268,16 @@ void evaluate_results()
                 g_test3_modify_events.load(), g_test3_attrib_events.load());
         g_failed++;
     }
+
+    // Test4: 移除主锚点后剩余监控仍能正常收到事件
+    g_total++;
+    if (g_test4_rebound_ok.load(std::memory_order_acquire)) {
+        LogInfo("[Test4] PASSED: Remaining watch delivered event after anchor removal");
+        g_passed++;
+    } else {
+        LogError("[Test4] FAILED: Remaining watch missed event after anchor removal");
+        g_failed++;
+    }
 }
 
 int main()
@@ -236,32 +297,41 @@ int main()
     const std::string testFile1 = "/tmp/test_watcher1.txt";
     const std::string testFile2 = "/tmp/test_watcher2.txt";
     const std::string testFile3 = "/tmp/test_watcher3.txt";
+    const std::string testFile4a = "/tmp/test_watcher4a_" + std::to_string(::getpid()) + ".txt";
+    const std::string testFile4b = "/tmp/test_watcher4b_" + std::to_string(::getpid()) + ".txt";
 
     // 创建初始文件
     { std::ofstream ofs(testFile1); ofs << "init" << std::endl; }
     { std::ofstream ofs(testFile2); ofs << "init" << std::endl; }
     { std::ofstream ofs(testFile3); ofs << "init" << std::endl; }
+    { std::ofstream ofs(testFile4a); ofs << "init" << std::endl; }
+    { std::ofstream ofs(testFile4b); ofs << "init" << std::endl; }
 
     TestScheduler scheduler;
-    scheduler.start();
+    if (!scheduler.start()) {
+        return 1;
+    }
 
     // 启动文件操作线程
-    std::thread op_thread(file_operation_thread, testFile1, testFile2, testFile3);
+    std::thread op_thread(file_operation_thread, testFile1, testFile2, testFile3, testFile4a, testFile4b);
 
     // 启动监控协程
-    schedule_task(scheduler, watch_all_events_task(&scheduler, testFile1));
-    schedule_task(scheduler, watch_modify_only_task(&scheduler, testFile2));
-    schedule_task(scheduler, watch_attrib_only_task(&scheduler, testFile3));
+    (void)schedule_task(scheduler, watch_all_events_task(&scheduler, testFile1));
+    (void)schedule_task(scheduler, watch_modify_only_task(&scheduler, testFile2));
+    (void)schedule_task(scheduler, watch_attrib_only_task(&scheduler, testFile3));
+    (void)schedule_task(scheduler, watch_remove_anchor_rebind_task(testFile4a, testFile4b));
 
     op_thread.join();
 
     // 评估测试结果
     evaluate_results();
 
-    scheduler.stop();
+    (void)scheduler.stop();
     std::remove(testFile1.c_str());
     std::remove(testFile2.c_str());
     std::remove(testFile3.c_str());
+    std::remove(testFile4a.c_str());
+    std::remove(testFile4b.c_str());
 
     // 写入测试结果
     galay::test::TestResultWriter writer("test_file_watcher");

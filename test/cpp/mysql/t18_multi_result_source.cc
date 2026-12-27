@@ -50,7 +50,7 @@ int main()
         }
     }
 
-    if (!contains(async_awaitable, "MysqlPipelineAwaitable<Strategy>::Machine::finalize_current_result") ||
+    if (!contains(async_awaitable, "MysqlPipelineAwaitable::Machine::finalize_current_result") ||
         !contains(async_awaitable, "m_state.results.push_back")) {
         std::cerr << "async pipeline must preserve per-response result boundaries\n";
         return 1;

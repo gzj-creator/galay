@@ -724,10 +724,11 @@ EtcdBoolResult EtcdClient::close()
     return true;
 }
 
+template <typename BuildFn>
 std::expected<std::string, EtcdError> EtcdClient::execute_serialized_request(
     std::string_view api_path,
     std::optional<std::chrono::milliseconds> force_timeout,
-    const std::function<EtcdVoidResult(std::string&, std::string_view)>& build_fn)
+    BuildFn&& build_fn)
 {
     ++m_stats.requests;
 
@@ -850,27 +851,6 @@ std::expected<std::string, EtcdError> EtcdClient::execute_serialized_request(
 
         return std::move(response_result->body);
     }
-}
-
-std::expected<std::string, EtcdError> EtcdClient::post_json_internal(
-    const std::string& api_path,
-    std::string body,
-    std::optional<std::chrono::milliseconds> force_timeout)
-{
-    return execute_serialized_request(
-        api_path,
-        force_timeout,
-        [this, &api_path, &body](std::string& out, std::string_view auth_token) -> EtcdVoidResult {
-            serialize_post_raw_body(
-                out,
-                m_api_prefix,
-                api_path,
-                m_host_header,
-                m_network_config.keepalive,
-                auth_token,
-                body);
-            return {};
-        });
 }
 
 EtcdBoolResult EtcdClient::put(const std::string& key,

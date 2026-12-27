@@ -45,6 +45,41 @@ void test_trie_tree() {
     assert(!trie.contains("hello"));
     assert(trie.size() == 2);
 
+    // Zero-copy non-NUL-terminated string_view queries/inserts/removes & prefix-vs-leaf remove boundaries
+    const std::string backing = "xx_help_yy_hel_zz_helium_ww";
+    const std::string_view sv_help(backing.data() + 3, 4);    // "help"
+    const std::string_view sv_hel(backing.data() + 11, 3);    // "hel"
+    const std::string_view sv_helium(backing.data() + 18, 6); // "helium"
+    const std::string_view sv_he(backing.data() + 3, 2);      // "he"
+
+    assert(trie.contains(sv_help));
+    assert(!trie.contains(sv_hel));
+    assert(!trie.remove(sv_hel)); // Removing non-terminal prefix must not disturb "help"
+    assert(trie.size() == 2 && trie.contains(sv_help));
+
+    trie.add(sv_hel);
+    trie.add(sv_helium);
+    assert(trie.size() == 4);
+    assert(trie.contains(sv_hel) && trie.contains(sv_helium));
+    assert(trie.starts_with(sv_he));
+    assert(trie.query(sv_hel) == 1);
+
+    auto he_words = trie.get_words_with_prefix(sv_he);
+    std::sort(he_words.begin(), he_words.end());
+    assert((he_words == std::vector<std::string>{"hel", "helium", "help"}));
+
+    // Removing internal word "hel" must keep "help" and "helium"
+    assert(trie.remove(sv_hel));
+    assert(!trie.contains(sv_hel) && trie.contains(sv_help) && trie.contains(sv_helium));
+    assert(trie.size() == 3);
+
+    // Removing all remaining words empties the trie cleanly
+    assert(trie.remove(sv_help));
+    assert(trie.remove(sv_helium));
+    assert(trie.remove(std::string_view("world")));
+    assert(trie.empty() && trie.size() == 0);
+    assert(trie.get_all_words().empty());
+
     std::cout << "TrieTree tests passed!" << std::endl;
 }
 

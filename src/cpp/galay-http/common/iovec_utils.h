@@ -23,6 +23,52 @@
 namespace galay::kernel {
 
 /**
+ * @brief 紧凑化 iovec 数组，移除长度为 0 的项
+ * @tparam N 数组容量
+ * @param iovecs iovec 数组
+ * @param count 输入的 iovec 数量
+ * @return 紧凑化后的 iovec 数量
+ */
+template<size_t N>
+size_t compact_iovecs(std::array<struct iovec, N>& iovecs, size_t count) noexcept {
+    const size_t bounded = std::min(count, N);
+    size_t write_index = 0;
+    for (size_t read_index = 0; read_index < bounded; ++read_index) {
+        if (iovecs[read_index].iov_len == 0) {
+            continue;
+        }
+        if (write_index != read_index) {
+            iovecs[write_index] = iovecs[read_index];
+        }
+        ++write_index;
+    }
+    return write_index;
+}
+
+/**
+ * @brief 将源 iovec 数组复制到固定大小的输出数组
+ * @tparam N 输出数组容量
+ * @param source 源 iovec 数组指针
+ * @param source_count 源 iovec 数量
+ * @param out 输出数组
+ * @return 实际复制的 iovec 数量
+ */
+template<size_t N>
+size_t copy_bounded_iovecs(const struct iovec* source,
+                         size_t source_count,
+                         std::array<struct iovec, N>& out) noexcept {
+    if (source == nullptr || source_count == 0) {
+        return 0;
+    }
+
+    const size_t bounded = std::min(source_count, N);
+    for (size_t i = 0; i < bounded; ++i) {
+        out[i] = source[i];
+    }
+    return bounded;
+}
+
+/**
  * @brief 固定容量的 iovec 借用数组
  * @tparam N 最大 iovec 数量（默认 2）
  * @details 从 RingBuffer 借用读/写 iovec，避免动态内存分配。
@@ -107,52 +153,6 @@ private:
     std::array<struct iovec, N> m_iovecs{}; ///< 内部 iovec 存储
     size_t m_count = 0;                     ///< 有效 iovec 数量
 };
-
-/**
- * @brief 紧凑化 iovec 数组，移除长度为 0 的项
- * @tparam N 数组容量
- * @param iovecs iovec 数组
- * @param count 输入的 iovec 数量
- * @return 紧凑化后的 iovec 数量
- */
-template<size_t N>
-size_t compact_iovecs(std::array<struct iovec, N>& iovecs, size_t count) noexcept {
-    const size_t bounded = std::min(count, N);
-    size_t write_index = 0;
-    for (size_t read_index = 0; read_index < bounded; ++read_index) {
-        if (iovecs[read_index].iov_len == 0) {
-            continue;
-        }
-        if (write_index != read_index) {
-            iovecs[write_index] = iovecs[read_index];
-        }
-        ++write_index;
-    }
-    return write_index;
-}
-
-/**
- * @brief 将源 iovec 数组复制到固定大小的输出数组
- * @tparam N 输出数组容量
- * @param source 源 iovec 数组指针
- * @param source_count 源 iovec 数量
- * @param out 输出数组
- * @return 实际复制的 iovec 数量
- */
-template<size_t N>
-size_t copy_bounded_iovecs(const struct iovec* source,
-                         size_t source_count,
-                         std::array<struct iovec, N>& out) noexcept {
-    if (source == nullptr || source_count == 0) {
-        return 0;
-    }
-
-    const size_t bounded = std::min(source_count, N);
-    for (size_t i = 0; i < bounded; ++i) {
-        out[i] = source[i];
-    }
-    return bounded;
-}
 
 /**
  * @brief 从 RingBuffer 借用读 iovec

@@ -45,9 +45,6 @@
 #if __has_include("../../galay-http/protoc/http_base.h")
 #include "../../galay-http/protoc/http_base.h"
 #endif
-#if __has_include("../../galay-http/protoc/http_body.h")
-#include "../../galay-http/protoc/http_body.h"
-#endif
 #if __has_include("../../galay-http/protoc/http_chunk.h")
 #include "../../galay-http/protoc/http_chunk.h"
 #endif
@@ -63,14 +60,8 @@
 #if __has_include("../../galay-http/protoc/http_request.h")
 #include "../../galay-http/protoc/http_request.h"
 #endif
-#if __has_include("../../galay-http/protoc/http_request.inl")
-#include "../../galay-http/protoc/http_request.inl"
-#endif
 #if __has_include("../../galay-http/protoc/http_response.h")
 #include "../../galay-http/protoc/http_response.h"
-#endif
-#if __has_include("../../galay-http/protoc/http_response.inl")
-#include "../../galay-http/protoc/http_response.inl"
 #endif
 #if __has_include("../../galay-http/protoc/parse_utils.h")
 #include "../../galay-http/protoc/parse_utils.h"
@@ -203,6 +194,9 @@
 #endif
 #if __has_include("../../galay-kernel/core/blocking_executor.h")
 #include "../../galay-kernel/core/blocking_executor.h"
+#endif
+#if __has_include("../../galay-kernel/core/configured_io_timeout.hpp")
+#include "../../galay-kernel/core/configured_io_timeout.hpp"
 #endif
 #if __has_include("../../galay-kernel/core/epoll_reactor.h")
 #include "../../galay-kernel/core/epoll_reactor.h"
@@ -432,10 +426,6 @@
 #endif
 #if __has_include(<iterator>)
 #include <iterator>
-#endif
-// <libaio.h> 的 io_* 帮助函数是 static inline：在 purview 内展开同样触发 "exporting declaration ... with internal linkage"。
-#if __has_include(<libaio.h>)
-#include <libaio.h>
 #endif
 // liburing 通过 Linux 头文件暴露通用的 BLOCK_SIZE 宏；清理该宏以免与 vendored concurrentqueue 的同名类成员冲突。
 #if __has_include(<liburing.h>)

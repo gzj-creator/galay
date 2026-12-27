@@ -16,6 +16,7 @@
 #include "../../galay-kernel/core/timeout.hpp"
 #include "../../galay-utils/buffer/ring_buffer.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <expected>
@@ -36,41 +37,33 @@ using PostgresVoidResult = std::expected<void, PostgresError>;
 using PostgresBatchResult = std::expected<std::vector<PostgresResultSet>, PostgresError>;
 
 using galay::utils::RingBuffer;
-using galay::utils::RingBufferBackendStrategy;
+using PostgresRingBuffer = RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>;
 
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 class AsyncPostgresClient;
 
 namespace details
 {
-template<RingBufferBackendStrategy Strategy> class PostgresConnectAwaitable;
-template<RingBufferBackendStrategy Strategy> class PostgresQueryAwaitable;
-template<RingBufferBackendStrategy Strategy> class PostgresPrepareAwaitable;
-template<RingBufferBackendStrategy Strategy> class PostgresExecuteAwaitable;
-template<RingBufferBackendStrategy Strategy> class PostgresPipelineAwaitable;
+class PostgresConnectAwaitable;
+class PostgresQueryAwaitable;
+class PostgresPrepareAwaitable;
+class PostgresExecuteAwaitable;
+class PostgresPipelineAwaitable;
 
 namespace detail
 {
-template<RingBufferBackendStrategy Strategy>
 std::expected<std::optional<protocol::MessageView>, PostgresError>
-peek_message(AsyncPostgresClient<Strategy>& client, std::string& scratch);
+peek_message(AsyncPostgresClient& client, std::string& scratch);
 
-template<RingBufferBackendStrategy Strategy>
-void consume_message(AsyncPostgresClient<Strategy>& client,
+void consume_message(AsyncPostgresClient& client,
                      const protocol::MessageView& message) noexcept;
 } // namespace detail
 } // namespace details
 
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
-using PostgresConnectAwaitable = details::PostgresConnectAwaitable<Strategy>;
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
-using PostgresQueryAwaitable = details::PostgresQueryAwaitable<Strategy>;
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
-using PostgresPrepareAwaitable = details::PostgresPrepareAwaitable<Strategy>;
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
-using PostgresExecuteAwaitable = details::PostgresExecuteAwaitable<Strategy>;
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
-using PostgresPipelineAwaitable = details::PostgresPipelineAwaitable<Strategy>;
+using PostgresConnectAwaitable = details::PostgresConnectAwaitable;
+using PostgresQueryAwaitable = details::PostgresQueryAwaitable;
+using PostgresPrepareAwaitable = details::PostgresPrepareAwaitable;
+using PostgresExecuteAwaitable = details::PostgresExecuteAwaitable;
+using PostgresPipelineAwaitable = details::PostgresPipelineAwaitable;
 
 class AsyncPostgresClientBuilder
 {
@@ -84,7 +77,7 @@ public:
     AsyncPostgresClientBuilder& result_row_reserve_hint(size_t hint) noexcept;
     AsyncPostgresClientBuilder& tcp_no_delay(bool enabled) noexcept;
 
-    [[nodiscard]] AsyncPostgresClient<> build() const;
+    [[nodiscard]] AsyncPostgresClient build() const;
     [[nodiscard]] AsyncPostgresConfig build_config() const { return m_config; }
 
 private:
@@ -97,15 +90,15 @@ private:
  * @note The client is move-only and permits one in-flight operation at a time.
  *       Awaitables own encoded input until their I/O completes.
  */
-template<RingBufferBackendStrategy Strategy>
 class AsyncPostgresClient
 {
 public:
-    using ConnectAwaitable = details::PostgresConnectAwaitable<Strategy>;
-    using QueryAwaitable = details::PostgresQueryAwaitable<Strategy>;
-    using PrepareAwaitable = details::PostgresPrepareAwaitable<Strategy>;
-    using ExecuteAwaitable = details::PostgresExecuteAwaitable<Strategy>;
-    using PipelineAwaitable = details::PostgresPipelineAwaitable<Strategy>;
+    using RingBufferType = PostgresRingBuffer;
+    using ConnectAwaitable = details::PostgresConnectAwaitable;
+    using QueryAwaitable = details::PostgresQueryAwaitable;
+    using PrepareAwaitable = details::PostgresPrepareAwaitable;
+    using ExecuteAwaitable = details::PostgresExecuteAwaitable;
+    using PipelineAwaitable = details::PostgresPipelineAwaitable;
 
     explicit AsyncPostgresClient(
         galay::kernel::IOScheduler* scheduler,
@@ -179,8 +172,8 @@ public:
 
     galay::async::AsyncTcpSocket& socket() noexcept { return m_socket; }
     [[nodiscard]] galay::kernel::IOScheduler* scheduler() const noexcept { return m_scheduler; }
-    RingBuffer<Strategy, std::dynamic_extent>& ring_buffer() noexcept { return m_ring_buffer; }
-    const RingBuffer<Strategy, std::dynamic_extent>& ring_buffer() const noexcept { return m_ring_buffer; }
+    PostgresRingBuffer& ring_buffer() noexcept { return m_ring_buffer; }
+    const PostgresRingBuffer& ring_buffer() const noexcept { return m_ring_buffer; }
     protocol::PostgresParser& parser() noexcept { return m_parser; }
     protocol::PostgresEncoder& encoder() noexcept { return m_encoder; }
     std::string& parse_scratch() noexcept { return m_parse_scratch; }
@@ -192,7 +185,7 @@ public:
     void set_backend_key_data(protocol::BackendKeyDataInfo data) noexcept;
     void set_closed(bool closed) noexcept
     {
-        m_is_closed = closed;
+        m_is_closed.store(closed, std::memory_order_release);
         if (closed) {
             m_prepared_fields.clear();
             m_large_frame_buf.clear();
@@ -230,23 +223,24 @@ private:
     };
 
     void ensure_socket_for_ip_type(galay::kernel::IPType ip_type, bool force_recreate);
+    [[nodiscard]] galay::kernel::IOScheduler* resolve_owner_scheduler() noexcept;
+    galay::kernel::Task<PostgresVoidResult> close_impl();
+    galay::kernel::Task<PostgresVoidResult> close_off_owner(galay::kernel::IOScheduler* owner);
 
-    friend class details::PostgresConnectAwaitable<Strategy>;
-    friend class details::PostgresQueryAwaitable<Strategy>;
-    friend class details::PostgresPrepareAwaitable<Strategy>;
-    friend class details::PostgresExecuteAwaitable<Strategy>;
-    friend class details::PostgresPipelineAwaitable<Strategy>;
+    friend class details::PostgresConnectAwaitable;
+    friend class details::PostgresQueryAwaitable;
+    friend class details::PostgresPrepareAwaitable;
+    friend class details::PostgresExecuteAwaitable;
+    friend class details::PostgresPipelineAwaitable;
 
-    template<RingBufferBackendStrategy S>
     friend std::expected<std::optional<protocol::MessageView>, PostgresError>
-    details::detail::peek_message(AsyncPostgresClient<S>& client, std::string& scratch);
+    details::detail::peek_message(AsyncPostgresClient& client, std::string& scratch);
 
-    template<RingBufferBackendStrategy S>
-    friend void details::detail::consume_message(AsyncPostgresClient<S>& client,
+    friend void details::detail::consume_message(AsyncPostgresClient& client,
                                                  const protocol::MessageView& message) noexcept;
 
     galay::async::AsyncTcpSocket m_socket;
-    RingBuffer<Strategy, std::dynamic_extent> m_ring_buffer;
+    PostgresRingBuffer m_ring_buffer;
     std::string m_parse_scratch;
     std::string m_large_frame_buf;
     size_t m_large_frame_expected = 0;
@@ -266,7 +260,7 @@ private:
     galay::kernel::IPType m_socket_ip_type = galay::kernel::IPType::IPV4;
     char m_transaction_status = 'I';
     bool m_socket_used = false;
-    bool m_is_closed = true;
+    std::atomic<bool> m_is_closed{true};
 };
 
 } // namespace galay::postgres
@@ -279,11 +273,10 @@ namespace galay::postgres
 /**
  * @brief 异步 PostgreSQL 事务守卫（跟踪活跃事务状态并支持幂等回滚）
  */
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 class PostgresTransactionGuard
 {
 public:
-    explicit PostgresTransactionGuard(AsyncPostgresClient<Strategy>& client) noexcept
+    explicit PostgresTransactionGuard(AsyncPostgresClient& client) noexcept
         : m_client(&client)
     {
     }
@@ -376,7 +369,7 @@ public:
     }
 
 private:
-    AsyncPostgresClient<Strategy>* m_client = nullptr;
+    AsyncPostgresClient* m_client = nullptr;
     bool m_active = false;
 };
 
@@ -393,18 +386,17 @@ struct PostgresTxTaskResult<galay::kernel::Task<T>>
 
 /**
  * @brief 异步作用域事务组合器：自动执行 BEGIN，回调成功自动 COMMIT，失败自动 ROLLBACK 并保留原始错误
- * @tparam Strategy RingBuffer 策略
- * @tparam Fn 接收 `AsyncPostgresClient<Strategy>&` 并返回 `Task<std::expected<T, PostgresError>>` 的回调
+ * @tparam Fn 接收 `AsyncPostgresClient&` 并返回 `Task<std::expected<T, PostgresError>>` 的回调
  */
-template<RingBufferBackendStrategy Strategy, typename Fn>
-auto with_transaction(AsyncPostgresClient<Strategy>& client, Fn fn)
+template<typename Fn>
+auto with_transaction(AsyncPostgresClient& client, Fn fn)
     -> galay::kernel::Task<typename detail::PostgresTxTaskResult<
-        std::remove_cvref_t<std::invoke_result_t<Fn&, AsyncPostgresClient<Strategy>&>>>::type>
+        std::remove_cvref_t<std::invoke_result_t<Fn&, AsyncPostgresClient&>>>::type>
 {
     using ResultT = typename detail::PostgresTxTaskResult<
-        std::remove_cvref_t<std::invoke_result_t<Fn&, AsyncPostgresClient<Strategy>&>>>::type;
+        std::remove_cvref_t<std::invoke_result_t<Fn&, AsyncPostgresClient&>>>::type;
 
-    PostgresTransactionGuard<Strategy> guard(client);
+    PostgresTransactionGuard guard(client);
     auto began = co_await guard.begin();
     if (!began) {
         co_return std::unexpected(

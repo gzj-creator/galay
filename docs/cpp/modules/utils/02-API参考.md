@@ -470,7 +470,7 @@ NUMA 拓扑来自 `/sys/devices/system/node/online`、`nodeN/cpulist`、`nodeN/d
   - `on_success()` / `on_failure()`
   - `execute(F&&)`：主函数必须返回 expected-like 结果，且 `error_type` 可从 `CircuitBreakerError` 构造；成功结果记录成功，失败结果记录失败；熔断打开时返回包含 `CircuitBreakerError::kOpen` 的失败结果
   - `execute_with_fallback(F&&, Fallback&&)`：主函数和 fallback 必须返回同一 expected-like 类型；主函数失败或熔断打开时返回 fallback 结果
-  - `state()` / `state_string()`
+  - `state()` / `state_string()` / `is_reset_timeout_elapsed()`
   - `failure_count()` / `success_count()`
   - `reset()` / `force_open()`
   - `config()`
@@ -701,7 +701,7 @@ Linux 的进程亲和性接口操作传入 pid/tid 对应线程，默认使用�
 | `galay-utils/crypto/md5.hpp` | `MD5Util` |
 | `galay-utils/crypto/salt.hpp` | `SaltGenerator` |
 | `galay-utils/crypto/hmac.hpp` | `SHA256`、`HMAC` |
-| `galay-utils/common/defn.hpp` | 基础类型别名、`NonCopyable`、`NonMovable`、`Singleton<T>` |
+| `galay-utils/common/defn.hpp` | 基础类型别名 |
 
 ### `Base64Util`
 
@@ -790,12 +790,8 @@ Linux 的进程亲和性接口操作传入 pid/tid 对应线程，默认使用�
 
 - 预处理宏：`GALAY_PLATFORM_*`、`GALAY_ARCH_*`、`GALAY_COMPILER_*`、`GALAY_LIKELY(x)`、`GALAY_UNLIKELY(x)`、`GALAY_FORCE_INLINE`、`GALAY_UNUSED(x)`
 - 基础别名：`i8` / `i16` / `i32` / `i64`、`u8` / `u16` / `u32` / `u64`、`f32` / `f64`、`usize` / `isize`
-- 指针与函数别名：`UniquePtr<T>`、`SharedPtr<T>`、`WeakPtr<T>`、`Func<T>`
+- 函数别名：`Func<T>`
 - 字符串别名：`String` / `StringView`
-- 基类：`NonCopyable`、`NonMovable`
-- `Singleton<T>`
-  - 继承：`NonCopyable`、`NonMovable`
-  - `static T& instance()`
 
 ## 8. 已知 API 边界
 

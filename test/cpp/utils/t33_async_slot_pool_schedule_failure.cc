@@ -30,6 +30,8 @@ struct RejectingPoolPolicy {
     using AsyncConfig = int;
     using PoolConfig = int;
     using Waker = int;
+    using TimeoutTimerPtr = void*;
+    using IOControllerPtr = void*;
 
     struct DeferredWaker {
         explicit DeferredWaker(Waker) {}
@@ -63,6 +65,15 @@ struct RejectingPoolPolicy {
     static bool is_current_io_scheduler() { return false; }
     static IOScheduler* current_io_scheduler_or(IOScheduler* owner) { return owner; }
     static bool is_reusable_idle(const Client&) { return false; }
+    static bool has_waiter_timeout_timer(const TimeoutTimerPtr& t) noexcept { return t != nullptr; }
+    static void reset_waiter_timeout_timer(TimeoutTimerPtr& t) noexcept { t = nullptr; }
+    static bool is_waiter_timed_out(const TimeoutTimerPtr&) noexcept { return false; }
+    static bool try_complete_waiter_timer(const TimeoutTimerPtr&) noexcept { return true; }
+    template <typename WaiterT>
+    static void wake_waiter(WaiterT& waiter) noexcept
+    {
+        (void)waiter.waker.request_wake();
+    }
     static Error make_schedule_reconnect_error() { return Error(ErrorCode::kScheduleFailed); }
     static Error make_missing_slot_error() { return make_schedule_reconnect_error(); }
     static Error make_pool_closed_error(bool) { return make_schedule_reconnect_error(); }

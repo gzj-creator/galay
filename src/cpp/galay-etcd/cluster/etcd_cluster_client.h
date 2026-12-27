@@ -174,6 +174,8 @@ private:
 
 namespace details
 {
+template <typename ClientType>
+struct EtcdEndpointClientSlot;
 struct EtcdClientPoolState;
 } // namespace details
 
@@ -225,9 +227,10 @@ private:
 
     EtcdClientLease(
         std::shared_ptr<details::EtcdClientPoolState> state,
-        EtcdClient* client) noexcept;
+        details::EtcdEndpointClientSlot<EtcdClient>* slot) noexcept;
 
     std::shared_ptr<details::EtcdClientPoolState> m_state;
+    details::EtcdEndpointClientSlot<EtcdClient>* m_slot = nullptr;
     EtcdClient* m_client = nullptr;
 };
 
@@ -319,7 +322,9 @@ public:
         std::optional<size_t> excluded_endpoint = std::nullopt;
         EtcdError last_error(EtcdErrorType::kConnection, "cluster operation failed");
 
-        probe_due_endpoints();
+        if (has_unhealthy_endpoints()) {
+            probe_due_endpoints();
+        }
 
         for (size_t attempt = 0; attempt < attempts; ++attempt) {
             size_t endpoint_index = 0;
@@ -416,6 +421,7 @@ public:
 
 private:
     [[nodiscard]] static bool is_endpoint_unhealthy_error(const EtcdError& error) noexcept;
+    [[nodiscard]] bool has_unhealthy_endpoints() const noexcept;
     [[nodiscard]] size_t max_retry_attempts() const noexcept;
     [[nodiscard]] std::chrono::milliseconds retry_backoff_for_attempt(size_t attempt) const noexcept;
     void probe_due_endpoints();

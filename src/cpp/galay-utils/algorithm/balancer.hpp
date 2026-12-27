@@ -13,6 +13,7 @@
 #define GALAY_LOADBALANCER_HPP
 
 #include "../common/defn.hpp"
+#include "random.hpp"
 #include <atomic>
 #include <cstdint>
 #include <expected>

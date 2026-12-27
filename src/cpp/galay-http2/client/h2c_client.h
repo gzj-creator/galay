@@ -42,67 +42,31 @@ using namespace galay::kernel;
 using namespace galay::http;
 using namespace galay::async;
 using ::galay::utils::RingBuffer;
-using ::galay::utils::RingBufferBackendStrategy;
 
-struct H2cClientConfig
+struct H2cClientConfig : Http2ClientConfigBase
 {
-    bool tcp_no_delay = true;
     bool prior_knowledge = false;
-    uint32_t max_concurrent_streams = 100;
-    uint32_t initial_window_size = 65535;
-    uint32_t max_frame_size = 16384;
-    uint32_t max_header_list_size = 8192;
-    bool ping_enabled = true;
-    std::chrono::milliseconds ping_interval{30000};
-    std::chrono::milliseconds ping_timeout{10000};
-    std::chrono::milliseconds settings_ack_timeout{10000};
-    std::chrono::milliseconds graceful_shutdown_rtt{100};
-    std::chrono::milliseconds graceful_shutdown_timeout{5000};
-    uint32_t flow_control_target_window = kDefaultInitialWindowSize;
-    Http2FlowControlStrategy flow_control_strategy;
 };
 
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 class H2cClient;
 
-class H2cClientBuilder {
+class H2cClientBuilder : public Http2ClientBuilderBase<H2cClientBuilder, H2cClientConfig> {
 public:
-    H2cClientBuilder& tcp_no_delay(bool v)              { m_config.tcp_no_delay = v; return *this; }
-    H2cClientBuilder& prior_knowledge(bool v = true)    { m_config.prior_knowledge = v; return *this; }
-    H2cClientBuilder& max_concurrent_streams(uint32_t v)  { m_config.max_concurrent_streams = v; return *this; }
-    H2cClientBuilder& initial_window_size(uint32_t v)    { m_config.initial_window_size = v; return *this; }
-    H2cClientBuilder& max_frame_size(uint32_t v)         { m_config.max_frame_size = v; return *this; }
-    H2cClientBuilder& max_header_list_size(uint32_t v)    { m_config.max_header_list_size = v; return *this; }
-    H2cClientBuilder& ping_enabled(bool v)              { m_config.ping_enabled = v; return *this; }
-    H2cClientBuilder& ping_interval(std::chrono::milliseconds v) { m_config.ping_interval = v; return *this; }
-    H2cClientBuilder& ping_timeout(std::chrono::milliseconds v) { m_config.ping_timeout = v; return *this; }
-    H2cClientBuilder& settings_ack_timeout(std::chrono::milliseconds v) { m_config.settings_ack_timeout = v; return *this; }
-    H2cClientBuilder& graceful_shutdown_rtt(std::chrono::milliseconds v) { m_config.graceful_shutdown_rtt = v; return *this; }
-    H2cClientBuilder& graceful_shutdown_timeout(std::chrono::milliseconds v) { m_config.graceful_shutdown_timeout = v; return *this; }
-    H2cClientBuilder& flow_control_target_window(uint32_t v) { m_config.flow_control_target_window = v; return *this; }
-    H2cClientBuilder& flow_control_strategy(Http2FlowControlStrategy v) {
-        m_config.flow_control_strategy = std::move(v);
-        return *this;
-    }
-    H2cClient<> build() const;
-    H2cClientConfig build_config() const {
-        return Http2Conn::normalize_settings_config(m_config);
-    }
-private:
-    H2cClientConfig m_config;
+    H2cClientBuilder() = default;
+    explicit H2cClientBuilder(H2cClientConfig config)
+        : Http2ClientBuilderBase<H2cClientBuilder, H2cClientConfig>(std::move(config)) {}
+    H2cClientBuilder& prior_knowledge(bool v = true) { this->m_config.prior_knowledge = v; return *this; }
+    H2cClient build() const;
 };
 
 // Forward declarations
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 class H2cUpgradeAwaitable;
 
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 struct H2cUpgradeMachine;
 
 /**
  * @brief H2c 客户端 (HTTP/2 over cleartext)
  */
-template<RingBufferBackendStrategy Strategy>
 class H2cClient
 {
 public:
@@ -165,7 +129,7 @@ public:
         }
         const IPType ip_type = resolved->is_ipv6() ? IPType::IPV6 : IPType::IPV4;
         m_socket = std::make_unique<AsyncTcpSocket>(ip_type);
-        m_ring_buffer = std::make_unique<RingBuffer<Strategy, std::dynamic_extent>>(m_ring_buffer_size);
+        m_ring_buffer = std::make_unique<Http2RingBuffer>(m_ring_buffer_size);
         auto r = m_socket->option().handle_non_block();
         if (!r) {
             m_socket.reset();
@@ -203,7 +167,7 @@ public:
         if (!m_socket || !m_ring_buffer || !m_scheduler) {
             return false;
         }
-        m_conn = std::make_unique<Http2ConnImpl<AsyncTcpSocket, Strategy>>(
+        m_conn = std::make_unique<Http2ConnImpl<AsyncTcpSocket>>(
             std::move(*m_socket), std::move(*m_ring_buffer));
         m_socket.reset();
         m_ring_buffer.reset();
@@ -243,7 +207,7 @@ public:
         return true;
     }
 
-    H2cUpgradeAwaitable<Strategy> upgrade(const std::string& path = "/");
+    H2cUpgradeAwaitable upgrade(const std::string& path = "/");
     Http2Stream::ptr upgrade_stream() const { return m_upgrade_stream; }
     uint32_t next_stream_id() const noexcept { return m_next_stream_id; }
     Http2Stream::ptr get(const std::string& path);
@@ -253,11 +217,11 @@ public:
     Task<std::expected<bool, Http2Error>> shutdown();
 
     bool is_upgraded() const { return m_upgraded; }
-    Http2ConnImpl<AsyncTcpSocket, Strategy>* get_conn() { return m_conn.get(); }
+    Http2ConnImpl<AsyncTcpSocket>* get_conn() { return m_conn.get(); }
 
 private:
-    friend struct H2cUpgradeMachine<Strategy>;
-    friend class H2cUpgradeAwaitable<Strategy>;
+    friend struct H2cUpgradeMachine;
+    friend class H2cUpgradeAwaitable;
 
     H2cClientConfig m_config;
     std::string m_host;
@@ -267,12 +231,11 @@ private:
     uint32_t m_next_stream_id = 1;
     Scheduler* m_scheduler = nullptr;
     std::unique_ptr<AsyncTcpSocket> m_socket;
-    std::unique_ptr<RingBuffer<Strategy, std::dynamic_extent>> m_ring_buffer;
-    std::unique_ptr<Http2ConnImpl<AsyncTcpSocket, Strategy>> m_conn;
+    std::unique_ptr<Http2RingBuffer> m_ring_buffer;
+    std::unique_ptr<Http2ConnImpl<AsyncTcpSocket>> m_conn;
     Http2Stream::ptr m_upgrade_stream;
     std::optional<Http2SettingsFrame> m_pending_peer_settings;
     bool m_upgraded;
-    std::expected<bool, Http2Error> m_upgrade_result{true};
     std::expected<bool, Http2Error> m_shutdown_result{true};
 };
 
@@ -280,11 +243,10 @@ private:
  * @brief H2c 升级状态机
  * @details IO 顺序：SEND upgrade → RECV 101 → SEND preface+settings → RECV settings → SEND ACK
  */
-template<RingBufferBackendStrategy Strategy>
 struct H2cUpgradeMachine {
     using result_type = std::expected<bool, Http2Error>;
 
-    explicit H2cUpgradeMachine(H2cClient<Strategy>& client, const std::string& path)
+    explicit H2cUpgradeMachine(H2cClient& client, const std::string& path)
         : m_client(&client)
         , m_ring_buffer(client.m_ring_buffer.get())
     {
@@ -626,8 +588,8 @@ private:
         return true;
     }
 
-    H2cClient<Strategy>* m_client = nullptr;
-    RingBuffer<Strategy, std::dynamic_extent>* m_ring_buffer = nullptr;
+    H2cClient* m_client = nullptr;
+    Http2RingBuffer* m_ring_buffer = nullptr;
     Phase m_phase = Phase::kSendUpgrade;
     size_t m_send_offset = 0;
     std::string m_upgrade_request_buf;
@@ -639,14 +601,13 @@ private:
     std::optional<result_type> m_result;
 };
 
-inline H2cClient<> H2cClientBuilder::build() const {
-    return H2cClient<>(Http2Conn::normalize_settings_config(m_config));
+inline H2cClient H2cClientBuilder::build() const {
+    return H2cClient(Http2Conn::normalize_settings_config(m_config));
 }
 
 // ============== get() / post() ==============
 
-template<RingBufferBackendStrategy Strategy>
-inline Http2Stream::ptr H2cClient<Strategy>::get(const std::string& path) {
+inline Http2Stream::ptr H2cClient::get(const std::string& path) {
     if (m_scheduler != galay::kernel::detail::current_scheduler()) {
         return nullptr;
     }
@@ -661,6 +622,9 @@ inline Http2Stream::ptr H2cClient<Strategy>::get(const std::string& path) {
     auto* mgr = m_conn->stream_manager();
     auto stream = mgr->allocate_stream();
     m_next_stream_id = mgr->next_local_stream_id_value();
+    if (!stream) {
+        return nullptr;
+    }
     std::vector<Http2HeaderField> headers;
     headers.reserve(4);
     headers.push_back({":method", "GET"});
@@ -674,8 +638,7 @@ inline Http2Stream::ptr H2cClient<Strategy>::get(const std::string& path) {
     return stream;
 }
 
-template<RingBufferBackendStrategy Strategy>
-inline Http2Stream::ptr H2cClient<Strategy>::post(const std::string& path,
+inline Http2Stream::ptr H2cClient::post(const std::string& path,
                                                   const std::string& body,
                                                   const std::string& content_type) {
     if (m_scheduler != galay::kernel::detail::current_scheduler()) {
@@ -692,6 +655,9 @@ inline Http2Stream::ptr H2cClient<Strategy>::post(const std::string& path,
     auto* mgr = m_conn->stream_manager();
     auto stream = mgr->allocate_stream();
     m_next_stream_id = mgr->next_local_stream_id_value();
+    if (!stream) {
+        return nullptr;
+    }
     std::vector<Http2HeaderField> headers;
     headers.reserve(5);
     headers.push_back({":method", "POST"});
@@ -711,8 +677,7 @@ inline Http2Stream::ptr H2cClient<Strategy>::post(const std::string& path,
     return stream;
 }
 
-template<RingBufferBackendStrategy Strategy>
-inline Task<std::expected<bool, Http2Error>> H2cClient<Strategy>::shutdown() {
+inline Task<std::expected<bool, Http2Error>> H2cClient::shutdown() {
     if (m_scheduler && m_scheduler != galay::kernel::detail::current_scheduler()) {
         co_return std::unexpected(Http2Error(Http2ErrorCode::kInternalError, "wrong I/O scheduler"));
     }

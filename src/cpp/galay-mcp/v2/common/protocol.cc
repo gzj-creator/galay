@@ -1,5 +1,4 @@
 #include "protocol.h"
-#include "../../common/mcp_base.h"
 
 #include <streambuf>
 
@@ -133,6 +132,16 @@ std::expected<std::string, McpError> ListResult::encode() const {
 
 std::expected<std::string, McpError> JsonRpcRequest::encode() const {
     return serialize_checked(*this);
+}
+
+std::expected<std::string, McpError> JsonRpcError::encode() const {
+    return serialize_checked(*this);
+}
+
+std::expected<JsonRpcError, McpError> JsonRpcError::decode(const json::Json& element) {
+    auto value = json::decode<JsonRpcError>(element);
+    if (!value) return std::unexpected(McpError::invalid_message(value.error()));
+    return std::move(*value);
 }
 
 std::expected<std::string, McpError> make_request_params(const RequestMeta& meta) {
@@ -345,7 +354,7 @@ std::expected<ParsedResponse, McpError> parse_response_doc(const json::Json& doc
         if (!type) return std::unexpected(McpError::invalid_response(type.error()));
         parsed.response.result = std::move(result_slice);
     } else {
-        auto error = json::decode<galay::mcp::JsonRpcError>(error_slice);
+        auto error = json::decode<JsonRpcError>(error_slice);
         if (!error) return std::unexpected(McpError::invalid_response(error.error()));
         parsed.response.error = std::move(error_slice);
     }
@@ -378,7 +387,7 @@ std::expected<std::string, McpError> make_error_response(
     std::string_view message,
     std::optional<std::string_view> details)
 {
-    galay::mcp::JsonRpcError error;
+    JsonRpcError error;
     error.code = code;
     error.message = std::string(message);
     if (details) {
@@ -404,7 +413,7 @@ std::expected<std::string, McpError> make_unsupported_protocol_version_response(
         {"requested", json::RawValue{std::move(*requested_value)}},
         {"supported", json::RawValue{std::move(*supported_value)}}});
     if (!data) return std::unexpected(McpError::invalid_message(data.error()));
-    galay::mcp::JsonRpcError error;
+    JsonRpcError error;
     error.code = ErrorCodes::UNSUPPORTED_PROTOCOL_VERSION;
     error.message = "Unsupported protocol version";
     error.data = std::move(*data);

@@ -11,10 +11,13 @@
 #ifndef GALAY_MYSQL_PACKET_H
 #define GALAY_MYSQL_PACKET_H
 
-#include <string>
-#include <vector>
 #include <cstdint>
+#include <expected>
 #include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+#include "../base/mysql_error.h"
 #include "../base/mysql_value.h"
 
 namespace galay::mysql::protocol
@@ -115,11 +118,78 @@ enum ServerStatusFlags : uint16_t
  */
 enum CharacterSet : uint8_t
 {
+    CHARSET_LATIN1_SWEDISH_CI  = 8,   ///< latin1_swedish_ci
+    CHARSET_ASCII_GENERAL_CI   = 11,  ///< ascii_general_ci
+    CHARSET_GBK_CHINESE_CI     = 28,  ///< gbk_chinese_ci
     CHARSET_UTF8_GENERAL_CI    = 33,  ///< utf8_general_ci
     CHARSET_UTF8MB4_GENERAL_CI = 45,  ///< utf8mb4_general_ci
-    CHARSET_UTF8MB4_0900_AI_CI = 255, ///< utf8mb4_0900_ai_ci (MySQL 8.0默认)
+    CHARSET_UTF8MB4_BIN        = 46,  ///< utf8mb4_bin
     CHARSET_BINARY             = 63,  ///< binary
+    CHARSET_UTF8MB4_UNICODE_CI = 224, ///< utf8mb4_unicode_ci
+    CHARSET_UTF8MB4_0900_AI_CI = 255, ///< utf8mb4_0900_ai_ci (MySQL 8.0默认)
 };
+
+[[nodiscard]] constexpr bool ascii_iequals_charset(std::string_view lhs, std::string_view rhs) noexcept
+{
+    if (lhs.size() != rhs.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < lhs.size(); ++i) {
+        char a = lhs[i];
+        char b = rhs[i];
+        if (a >= 'A' && a <= 'Z') {
+            a = static_cast<char>(a - 'A' + 'a');
+        }
+        if (b >= 'A' && b <= 'Z') {
+            b = static_cast<char>(b - 'A' + 'a');
+        }
+        if (a != b) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] inline std::expected<uint8_t, MysqlError> resolve_charset_id(std::string_view charset)
+{
+    if (ascii_iequals_charset(charset, "utf8mb4") ||
+        ascii_iequals_charset(charset, "utf8mb4_general_ci")) {
+        return CHARSET_UTF8MB4_GENERAL_CI;
+    }
+    if (ascii_iequals_charset(charset, "utf8mb4_0900_ai_ci")) {
+        return CHARSET_UTF8MB4_0900_AI_CI;
+    }
+    if (ascii_iequals_charset(charset, "utf8mb4_unicode_ci")) {
+        return CHARSET_UTF8MB4_UNICODE_CI;
+    }
+    if (ascii_iequals_charset(charset, "utf8mb4_bin")) {
+        return CHARSET_UTF8MB4_BIN;
+    }
+    if (ascii_iequals_charset(charset, "utf8") ||
+        ascii_iequals_charset(charset, "utf8mb3") ||
+        ascii_iequals_charset(charset, "utf8_general_ci") ||
+        ascii_iequals_charset(charset, "utf8mb3_general_ci")) {
+        return CHARSET_UTF8_GENERAL_CI;
+    }
+    if (ascii_iequals_charset(charset, "binary")) {
+        return CHARSET_BINARY;
+    }
+    if (ascii_iequals_charset(charset, "latin1") ||
+        ascii_iequals_charset(charset, "latin1_swedish_ci")) {
+        return CHARSET_LATIN1_SWEDISH_CI;
+    }
+    if (ascii_iequals_charset(charset, "ascii") ||
+        ascii_iequals_charset(charset, "ascii_general_ci")) {
+        return CHARSET_ASCII_GENERAL_CI;
+    }
+    if (ascii_iequals_charset(charset, "gbk") ||
+        ascii_iequals_charset(charset, "gbk_chinese_ci")) {
+        return CHARSET_GBK_CHINESE_CI;
+    }
+    return std::unexpected(MysqlError(
+        MysqlErrorType::kInvalidParam,
+        "Unsupported MySQL charset: " + std::string(charset)));
+}
 
 // ======================== 数据包结构 ========================
 
@@ -225,19 +295,6 @@ struct ColumnDefinitionPacket
     uint16_t flags = 0;         ///< 列标志
     uint8_t column_type = 0;    ///< 列类型
     uint8_t decimals = 0;       ///< 小数位数
-};
-
-/**
- * @brief 结果集包（解析后的完整结果）
- * @details 包含列定义和行数据的完整结果集
- */
-struct ResultSetPacket
-{
-    uint64_t column_count = 0;                              ///< 列数
-    std::vector<ColumnDefinitionPacket> columns;            ///< 列定义列表
-    std::vector<std::vector<std::optional<std::string>>> rows; ///< 行数据（每行每列的值）
-    uint16_t status_flags = 0;                              ///< 服务器状态标志（来自最后的OK/EOF包）
-    uint16_t warnings = 0;                                  ///< 警告数
 };
 
 /**

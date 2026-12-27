@@ -565,7 +565,7 @@ Http2ErrorCode Http2WindowUpdateFrame::parse_payload(const uint8_t* data, size_t
                                (static_cast<uint32_t>(data[2]) << 8) |
                                static_cast<uint32_t>(data[3])) & 0x7FFFFFFF;
 
-    if (m_window_size_increment == 0) {
+    if (m_window_size_increment == 0 && m_header.stream_id == 0) {
         return Http2ErrorCode::kProtocolError;
     }
 

@@ -12,6 +12,23 @@ constexpr auto reflect_fields(std::type_identity<ArgumentsFields>) {
         json::FieldPolicy{.optional = true, .object_only = true}));
 }
 
+struct ResourceParams {
+    std::string uri;
+};
+constexpr auto reflect_fields(std::type_identity<ResourceParams>) {
+    return std::make_tuple(json::make_field("uri", &ResourceParams::uri));
+}
+
+struct PromptParams {
+    std::string name;
+    std::optional<std::string> arguments;
+};
+constexpr auto reflect_fields(std::type_identity<PromptParams>) {
+    return std::make_tuple(json::make_field("name", &PromptParams::name),
+        json::make_field("arguments", &PromptParams::arguments,
+            json::FieldPolicy{.raw = true, .omit_empty = true}));
+}
+
 constexpr auto reflect_fields(std::type_identity<Implementation>) {
     return std::make_tuple(json::make_field("name", &Implementation::name),
         json::make_field("version", &Implementation::version),
@@ -186,6 +203,11 @@ constexpr auto reflect_fields(std::type_identity<EnvelopeFields>) {
 }
 inline EnvelopeFields to_wire(const JsonRpcRequest& value) {
     return {JSONRPC_VERSION, value.id, value.method, value.params, {}, {}};
+}
+constexpr auto reflect_fields(std::type_identity<JsonRpcError>) {
+    return std::make_tuple(json::make_field("code", &JsonRpcError::code),
+        json::make_field("message", &JsonRpcError::message),
+        json::make_field("data", &JsonRpcError::data, json::FieldPolicy{.raw = true, .omit_empty = true}));
 }
 struct ErrorEnvelopeFields {
     std::string version{JSONRPC_VERSION};

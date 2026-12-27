@@ -5777,7 +5777,8 @@ std::expected<bool, Http2ErrorCode> HpackDecoder::try_decode_indexed_request_tar
             }
         } else {
             seen_regular = true;
-            if (!is_valid_http2_regular_request_header(name, field->value)) {
+            if (!is_valid_http2_regular_request_header(name, field->value) ||
+                name == "host" || name == "content-length") {
                 return false;
             }
             if (name == "if-none-match") {

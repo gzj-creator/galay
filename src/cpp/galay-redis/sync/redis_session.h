@@ -98,9 +98,16 @@ namespace galay::redis
          * @param password 密码
          * @param db_index 数据库索引
          * @param version RESP 协议版本
+         * @param client_name 客户端名称（可选）
          * @return 成功或错误
          */
-        std::expected<void, RedisError> connect(const std::string& ip, int32_t port, const std::string& username, const std::string& password, int32_t db_index, int version);
+        std::expected<void, RedisError> connect(const std::string& ip,
+                                                int32_t port,
+                                                const std::string& username,
+                                                const std::string& password,
+                                                int32_t db_index,
+                                                int version,
+                                                std::string_view client_name = {});
 
         /**
          * @brief 断开连接

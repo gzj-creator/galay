@@ -173,7 +173,7 @@ void test_fragmented_text_validates_whole_utf8()
         std::string message;
         WsOpcode opcode = WsOpcode::Close;
         galay::websocket::detail::WsMessageReadState state(
-            ring, setting, message, opcode, true, false, nullptr);
+            ring, setting, message, opcode, true);
 
         check(state.parse_from_buffer(), "fragmented split UTF-8 should complete");
         const auto result = state.take_result();
@@ -193,7 +193,7 @@ void test_fragmented_text_validates_whole_utf8()
         std::string message;
         WsOpcode opcode = WsOpcode::Close;
         galay::websocket::detail::WsMessageReadState state(
-            ring, setting, message, opcode, true, false, nullptr);
+            ring, setting, message, opcode, true);
 
         check(state.parse_from_buffer(), "fragmented invalid UTF-8 should complete with an error");
         const auto result = state.take_result();
@@ -871,7 +871,7 @@ void test_echo_zero_copy_wrapped_header_and_gates()
         write_all(ring, encoded);
         ring.consume(10);
 
-        auto read_iovs = galay::http::borrow_read_iovecs(ring);
+        auto read_iovs = galay::kernel::borrow_read_iovecs(ring);
         galay::websocket::detail::WsConsumeFastPathView view;
         check(galay::websocket::detail::bind_ws_consume_fast_path_view(
                   read_iovs.data(), read_iovs.size(), true, view),
@@ -1056,14 +1056,14 @@ void test_multi_read_frame_limits_and_standalone_reader_lifetime()
         galay::websocket::detail::WsFrameReadState state(ring, limit_setting, frame, true);
 
         check(state.prepare_recv_window(), "prepare_recv_window chunk 1");
-        const auto w1 = galay::http::borrow_write_iovecs(ring);
+        const auto w1 = galay::kernel::borrow_write_iovecs(ring);
         check(!w1.empty() && w1[0].iov_len >= 66, "write iovec chunk 1");
         std::memcpy(w1[0].iov_base, exact_wire.data(), 66);
         state.on_bytes_received(66);
         check(!state.parse_from_buffer(), "partial 100-byte frame should wait for more data");
 
         check(state.prepare_recv_window(), "prepare_recv_window chunk 2");
-        const auto write_iovs = galay::http::borrow_write_iovecs(ring);
+        const auto write_iovs = galay::kernel::borrow_write_iovecs(ring);
         check(!write_iovs.empty() && write_iovs[0].iov_len >= 40, "write iovec space");
         std::memcpy(write_iovs[0].iov_base, exact_wire.data() + 66, 40);
         state.on_bytes_received(40);
@@ -1079,15 +1079,15 @@ void test_multi_read_frame_limits_and_standalone_reader_lifetime()
         std::string msg;
         WsOpcode op = WsOpcode::Close;
         galay::websocket::detail::WsMessageReadState state(
-            ring, limit_setting, msg, op, true, false, nullptr);
+            ring, limit_setting, msg, op, true);
 
-        const auto w1 = galay::http::borrow_write_iovecs(ring);
+        const auto w1 = galay::kernel::borrow_write_iovecs(ring);
         check(!w1.empty() && w1[0].iov_len >= 70, "msg write iovec chunk 1");
         std::memcpy(w1[0].iov_base, exact_wire.data(), 70);
         state.on_bytes_received(70);
         check(!state.parse_from_buffer(), "partial 100-byte message should wait for more data");
 
-        const auto write_iovs = galay::http::borrow_write_iovecs(ring);
+        const auto write_iovs = galay::kernel::borrow_write_iovecs(ring);
         std::memcpy(write_iovs[0].iov_base, exact_wire.data() + 70, 36);
         state.on_bytes_received(36);
         check(state.parse_from_buffer(), "complete 100-byte message should finish");
@@ -1101,9 +1101,9 @@ void test_multi_read_frame_limits_and_standalone_reader_lifetime()
         std::string msg;
         WsOpcode op = WsOpcode::Close;
         galay::websocket::detail::WsMessageReadState state(
-            ring, limit_setting, msg, op, true, false, nullptr);
+            ring, limit_setting, msg, op, true);
 
-        const auto w1 = galay::http::borrow_write_iovecs(ring);
+        const auto w1 = galay::kernel::borrow_write_iovecs(ring);
         check(!w1.empty() && w1[0].iov_len >= 60, "over_wire write iovec");
         std::memcpy(w1[0].iov_base, over_wire.data(), 60);
         state.on_bytes_received(60);
@@ -1144,7 +1144,7 @@ void test_multi_read_frame_limits_and_standalone_reader_lifetime()
             using ReadOp = decltype(std::declval<WsReader&>().get_message(message, opcode));
             std::optional<ReadOp> op;
             {
-                WsReader temp_reader(ring, WsReaderSetting(), sock, true, false);
+                WsReader temp_reader(ring, WsReaderSetting(), sock, true);
                 op.emplace(temp_reader.get_message(message, opcode));
             }
             auto res = co_await std::move(*op);
@@ -1423,6 +1423,260 @@ int main()
     test_echo_interleaved_ping_during_fragmentation();
     test_multi_read_frame_limits_and_standalone_reader_lifetime();
     test_session_upgrade_teardown_and_writer_slot_lifecycle();
+
+    // R1-34: get_frame() RFC 6455 fragmentation across Text & Binary + outbound Close validation
+    {
+        WsRingBuffer ring(1024);
+        WsReaderSetting setting;
+        auto progress = std::make_shared<galay::websocket::detail::WsFragmentProgress>();
+
+        // 1) Stray Continuation without active fragmented message -> kWsProtocolError
+        const std::string stray_cont = encode_masked_frame(WsOpcode::Continuation, "stray", true);
+        check(ring.try_write_batch(stray_cont.data(), stray_cont.size()) == stray_cont.size(),
+              "seed stray continuation failed");
+        WsFrame f_out;
+        {
+            galay::websocket::detail::WsFrameReadState st(ring, setting, f_out, true, progress);
+            check(st.parse_from_buffer(), "stray continuation must fail immediately");
+            auto res = st.take_result();
+            check(!res.has_value() && res.error().code() == kWsProtocolError,
+                  "stray continuation in get_frame() must report kWsProtocolError");
+        }
+
+        // 2) Binary(fin=0) followed by interleaved Text(fin=1) -> kWsProtocolError
+        const std::string bin_frag = encode_masked_frame(WsOpcode::Binary, "bin-part1", false) +
+                                     encode_masked_frame(WsOpcode::Text, "interleaved-text", true);
+        check(ring.try_write_batch(bin_frag.data(), bin_frag.size()) == bin_frag.size(),
+              "seed binary fragmentation failed");
+        {
+            galay::websocket::detail::WsFrameReadState st1(ring, setting, f_out, true, progress);
+            check(st1.parse_from_buffer() && st1.take_result().value_or(false),
+                  "first Binary(fin=0) frame must parse");
+            galay::websocket::detail::WsFrameReadState st2(ring, setting, f_out, true, progress);
+            check(st2.parse_from_buffer(), "interleaved Text during Binary(fin=0) must fail");
+            auto res2 = st2.take_result();
+            check(!res2.has_value() && res2.error().code() == kWsProtocolError,
+                  "interleaved Text during Binary(fin=0) must report kWsProtocolError");
+        }
+
+        // 3) Text(fin=0) -> interleaved Close(fin=1) -> interleaved Text(fin=1) must NOT reset fragmentation state
+        progress->reset();
+        const std::string close_interleaved =
+            encode_masked_frame(WsOpcode::Text, "txt-part1", false) +
+            encode_masked_frame(WsOpcode::Close, "", true) +
+            encode_masked_frame(WsOpcode::Text, "bad-after-close", true);
+        check(ring.try_write_batch(close_interleaved.data(), close_interleaved.size()) ==
+                  close_interleaved.size(),
+              "seed close-interleaved sequence failed");
+        {
+            galay::websocket::detail::WsFrameReadState s1(ring, setting, f_out, true, progress);
+            check(s1.parse_from_buffer() && s1.take_result().value_or(false), "txt-part1 ok");
+            galay::websocket::detail::WsFrameReadState s2(ring, setting, f_out, true, progress);
+            check(s2.parse_from_buffer() && s2.take_result().value_or(false) &&
+                      f_out.header.opcode == WsOpcode::Close,
+                  "interleaved Close control frame ok");
+            galay::websocket::detail::WsFrameReadState s3(ring, setting, f_out, true, progress);
+            check(s3.parse_from_buffer(), "Text after interleaved Close must still fail");
+            auto r3 = s3.take_result();
+            check(!r3.has_value() && r3.error().code() == kWsProtocolError,
+                  "interleaved Close must not reset active get_frame() fragmentation");
+        }
+
+        // 4) Outbound send_close / send_frame(Close) rejects 1005/1006/1015 and invalid UTF-8 reason
+        AsyncTcpSocket dummy_sock;
+        WsWriter out_writer(WsWriterSetting::by_server(), dummy_sock);
+        for (WsCloseCode bad : {WsCloseCode::NoStatusReceived, WsCloseCode::AbnormalClosure, WsCloseCode::TlsHandshake}) {
+            auto op_a = out_writer.send_close(bad, "bad");
+            auto op_b = out_writer.send_close(bad, std::string_view("bad"));
+            check(op_a.await_ready() && op_b.await_ready(),
+                  "forbidden outbound close code must fail immediately");
+        }
+        auto bad_utf8_close = out_writer.send_close(WsCloseCode::Normal, std::string("\xFF\xFE", 2));
+        WsFrame one_byte_close(WsOpcode::Close, std::string("X"), true);
+        auto bad_len_close = out_writer.send_frame(one_byte_close);
+        check(bad_utf8_close.await_ready() && bad_len_close.await_ready(),
+              "invalid UTF-8 reason and 1-byte outbound close must fail immediately");
+    }
+
+    // R1-33: Live mid-frame TCP send timeout (m_sent_bytes > 0) must poison write stream
+    {
+        int pfds[2]{-1, -1};
+        check(::socketpair(AF_UNIX, SOCK_STREAM, 0, pfds) == 0, "poison socketpair failed");
+        int sndbuf = 4096;
+        (void)::setsockopt(pfds[0], SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+        int rcvbuf = 4096;
+        (void)::setsockopt(pfds[1], SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+
+        galay::kernel::Runtime prt = galay::kernel::RuntimeBuilder()
+            .io_scheduler_count(1)
+            .parallel_scheduler_count(0)
+            .build();
+        check(prt.start().has_value(), "poison runtime start failed");
+
+        bool poison_ok = false;
+        auto pjoin = prt.spawn_io([fd = pfds[0]]() -> galay::kernel::Task<bool> {
+            AsyncTcpSocket psock(::GHandle{.fd = fd});
+            if (!psock.option().handle_non_block()) {
+                (void)co_await psock.close();
+                co_return false;
+            }
+            WsConn conn(std::move(psock), true);
+            auto w1 = conn.get_writer(WsWriterSetting::by_server());
+            // Socket starts empty so writev writes >0 bytes before filling send buffer and timing out!
+            auto r1 = co_await w1.send_binary(std::string(4 * 1024 * 1024, 'P'))
+                .timeout(std::chrono::milliseconds(40));
+            auto w2 = conn.get_writer(WsWriterSetting::by_server());
+            auto r2 = co_await w2.send_text("must-fail-poisoned");
+            auto closed = co_await conn.close();
+            co_return closed.has_value() &&
+                      !r1.has_value() && r1.error().code() == kWsTimeout &&
+                      !r2.has_value() && r2.error().code() == kWsSendError;
+        }());
+        if (pjoin) {
+            auto j = pjoin->join();
+            poison_ok = j.has_value() && *j;
+        }
+        prt.stop();
+        ::close(pfds[1]);
+        check(poison_ok, "mid-frame write timeout must poison WsConn write stream");
+    }
+
+    // R1-53: Monotonic pong_deadline in read_message_with_heartbeat when peer trickles incoming Ping frames
+    {
+        int hfds[2]{-1, -1};
+        check(::socketpair(AF_UNIX, SOCK_STREAM, 0, hfds) == 0, "heartbeat trickle socketpair failed");
+#ifdef SO_NOSIGPIPE
+        int one = 1;
+        (void)::setsockopt(hfds[1], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+        std::atomic<bool> stop_peer{false};
+        std::thread peer([&] {
+            std::string pending;
+            WsFrame ping_from_srv;
+            if (!read_unmasked_frame(hfds[1], pending, ping_from_srv) ||
+                ping_from_srv.header.opcode != WsOpcode::Ping) {
+                return;
+            }
+            int send_flags = 0;
+#ifdef MSG_NOSIGNAL
+            send_flags |= MSG_NOSIGNAL;
+#endif
+            // Trickle incoming Ping frames every 15ms without ever replying Pong!
+            for (int i = 0; i < 10 && !stop_peer.load(std::memory_order_acquire); ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                if (stop_peer.load(std::memory_order_acquire)) {
+                    break;
+                }
+                const std::string p = encode_masked_frame(WsOpcode::Ping, "trickle");
+                if (::send(hfds[1], p.data(), p.size(), send_flags) <= 0) {
+                    break;
+                }
+            }
+        });
+
+        galay::kernel::Runtime hrt = galay::kernel::RuntimeBuilder()
+            .io_scheduler_count(1)
+            .parallel_scheduler_count(0)
+            .build();
+        check(hrt.start().has_value(), "heartbeat trickle runtime start failed");
+
+        bool deadline_fired = false;
+        auto hjoin = hrt.spawn_io([fd = hfds[0]]() -> galay::kernel::Task<bool> {
+            AsyncTcpSocket hsock(::GHandle{.fd = fd});
+            if (!hsock.option().handle_non_block()) {
+                (void)co_await hsock.close();
+                co_return false;
+            }
+            WsConn conn(std::move(hsock), true);
+            WsHeartbeatConfig hb;
+            hb.ping_interval = std::chrono::milliseconds(30);
+            hb.pong_timeout = std::chrono::milliseconds(60);
+            hb.auto_reply_pong = true;
+            hb.close_on_timeout = false;
+
+            std::string msg;
+            WsOpcode op = WsOpcode::Close;
+            const auto t0 = std::chrono::steady_clock::now();
+            auto res = co_await conn.read_message_with_heartbeat(msg, op, hb);
+            const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+            auto closed = co_await conn.close();
+            co_return closed.has_value() &&
+                      res.has_value() && !res->has_value() &&
+                      res->error().code() == kWsTimeout &&
+                      elapsed_ms < 220;
+        }());
+        if (hjoin) {
+            auto j = hjoin->join();
+            deadline_fired = j.has_value() && *j;
+        }
+        stop_peer.store(true, std::memory_order_release);
+        hrt.stop();
+        peer.join();
+        ::close(hfds[1]);
+        check(deadline_fired, "incoming Ping trickle must not reset monotonic pong_deadline");
+    }
+
+    // R1-68 & R1-103: Dead WsWriterSetting knobs deleted, string_view generate_accept_key, and WsSession heartbeat writer reuse
+    static_assert(![]<typename T = WsWriterSetting> {
+        return requires(T s) { s.max_frame_size; } || requires(T s) { s.auto_fragment; };
+    }());
+    {
+        const std::string_view padded_key = "prefix:dGhlIHNhbXBsZSBub25jZQ==:suffix";
+        const std::string_view sliced_key = padded_key.substr(7, 24);
+        check(WsUpgrade::generate_accept_key(sliced_key) == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=",
+              "WsUpgrade::generate_accept_key must accept non-null-terminated string_view slice");
+    }
+    {
+        int sfds[2]{-1, -1};
+        check(::socketpair(AF_UNIX, SOCK_STREAM, 0, sfds) == 0, "socketpair session heartbeat failed");
+        std::thread srv_peer([peer_fd = sfds[1]] {
+            const std::string ping_wire = WsFrameParser::to_bytes(WsFrameParser::create_ping_frame("hb-ping"), false);
+            const std::string text_wire = WsFrameParser::to_bytes(WsFrameParser::create_text_frame("hb-done"), false);
+            send_all_fd(peer_fd, ping_wire + text_wire);
+            char drain[256];
+            (void)::recv(peer_fd, drain, sizeof(drain), 0);
+        });
+
+        galay::kernel::Runtime srt = galay::kernel::RuntimeBuilder()
+            .io_scheduler_count(1)
+            .parallel_scheduler_count(0)
+            .build();
+        check(srt.start().has_value(), "session heartbeat runtime start failed");
+
+        bool reused_writer_ok = false;
+        auto sjoin = srt.spawn_io([fd = sfds[0]]() -> galay::kernel::Task<bool> {
+            AsyncTcpSocket ssock(::GHandle{.fd = fd});
+            if (!ssock.option().handle_non_block()) {
+                (void)co_await ssock.close();
+                co_return false;
+            }
+            WsSession session(ssock, *WsUrl::parse("ws://127.0.0.1:8080/ws"), WsWriterSetting::by_client());
+            session.m_upgraded = true;
+            std::string msg;
+            WsOpcode op = WsOpcode::Close;
+            WsHeartbeatConfig hb;
+            hb.ping_interval = std::chrono::milliseconds(500);
+            hb.pong_timeout = std::chrono::milliseconds(500);
+            hb.auto_reply_pong = true;
+            auto res = co_await session.read_message_with_heartbeat(msg, op, hb);
+            const uint64_t sends_on_member_writer =
+                session.get_writer().m_operation_counters.send_awaitables_started;
+            auto closed = co_await ssock.close();
+            co_return closed.has_value() &&
+                      res.has_value() && *res &&
+                      op == WsOpcode::Text && msg == "hb-done" &&
+                      sends_on_member_writer == 1;
+        }());
+        if (sjoin) {
+            auto j = sjoin->join();
+            reused_writer_ok = j.has_value() && *j;
+        }
+        srt.stop();
+        srv_peer.join();
+        ::close(sfds[1]);
+        check(reused_writer_ok, "WsSession::read_message_with_heartbeat must reuse member m_writer");
+    }
 
     std::cout << "T7-WsProtocolBoundaries PASS\n";
     return 0;

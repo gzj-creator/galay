@@ -6,6 +6,8 @@
 #ifndef GALAY_POSTGRES_VALUE_H
 #define GALAY_POSTGRES_VALUE_H
 
+#include "../../galay-utils/buffer/result_arena.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -20,84 +22,6 @@ namespace galay::postgres
 {
 
 class PostgresResultSet;
-
-namespace detail
-{
-
-struct PostgresArenaCell
-{
-    uint32_t block_idx = 0;
-    uint32_t offset = 0;
-    uint32_t length = 0;
-    bool is_null = true;
-};
-
-struct PostgresResultArena
-{
-    std::vector<std::string> blocks;
-    std::vector<PostgresArenaCell> cells;
-    size_t next_block_capacity = 4096;
-
-    void reserve_cells(size_t total_cells)
-    {
-        if (cells.capacity() < total_cells) {
-            cells.reserve(total_cells);
-        }
-    }
-
-    void append_null()
-    {
-        cells.push_back(PostgresArenaCell{0, 0, 0, true});
-    }
-
-    void append_bytes(const char* data, size_t len)
-    {
-        if (len == 0) {
-            cells.push_back(PostgresArenaCell{0, 0, 0, false});
-            return;
-        }
-        if (blocks.empty() || blocks.back().size() + len > blocks.back().capacity()) {
-            const size_t cap = len > next_block_capacity ? len : next_block_capacity;
-            std::string block;
-            block.reserve(cap);
-            blocks.push_back(std::move(block));
-            if (next_block_capacity < (1ULL << 20)) {
-                next_block_capacity <<= 1;
-            }
-        }
-        std::string& cur = blocks.back();
-        const uint32_t block_idx = static_cast<uint32_t>(blocks.size() - 1);
-        const uint32_t offset = static_cast<uint32_t>(cur.size());
-        cur.append(data, len);
-        cells.push_back(PostgresArenaCell{block_idx, offset, static_cast<uint32_t>(len), false});
-    }
-
-    [[nodiscard]] std::string_view cell_view(const PostgresArenaCell& cell) const noexcept
-    {
-        if (cell.is_null || cell.length == 0) {
-            return {};
-        }
-        const std::string& blk = blocks[cell.block_idx];
-        return std::string_view(blk.data() + cell.offset, cell.length);
-    }
-
-    [[nodiscard]] std::unique_ptr<PostgresResultArena> clone() const
-    {
-        auto copy = std::make_unique<PostgresResultArena>();
-        copy->blocks.reserve(blocks.size());
-        for (const auto& blk : blocks) {
-            std::string dup;
-            dup.reserve(blk.size());
-            dup.assign(blk.data(), blk.size());
-            copy->blocks.push_back(std::move(dup));
-        }
-        copy->cells = cells;
-        copy->next_block_capacity = next_block_capacity;
-        return copy;
-    }
-};
-
-} // namespace detail
 
 enum class PostgresOid : uint32_t
 {
@@ -185,7 +109,7 @@ public:
 private:
     friend class PostgresResultSet;
 
-    PostgresRow(const detail::PostgresResultArena* arena,
+    PostgresRow(const galay::utils::ResultArena* arena,
                 uint32_t cell_offset,
                 uint32_t col_count) noexcept
         : m_arena(arena)
@@ -197,7 +121,7 @@ private:
 
     void ensure_materialized() const noexcept;
 
-    const detail::PostgresResultArena* m_arena = nullptr;
+    const galay::utils::ResultArena* m_arena = nullptr;
     uint32_t m_cell_offset = 0;
     uint32_t m_col_count = 0;
     mutable bool m_values_materialized = true;
@@ -239,13 +163,13 @@ public:
     [[nodiscard]] uint64_t affected_rows() const noexcept { return m_affected_rows; }
     [[nodiscard]] bool has_result_set() const noexcept { return !fields().empty(); }
 
-    detail::PostgresResultArena& ensure_arena();
+    galay::utils::ResultArena& ensure_arena();
     void commit_arena_row(uint32_t cell_offset, uint32_t col_count);
 
 private:
     void materialize_owned_fields();
 
-    std::unique_ptr<detail::PostgresResultArena> m_arena;
+    std::unique_ptr<galay::utils::ResultArena> m_arena;
     std::shared_ptr<const std::vector<PostgresField>> m_shared_fields;
     std::vector<PostgresField> m_fields;
     std::vector<PostgresRow> m_rows;

@@ -140,6 +140,12 @@ public:
      */
     int add_file_watch(IOController* controller);
     /**
+     * @brief 在主锚点监控 fd 变更后重绑注册槽位与剩余 EVFILT_VNODE 的 udata
+     * @param controller IO 控制器
+     * @return 0=成功，<0=负 errno
+     */
+    int rebind_vnode_watches(IOController* controller);
+    /**
      * @brief 注册 sendfile 等待；1=立即完成，0=已登记，<0=错误
      * @param controller IO 控制器
      * @return int 操作结果

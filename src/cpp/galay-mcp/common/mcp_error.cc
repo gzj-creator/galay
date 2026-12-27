@@ -1,5 +1,5 @@
 #include "mcp_error.h"
-#include "mcp_base.h"
+#include "../v2/common/protocol.h"
 #include <sstream>
 
 namespace galay::mcp {
@@ -16,20 +16,20 @@ std::string McpError::to_string() const {
 int McpError::to_json_rpc_error_code() const {
     switch (m_code) {
         case McpErrorCode::kParseError:
-            return ErrorCodes::PARSE_ERROR;
+            return v2::ErrorCodes::PARSE_ERROR;
         case McpErrorCode::kInvalidRequest:
-            return ErrorCodes::INVALID_REQUEST;
+            return v2::ErrorCodes::INVALID_REQUEST;
         case McpErrorCode::kMethodNotFound:
         case McpErrorCode::kInvalidMethod:
-            return ErrorCodes::METHOD_NOT_FOUND;
+            return v2::ErrorCodes::METHOD_NOT_FOUND;
         case McpErrorCode::kInvalidTransportMode:
-            return ErrorCodes::INVALID_REQUEST;
+            return v2::ErrorCodes::INVALID_REQUEST;
         case McpErrorCode::kUnauthorized:
-            return ErrorCodes::INVALID_REQUEST;
+            return v2::ErrorCodes::INVALID_REQUEST;
         case McpErrorCode::kPayloadTooLarge:
-            return ErrorCodes::INVALID_REQUEST;
+            return v2::ErrorCodes::INVALID_REQUEST;
         case McpErrorCode::kInvalidParams:
-            return ErrorCodes::INVALID_PARAMS;
+            return v2::ErrorCodes::INVALID_PARAMS;
         case McpErrorCode::kInternalError:
         case McpErrorCode::kToolExecutionFailed:
         case McpErrorCode::kInitializationFailed:
@@ -38,9 +38,9 @@ int McpError::to_json_rpc_error_code() const {
         case McpErrorCode::kTimeout:
         case McpErrorCode::kCancelled:
         case McpErrorCode::kOverload:
-            return ErrorCodes::INTERNAL_ERROR;
+            return v2::ErrorCodes::INTERNAL_ERROR;
         default:
-            return ErrorCodes::INTERNAL_ERROR;
+            return v2::ErrorCodes::INTERNAL_ERROR;
     }
 }
 

@@ -550,7 +550,7 @@ bool test_async_hello3_negotiation()
 
     auto* scheduler = runtime.get_io_scheduler(0);
     auto hello_fn = [&]() -> galay::kernel::Task<bool> {
-        galay::redis::RedisClient<> client(scheduler);
+        galay::redis::RedisClient client(scheduler);
         galay::redis::RedisConnectOptions opts;
         opts.username = "alice";
         opts.password = "secret";
@@ -662,7 +662,7 @@ bool test_async_resp3_attr_push_and_topology()
     auto* scheduler = runtime.get_io_scheduler(0);
     auto resp3_fn = [&]() -> galay::kernel::Task<bool> {
         // 1) Attribute + unsolicited Push skipped during pipeline reply pairing
-        galay::redis::RedisClient<> client(scheduler);
+        galay::redis::RedisClient client(scheduler);
         int push_count = 0;
         client.set_push_handler([&](galay::redis::RedisValue val) {
             if (val.is_push()) {
@@ -834,7 +834,7 @@ bool test_nested_attr_pipeline_closed_rejection_and_reconnect()
 
     auto* scheduler = runtime.get_io_scheduler(0);
     auto taint_fn = [&]() -> galay::kernel::Task<bool> {
-        galay::redis::RedisClient<> client(scheduler);
+        galay::redis::RedisClient client(scheduler);
         galay::redis::RedisCommandBuilder builder;
         const std::string raw_ping = "*1\r\n$4\r\nPING\r\n";
         galay::redis::RedisBorrowedCommand borrowed_ping(raw_ping, 1);

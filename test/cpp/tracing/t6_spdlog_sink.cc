@@ -33,4 +33,15 @@ int main() {
     assert(line.find("trace_id=4bf92f3577b34da6a3ce929d0e0e4736") != std::string::npos);
     assert(line.find("span_id=00f067aa0ba902b7") != std::string::npos);
     assert(line.find("accepted") != std::string::npos);
+
+    stream->str("");
+    stream->clear();
+    sink.write(galay::tracing::LogRecord(
+        galay::tracing::LogLevel::kWarn,
+        "quote\"and\nnewline",
+        {nullptr, 12, nullptr}));
+    logger->flush();
+    const auto escaped = stream->str();
+    assert(escaped.find("file=:12") != std::string::npos);
+    assert(escaped.find("msg=\"quote\\\"and\\nnewline\"") != std::string::npos);
 }

@@ -88,6 +88,12 @@ int main() {
         std::cerr << "[T115] expected task.cc to keep a thread-local TaskState freelist\n";
         return 1;
     }
+    if (!contains_text(task_h_text, "struct TaskCompletionStateBase") ||
+        !contains_text(task_h_text, "struct TaskCompletionState : detail::TaskCompletionStateBase") ||
+        !contains_text(task_h_text, "struct TaskCompletionState<void> : detail::TaskCompletionStateBase")) {
+        std::cerr << "[T115] expected TaskCompletionState<T> and TaskCompletionState<void> to share TaskCompletionStateBase\n";
+        return 1;
+    }
 
     std::cout << "T115-RuntimeTaskStorageSourceCase PASS\n";
     return 0;

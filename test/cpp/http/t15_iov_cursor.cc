@@ -55,6 +55,26 @@ int main() {
         return 1;
     }
 
+    // R1-51 (9): BorrowedIovecs::assign must resolve copy_bounded_iovecs cleanly under two-phase lookup.
+    std::array<struct iovec, 3> raw_iovs{{
+        {.iov_base = first.data(), .iov_len = first.size()},
+        {.iov_base = second.data(), .iov_len = second.size()},
+        {.iov_base = first.data(), .iov_len = 1},
+    }};
+    galay::kernel::BorrowedIovecs<2> borrowed;
+    borrowed.assign(raw_iovs.data(), raw_iovs.size());
+    if (borrowed.size() != 2 ||
+        borrowed[0].iov_base != first.data() || borrowed[0].iov_len != first.size() ||
+        borrowed[1].iov_base != second.data() || borrowed[1].iov_len != second.size()) {
+        std::cerr << "[T45] BorrowedIovecs::assign bounded copy mismatch\n";
+        return 1;
+    }
+    borrowed.assign(nullptr, 2);
+    if (!borrowed.empty() || borrowed.data() != nullptr) {
+        std::cerr << "[T45] BorrowedIovecs::assign(nullptr) must reset to empty\n";
+        return 1;
+    }
+
     std::cout << "T45-IoVecWriteState PASS\n";
     return 0;
 }

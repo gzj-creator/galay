@@ -1,6 +1,7 @@
 #ifndef GALAY_UTILS_SHA1_HPP
 #define GALAY_UTILS_SHA1_HPP
 
+#include "../common/string.hpp"
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -31,7 +32,7 @@ namespace galay::utils
         static std::string hash_hex(const uint8_t* data, size_t length)
         {
             const auto digest = hash(data, length);
-            return to_hex(digest.data(), digest.size());
+            return detail::bytes_to_hex(digest.data(), digest.size());
         }
 
         static std::string hash_hex(const std::string& data)
@@ -171,18 +172,6 @@ namespace galay::utils
             state[2] += c;
             state[3] += d;
             state[4] += e;
-        }
-
-        static inline std::string to_hex(const uint8_t* data, size_t length)
-        {
-            static constexpr char kHexDigits[] = "0123456789abcdef";
-            std::string result;
-            result.resize(length * 2U);
-            for (size_t i = 0; i < length; ++i) {
-                result[i * 2] = kHexDigits[(data[i] >> 4U) & 0x0FU];
-                result[i * 2 + 1] = kHexDigits[data[i] & 0x0FU];
-            }
-            return result;
         }
     };
 }

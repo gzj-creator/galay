@@ -187,25 +187,31 @@ public:
         }
 
         // 解析范围
-        auto ranges = split_ranges(rangesStr);
-        if (ranges.empty() || ranges.size() > kMaxMultipartRanges) {
+        bool split_syntax_ok = true;
+        auto ranges = split_ranges(rangesStr, split_syntax_ok);
+        if (!split_syntax_ok || ranges.empty() || ranges.size() > kMaxMultipartRanges) {
             return result;  // 无效的 Range
         }
 
         // 判断 Range 类型
         if (ranges.size() == 1) {
             // 单个范围
-            auto range = parse_single_range(ranges[0], fileSize);
-            if (range.is_valid()) {
+            bool syntax_ok = false;
+            auto range = parse_single_range(ranges[0], fileSize, syntax_ok);
+            if (syntax_ok && range.is_valid()) {
                 result.type = RangeType::SINGLE_RANGE;
                 result.ranges.push_back(range);
             }
         } else {
-            // 多个范围
+            // 多个范围：任一子范围语法非法时按 RFC 9110 §14.1.2 整体拒绝该 Range 头
             std::vector<HttpRange> parsed_ranges;
             parsed_ranges.reserve(ranges.size());
             for (const auto& r : ranges) {
-                auto range = parse_single_range(r, fileSize);
+                bool syntax_ok = false;
+                auto range = parse_single_range(r, fileSize, syntax_ok);
+                if (!syntax_ok) {
+                    return result;
+                }
                 if (range.is_valid()) {
                     parsed_ranges.push_back(range);
                 }
@@ -332,29 +338,35 @@ private:
      * @param rangesStr Range 字符串
      * @return Range 列表
      */
-    static std::vector<std::string> split_ranges(const std::string& rangesStr)
+    static std::vector<std::string> split_ranges(const std::string& rangesStr, bool& syntax_ok)
     {
+        syntax_ok = true;
         std::vector<std::string> ranges;
-        std::string current;
-        bool inRange = false;
+        size_t start = 0;
+        while (start <= rangesStr.size()) {
+            const size_t comma = rangesStr.find(',', start);
+            const size_t end = (comma == std::string::npos) ? rangesStr.size() : comma;
 
-        for (char c : rangesStr) {
-            if (c == ',') {
-                if (inRange) {
-                    ranges.push_back(current);
-                    current.clear();
-                    inRange = false;
-                }
-            } else if (c != ' ' && c != '\t') {
-                current += c;
-                inRange = true;
+            size_t left = start;
+            while (left < end && (rangesStr[left] == ' ' || rangesStr[left] == '\t')) {
+                ++left;
             }
-        }
+            size_t right = end;
+            while (right > left && (rangesStr[right - 1] == ' ' || rangesStr[right - 1] == '\t')) {
+                --right;
+            }
 
-        if (inRange && !current.empty()) {
-            ranges.push_back(current);
-        }
+            if (left == right) {
+                syntax_ok = false;
+                return {};
+            }
+            ranges.emplace_back(rangesStr.substr(left, right - left));
 
+            if (comma == std::string::npos) {
+                break;
+            }
+            start = comma + 1;
+        }
         return ranges;
     }
 
@@ -362,13 +374,12 @@ private:
      * @brief 解析单个 Range
      * @param rangeStr Range 字符串
      * @param fileSize 文件总大小
+     * @param syntax_ok 输出该子范围是否符合 RFC 9110 byte-range-spec 语法
      * @return HttpRange 对象
      */
-    static HttpRange parse_single_range(const std::string& rangeStr, uint64_t fileSize)
+    static HttpRange parse_single_range(const std::string& rangeStr, uint64_t fileSize, bool& syntax_ok)
     {
-        if (fileSize == 0) {
-            return HttpRange();
-        }
+        syntax_ok = false;
 
         size_t dashPos = rangeStr.find('-');
         if (dashPos == std::string::npos) {
@@ -382,16 +393,15 @@ private:
         if (!startStr.empty() && !endStr.empty()) {
             uint64_t start = 0;
             uint64_t end = 0;
-            if (!parse_unsigned(startStr, start) || !parse_unsigned(endStr, end)) {
-                return HttpRange();
+            if (!parse_unsigned(startStr, start) || !parse_unsigned(endStr, end) || start > end) {
+                return HttpRange();  // 语法非法
+            }
+            syntax_ok = true;
+
+            if (fileSize == 0 || start >= fileSize) {
+                return HttpRange();  // 语法合法但范围不可满足
             }
 
-            // 验证范围
-            if (start > end || start >= fileSize) {
-                return HttpRange();  // 无效范围
-            }
-
-            // 限制 end 不能超过文件大小
             if (end >= fileSize) {
                 end = fileSize - 1;
             }
@@ -403,11 +413,12 @@ private:
         if (!startStr.empty() && endStr.empty()) {
             uint64_t start = 0;
             if (!parse_unsigned(startStr, start)) {
-                return HttpRange();
+                return HttpRange();  // 语法非法
             }
+            syntax_ok = true;
 
-            if (start >= fileSize) {
-                return HttpRange();  // 无效范围
+            if (fileSize == 0 || start >= fileSize) {
+                return HttpRange();  // 语法合法但范围不可满足
             }
 
             return HttpRange(start, fileSize - 1);
@@ -417,11 +428,12 @@ private:
         if (startStr.empty() && !endStr.empty()) {
             uint64_t suffix = 0;
             if (!parse_unsigned(endStr, suffix)) {
-                return HttpRange();
+                return HttpRange();  // 语法非法
             }
+            syntax_ok = true;
 
-            if (suffix == 0) {
-                return HttpRange();
+            if (fileSize == 0 || suffix == 0) {
+                return HttpRange();  // 语法合法但范围不可满足
             }
             if (suffix > fileSize) {
                 suffix = fileSize;
@@ -431,7 +443,7 @@ private:
             return HttpRange(start, fileSize - 1);
         }
 
-        return HttpRange();  // 无效格式
+        return HttpRange();  // "-" 等无效格式
     }
 };
 

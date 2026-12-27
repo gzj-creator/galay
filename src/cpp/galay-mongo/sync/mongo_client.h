@@ -23,8 +23,6 @@
 #include <cstdint>
 #include <expected>
 #include <string>
-#include <unordered_map>
-#include <vector>
 
 namespace galay::mongo
 {
@@ -199,59 +197,6 @@ private:
      * @return 成功返回 void，失败返回 MongoError
      */
     MongoVoidResult authenticate_scram_sha256(const MongoConfig& config);
-
-    /**
-     * @brief 转义 SCRAM 用户名中的特殊字符
-     * @param username 原始用户名
-     * @return 转义后的用户名
-     */
-    static std::string escape_scram_username(const std::string& username);
-
-    /**
-     * @brief 解析 SCRAM 交互中的 payload 键值对
-     * @param payload 原始 payload 字符串
-     * @return 键值对映射
-     */
-    static std::unordered_map<std::string, std::string>
-    parse_scram_payload(const std::string& payload);
-
-    /**
-     * @brief Base64 编码
-     * @param bytes 原始字节
-     * @return Base64 编码字符串
-     */
-    static std::string base64_encode(const std::vector<uint8_t>& bytes);
-
-    /**
-     * @brief Base64 解码
-     * @param text Base64 编码字符串
-     * @return 解码后的字节向量，或 MongoError
-     */
-    static std::expected<std::vector<uint8_t>, MongoError> base64_decode(const std::string& text);
-
-    /**
-     * @brief HMAC-SHA256 计算
-     * @param key 密钥
-     * @param data 数据
-     * @return HMAC 结果，或 MongoError
-     */
-    static std::expected<std::vector<uint8_t>, MongoError>
-    hmac_sha256(const std::vector<uint8_t>& key, const std::string& data);
-
-    /**
-     * @brief 对两个字节向量执行异或操作
-     * @param a 第一个字节向量
-     * @param b 第二个字节向量
-     * @return 异或结果
-     */
-    static std::vector<uint8_t> xor_bytes(const std::vector<uint8_t>& a,
-                                         const std::vector<uint8_t>& b);
-
-    /**
-     * @brief 生成 SCRAM 客户端随机数
-     * @return Base64 编码的随机数，或 MongoError
-     */
-    static std::expected<std::string, MongoError> generate_client_nonce();
 
 private:
     protocol::Connection m_connection;              ///< 底层同步 TCP 连接

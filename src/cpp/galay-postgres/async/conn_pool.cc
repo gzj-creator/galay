@@ -7,7 +7,7 @@ namespace galay::postgres
 
 PostgresPoolLease::PostgresPoolLease(
     std::shared_ptr<detail::PostgresPoolSharedState> pool_state,
-    AsyncPostgresClient<>* client) noexcept
+    AsyncPostgresClient* client) noexcept
     : m_pool_state(std::move(pool_state))
     , m_client(client)
 {
@@ -43,7 +43,7 @@ void PostgresPoolLease::release() noexcept
     }
 }
 
-AsyncPostgresClient<>* PostgresPoolLease::dismiss() noexcept
+AsyncPostgresClient* PostgresPoolLease::dismiss() noexcept
 {
     m_pool_state.reset();
     return std::exchange(m_client, nullptr);
@@ -62,7 +62,7 @@ PostgresConnectionPool::~PostgresConnectionPool()
     }
 }
 
-void PostgresConnectionPool::release(AsyncPostgresClient<>* client)
+void PostgresConnectionPool::release(AsyncPostgresClient* client)
 {
     if (m_state != nullptr) {
         m_state->release(client);

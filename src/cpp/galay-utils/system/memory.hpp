@@ -343,7 +343,7 @@ public:
     {
         if (this != &other) {
             if (const auto res = restore(); !res) {
-                m_last_restore_error = res.error();
+                // Best-effort RAII move-assignment rollback; explicit callers inspect restore().
             }
             m_owner = other.m_owner;
             m_cpu_guard = std::move(other.m_cpu_guard);
@@ -357,7 +357,7 @@ public:
     ~NumaThreadGuard()
     {
         if (const auto res = restore(); !res) {
-            m_last_restore_error = res.error();
+            // Best-effort RAII destructor rollback; explicit callers inspect restore().
         }
     }
 
@@ -409,7 +409,6 @@ private:
     CpuAffinityGuard m_cpu_guard{};
     Memory::PolicyState m_previous_policy{};
     std::optional<unsigned> m_node{};
-    std::error_code m_last_restore_error{};
     bool m_policy_active = false;
 };
 

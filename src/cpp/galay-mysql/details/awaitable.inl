@@ -16,14 +16,10 @@
 namespace galay::mysql
 {
 
-template<RingBufferBackendStrategy Strategy>
-struct AsyncMysqlClient<Strategy>::TlsState
+struct AsyncMysqlClient::TlsState
 #if defined(GALAY_SSL_FEATURE_ENABLED)
     : galay::ssl::SslMemoryBioSession
 {
-    std::string rx_triggered_tx;
-    std::string tx_cipher_scratch;
-    size_t rx_triggered_tx_sent = 0;
 };
 #else
 {
@@ -60,10 +56,9 @@ inline bool invalidates_mysql_connection(const MysqlError& error) noexcept
 }
 
 #if defined(GALAY_SSL_FEATURE_ENABLED)
-template<RingBufferBackendStrategy Strategy>
 inline std::expected<void, MysqlError>
 decrypt_tls_into(galay::ssl::SslMemoryBioSession& tls,
-                 RingBuffer<Strategy, std::dynamic_extent>& ring_buffer)
+                 MysqlRingBuffer& ring_buffer)
 {
     auto dec = tls.decrypt_into(ring_buffer);
     if (!dec) {
@@ -88,8 +83,7 @@ feed_tls_ciphertext(galay::ssl::SslMemoryBioSession& tls, size_t n)
 }
 #endif
 
-template<RingBufferBackendStrategy Strategy>
-inline bool prepare_client_read_window(AsyncMysqlClient<Strategy>& client,
+inline bool prepare_client_read_window(AsyncMysqlClient& client,
                                        std::array<struct iovec, 2>& iovecs,
                                        size_t& count,
                                        MysqlError& error)
@@ -123,9 +117,9 @@ inline bool prepare_client_read_window(AsyncMysqlClient<Strategy>& client,
     return false;
 }
 
-template<RingBufferBackendStrategy Strategy, typename ParseFn>
+template<typename ParseFn>
 inline std::expected<bool, MysqlError>
-parse_and_drain_tls([[maybe_unused]] AsyncMysqlClient<Strategy>& client, ParseFn&& parse_fn)
+parse_and_drain_tls([[maybe_unused]] AsyncMysqlClient& client, ParseFn&& parse_fn)
 {
     while (true) {
         auto parsed = parse_fn();
@@ -149,9 +143,8 @@ parse_and_drain_tls([[maybe_unused]] AsyncMysqlClient<Strategy>& client, ParseFn
     }
 }
 
-template<RingBufferBackendStrategy Strategy>
 inline std::expected<void, MysqlError>
-consume_client_read_bytes(AsyncMysqlClient<Strategy>& client, size_t n)
+consume_client_read_bytes(AsyncMysqlClient& client, size_t n)
 {
 #if defined(GALAY_SSL_FEATURE_ENABLED)
     if (auto* tls = client.tls_state(); tls != nullptr && tls->active) {
@@ -165,75 +158,32 @@ consume_client_read_bytes(AsyncMysqlClient<Strategy>& client, size_t n)
     return {};
 }
 
-template<RingBufferBackendStrategy Strategy>
 inline std::expected<void, MysqlError>
-encrypt_client_outbound([[maybe_unused]] AsyncMysqlClient<Strategy>& client,
+encrypt_client_outbound([[maybe_unused]] AsyncMysqlClient& client,
                         [[maybe_unused]] std::string& payload)
 {
 #if defined(GALAY_SSL_FEATURE_ENABLED)
     if (auto* tls = client.tls_state(); tls != nullptr && tls->active) {
-        auto& cipher = tls->tx_cipher_scratch;
-        cipher.clear();
-        const size_t needed = payload.size() + ((payload.size() >> 14) + 1) * 64 +
-                              (tls->rx_triggered_tx.size() - tls->rx_triggered_tx_sent);
-        if (cipher.capacity() < needed) {
-            cipher.reserve(needed);
-        }
-        if (tls->rx_triggered_tx_sent < tls->rx_triggered_tx.size()) {
-            cipher.append(tls->rx_triggered_tx.data() + tls->rx_triggered_tx_sent,
-                          tls->rx_triggered_tx.size() - tls->rx_triggered_tx_sent);
-            tls->rx_triggered_tx.clear();
-            tls->rx_triggered_tx_sent = 0;
-        }
-        if (auto drained = tls->drain_wbio(cipher); !drained) {
+        if (auto enc = tls->encrypt_with_scratch(payload); !enc) {
             client.set_closed(true);
             return std::unexpected(MysqlError(
-                MysqlErrorType::kSend, "MySQL TLS write failed: " + drained.error().message()));
+                MysqlErrorType::kSend, "MySQL TLS write failed: " + enc.error().message()));
         }
-        for (size_t offset = 0; offset < payload.size();) {
-            size_t written = 0;
-            const auto res = tls->engine.write(
-                payload.data() + offset, payload.size() - offset, written);
-            if (auto drained = tls->drain_wbio(cipher); !drained) {
-                client.set_closed(true);
-                return std::unexpected(MysqlError(
-                    MysqlErrorType::kSend, "MySQL TLS write failed: " + drained.error().message()));
-            }
-            if ((res == galay::ssl::SslIOResult::Success ||
-                 res == galay::ssl::SslIOResult::WantWrite ||
-                 res == galay::ssl::SslIOResult::WantRead) &&
-                written > 0) {
-                offset += written;
-                continue;
-            }
-            client.set_closed(true);
-            return std::unexpected(MysqlError(
-                MysqlErrorType::kSend,
-                "MySQL TLS write failed: " +
-                    galay::ssl::SslError::from_open_ssl(galay::ssl::SslErrorCode::kWriteFailed).message()));
-        }
-        if (auto drained = tls->drain_wbio(cipher); !drained) {
-            client.set_closed(true);
-            return std::unexpected(MysqlError(
-                MysqlErrorType::kSend, "MySQL TLS write failed: " + drained.error().message()));
-        }
-        std::swap(payload, cipher);
     }
 #endif
     return {};
 }
 
-template<RingBufferBackendStrategy Strategy, typename SetSendErrFn, typename SetErrFn>
+template<typename SetSendErrFn, typename SetErrFn>
 inline bool try_handle_tls_rx_write(
-    [[maybe_unused]] AsyncMysqlClient<Strategy>& client,
+    [[maybe_unused]] AsyncMysqlClient& client,
     [[maybe_unused]] const std::expected<size_t, IOError>& result,
     [[maybe_unused]] SetSendErrFn&& set_send_err,
     [[maybe_unused]] SetErrFn&& set_err)
 {
 #if defined(GALAY_SSL_FEATURE_ENABLED)
     if (auto* tls = client.tls_state();
-        tls != nullptr && tls->active &&
-        tls->rx_triggered_tx_sent < tls->rx_triggered_tx.size()) {
+        tls != nullptr && tls->active && tls->has_pending_rx_triggered_tx()) {
         if (!result.has_value()) {
             set_send_err(result.error());
             return true;
@@ -242,11 +192,7 @@ inline bool try_handle_tls_rx_write(
             set_err(MysqlError(MysqlErrorType::kSend, "Send returned 0 bytes"));
             return true;
         }
-        tls->rx_triggered_tx_sent += result.value();
-        if (tls->rx_triggered_tx_sent >= tls->rx_triggered_tx.size()) {
-            tls->rx_triggered_tx.clear();
-            tls->rx_triggered_tx_sent = 0;
-        }
+        tls->advance_rx_triggered_tx(result.value());
         return true;
     }
 #endif
@@ -272,11 +218,10 @@ inline MysqlError map_awaitable_io_error(const IOError& io_error, MysqlErrorType
 /**
  * @brief 提取下一个逻辑 MySQL 数据包（零拷贝快路径 + 大帧溢出缓冲 + 0xFFFFFF 多包重组）
  */
-template<RingBufferBackendStrategy Strategy>
 inline std::expected<std::optional<protocol::MysqlParser::PacketView>, MysqlError>
-extract_next_packet(AsyncMysqlClient<Strategy>& client, size_t& consumed)
+extract_next_packet(AsyncMysqlClient& client, size_t& consumed)
 {
-    using Access = typename AsyncMysqlClient<Strategy>::InboundLargeFrameAccess;
+    using Access = typename AsyncMysqlClient::InboundLargeFrameAccess;
     auto& large_buf = Access::buf(client);
     auto& phys_rem = Access::phys_remaining(client);
     auto& large_seq = Access::seq_id(client);
@@ -438,8 +383,7 @@ extract_next_packet(AsyncMysqlClient<Strategy>& client, size_t& consumed)
     }
 }
 
-template<RingBufferBackendStrategy Strategy>
-inline MysqlError parse_err_and_consume(AsyncMysqlClient<Strategy>& client,
+inline MysqlError parse_err_and_consume(AsyncMysqlClient& client,
                                         const protocol::MysqlParser::PacketView& pkt,
                                         uint32_t caps,
                                         size_t consumed,
@@ -474,9 +418,8 @@ inline MysqlField make_mysql_field(protocol::ColumnDefinitionPacket&& col,
     return field;
 }
 
-template<RingBufferBackendStrategy Strategy>
 inline std::expected<void, MysqlError>
-parse_and_add_text_row(AsyncMysqlClient<Strategy>& client,
+parse_and_add_text_row(AsyncMysqlClient& client,
                        const protocol::MysqlParser::PacketView& pkt,
                        size_t consumed,
                        uint64_t column_count,
@@ -496,9 +439,9 @@ enum class ResultSetPacketStep : uint8_t {
     kComplete,
 };
 
-template<RingBufferBackendStrategy Strategy, typename PhaseT, typename RowParseFn>
+template<typename PhaseT, typename RowParseFn>
 inline std::expected<ResultSetPacketStep, MysqlError>
-step_result_set_packet(AsyncMysqlClient<Strategy>& client,
+step_result_set_packet(AsyncMysqlClient& client,
                        const protocol::MysqlParser::PacketView& pkt,
                        size_t consumed,
                        PhaseT& phase,
@@ -631,8 +574,8 @@ step_result_set_packet(AsyncMysqlClient<Strategy>& client,
     return std::unexpected(MysqlError(MysqlErrorType::kInternal, "Invalid result-set parser state"));
 }
 
-template<RingBufferBackendStrategy Strategy, typename ResultOptT, typename PhaseT>
-inline bool init_outbound_command_state(AsyncMysqlClient<Strategy>& client,
+template<typename ResultOptT, typename PhaseT>
+inline bool init_outbound_command_state(AsyncMysqlClient& client,
                                         std::string& encoded_cmd,
                                         const char* empty_err_msg,
                                         ResultOptT& result,
@@ -696,10 +639,9 @@ advance_receive_phase(StateT& state,
     using Action = galay::kernel::MachineAction<ResultT>;
 #if defined(GALAY_SSL_FEATURE_ENABLED)
     if (auto* tls = state.client->tls_state();
-        tls != nullptr && tls->active &&
-        tls->rx_triggered_tx_sent < tls->rx_triggered_tx.size()) {
-        return Action::wait_write(tls->rx_triggered_tx.data() + tls->rx_triggered_tx_sent,
-                                  tls->rx_triggered_tx.size() - tls->rx_triggered_tx_sent);
+        tls != nullptr && tls->active && tls->has_pending_rx_triggered_tx()) {
+        const auto pending = tls->pending_rx_triggered_tx();
+        return Action::wait_write(pending.data(), pending.size());
     }
 #endif
     auto parsed = parse_and_drain_tls(*state.client, std::forward<ParseFn>(parse_fn));
@@ -712,17 +654,15 @@ advance_receive_phase(StateT& state,
     }
 #if defined(GALAY_SSL_FEATURE_ENABLED)
     if (auto* tls = state.client->tls_state(); tls != nullptr && tls->active) {
-        if (tls->has_pending_encrypted_output()) {
-            if (auto drained = tls->drain_wbio(tls->rx_triggered_tx); !drained) {
-                state.client->set_closed(true);
-                set_err(MysqlError(MysqlErrorType::kSend,
-                                   "MySQL TLS write failed: " + drained.error().message()));
-                return Action::complete(std::move(*state.result));
-            }
+        auto pending = tls->drain_rx_triggered_tx();
+        if (!pending) {
+            state.client->set_closed(true);
+            set_err(MysqlError(MysqlErrorType::kSend,
+                               "MySQL TLS write failed: " + pending.error().message()));
+            return Action::complete(std::move(*state.result));
         }
-        if (tls->rx_triggered_tx_sent < tls->rx_triggered_tx.size()) {
-            return Action::wait_write(tls->rx_triggered_tx.data() + tls->rx_triggered_tx_sent,
-                                      tls->rx_triggered_tx.size() - tls->rx_triggered_tx_sent);
+        if (!pending->empty()) {
+            return Action::wait_write(pending->data(), pending->size());
         }
     }
 #endif
@@ -849,8 +789,7 @@ inline void handle_machine_write(std::expected<size_t, IOError> result,
     }
 }
 
-template<RingBufferBackendStrategy Strategy>
-inline std::string build_single_command_packet(AsyncMysqlClient<Strategy>& client,
+inline std::string build_single_command_packet(AsyncMysqlClient& client,
                                                protocol::CommandType cmd,
                                                std::string_view payload)
 {
@@ -875,16 +814,16 @@ constexpr int kPipelineWritevMaxIov = 1024;
 namespace details
 {
 
-// ======================== MysqlConnectAwaitable<Strategy> ========================
+// ======================== MysqlConnectAwaitable ========================
 
-template<RingBufferBackendStrategy Strategy>
-MysqlConnectAwaitable<Strategy>::MysqlConnectAwaitable(AsyncMysqlClient<Strategy>& client, MysqlConfig config)
+MysqlConnectAwaitable::MysqlConnectAwaitable(AsyncMysqlClient& client, MysqlConfig config)
     : m_cfg_timeout(config.connect_timeout_ms > 0
                         ? std::chrono::milliseconds(config.connect_timeout_ms)
                         : std::chrono::milliseconds(-1))
 {
     SharedState init_state(client, std::move(config));
-    if (init_state.host_resolved || init_state.phase == Phase::Invalid) {
+    if (init_state.host_resolved || init_state.phase == Phase::Invalid ||
+        client.has_in_flight_io()) {
         m_inner.emplace(galay::kernel::AwaitableBuilder<Result>::from_state_machine(
                             client.socket().controller(),
                             Machine(std::move(init_state)))
@@ -894,8 +833,7 @@ MysqlConnectAwaitable<Strategy>::MysqlConnectAwaitable(AsyncMysqlClient<Strategy
     }
 }
 
-template<RingBufferBackendStrategy Strategy>
-MysqlConnectAwaitable<Strategy>::MysqlConnectAwaitable(AsyncMysqlClient<Strategy>& client,
+MysqlConnectAwaitable::MysqlConnectAwaitable(AsyncMysqlClient& client,
                                                        MysqlConfig config,
                                                        const galay::kernel::Host& pre_resolved,
                                                        PreResolvedTag)
@@ -929,21 +867,20 @@ MysqlConnectAwaitable<Strategy>::MysqlConnectAwaitable(AsyncMysqlClient<Strategy
                         .build());
 }
 
-template<RingBufferBackendStrategy Strategy>
-MysqlConnectAwaitable<Strategy>::MysqlConnectAwaitable(MysqlConnectAwaitable&& other) noexcept
+MysqlConnectAwaitable::MysqlConnectAwaitable(MysqlConnectAwaitable&& other) noexcept
     : m_inner(std::move(other.m_inner))
     , m_pending_state(std::move(other.m_pending_state))
     , m_slow_bridge(std::move(other.m_slow_bridge))
     , m_slow_target_client(std::exchange(other.m_slow_target_client, nullptr))
+    , m_bound_timeout_timer(std::move(other.m_bound_timeout_timer))
     , m_explicit_timeout(std::exchange(other.m_explicit_timeout, std::nullopt))
     , m_cfg_timeout(std::move(other.m_cfg_timeout))
     , m_timed_out(std::exchange(other.m_timed_out, false))
 {
 }
 
-template<RingBufferBackendStrategy Strategy>
-MysqlConnectAwaitable<Strategy>&
-MysqlConnectAwaitable<Strategy>::operator=(MysqlConnectAwaitable&& other) noexcept
+MysqlConnectAwaitable&
+MysqlConnectAwaitable::operator=(MysqlConnectAwaitable&& other) noexcept
 {
     if (this != &other) {
         cancel_slow_bridge();
@@ -951,6 +888,7 @@ MysqlConnectAwaitable<Strategy>::operator=(MysqlConnectAwaitable&& other) noexce
         m_pending_state = std::move(other.m_pending_state);
         m_slow_bridge = std::move(other.m_slow_bridge);
         m_slow_target_client = std::exchange(other.m_slow_target_client, nullptr);
+        m_bound_timeout_timer = std::move(other.m_bound_timeout_timer);
         m_explicit_timeout = std::exchange(other.m_explicit_timeout, std::nullopt);
         m_cfg_timeout = std::move(other.m_cfg_timeout);
         m_timed_out = std::exchange(other.m_timed_out, false);
@@ -958,40 +896,19 @@ MysqlConnectAwaitable<Strategy>::operator=(MysqlConnectAwaitable&& other) noexce
     return *this;
 }
 
-template<RingBufferBackendStrategy Strategy>
-MysqlConnectAwaitable<Strategy>::~MysqlConnectAwaitable() noexcept
+MysqlConnectAwaitable::~MysqlConnectAwaitable() noexcept
 {
+    m_bound_timeout_timer.reset();
     cancel_slow_bridge();
 }
 
-template<RingBufferBackendStrategy Strategy>
-void MysqlConnectAwaitable<Strategy>::cancel_slow_bridge() noexcept
+void MysqlConnectAwaitable::cancel_slow_bridge() noexcept
 {
     m_slow_target_client = nullptr;
-    if (m_slow_bridge != nullptr) {
-        auto bridge = std::move(m_slow_bridge);
-        bridge->waker.clear_waker();
-        const uint8_t prev =
-            bridge->state.exchange(SlowDnsBridge::kCancelled, std::memory_order_acq_rel);
-        if (prev == SlowDnsBridge::kCompleted && bridge->connected_client != nullptr) {
-            auto orphan = std::move(bridge->connected_client);
-            if (auto* sched = orphan->scheduler(); sched != nullptr) {
-                auto close_task = [](std::unique_ptr<AsyncMysqlClient<Strategy>> c)
-                    -> galay::kernel::Task<void> {
-                    if (c != nullptr) {
-                        auto cl = co_await c->close();
-                        (void)cl; // Best-effort cleanup of cancelled slow-DNS client
-                    }
-                    co_return;
-                };
-                (void)galay::kernel::schedule_task(sched, close_task(std::move(orphan)));
-            }
-        }
-    }
+    SlowDnsBridge::cancel(m_slow_bridge);
 }
 
-template<RingBufferBackendStrategy Strategy>
-bool MysqlConnectAwaitable<Strategy>::is_invalid() const
+bool MysqlConnectAwaitable::is_invalid() const
 {
     if (m_inner.has_value()) {
         return m_inner->machine().is_invalid();
@@ -1002,8 +919,7 @@ bool MysqlConnectAwaitable<Strategy>::is_invalid() const
     return true;
 }
 
-template<RingBufferBackendStrategy Strategy>
-bool MysqlConnectAwaitable<Strategy>::await_ready()
+bool MysqlConnectAwaitable::await_ready()
 {
     if (m_timed_out) {
         return true;
@@ -1017,10 +933,10 @@ bool MysqlConnectAwaitable<Strategy>::await_ready()
     return true;
 }
 
-template<RingBufferBackendStrategy Strategy>
-typename MysqlConnectAwaitable<Strategy>::Result
-MysqlConnectAwaitable<Strategy>::await_resume()
+MysqlConnectAwaitable::Result
+MysqlConnectAwaitable::await_resume()
 {
+    m_bound_timeout_timer.reset();
     if (m_timed_out) {
         cancel_slow_bridge();
         if (m_inner.has_value()) {
@@ -1032,16 +948,12 @@ MysqlConnectAwaitable<Strategy>::await_resume()
         m_cfg_timeout.finish_before_resume(*m_inner);
         return m_inner->await_resume();
     }
-    if (auto bridge = std::move(m_slow_bridge)) {
-        auto* target_client = std::exchange(m_slow_target_client, nullptr);
-        bridge->waker.clear_waker();
-        if (bridge->connected_client != nullptr && target_client != nullptr) {
-            *target_client = std::move(*bridge->connected_client);
-        }
-        if (bridge->result.has_value()) {
-            return std::move(*bridge->result);
-        }
-        return std::unexpected(MysqlError(MysqlErrorType::kConnection, "Async DNS connect incomplete"));
+    if (m_slow_bridge != nullptr) {
+        return SlowDnsBridge::consume_on_resume(
+            m_slow_bridge,
+            m_slow_target_client,
+            Result(std::unexpected(
+                MysqlError(MysqlErrorType::kConnection, "Async DNS connect incomplete"))));
     }
     if (m_pending_state.has_value() && m_pending_state->result.has_value()) {
         return std::move(*m_pending_state->result);
@@ -1049,30 +961,28 @@ MysqlConnectAwaitable<Strategy>::await_resume()
     return std::unexpected(MysqlError(MysqlErrorType::kInternal, "Connect awaitable in invalid state"));
 }
 
-template<RingBufferBackendStrategy Strategy>
-void MysqlConnectAwaitable<Strategy>::mark_timeout()
+void MysqlConnectAwaitable::mark_timeout()
 {
     m_timed_out = true;
+    m_bound_timeout_timer.reset();
     cancel_slow_bridge();
     if (m_inner.has_value()) {
         m_inner->mark_timeout();
     }
 }
 
-template<RingBufferBackendStrategy Strategy>
-bool MysqlConnectAwaitable<Strategy>::owns_io_registration() noexcept
+bool MysqlConnectAwaitable::owns_io_registration() noexcept
 {
     if (m_inner.has_value()) {
         return galay::kernel::detail::awaitable_still_owns_io_registration(*m_inner);
     }
     if (m_slow_bridge != nullptr) {
-        return m_slow_bridge->state.load(std::memory_order_acquire) == SlowDnsBridge::kPending;
+        return m_slow_bridge->is_pending();
     }
     return false;
 }
 
-template<RingBufferBackendStrategy Strategy>
-galay::kernel::IOController* MysqlConnectAwaitable<Strategy>::io_registration_controller() noexcept
+galay::kernel::IOController* MysqlConnectAwaitable::io_registration_controller() noexcept
 {
     if (m_inner.has_value()) {
         return galay::kernel::detail::io_registration_controller(*m_inner);
@@ -1080,8 +990,7 @@ galay::kernel::IOController* MysqlConnectAwaitable<Strategy>::io_registration_co
     return nullptr;
 }
 
-template<RingBufferBackendStrategy Strategy>
-uint8_t MysqlConnectAwaitable<Strategy>::owned_io_slot_mask() noexcept
+uint8_t MysqlConnectAwaitable::owned_io_slot_mask() noexcept
 {
     if (m_inner.has_value()) {
         return galay::kernel::detail::owned_io_slot_mask(*m_inner);
@@ -1089,122 +998,25 @@ uint8_t MysqlConnectAwaitable<Strategy>::owned_io_slot_mask() noexcept
     return 0;
 }
 
-template<RingBufferBackendStrategy Strategy>
-void MysqlConnectAwaitable<Strategy>::bind_timeout_timer(galay::kernel::TimeoutTimer* timer) noexcept
+void MysqlConnectAwaitable::bind_timeout_timer(
+    const galay::kernel::TimeoutTimer::ptr& timer) noexcept
 {
+    m_cfg_timeout.disable();
+    m_bound_timeout_timer = timer;
     if (m_inner.has_value()) {
-        m_inner->bind_timeout_timer(timer);
+        m_inner->bind_timeout_timer(timer.get());
     }
 }
 
-template<RingBufferBackendStrategy Strategy>
-void MysqlConnectAwaitable<Strategy>::bind_inline_timeout_timer(
-    galay::kernel::InlineIoTimeoutTimer* timer) noexcept
+void MysqlConnectAwaitable::cancel_bound_timeout_timer() noexcept
 {
-    if (m_inner.has_value()) {
-        m_inner->bind_inline_timeout_timer(timer);
-    }
-}
-
-template<RingBufferBackendStrategy Strategy>
-void MysqlConnectAwaitable<Strategy>::cancel_bound_timeout_timer() noexcept
-{
+    m_bound_timeout_timer.reset();
     if (m_inner.has_value()) {
         m_inner->cancel_bound_timeout_timer();
     }
 }
 
-template<RingBufferBackendStrategy Strategy>
-galay::kernel::Task<void> MysqlConnectAwaitable<Strategy>::run_slow_dns_connect(
-    std::shared_ptr<SlowDnsBridge> bridge,
-    IOScheduler* client_scheduler,
-    AsyncMysqlConfig client_async_config,
-    MysqlConfig config,
-    std::chrono::milliseconds timeout_ms)
-{
-    const auto start_tp = std::chrono::steady_clock::now();
-    std::expected<Host, IOError> resolved{std::unexpected(IOError(galay::kernel::kNotReady, 0))};
-    if (timeout_ms >= std::chrono::milliseconds::zero()) {
-        resolved = co_await galay::kernel::async_resolve_host(
-                       config.host, config.port, IPType::AUTO)
-                       .timeout(timeout_ms);
-    } else {
-        resolved = co_await galay::kernel::async_resolve_host(
-            config.host, config.port, IPType::AUTO);
-    }
-
-    if (bridge->state.load(std::memory_order_acquire) == SlowDnsBridge::kCancelled) {
-        co_return;
-    }
-
-    if (!resolved) {
-        const MysqlErrorType err_type =
-            IOError::contains(resolved.error().code(), galay::kernel::kTimeout)
-                ? MysqlErrorType::kTimeout
-                : MysqlErrorType::kConnection;
-        bridge->result = std::unexpected(
-            MysqlError(err_type, "MySQL DNS resolve failed: " + resolved.error().message()));
-        uint8_t expected = SlowDnsBridge::kPending;
-        if (bridge->state.compare_exchange_strong(
-                expected,
-                SlowDnsBridge::kCompleted,
-                std::memory_order_acq_rel,
-                std::memory_order_acquire)) {
-            (void)bridge->waker.request_wake(); // Caller may have cancelled concurrently
-        }
-        co_return;
-    }
-
-    auto temp_client = std::make_unique<AsyncMysqlClient<Strategy>>(
-        client_scheduler, std::move(client_async_config));
-    MysqlConnectAwaitable<Strategy> fast_connect(
-        *temp_client, std::move(config), *resolved, PreResolvedTag{});
-    Result conn_res{std::unexpected(MysqlError(MysqlErrorType::kInternal, "uninitialized"))};
-    if (timeout_ms >= std::chrono::milliseconds::zero()) {
-        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - start_tp);
-        const auto rem = elapsed < timeout_ms
-            ? (timeout_ms - elapsed)
-            : std::chrono::milliseconds::zero();
-        conn_res = co_await std::move(fast_connect).timeout(rem);
-    } else {
-        conn_res = co_await std::move(fast_connect);
-    }
-
-    if (conn_res && conn_res->has_value()) {
-        bridge->connected_client = std::move(temp_client);
-        bridge->result = std::move(conn_res);
-        uint8_t expected = SlowDnsBridge::kPending;
-        if (bridge->state.compare_exchange_strong(
-                expected,
-                SlowDnsBridge::kCompleted,
-                std::memory_order_acq_rel,
-                std::memory_order_acquire)) {
-            (void)bridge->waker.request_wake(); // Caller may have cancelled concurrently
-        } else if (auto reclaim = std::move(bridge->connected_client); reclaim != nullptr) {
-            auto cl = co_await reclaim->close();
-            (void)cl; // Cancelled slow-DNS connect cleanup
-        }
-        co_return;
-    }
-
-    if (temp_client->has_in_flight_io() || !temp_client->is_closed()) {
-        auto cl = co_await temp_client->close();
-        (void)cl; // Failed slow-DNS connect cleanup
-    }
-    bridge->result = std::move(conn_res);
-    uint8_t expected = SlowDnsBridge::kPending;
-    if (bridge->state.compare_exchange_strong(
-            expected,
-            SlowDnsBridge::kCompleted,
-            std::memory_order_acq_rel,
-            std::memory_order_acquire)) {
-        (void)bridge->waker.request_wake(); // Caller may have cancelled concurrently
-    }
-}
-
-template<RingBufferBackendStrategy Strategy>
-MysqlConnectAwaitable<Strategy>::SharedState::SharedState(AsyncMysqlClient<Strategy>& client, MysqlConfig config_in)
+MysqlConnectAwaitable::SharedState::SharedState(AsyncMysqlClient& client, MysqlConfig config_in)
     : client(&client)
     , config(std::move(config_in))
 {
@@ -1214,6 +1026,11 @@ MysqlConnectAwaitable<Strategy>::SharedState::SharedState(AsyncMysqlClient<Strat
         result = std::unexpected(MysqlError(
             MysqlErrorType::kInvalidParam,
             "MySQL async connect requires a non-empty host and non-zero port"));
+        phase = Phase::Invalid;
+        return;
+    }
+    if (auto charset_id = protocol::resolve_charset_id(config.charset); !charset_id) {
+        result = std::unexpected(std::move(charset_id.error()));
         phase = Phase::Invalid;
         return;
     }
@@ -1262,22 +1079,19 @@ MysqlConnectAwaitable<Strategy>::SharedState::SharedState(AsyncMysqlClient<Strat
     }
 }
 
-template<RingBufferBackendStrategy Strategy>
-MysqlConnectAwaitable<Strategy>::Machine::Machine(SharedState state)
+MysqlConnectAwaitable::Machine::Machine(SharedState state)
     : m_state(std::move(state))
 {
 }
 
-template<RingBufferBackendStrategy Strategy>
-void MysqlConnectAwaitable<Strategy>::Machine::set_error(MysqlError error) noexcept
+void MysqlConnectAwaitable::Machine::set_error(MysqlError error) noexcept
 {
     m_state.client->set_closed(true);
     m_state.result = std::unexpected(std::move(error));
     m_state.phase = Phase::Invalid;
 }
 
-template<RingBufferBackendStrategy Strategy>
-void MysqlConnectAwaitable<Strategy>::Machine::set_connect_error(const IOError& io_error) noexcept
+void MysqlConnectAwaitable::Machine::set_connect_error(const IOError& io_error) noexcept
 {
     MysqlError mapped = detail::map_awaitable_io_error(io_error, MysqlErrorType::kConnection);
     if (detail::invalidates_mysql_connection(io_error)) {
@@ -1288,8 +1102,7 @@ void MysqlConnectAwaitable<Strategy>::Machine::set_connect_error(const IOError& 
     m_state.phase = Phase::Invalid;
 }
 
-template<RingBufferBackendStrategy Strategy>
-void MysqlConnectAwaitable<Strategy>::Machine::set_send_error(const IOError& io_error) noexcept
+void MysqlConnectAwaitable::Machine::set_send_error(const IOError& io_error) noexcept
 {
     MysqlError mapped = detail::map_awaitable_io_error(io_error, MysqlErrorType::kSend);
     if (detail::invalidates_mysql_connection(io_error)) {
@@ -1300,8 +1113,7 @@ void MysqlConnectAwaitable<Strategy>::Machine::set_send_error(const IOError& io_
     m_state.phase = Phase::Invalid;
 }
 
-template<RingBufferBackendStrategy Strategy>
-void MysqlConnectAwaitable<Strategy>::Machine::set_recv_error(const std::string& phase, const IOError& io_error) noexcept
+void MysqlConnectAwaitable::Machine::set_recv_error(const std::string& phase, const IOError& io_error) noexcept
 {
     MysqlError mapped = detail::map_awaitable_io_error(io_error, MysqlErrorType::kRecv);
     MysqlError full_error(mapped.type(), mapped.message() + " during " + phase);
@@ -1313,8 +1125,7 @@ void MysqlConnectAwaitable<Strategy>::Machine::set_recv_error(const std::string&
     m_state.phase = Phase::Invalid;
 }
 
-template<RingBufferBackendStrategy Strategy>
-void MysqlConnectAwaitable<Strategy>::Machine::complete_success() noexcept
+void MysqlConnectAwaitable::Machine::complete_success() noexcept
 {
     m_state.client->set_closed(false);
     m_state.client->update_status_flags(protocol::SERVER_STATUS_AUTOCOMMIT);
@@ -1325,8 +1136,7 @@ void MysqlConnectAwaitable<Strategy>::Machine::complete_success() noexcept
                    m_state.config.host, m_state.config.port);
 }
 
-template<RingBufferBackendStrategy Strategy>
-bool MysqlConnectAwaitable<Strategy>::Machine::prepare_read_window()
+bool MysqlConnectAwaitable::Machine::prepare_read_window()
 {
     MysqlError error(MysqlErrorType::kInternal, "");
     if (!detail::prepare_client_read_window(
@@ -1337,9 +1147,8 @@ bool MysqlConnectAwaitable<Strategy>::Machine::prepare_read_window()
     return true;
 }
 
-template<RingBufferBackendStrategy Strategy>
-galay::kernel::MachineAction<typename MysqlConnectAwaitable<Strategy>::Result>
-MysqlConnectAwaitable<Strategy>::Machine::advance()
+galay::kernel::MachineAction<MysqlConnectAwaitable::Result>
+MysqlConnectAwaitable::Machine::advance()
 {
     using Action = galay::kernel::MachineAction<result_type>;
     if (m_state.result.has_value()) {
@@ -1382,7 +1191,6 @@ MysqlConnectAwaitable<Strategy>::Machine::advance()
                 set_error(std::move(tls_init.error()));
                 return Action::complete(std::move(*m_state.result));
             }
-            m_state.tls_handshake_want_read = false;
             m_state.phase = Phase::TlsHandshake;
             return Action::continue_();
         }
@@ -1460,8 +1268,7 @@ MysqlConnectAwaitable<Strategy>::Machine::advance()
     return Action::complete(std::move(*m_state.result));
 }
 
-template<RingBufferBackendStrategy Strategy>
-void MysqlConnectAwaitable<Strategy>::Machine::on_connect(std::expected<void, IOError> result)
+void MysqlConnectAwaitable::Machine::on_connect(std::expected<void, IOError> result)
 {
     if (m_state.result.has_value()) {
         return;
@@ -1478,8 +1285,7 @@ void MysqlConnectAwaitable<Strategy>::Machine::on_connect(std::expected<void, IO
     m_state.phase = Phase::HandshakeRead;
 }
 
-template<RingBufferBackendStrategy Strategy>
-void MysqlConnectAwaitable<Strategy>::Machine::on_read(std::expected<size_t, IOError> result)
+void MysqlConnectAwaitable::Machine::on_read(std::expected<size_t, IOError> result)
 {
     if (m_state.result.has_value()) {
         return;
@@ -1513,8 +1319,7 @@ void MysqlConnectAwaitable<Strategy>::Machine::on_read(std::expected<size_t, IOE
     }
 }
 
-template<RingBufferBackendStrategy Strategy>
-void MysqlConnectAwaitable<Strategy>::Machine::on_write(std::expected<size_t, IOError> result)
+void MysqlConnectAwaitable::Machine::on_write(std::expected<size_t, IOError> result)
 {
     if (m_state.result.has_value()) {
         return;
@@ -1541,8 +1346,7 @@ void MysqlConnectAwaitable<Strategy>::Machine::on_write(std::expected<size_t, IO
     }
 }
 
-template<RingBufferBackendStrategy Strategy>
-std::expected<bool, MysqlError> MysqlConnectAwaitable<Strategy>::Machine::parse_handshake_from_ring_buffer()
+std::expected<bool, MysqlError> MysqlConnectAwaitable::Machine::parse_handshake_from_ring_buffer()
 {
     size_t consumed = 0;
     auto pkt_opt = detail::extract_next_packet(*m_state.client, consumed);
@@ -1595,7 +1399,11 @@ std::expected<bool, MysqlError> MysqlConnectAwaitable<Strategy>::Machine::parse_
     resp.max_packet_size = eff_max > 0xFFFFFFFFULL
         ? 0xFFFFFFFFU
         : static_cast<uint32_t>(eff_max);
-    resp.character_set = protocol::CHARSET_UTF8MB4_GENERAL_CI;
+    auto charset_id = protocol::resolve_charset_id(m_state.config.charset);
+    if (!charset_id) {
+        return std::unexpected(std::move(charset_id.error()));
+    }
+    resp.character_set = *charset_id;
     resp.username = m_state.config.username;
     resp.database = m_state.config.database;
     resp.auth_plugin_name = m_state.auth_plugin_name;
@@ -1652,8 +1460,7 @@ std::expected<bool, MysqlError> MysqlConnectAwaitable<Strategy>::Machine::parse_
     return true;
 }
 
-template<RingBufferBackendStrategy Strategy>
-std::expected<bool, MysqlError> MysqlConnectAwaitable<Strategy>::Machine::parse_auth_result_from_ring_buffer()
+std::expected<bool, MysqlError> MysqlConnectAwaitable::Machine::parse_auth_result_from_ring_buffer()
 {
     auto send_auth_reply = [this](std::string_view payload, uint8_t seq, AuthStage next_stage)
         -> std::expected<bool, MysqlError> {
@@ -1774,11 +1581,10 @@ std::expected<bool, MysqlError> MysqlConnectAwaitable<Strategy>::Machine::parse_
     }
 }
 
-// ======================== MysqlQueryAwaitable<Strategy> ========================
+// ======================== MysqlQueryAwaitable ========================
 
-template<RingBufferBackendStrategy Strategy>
-MysqlQueryAwaitable<Strategy>::MysqlQueryAwaitable(
-    AsyncMysqlClient<Strategy>& client,
+MysqlQueryAwaitable::MysqlQueryAwaitable(
+    AsyncMysqlClient& client,
     std::string_view sql,
     MysqlRowViewCallback row_view_callback)
     : m_inner(galay::kernel::AwaitableBuilder<Result>::from_state_machine(
@@ -1789,9 +1595,8 @@ MysqlQueryAwaitable<Strategy>::MysqlQueryAwaitable(
 {
 }
 
-template<RingBufferBackendStrategy Strategy>
-MysqlQueryAwaitable<Strategy>::MysqlQueryAwaitable(
-    AsyncMysqlClient<Strategy>& client,
+MysqlQueryAwaitable::MysqlQueryAwaitable(
+    AsyncMysqlClient& client,
     EncodedCommandTag tag,
     std::string encoded_cmd,
     bool expect_response)
@@ -1803,24 +1608,21 @@ MysqlQueryAwaitable<Strategy>::MysqlQueryAwaitable(
 {
 }
 
-template<RingBufferBackendStrategy Strategy>
-MysqlQueryAwaitable<Strategy> MysqlQueryAwaitable<Strategy>::from_encoded(
-    AsyncMysqlClient<Strategy>& client,
+MysqlQueryAwaitable MysqlQueryAwaitable::from_encoded(
+    AsyncMysqlClient& client,
     std::string encoded_cmd,
     bool expect_response)
 {
-    return MysqlQueryAwaitable<Strategy>(client, EncodedCommandTag{}, std::move(encoded_cmd), expect_response);
+    return MysqlQueryAwaitable(client, EncodedCommandTag{}, std::move(encoded_cmd), expect_response);
 }
 
-template<RingBufferBackendStrategy Strategy>
-bool MysqlQueryAwaitable<Strategy>::is_invalid() const
+bool MysqlQueryAwaitable::is_invalid() const
 {
     return m_inner.machine().is_invalid();
 }
 
-template<RingBufferBackendStrategy Strategy>
-MysqlQueryAwaitable<Strategy>::SharedState::SharedState(
-    AsyncMysqlClient<Strategy>& client,
+MysqlQueryAwaitable::SharedState::SharedState(
+    AsyncMysqlClient& client,
     std::string_view sql,
     MysqlRowViewCallback row_view_callback_in)
     : client(&client)
@@ -1839,9 +1641,8 @@ MysqlQueryAwaitable<Strategy>::SharedState::SharedState(
     }
 }
 
-template<RingBufferBackendStrategy Strategy>
-MysqlQueryAwaitable<Strategy>::SharedState::SharedState(
-    AsyncMysqlClient<Strategy>& client,
+MysqlQueryAwaitable::SharedState::SharedState(
+    AsyncMysqlClient& client,
     EncodedCommandTag,
     std::string encoded_cmd_in,
     bool expect_response_in)
@@ -1856,41 +1657,35 @@ MysqlQueryAwaitable<Strategy>::SharedState::SharedState(
     }
 }
 
-template<RingBufferBackendStrategy Strategy>
-MysqlQueryAwaitable<Strategy>::Machine::Machine(SharedState state)
+MysqlQueryAwaitable::Machine::Machine(SharedState state)
     : m_state(std::move(state))
 {
 }
 
-template<RingBufferBackendStrategy Strategy>
-void MysqlQueryAwaitable<Strategy>::Machine::set_error(MysqlError error) noexcept
+void MysqlQueryAwaitable::Machine::set_error(MysqlError error) noexcept
 {
     detail::set_machine_error(m_state, std::move(error), Phase::Invalid);
 }
 
-template<RingBufferBackendStrategy Strategy>
-void MysqlQueryAwaitable<Strategy>::Machine::set_send_error(const IOError& io_error) noexcept
+void MysqlQueryAwaitable::Machine::set_send_error(const IOError& io_error) noexcept
 {
     MYSQL_LOG_DEBUG("[client]", "send query failed: {}", io_error.message());
     detail::set_machine_io_error(m_state, io_error, MysqlErrorType::kSend, Phase::Invalid);
 }
 
-template<RingBufferBackendStrategy Strategy>
-void MysqlQueryAwaitable<Strategy>::Machine::set_recv_error(const IOError& io_error) noexcept
+void MysqlQueryAwaitable::Machine::set_recv_error(const IOError& io_error) noexcept
 {
     MYSQL_LOG_DEBUG("[client]", "recv query failed: {}", io_error.message());
     detail::set_machine_io_error(m_state, io_error, MysqlErrorType::kRecv, Phase::Invalid);
 }
 
-template<RingBufferBackendStrategy Strategy>
-bool MysqlQueryAwaitable<Strategy>::Machine::prepare_read_window()
+bool MysqlQueryAwaitable::Machine::prepare_read_window()
 {
     return detail::prepare_machine_read_window(m_state, Phase::Invalid);
 }
 
-template<RingBufferBackendStrategy Strategy>
-galay::kernel::MachineAction<typename MysqlQueryAwaitable<Strategy>::Result>
-MysqlQueryAwaitable<Strategy>::Machine::advance()
+galay::kernel::MachineAction<MysqlQueryAwaitable::Result>
+MysqlQueryAwaitable::Machine::advance()
 {
     return detail::advance_single_command_machine<result_type>(
         m_state, m_has_io_scheduler, Phase::Invalid, Phase::SendCommand, Phase::Done,
@@ -1912,8 +1707,7 @@ MysqlQueryAwaitable<Strategy>::Machine::advance()
         });
 }
 
-template<RingBufferBackendStrategy Strategy>
-void MysqlQueryAwaitable<Strategy>::Machine::on_read(std::expected<size_t, IOError> result)
+void MysqlQueryAwaitable::Machine::on_read(std::expected<size_t, IOError> result)
 {
     detail::handle_machine_read(
         std::move(result), m_state,
@@ -1921,8 +1715,7 @@ void MysqlQueryAwaitable<Strategy>::Machine::on_read(std::expected<size_t, IOErr
         [this](MysqlError err) { set_error(std::move(err)); });
 }
 
-template<RingBufferBackendStrategy Strategy>
-void MysqlQueryAwaitable<Strategy>::Machine::on_write(std::expected<size_t, IOError> result)
+void MysqlQueryAwaitable::Machine::on_write(std::expected<size_t, IOError> result)
 {
     detail::handle_machine_write(
         std::move(result), m_state,
@@ -1937,8 +1730,7 @@ void MysqlQueryAwaitable<Strategy>::Machine::on_write(std::expected<size_t, IOEr
         [this](MysqlError err) { set_error(std::move(err)); });
 }
 
-template<RingBufferBackendStrategy Strategy>
-std::expected<bool, MysqlError> MysqlQueryAwaitable<Strategy>::Machine::try_parse_from_ring_buffer()
+std::expected<bool, MysqlError> MysqlQueryAwaitable::Machine::try_parse_from_ring_buffer()
 {
     while (true) {
         size_t consumed = 0;
@@ -2011,10 +1803,9 @@ std::expected<bool, MysqlError> MysqlQueryAwaitable<Strategy>::Machine::try_pars
     }
 }
 
-// ======================== MysqlPrepareAwaitable<Strategy> ========================
+// ======================== MysqlPrepareAwaitable ========================
 
-template<RingBufferBackendStrategy Strategy>
-MysqlPrepareAwaitable<Strategy>::MysqlPrepareAwaitable(AsyncMysqlClient<Strategy>& client, std::string_view sql)
+MysqlPrepareAwaitable::MysqlPrepareAwaitable(AsyncMysqlClient& client, std::string_view sql)
     : m_inner(galay::kernel::AwaitableBuilder<Result>::from_state_machine(
                   client.socket().controller(),
                   Machine(SharedState(client, sql)))
@@ -2023,14 +1814,12 @@ MysqlPrepareAwaitable<Strategy>::MysqlPrepareAwaitable(AsyncMysqlClient<Strategy
 {
 }
 
-template<RingBufferBackendStrategy Strategy>
-bool MysqlPrepareAwaitable<Strategy>::is_invalid() const
+bool MysqlPrepareAwaitable::is_invalid() const
 {
     return m_inner.machine().is_invalid();
 }
 
-template<RingBufferBackendStrategy Strategy>
-MysqlPrepareAwaitable<Strategy>::SharedState::SharedState(AsyncMysqlClient<Strategy>& client, std::string_view sql)
+MysqlPrepareAwaitable::SharedState::SharedState(AsyncMysqlClient& client, std::string_view sql)
     : client(&client)
     , encoded_cmd(detail::build_single_command_packet(client,
                                                       protocol::CommandType::COM_STMT_PREPARE,
@@ -2043,39 +1832,33 @@ MysqlPrepareAwaitable<Strategy>::SharedState::SharedState(AsyncMysqlClient<Strat
     }
 }
 
-template<RingBufferBackendStrategy Strategy>
-MysqlPrepareAwaitable<Strategy>::Machine::Machine(SharedState state)
+MysqlPrepareAwaitable::Machine::Machine(SharedState state)
     : m_state(std::move(state))
 {
 }
 
-template<RingBufferBackendStrategy Strategy>
-void MysqlPrepareAwaitable<Strategy>::Machine::set_error(MysqlError error) noexcept
+void MysqlPrepareAwaitable::Machine::set_error(MysqlError error) noexcept
 {
     detail::set_machine_error(m_state, std::move(error), Phase::Invalid);
 }
 
-template<RingBufferBackendStrategy Strategy>
-void MysqlPrepareAwaitable<Strategy>::Machine::set_send_error(const IOError& io_error) noexcept
+void MysqlPrepareAwaitable::Machine::set_send_error(const IOError& io_error) noexcept
 {
     detail::set_machine_io_error(m_state, io_error, MysqlErrorType::kSend, Phase::Invalid);
 }
 
-template<RingBufferBackendStrategy Strategy>
-void MysqlPrepareAwaitable<Strategy>::Machine::set_recv_error(const IOError& io_error) noexcept
+void MysqlPrepareAwaitable::Machine::set_recv_error(const IOError& io_error) noexcept
 {
     detail::set_machine_io_error(m_state, io_error, MysqlErrorType::kRecv, Phase::Invalid);
 }
 
-template<RingBufferBackendStrategy Strategy>
-bool MysqlPrepareAwaitable<Strategy>::Machine::prepare_read_window()
+bool MysqlPrepareAwaitable::Machine::prepare_read_window()
 {
     return detail::prepare_machine_read_window(m_state, Phase::Invalid);
 }
 
-template<RingBufferBackendStrategy Strategy>
-galay::kernel::MachineAction<typename MysqlPrepareAwaitable<Strategy>::Result>
-MysqlPrepareAwaitable<Strategy>::Machine::advance()
+galay::kernel::MachineAction<MysqlPrepareAwaitable::Result>
+MysqlPrepareAwaitable::Machine::advance()
 {
     return detail::advance_single_command_machine<result_type>(
         m_state, m_has_io_scheduler, Phase::Invalid, Phase::SendCommand, Phase::Done,
@@ -2093,8 +1876,7 @@ MysqlPrepareAwaitable<Strategy>::Machine::advance()
         });
 }
 
-template<RingBufferBackendStrategy Strategy>
-void MysqlPrepareAwaitable<Strategy>::Machine::on_read(std::expected<size_t, IOError> result)
+void MysqlPrepareAwaitable::Machine::on_read(std::expected<size_t, IOError> result)
 {
     detail::handle_machine_read(
         std::move(result), m_state,
@@ -2102,8 +1884,7 @@ void MysqlPrepareAwaitable<Strategy>::Machine::on_read(std::expected<size_t, IOE
         [this](MysqlError err) { set_error(std::move(err)); });
 }
 
-template<RingBufferBackendStrategy Strategy>
-void MysqlPrepareAwaitable<Strategy>::Machine::on_write(std::expected<size_t, IOError> result)
+void MysqlPrepareAwaitable::Machine::on_write(std::expected<size_t, IOError> result)
 {
     detail::handle_machine_write(
         std::move(result), m_state,
@@ -2114,8 +1895,7 @@ void MysqlPrepareAwaitable<Strategy>::Machine::on_write(std::expected<size_t, IO
         [this](MysqlError err) { set_error(std::move(err)); });
 }
 
-template<RingBufferBackendStrategy Strategy>
-std::expected<bool, MysqlError> MysqlPrepareAwaitable<Strategy>::Machine::try_parse_from_ring_buffer()
+std::expected<bool, MysqlError> MysqlPrepareAwaitable::Machine::try_parse_from_ring_buffer()
 {
     while (true) {
         size_t consumed = 0;
@@ -2233,10 +2013,9 @@ std::expected<bool, MysqlError> MysqlPrepareAwaitable<Strategy>::Machine::try_pa
     }
 }
 
-// ======================== MysqlStmtExecuteAwaitable<Strategy> ========================
+// ======================== MysqlStmtExecuteAwaitable ========================
 
-template<RingBufferBackendStrategy Strategy>
-MysqlStmtExecuteAwaitable<Strategy>::MysqlStmtExecuteAwaitable(AsyncMysqlClient<Strategy>& client, std::string encoded_cmd)
+MysqlStmtExecuteAwaitable::MysqlStmtExecuteAwaitable(AsyncMysqlClient& client, std::string encoded_cmd)
     : m_inner(galay::kernel::AwaitableBuilder<Result>::from_state_machine(
                   client.socket().controller(),
                   Machine(SharedState(client, std::move(encoded_cmd))))
@@ -2245,14 +2024,12 @@ MysqlStmtExecuteAwaitable<Strategy>::MysqlStmtExecuteAwaitable(AsyncMysqlClient<
 {
 }
 
-template<RingBufferBackendStrategy Strategy>
-bool MysqlStmtExecuteAwaitable<Strategy>::is_invalid() const
+bool MysqlStmtExecuteAwaitable::is_invalid() const
 {
     return m_inner.machine().is_invalid();
 }
 
-template<RingBufferBackendStrategy Strategy>
-MysqlStmtExecuteAwaitable<Strategy>::SharedState::SharedState(AsyncMysqlClient<Strategy>& client, std::string encoded_cmd_in)
+MysqlStmtExecuteAwaitable::SharedState::SharedState(AsyncMysqlClient& client, std::string encoded_cmd_in)
     : client(&client)
     , encoded_cmd(std::move(encoded_cmd_in))
 {
@@ -2266,39 +2043,33 @@ MysqlStmtExecuteAwaitable<Strategy>::SharedState::SharedState(AsyncMysqlClient<S
     }
 }
 
-template<RingBufferBackendStrategy Strategy>
-MysqlStmtExecuteAwaitable<Strategy>::Machine::Machine(SharedState state)
+MysqlStmtExecuteAwaitable::Machine::Machine(SharedState state)
     : m_state(std::move(state))
 {
 }
 
-template<RingBufferBackendStrategy Strategy>
-void MysqlStmtExecuteAwaitable<Strategy>::Machine::set_error(MysqlError error) noexcept
+void MysqlStmtExecuteAwaitable::Machine::set_error(MysqlError error) noexcept
 {
     detail::set_machine_error(m_state, std::move(error), Phase::Invalid);
 }
 
-template<RingBufferBackendStrategy Strategy>
-void MysqlStmtExecuteAwaitable<Strategy>::Machine::set_send_error(const IOError& io_error) noexcept
+void MysqlStmtExecuteAwaitable::Machine::set_send_error(const IOError& io_error) noexcept
 {
     detail::set_machine_io_error(m_state, io_error, MysqlErrorType::kSend, Phase::Invalid);
 }
 
-template<RingBufferBackendStrategy Strategy>
-void MysqlStmtExecuteAwaitable<Strategy>::Machine::set_recv_error(const IOError& io_error) noexcept
+void MysqlStmtExecuteAwaitable::Machine::set_recv_error(const IOError& io_error) noexcept
 {
     detail::set_machine_io_error(m_state, io_error, MysqlErrorType::kRecv, Phase::Invalid);
 }
 
-template<RingBufferBackendStrategy Strategy>
-bool MysqlStmtExecuteAwaitable<Strategy>::Machine::prepare_read_window()
+bool MysqlStmtExecuteAwaitable::Machine::prepare_read_window()
 {
     return detail::prepare_machine_read_window(m_state, Phase::Invalid);
 }
 
-template<RingBufferBackendStrategy Strategy>
-galay::kernel::MachineAction<typename MysqlStmtExecuteAwaitable<Strategy>::Result>
-MysqlStmtExecuteAwaitable<Strategy>::Machine::advance()
+galay::kernel::MachineAction<MysqlStmtExecuteAwaitable::Result>
+MysqlStmtExecuteAwaitable::Machine::advance()
 {
     return detail::advance_single_command_machine<result_type>(
         m_state, m_has_io_scheduler, Phase::Invalid, Phase::SendCommand, Phase::Done,
@@ -2316,8 +2087,7 @@ MysqlStmtExecuteAwaitable<Strategy>::Machine::advance()
         });
 }
 
-template<RingBufferBackendStrategy Strategy>
-void MysqlStmtExecuteAwaitable<Strategy>::Machine::on_read(std::expected<size_t, IOError> result)
+void MysqlStmtExecuteAwaitable::Machine::on_read(std::expected<size_t, IOError> result)
 {
     detail::handle_machine_read(
         std::move(result), m_state,
@@ -2325,8 +2095,7 @@ void MysqlStmtExecuteAwaitable<Strategy>::Machine::on_read(std::expected<size_t,
         [this](MysqlError err) { set_error(std::move(err)); });
 }
 
-template<RingBufferBackendStrategy Strategy>
-void MysqlStmtExecuteAwaitable<Strategy>::Machine::on_write(std::expected<size_t, IOError> result)
+void MysqlStmtExecuteAwaitable::Machine::on_write(std::expected<size_t, IOError> result)
 {
     detail::handle_machine_write(
         std::move(result), m_state,
@@ -2337,8 +2106,7 @@ void MysqlStmtExecuteAwaitable<Strategy>::Machine::on_write(std::expected<size_t
         [this](MysqlError err) { set_error(std::move(err)); });
 }
 
-template<RingBufferBackendStrategy Strategy>
-std::expected<bool, MysqlError> MysqlStmtExecuteAwaitable<Strategy>::Machine::try_parse_from_ring_buffer()
+std::expected<bool, MysqlError> MysqlStmtExecuteAwaitable::Machine::try_parse_from_ring_buffer()
 {
     while (true) {
         size_t consumed = 0;
@@ -2409,11 +2177,10 @@ std::expected<bool, MysqlError> MysqlStmtExecuteAwaitable<Strategy>::Machine::tr
     }
 }
 
-// ======================== MysqlPipelineAwaitable<Strategy> ========================
+// ======================== MysqlPipelineAwaitable ========================
 
-template<RingBufferBackendStrategy Strategy>
-MysqlPipelineAwaitable<Strategy>::MysqlPipelineAwaitable(
-    AsyncMysqlClient<Strategy>& client,
+MysqlPipelineAwaitable::MysqlPipelineAwaitable(
+    AsyncMysqlClient& client,
     std::span<const protocol::MysqlCommandView> commands)
     : m_inner(galay::kernel::AwaitableBuilder<Result>::from_state_machine(
                   client.socket().controller(),
@@ -2423,9 +2190,8 @@ MysqlPipelineAwaitable<Strategy>::MysqlPipelineAwaitable(
 {
 }
 
-template<RingBufferBackendStrategy Strategy>
-MysqlPipelineAwaitable<Strategy>::MysqlPipelineAwaitable(
-    AsyncMysqlClient<Strategy>& client,
+MysqlPipelineAwaitable::MysqlPipelineAwaitable(
+    AsyncMysqlClient& client,
     protocol::MysqlEncodedBatch batch)
     : m_inner(galay::kernel::AwaitableBuilder<Result>::from_state_machine(
                   client.socket().controller(),
@@ -2435,15 +2201,13 @@ MysqlPipelineAwaitable<Strategy>::MysqlPipelineAwaitable(
 {
 }
 
-template<RingBufferBackendStrategy Strategy>
-bool MysqlPipelineAwaitable<Strategy>::is_invalid() const
+bool MysqlPipelineAwaitable::is_invalid() const
 {
     return m_inner.machine().is_invalid();
 }
 
-template<RingBufferBackendStrategy Strategy>
-MysqlPipelineAwaitable<Strategy>::SharedState::SharedState(
-    AsyncMysqlClient<Strategy>& client,
+MysqlPipelineAwaitable::SharedState::SharedState(
+    AsyncMysqlClient& client,
     std::span<const protocol::MysqlCommandView> commands)
     : client(&client)
     , expected_results(commands.size())
@@ -2500,9 +2264,8 @@ MysqlPipelineAwaitable<Strategy>::SharedState::SharedState(
     write_iovecs.reserve(encoded_slices.size() < max_iov ? encoded_slices.size() : max_iov);
 }
 
-template<RingBufferBackendStrategy Strategy>
-MysqlPipelineAwaitable<Strategy>::SharedState::SharedState(
-    AsyncMysqlClient<Strategy>& client,
+MysqlPipelineAwaitable::SharedState::SharedState(
+    AsyncMysqlClient& client,
     protocol::MysqlEncodedBatch batch)
     : client(&client)
     , expected_results(batch.expected_responses)
@@ -2533,32 +2296,27 @@ MysqlPipelineAwaitable<Strategy>::SharedState::SharedState(
     write_iovecs.reserve(1);
 }
 
-template<RingBufferBackendStrategy Strategy>
-MysqlPipelineAwaitable<Strategy>::Machine::Machine(SharedState state)
+MysqlPipelineAwaitable::Machine::Machine(SharedState state)
     : m_state(std::move(state))
 {
 }
 
-template<RingBufferBackendStrategy Strategy>
-void MysqlPipelineAwaitable<Strategy>::Machine::set_error(MysqlError error) noexcept
+void MysqlPipelineAwaitable::Machine::set_error(MysqlError error) noexcept
 {
     detail::set_machine_error(m_state, std::move(error), Phase::Invalid);
 }
 
-template<RingBufferBackendStrategy Strategy>
-void MysqlPipelineAwaitable<Strategy>::Machine::set_send_error(const IOError& io_error) noexcept
+void MysqlPipelineAwaitable::Machine::set_send_error(const IOError& io_error) noexcept
 {
     detail::set_machine_io_error(m_state, io_error, MysqlErrorType::kSend, Phase::Invalid);
 }
 
-template<RingBufferBackendStrategy Strategy>
-void MysqlPipelineAwaitable<Strategy>::Machine::set_recv_error(const IOError& io_error) noexcept
+void MysqlPipelineAwaitable::Machine::set_recv_error(const IOError& io_error) noexcept
 {
     detail::set_machine_io_error(m_state, io_error, MysqlErrorType::kRecv, Phase::Invalid);
 }
 
-template<RingBufferBackendStrategy Strategy>
-void MysqlPipelineAwaitable<Strategy>::Machine::refill_write_iov_window()
+void MysqlPipelineAwaitable::Machine::refill_write_iov_window()
 {
     if (m_state.write_iov_cursor > 0) {
         m_state.write_iovecs.erase(
@@ -2581,8 +2339,7 @@ void MysqlPipelineAwaitable<Strategy>::Machine::refill_write_iov_window()
     }
 }
 
-template<RingBufferBackendStrategy Strategy>
-size_t MysqlPipelineAwaitable<Strategy>::Machine::pending_write_iov_count()
+size_t MysqlPipelineAwaitable::Machine::pending_write_iov_count()
 {
     while (m_state.write_iov_cursor < m_state.write_iovecs.size() &&
            m_state.write_iovecs[m_state.write_iov_cursor].iov_len == 0) {
@@ -2600,8 +2357,7 @@ size_t MysqlPipelineAwaitable<Strategy>::Machine::pending_write_iov_count()
                : m_state.write_iovecs.size() - m_state.write_iov_cursor;
 }
 
-template<RingBufferBackendStrategy Strategy>
-bool MysqlPipelineAwaitable<Strategy>::Machine::advance_after_write(size_t sent_bytes)
+bool MysqlPipelineAwaitable::Machine::advance_after_write(size_t sent_bytes)
 {
     size_t remaining = sent_bytes;
     while (remaining > 0 && m_state.write_iov_cursor < m_state.write_iovecs.size()) {
@@ -2628,14 +2384,12 @@ bool MysqlPipelineAwaitable<Strategy>::Machine::advance_after_write(size_t sent_
     return true;
 }
 
-template<RingBufferBackendStrategy Strategy>
-bool MysqlPipelineAwaitable<Strategy>::Machine::prepare_read_window()
+bool MysqlPipelineAwaitable::Machine::prepare_read_window()
 {
     return detail::prepare_machine_read_window(m_state, Phase::Invalid);
 }
 
-template<RingBufferBackendStrategy Strategy>
-void MysqlPipelineAwaitable<Strategy>::Machine::reset_current_result()
+void MysqlPipelineAwaitable::Machine::reset_current_result()
 {
     m_state.phase = Phase::ReceivingHeader;
     m_state.current_result = MysqlResultSet{};
@@ -2648,8 +2402,7 @@ void MysqlPipelineAwaitable<Strategy>::Machine::reset_current_result()
     m_state.columns_received = 0;
 }
 
-template<RingBufferBackendStrategy Strategy>
-void MysqlPipelineAwaitable<Strategy>::Machine::finalize_current_result()
+void MysqlPipelineAwaitable::Machine::finalize_current_result()
 {
     if (!m_state.first_error.has_value()) {
         m_state.results.push_back(std::move(m_state.current_result));
@@ -2661,9 +2414,8 @@ void MysqlPipelineAwaitable<Strategy>::Machine::finalize_current_result()
     }
 }
 
-template<RingBufferBackendStrategy Strategy>
-galay::kernel::MachineAction<typename MysqlPipelineAwaitable<Strategy>::Result>
-MysqlPipelineAwaitable<Strategy>::Machine::advance()
+galay::kernel::MachineAction<MysqlPipelineAwaitable::Result>
+MysqlPipelineAwaitable::Machine::advance()
 {
     using Action = galay::kernel::MachineAction<result_type>;
     if (m_state.result.has_value()) {
@@ -2736,8 +2488,7 @@ MysqlPipelineAwaitable<Strategy>::Machine::advance()
     return Action::complete(std::move(*m_state.result));
 }
 
-template<RingBufferBackendStrategy Strategy>
-void MysqlPipelineAwaitable<Strategy>::Machine::on_read(std::expected<size_t, IOError> result)
+void MysqlPipelineAwaitable::Machine::on_read(std::expected<size_t, IOError> result)
 {
     detail::handle_machine_read(
         std::move(result), m_state,
@@ -2745,8 +2496,7 @@ void MysqlPipelineAwaitable<Strategy>::Machine::on_read(std::expected<size_t, IO
         [this](MysqlError err) { set_error(std::move(err)); });
 }
 
-template<RingBufferBackendStrategy Strategy>
-void MysqlPipelineAwaitable<Strategy>::Machine::on_write(std::expected<size_t, IOError> result)
+void MysqlPipelineAwaitable::Machine::on_write(std::expected<size_t, IOError> result)
 {
     if (m_state.result.has_value()) {
         return;
@@ -2776,8 +2526,7 @@ void MysqlPipelineAwaitable<Strategy>::Machine::on_write(std::expected<size_t, I
     }
 }
 
-template<RingBufferBackendStrategy Strategy>
-std::expected<bool, MysqlError> MysqlPipelineAwaitable<Strategy>::Machine::try_parse_from_ring_buffer()
+std::expected<bool, MysqlError> MysqlPipelineAwaitable::Machine::try_parse_from_ring_buffer()
 {
     while (m_state.completed_results < m_state.expected_results) {
         size_t consumed = 0;

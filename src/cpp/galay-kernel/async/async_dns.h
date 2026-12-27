@@ -17,16 +17,20 @@
 
 #include "../common/error.h"
 #include "../common/host.hpp"
+#include "../core/io_scheduler.hpp"
+#include "../core/task.h"
 #include "../core/timeout.hpp"
 #include "../core/waker.h"
 
 #include <atomic>
+#include <chrono>
 #include <coroutine>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <expected>
 #include <memory>
+#include <optional>
 #include <string_view>
 #include <utility>
 
@@ -275,6 +279,212 @@ private:
 {
     return DnsResolveAwaitable(host, port, hint);
 }
+
+namespace detail
+{
+
+inline void slow_dns_spin_pause() noexcept
+{
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(__arm__)
+    asm volatile("yield" ::: "memory");
+#endif
+}
+
+/**
+ * @brief 冷 DNS 主机名解析与异步协议握手的共享交接桥（支持 WithTimeout 共享 TimeoutTimer 仲裁）。
+ */
+template <typename ClientT, typename ResultT>
+struct SlowDnsConnectBridge
+{
+    static constexpr uint8_t kPending = 0;
+    static constexpr uint8_t kCompleting = 1;
+    static constexpr uint8_t kCompleted = 2;
+    static constexpr uint8_t kCancelled = 3;
+
+    std::atomic<uint8_t> state{kPending};
+    DeferredWaker waker{};
+    TimeoutTimer::ptr timeout_timer{};
+    std::unique_ptr<ClientT> connected_client;
+    std::optional<ResultT> result;
+
+    [[nodiscard]] bool is_pending() const noexcept
+    {
+        const uint8_t st = state.load(std::memory_order_acquire);
+        return st == kPending || st == kCompleting;
+    }
+
+    [[nodiscard]] bool is_cancelled() const noexcept
+    {
+        return state.load(std::memory_order_acquire) == kCancelled;
+    }
+
+    [[nodiscard]] bool arm_suspend() noexcept
+    {
+        return timeout_timer != nullptr ? true : waker.arm();
+    }
+
+    [[nodiscard]] bool try_publish(std::unique_ptr<ClientT>& candidate_client,
+                                   ResultT outcome) noexcept
+    {
+        uint8_t expected = kPending;
+        if (!state.compare_exchange_strong(
+                expected,
+                kCompleting,
+                std::memory_order_acq_rel,
+                std::memory_order_acquire)) {
+            return false;
+        }
+
+        if (timeout_timer != nullptr) {
+            if (!timeout_timer->try_complete_operation()) {
+                timeout_timer.reset();
+                waker.clear_waker();
+                state.store(kCancelled, std::memory_order_release);
+                return false;
+            }
+            auto timer = std::move(timeout_timer);
+            connected_client = std::move(candidate_client);
+            result.emplace(std::move(outcome));
+            state.store(kCompleted, std::memory_order_release);
+            (void)timer->completion_waker().request_wake(); // Caller may have cancelled concurrently
+            return true;
+        }
+
+        connected_client = std::move(candidate_client);
+        result.emplace(std::move(outcome));
+        state.store(kCompleted, std::memory_order_release);
+        (void)waker.request_wake(); // Caller may have cancelled concurrently
+        return true;
+    }
+
+    static void cancel(std::shared_ptr<SlowDnsConnectBridge>& bridge_slot) noexcept
+    {
+        if (bridge_slot == nullptr) {
+            return;
+        }
+        auto bridge = std::move(bridge_slot);
+        while (bridge->state.load(std::memory_order_acquire) == kCompleting) {
+            slow_dns_spin_pause();
+        }
+        const uint8_t prev = bridge->state.exchange(kCancelled, std::memory_order_acq_rel);
+        bridge->waker.clear_waker();
+        bridge->timeout_timer.reset();
+        if (prev == kCompleted && bridge->connected_client != nullptr) {
+            auto orphan = std::move(bridge->connected_client);
+            if (auto* sched = orphan->scheduler(); sched != nullptr) {
+                auto close_task = [](std::unique_ptr<ClientT> c) -> Task<void> {
+                    if (c != nullptr) {
+                        auto cl = co_await c->close();
+                        (void)cl; // Best-effort cleanup of cancelled slow-DNS client
+                    }
+                    co_return;
+                };
+                (void)schedule_task(sched, close_task(std::move(orphan)));
+            }
+        }
+    }
+
+    static ResultT consume_on_resume(std::shared_ptr<SlowDnsConnectBridge>& bridge_slot,
+                                     ClientT*& target_slot,
+                                     ResultT&& incomplete_fallback) noexcept
+    {
+        auto bridge = std::move(bridge_slot);
+        auto* target = std::exchange(target_slot, nullptr);
+        if (bridge == nullptr) {
+            return std::move(incomplete_fallback);
+        }
+        while (bridge->state.load(std::memory_order_acquire) == kCompleting) {
+            slow_dns_spin_pause();
+        }
+        bridge->waker.clear_waker();
+        bridge->timeout_timer.reset();
+        if (bridge->connected_client != nullptr && target != nullptr) {
+            *target = std::move(*bridge->connected_client);
+        }
+        if (bridge->result.has_value()) {
+            return std::move(*bridge->result);
+        }
+        return std::move(incomplete_fallback);
+    }
+};
+
+template <typename ClientT,
+          typename ResultT,
+          typename AsyncCfgT,
+          typename ConnectCfgT,
+          typename MakeDnsErrFn,
+          typename MakeFastConnectFn>
+Task<void> run_slow_dns_connect(
+    std::shared_ptr<SlowDnsConnectBridge<ClientT, ResultT>> bridge,
+    IOScheduler* client_scheduler,
+    AsyncCfgT client_async_config,
+    ConnectCfgT config,
+    std::chrono::milliseconds timeout_ms,
+    MakeDnsErrFn make_dns_err,
+    MakeFastConnectFn make_fast_connect)
+{
+    if (bridge == nullptr || bridge->is_cancelled()) {
+        co_return;
+    }
+    if (timeout_ms < std::chrono::milliseconds::zero() && bridge->timeout_timer != nullptr) {
+        timeout_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::nanoseconds(bridge->timeout_timer->get_delay()));
+    }
+
+    const auto start_tp = std::chrono::steady_clock::now();
+    std::expected<Host, IOError> resolved{std::unexpected(IOError(kNotReady, 0))};
+    if (timeout_ms >= std::chrono::milliseconds::zero()) {
+        resolved = co_await async_resolve_host(config.host, config.port, IPType::AUTO)
+                       .timeout(timeout_ms);
+    } else {
+        resolved = co_await async_resolve_host(config.host, config.port, IPType::AUTO);
+    }
+
+    if (bridge->is_cancelled()) {
+        co_return;
+    }
+
+    if (!resolved) {
+        std::unique_ptr<ClientT> empty_client;
+        (void)bridge->try_publish(
+            empty_client, ResultT(std::unexpected(make_dns_err(resolved.error()))));
+        co_return;
+    }
+
+    auto temp_client = std::make_unique<ClientT>(
+        client_scheduler, std::move(client_async_config));
+    auto fast_connect = make_fast_connect(*temp_client, std::move(config), *resolved);
+    std::optional<ResultT> conn_res;
+    if (timeout_ms >= std::chrono::milliseconds::zero()) {
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - start_tp);
+        const auto rem = elapsed < timeout_ms
+            ? (timeout_ms - elapsed)
+            : std::chrono::milliseconds::zero();
+        conn_res.emplace(co_await std::move(fast_connect).timeout(rem));
+    } else {
+        conn_res.emplace(co_await std::move(fast_connect));
+    }
+
+    if (*conn_res && (*conn_res)->has_value()) {
+        if (!bridge->try_publish(temp_client, std::move(*conn_res)) && temp_client != nullptr) {
+            auto cl = co_await temp_client->close();
+            (void)cl; // Cancelled slow-DNS connect cleanup
+        }
+        co_return;
+    }
+
+    if (temp_client->has_in_flight_io() || !temp_client->is_closed()) {
+        auto cl = co_await temp_client->close();
+        (void)cl; // Failed slow-DNS connect cleanup
+    }
+    std::unique_ptr<ClientT> empty_client;
+    (void)bridge->try_publish(empty_client, std::move(*conn_res));
+}
+
+} // namespace detail
 
 } // namespace galay::kernel
 

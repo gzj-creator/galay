@@ -73,6 +73,9 @@ void test_thread_pool_uses_concurrent_queue_without_mutex() {
     assert(threadPoolSource.find("std::condition_variable") == std::string::npos);
     assert(threadPoolSource.find("lock_guard") == std::string::npos);
     assert(threadPoolSource.find("unique_lock") == std::string::npos);
+    assert(threadPoolSource.find("m_activeTasks") == std::string::npos);
+    assert(threadPoolSource.find("std::make_shared") == std::string::npos);
+    assert(threadPoolSource.find("std::bind") == std::string::npos);
 
     const auto submit = threadPoolSource.find("const bool enqueued = m_tasks.enqueue");
     const auto rollback = threadPoolSource.find("finish_queued_task();", submit);
@@ -454,11 +457,39 @@ void test_p1_utils_regressions() {
             move_only_sum.fetch_add(*p, std::memory_order_relaxed);
         }).has_value());
 
-        std::array<uint64_t, 8> big_payload{1, 2, 3, 4, 5, 6, 7, 8};
+        std::array<uint64_t, 16> big_payload{1, 2, 3, 4, 5, 6, 7, 8};
         auto big_ptr = std::make_unique<int>(23);
         assert(pool.submit([p = std::move(big_ptr), big_payload, &move_only_sum]() {
             move_only_sum.fetch_add(*p + static_cast<int>(big_payload[0]), std::memory_order_relaxed);
         }).has_value());
+
+        // R1-97: add_task supports move-only callables & move-only arguments without make_shared/bind,
+        // and non-throwing heap fallback surfaces ThreadPoolError::kEnqueueFailed on allocation failure.
+        auto move_only_closure_fut = pool.add_task([p = std::make_unique<int>(31)]() {
+            return *p + 11;
+        });
+        assert(move_only_closure_fut.has_value());
+        assert(move_only_closure_fut->get() == 42);
+
+        auto move_only_arg_fut = pool.add_task(
+            [](std::unique_ptr<int> p, int extra) { return *p + extra; },
+            std::make_unique<int>(50),
+            8);
+        assert(move_only_arg_fut.has_value());
+        assert(move_only_arg_fut->get() == 58);
+
+        struct FailingHeapCallable {
+            std::array<uint64_t, 16> payload{};
+            void operator()() const noexcept {}
+            static void* operator new(std::size_t, const std::nothrow_t&) noexcept {
+                return nullptr;
+            }
+            static void operator delete(void*) noexcept {}
+            static void operator delete(void*, const std::nothrow_t&) noexcept {}
+        };
+        const auto alloc_fail = pool.submit(FailingHeapCallable{});
+        assert(!alloc_fail.has_value());
+        assert(alloc_fail.error() == ThreadPoolError::kEnqueueFailed);
 
         pool.wait_all();
         assert(move_only_sum.load(std::memory_order_acquire) == 43);

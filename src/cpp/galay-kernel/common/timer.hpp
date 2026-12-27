@@ -14,12 +14,16 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <new>
 #include <type_traits>
+#include <vector>
 
 #include "concepts.h"
+#include "kernel_config.h"
 
 namespace galay::kernel
 {
@@ -36,6 +40,124 @@ inline uint64_t current_thread_timer_tag() noexcept {
     thread_local const uint64_t tag = next_tag.fetch_add(1, std::memory_order_relaxed);
     return tag;
 }
+
+/**
+ * @brief 定时器 shared_ptr 控制块与对象合并内存块的调度线程本地回收池。
+ *
+ * 配合 std::allocate_shared 实现零堆分配复用：属主线程释放时直接归还线程本地
+ * free-list，跨线程最后释放则交回全局分配器，避免跨线程污染。
+ */
+class TimerSharedBlockPool
+{
+public:
+    TimerSharedBlockPool()
+    {
+        // release_block() 是不抛异常路径，一次性预留有界空闲列表，避免释放时扩容。
+        m_free.reserve(GALAY_KERNEL_TIMEOUT_TIMER_POOL_MAX_CACHED);
+    }
+
+    TimerSharedBlockPool(const TimerSharedBlockPool&) = delete;
+    TimerSharedBlockPool& operator=(const TimerSharedBlockPool&) = delete;
+
+    void* acquire_block(size_t bytes, size_t alignment)
+    {
+        if (m_block_size == bytes && m_block_align == alignment && !m_free.empty()) {
+            void* block = m_free.back();
+            m_free.pop_back();
+            return block;
+        }
+        return ::operator new(bytes, std::align_val_t{alignment});
+    }
+
+    void release_block(void* block, size_t bytes, size_t alignment) noexcept
+    {
+        if (block == nullptr) {
+            return;
+        }
+        if (m_block_size == 0) {
+            m_block_size = bytes;
+            m_block_align = alignment;
+        }
+        if (m_alive &&
+            m_block_size == bytes &&
+            m_block_align == alignment &&
+            m_free.size() < GALAY_KERNEL_TIMEOUT_TIMER_POOL_MAX_CACHED &&
+            m_free.size() < m_free.capacity()) {
+            m_free.push_back(block);
+        } else {
+            ::operator delete(block, std::align_val_t{alignment});
+        }
+    }
+
+    ~TimerSharedBlockPool()
+    {
+        m_alive = false;
+        for (void* block : m_free) {
+            ::operator delete(block, std::align_val_t{m_block_align});
+        }
+    }
+
+private:
+    std::vector<void*> m_free;
+    size_t m_block_size = 0;
+    size_t m_block_align = 0;
+    bool m_alive = true;
+};
+
+template <typename T, typename PoolAccessor>
+struct TimerSharedBlockAllocator
+{
+    using value_type = T;
+
+    template <typename U>
+    struct rebind {
+        using other = TimerSharedBlockAllocator<U, PoolAccessor>;
+    };
+
+    uint64_t owner_tag = 0;
+
+    explicit constexpr TimerSharedBlockAllocator(uint64_t tag) noexcept
+        : owner_tag(tag)
+    {
+    }
+
+    template <typename U>
+    constexpr TimerSharedBlockAllocator(
+        const TimerSharedBlockAllocator<U, PoolAccessor>& other) noexcept
+        : owner_tag(other.owner_tag)
+    {
+    }
+
+    T* allocate(size_t count)
+    {
+        if (count == 1) {
+            return static_cast<T*>(
+                PoolAccessor::template pool<sizeof(T), alignof(T)>().acquire_block(
+                    sizeof(T), alignof(T)));
+        }
+        return static_cast<T*>(
+            ::operator new(count * sizeof(T), std::align_val_t{alignof(T)}));
+    }
+
+    void deallocate(T* ptr, size_t count) noexcept
+    {
+        if (ptr == nullptr) {
+            return;
+        }
+        if (count == 1 && current_thread_timer_tag() == owner_tag) {
+            PoolAccessor::template pool<sizeof(T), alignof(T)>().release_block(
+                ptr, sizeof(T), alignof(T));
+        } else {
+            ::operator delete(ptr, std::align_val_t{alignof(T)});
+        }
+    }
+
+    template <typename U>
+    bool operator==(const TimerSharedBlockAllocator<U, PoolAccessor>& other) const noexcept
+    {
+        return owner_tag == other.owner_tag;
+    }
+};
 
 struct IntrusiveTimerList;
 class TimerWheelCore;

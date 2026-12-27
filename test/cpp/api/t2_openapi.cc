@@ -263,6 +263,43 @@ int main() {
         }
     }
 
+    {
+        // Exercise O(N) pre-inspected render_openapi over multi-segment literal + parameterized routes
+        // and zero-alloc string_view ambiguous_paths scanning.
+        std::vector<EndpointSpec> batch;
+        batch.reserve(64);
+        for (int idx = 0; idx < 32; ++idx) {
+            const std::string suffix = std::to_string(idx);
+            batch.push_back(endpoint(HttpMethod::GET, "/v1/catalog/section_" + suffix + "/items",
+                                     "listSection" + suffix));
+            auto parameterized = endpoint(HttpMethod::GET,
+                                          "/v1/catalog/section_" + suffix + "/items/:item_id",
+                                          "getSectionItem" + suffix);
+            parameterized.parameters.push_back(path_parameter("item_id"));
+            batch.push_back(std::move(parameterized));
+        }
+        const auto batch_rendered = render_openapi(info, batch);
+        passed &= expect(batch_rendered.has_value(), "render_openapi succeeds across 64 pre-inspected endpoints");
+
+        auto deep_a = endpoint(HttpMethod::GET, "/:tenant/projects/:project_id/summary", "tenantProjectSummary");
+        deep_a.parameters.push_back(path_parameter("tenant", "tenant"));
+        deep_a.parameters.push_back(path_parameter("project_id", "project_id"));
+        auto deep_b = endpoint(HttpMethod::POST, "/acme/:resource/latest/summary", "acmeLatestSummary");
+        deep_b.parameters.push_back(path_parameter("resource", "resource"));
+        const std::array deep_ambiguous{deep_a, deep_b};
+        passed &= error_is(render_openapi(info, deep_ambiguous), ApiErrorCode::kRouteConflict,
+                           "multi-segment ambiguous_paths detected in render_openapi");
+
+        auto shape_mismatch = batch[1];
+        shape_mismatch.method = HttpMethod::DELETE;
+        shape_mismatch.path = "/v1/catalog/section_0/items/:other_id";
+        shape_mismatch.operation.id = "deleteSectionItem0";
+        shape_mismatch.parameters = {path_parameter("other_id")};
+        batch.push_back(std::move(shape_mismatch));
+        passed &= error_is(render_openapi(info, batch), ApiErrorCode::kRouteConflict,
+                           "render_openapi rejects shape parameter rename conflict");
+    }
+
     if (passed) std::cout << "api OpenAPI contract passed\n";
     return passed ? 0 : 1;
 }

@@ -41,15 +41,21 @@ Task<void> handle_stream(Http2Stream::ptr stream) {
     }
 
     std::string body = req.body.empty() ? "Echo: (empty)" : ("Echo: " + req.coalesced_body());
-    co_await stream->reply_header(
+    auto header_sent = co_await stream->reply_header(
         Http2Headers()
             .status(200)
             .content_type("text/plain")
             .server("Galay-H2-Import/1.0")
             .content_length(body.size()),
         body.empty());
+    if (!header_sent) {
+        co_return;
+    }
     if (!body.empty()) {
-        co_await stream->reply_data(body, true);
+        auto body_sent = co_await stream->reply_data(body, true);
+        if (!body_sent) {
+            co_return;
+        }
     }
     co_return;
 }
@@ -72,27 +78,25 @@ int main(int argc, char* argv[]) {
     signal(SIGINT, signal_handler);
     signal(SIGTERM, signal_handler);
 
-    try {
-        H2Server server(H2ServerBuilder<>()
-            .host("0.0.0.0")
-            .port(port)
-            .cert_path(cert_path)
-            .key_path(key_path)
-            .io_scheduler_count(2)
-            .max_concurrent_streams(100)
-            .build_config());
-        std::cout << "Import h2 server: https://127.0.0.1:" << port << "\n";
-        server.start(handle_stream);
-
-        while (g_running) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        }
-
-        server.stop();
-    } catch (const std::exception& e) {
-        std::cerr << "Server error: " << e.what() << "\n";
+    H2Server server(H2ServerBuilder<>()
+        .host("0.0.0.0")
+        .port(port)
+        .cert_path(cert_path)
+        .key_path(key_path)
+        .io_scheduler_count(2)
+        .max_concurrent_streams(100)
+        .build_config());
+    if (const auto started = server.start(handle_stream); !started) {
+        std::cerr << "Server error: " << started.error().message << "\n";
         return 1;
     }
+    std::cout << "Import h2 server: https://127.0.0.1:" << port << "\n";
+
+    while (g_running) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+
+    server.stop();
 
     return 0;
 }

@@ -1465,37 +1465,77 @@ namespace
 
     bool test_lockfree_topology_snapshot_and_awaitable_move_safety()
     {
-        // A reader observes complete, monotonic snapshots from both publishers.
+        // A reader observes complete, monotonic snapshots from concurrent CAS publishers with 0 leaks.
         {
+            static std::atomic<int> live_dummy_snaps{0};
             struct DummySnap
             {
+                DummySnap() noexcept { live_dummy_snaps.fetch_add(1, std::memory_order_relaxed); }
+                DummySnap(const DummySnap& other) noexcept
+                    : generation(other.generation)
+                    , refs(1)
+                    , retired_next(nullptr)
+                {
+                    live_dummy_snaps.fetch_add(1, std::memory_order_relaxed);
+                }
+                ~DummySnap() noexcept { live_dummy_snaps.fetch_sub(1, std::memory_order_relaxed); }
+
                 int generation = 0;
                 mutable std::atomic<size_t> refs{1};
+                mutable const DummySnap* retired_next = nullptr;
             };
-            galay::redis::detail::LockFreeSnapshotCell<DummySnap> cell;
-            std::atomic<bool> stop_readers{false};
-            std::atomic<bool> reader_ok{true};
-            std::thread reader([&]() {
-                int last_gen = 0;
-                while (!stop_readers.load(std::memory_order_acquire)) {
-                    auto lease = cell.load();
-                    if (!lease || lease->generation < last_gen) {
-                        reader_ok.store(false, std::memory_order_release);
-                        break;
-                    }
-                    last_gen = lease->generation;
+            {
+                galay::redis::detail::LockFreeSnapshotCell<DummySnap> cell;
+                std::atomic<bool> stop_readers{false};
+                std::atomic<bool> reader_ok{true};
+                std::vector<std::thread> readers;
+                for (int r = 0; r < 3; ++r) {
+                    readers.emplace_back([&]() {
+                        int last_gen = 0;
+                        while (!stop_readers.load(std::memory_order_acquire)) {
+                            auto lease = cell.load();
+                            if (!lease || lease->generation < last_gen) {
+                                reader_ok.store(false, std::memory_order_release);
+                                break;
+                            }
+                            last_gen = lease->generation;
+                        }
+                    });
                 }
-            });
-            for (int g = 1; g <= 256; ++g) {
-                auto* next = new DummySnap();
-                next->generation = g;
-                cell.publish(next);
+
+                // Multi-writer optimistic COW compare_and_publish contention + direct publish
+                std::vector<std::thread> writers;
+                for (int w = 0; w < 2; ++w) {
+                    writers.emplace_back([&]() {
+                        for (int step = 0; step < 128; ++step) {
+                            for (;;) {
+                                auto cur = cell.load();
+                                auto next = std::make_unique<DummySnap>(*cur);
+                                next->generation = cur->generation + 1;
+                                if (cell.compare_and_publish(cur.get(), next.get())) {
+                                    (void)next.release();
+                                    break;
+                                }
+                            }
+                        }
+                    });
+                }
+                for (auto& w : writers) {
+                    w.join();
+                }
+                stop_readers.store(true, std::memory_order_release);
+                for (auto& r : readers) {
+                    r.join();
+                }
+                auto final_lease = cell.load();
+                if (!reader_ok.load(std::memory_order_acquire) || !final_lease || final_lease->generation != 256) {
+                    std::cerr << "[FAIL] LockFreeSnapshotCell concurrent read/compare_and_publish check failed\n";
+                    return false;
+                }
             }
-            stop_readers.store(true, std::memory_order_release);
-            reader.join();
-            auto final_lease = cell.load();
-            if (!reader_ok.load(std::memory_order_acquire) || !final_lease || final_lease->generation != 256) {
-                std::cerr << "[FAIL] LockFreeSnapshotCell concurrent read/publish check failed\n";
+            if (live_dummy_snaps.load(std::memory_order_acquire) != 0) {
+                std::cerr << "[FAIL] LockFreeSnapshotCell leaked retired snapshots: live="
+                          << live_dummy_snaps.load() << "\n";
                 return false;
             }
         }
@@ -2070,6 +2110,819 @@ namespace
         const bool closed = ::close(listener) == 0;
         return closed && passed && wire_ok;
     }
+
+    bool test_r1_07_scheduler_affine_close_and_deferred_reset()
+    {
+        auto [listen_fd, port] = create_loopback_listener();
+        if (listen_fd < 0) {
+            return false;
+        }
+
+        std::thread server([listen_fd]() {
+            for (int i = 0; i < 2; ++i) {
+                const int c = accept_with_timeout(listen_fd);
+                if (c < 0) {
+                    return;
+                }
+                if (!recv_some(c).empty()) {
+                    (void)send_all(c, "+PONG\r\n");
+                }
+                // Wait until peer closes
+                char drain[64];
+                while (::recv(c, drain, sizeof(drain), 0) > 0) {
+                }
+                ::close(c);
+            }
+        });
+
+        galay::kernel::Runtime runtime =
+            galay::kernel::RuntimeBuilder()
+                .io_scheduler_count(2)
+                .parallel_scheduler_count(1)
+                .build();
+        if (!runtime.start()) {
+            ::close(listen_fd);
+            server.join();
+            return false;
+        }
+
+        auto* sched0 = runtime.get_io_scheduler(0);
+        auto* sched1 = runtime.get_io_scheduler(1);
+
+        auto run = [&]() -> galay::kernel::Task<bool> {
+            // 1) RedisClient: zero mutation before co_await + off-owner close from CPU scheduler
+            galay::redis::RedisClient client(sched0);
+            auto conn = co_await client.connect("127.0.0.1", port).timeout(2s);
+            if (!conn) {
+                co_return false;
+            }
+            galay::redis::RedisCommandBuilder builder;
+            auto ping_res = co_await client.command(builder.ping()).timeout(2s);
+            if (!ping_res || !ping_res->has_value()) {
+                co_return false;
+            }
+            // Seed ring_buffer so we can verify close() does NOT wipe ring_buffer before co_await
+            (void)client.ring_buffer().try_write_batch("+EXTRA\r\n");
+            auto close_aw = client.close();
+            if (client.is_closed() ||
+                client.ring_buffer().readable() == 0 ||
+                client.socket().handle() == GHandle::invalid()) {
+                co_return false;
+            }
+
+            auto cpu_close = runtime.spawn_cpu(
+                [](galay::redis::RedisClient* c,
+                   galay::redis::RedisClient::CloseAwaitable aw) -> galay::kernel::Task<bool> {
+                    auto res = co_await std::move(aw);
+                    co_return res.has_value() &&
+                              c->is_closed() &&
+                              c->ring_buffer().readable() == 0 &&
+                              c->socket().handle() == GHandle::invalid();
+                }(&client, std::move(close_aw)));
+            if (!cpu_close) {
+                co_return false;
+            }
+            auto cpu_ok = co_await std::move(*cpu_close);
+            if (!cpu_ok || !*cpu_ok) {
+                co_return false;
+            }
+
+            // 2) RedisClient: off-owner close from second IOScheduler (sched1)
+            galay::redis::RedisClient client2(sched0);
+            auto conn2 = co_await client2.connect("127.0.0.1", port).timeout(2s);
+            if (!conn2) {
+                co_return false;
+            }
+            std::atomic<bool> sched1_ok{false};
+            std::atomic<bool> sched1_done{false};
+            if (!galay::kernel::schedule_task(
+                    sched1,
+                    [](galay::redis::RedisClient* c,
+                       std::atomic<bool>* ok_out,
+                       std::atomic<bool>* done_out) -> galay::kernel::Task<void> {
+                        auto res = co_await c->close();
+                        ok_out->store(
+                            res.has_value() && c->is_closed() &&
+                                c->socket().handle() == GHandle::invalid(),
+                            std::memory_order_release);
+                        done_out->store(true, std::memory_order_release);
+                        co_return;
+                    }(&client2, &sched1_ok, &sched1_done))) {
+                co_return false;
+            }
+            while (!sched1_done.load(std::memory_order_acquire)) {
+                co_await galay::kernel::sleep(5ms);
+            }
+            if (!sched1_ok.load(std::memory_order_acquire)) {
+                co_return false;
+            }
+
+            // 3) Stopped-owner fallback on RedisClient
+            std::optional<galay::redis::RedisClient> stopped_cli;
+            {
+                galay::kernel::Runtime tmp_rt =
+                    galay::kernel::RuntimeBuilder()
+                        .io_scheduler_count(1)
+                        .parallel_scheduler_count(0)
+                        .build();
+                if (!tmp_rt.start()) {
+                    co_return false;
+                }
+                stopped_cli.emplace(tmp_rt.get_io_scheduler(0));
+                tmp_rt.stop();
+            }
+            auto stopped_res = co_await stopped_cli->close();
+            if (!stopped_res.has_value() ||
+                !stopped_cli->is_closed() ||
+                stopped_cli->socket().handle() != GHandle::invalid()) {
+                co_return false;
+            }
+
+#ifdef GALAY_SSL_FEATURE_ENABLED
+            // 4) RedissClient: zero mutation before co_await + off-owner close from CPU scheduler
+            galay::redis::RedissClient tls_cli(sched0);
+            tls_cli.set_closed(false);
+            auto tls_close_aw = tls_cli.close();
+            if (tls_cli.is_closed()) {
+                co_return false;
+            }
+            auto tls_cpu_close = runtime.spawn_cpu(
+                [](galay::redis::RedissClient* c,
+                   galay::redis::RedissClient::CloseAwaitable aw) -> galay::kernel::Task<bool> {
+                    auto res = co_await std::move(aw);
+                    // Unconnected RedissClient has no active SslSocket yet -> returns kClosed and marks closed
+                    co_return !res.has_value() && c->is_closed();
+                }(&tls_cli, std::move(tls_close_aw)));
+            if (!tls_cpu_close) {
+                co_return false;
+            }
+            auto tls_ok = co_await std::move(*tls_cpu_close);
+            if (!tls_ok || !*tls_ok) {
+                co_return false;
+            }
+#endif
+            co_return true;
+        };
+
+        auto checked = runtime.block_on_io(run());
+        runtime.stop();
+        ::close(listen_fd);
+        server.join();
+        return checked.has_value() && *checked;
+    }
+
+    bool test_r1_49_50_client_name_handshake_and_pool_warmup()
+    {
+        // Upfront rejection of whitespace / control characters in client_name across sync & async
+        {
+            galay::redis::RedisSession bad_sync;
+            auto r1 = bad_sync.connect("redis://127.0.0.1:6379/?client_name=bad%20name");
+            if (r1.has_value() || r1.error().type() != galay::redis::RedisErrorType::kInvalid) {
+                return false;
+            }
+            galay::redis::RedisSessionConfig bad_cfg;
+            bad_cfg.client_name = "bad\nname";
+            galay::redis::RedisSession bad_sync2(bad_cfg);
+            auto r2 = bad_sync2.connect();
+            if (r2.has_value() || r2.error().type() != galay::redis::RedisErrorType::kInvalid) {
+                return false;
+            }
+        }
+
+        auto [listen_fd, port] = create_loopback_listener();
+        if (listen_fd < 0) {
+            return false;
+        }
+
+        std::atomic<bool> server_wire_ok{true};
+        std::thread server([listen_fd, &server_wire_ok]() {
+            // Connection 1: Sync RESP3 URL with AUTH + SETNAME + SELECT 2
+            {
+                const int cfd = accept_with_timeout(listen_fd);
+                if (cfd < 0) {
+                    server_wire_ok.store(false, std::memory_order_release);
+                    return;
+                }
+                const std::string hello = recv_some(cfd);
+                if (hello.find("$5\r\nHELLO\r\n$1\r\n3\r\n$4\r\nAUTH\r\n$7\r\ndefault\r\n$6\r\nsecret\r\n$7\r\nSETNAME\r\n$11\r\nsync_v3_app\r\n") == std::string::npos ||
+                    !send_all(cfd, "%1\r\n$5\r\nproto\r\n:3\r\n")) {
+                    server_wire_ok.store(false, std::memory_order_release);
+                    ::close(cfd);
+                    return;
+                }
+                const std::string sel = recv_some(cfd);
+                if (sel.find("$6\r\nSELECT\r\n$1\r\n2\r\n") == std::string::npos ||
+                    !send_all(cfd, "+OK\r\n")) {
+                    server_wire_ok.store(false, std::memory_order_release);
+                }
+                ::close(cfd);
+            }
+            // Connection 2: Sync RESP2 URL with AUTH + CLIENT SETNAME + SELECT 1
+            {
+                const int cfd = accept_with_timeout(listen_fd);
+                if (cfd < 0) {
+                    server_wire_ok.store(false, std::memory_order_release);
+                    return;
+                }
+                const std::string auth = recv_some(cfd);
+                if (auth.find("$4\r\nAUTH\r\n$6\r\nsecret\r\n") == std::string::npos ||
+                    !send_all(cfd, "+OK\r\n")) {
+                    server_wire_ok.store(false, std::memory_order_release);
+                    ::close(cfd);
+                    return;
+                }
+                const std::string setname = recv_some(cfd);
+                if (setname.find("*3\r\n$6\r\nCLIENT\r\n$7\r\nSETNAME\r\n$11\r\nsync_v2_app\r\n") == std::string::npos ||
+                    !send_all(cfd, "+OK\r\n")) {
+                    server_wire_ok.store(false, std::memory_order_release);
+                    ::close(cfd);
+                    return;
+                }
+                const std::string sel = recv_some(cfd);
+                if (sel.find("$6\r\nSELECT\r\n$1\r\n1\r\n") == std::string::npos ||
+                    !send_all(cfd, "+OK\r\n")) {
+                    server_wire_ok.store(false, std::memory_order_release);
+                }
+                ::close(cfd);
+            }
+            // Connection 3: Async RESP3 URL with SETNAME
+            {
+                const int cfd = accept_with_timeout(listen_fd);
+                if (cfd < 0) {
+                    server_wire_ok.store(false, std::memory_order_release);
+                    return;
+                }
+                const std::string hello = recv_some(cfd);
+                if (hello.find("*4\r\n$5\r\nHELLO\r\n$1\r\n3\r\n$7\r\nSETNAME\r\n$12\r\nasync_v3_app\r\n") == std::string::npos ||
+                    !send_all(cfd, "%1\r\n$5\r\nproto\r\n:3\r\n")) {
+                    server_wire_ok.store(false, std::memory_order_release);
+                }
+                (void)recv_some(cfd, 100);
+                ::close(cfd);
+            }
+            // Connection 4: Async RESP2 URL with CLIENT SETNAME + SELECT 3
+            {
+                const int cfd = accept_with_timeout(listen_fd);
+                if (cfd < 0) {
+                    server_wire_ok.store(false, std::memory_order_release);
+                    return;
+                }
+                const std::string setname = recv_some(cfd);
+                if (setname.find("*3\r\n$6\r\nCLIENT\r\n$7\r\nSETNAME\r\n$12\r\nasync_v2_app\r\n") == std::string::npos ||
+                    !send_all(cfd, "+OK\r\n")) {
+                    server_wire_ok.store(false, std::memory_order_release);
+                    ::close(cfd);
+                    return;
+                }
+                const std::string sel = recv_some(cfd);
+                if (sel.find("$6\r\nSELECT\r\n$1\r\n3\r\n") == std::string::npos ||
+                    !send_all(cfd, "+OK\r\n")) {
+                    server_wire_ok.store(false, std::memory_order_release);
+                }
+                (void)recv_some(cfd, 100);
+                ::close(cfd);
+            }
+        });
+
+        // Sync RESP3 + RESP2 connect(url)
+        {
+            galay::redis::RedisSession s_v3;
+            const std::string url_v3 =
+                "redis://:secret@127.0.0.1:" + std::to_string(port) +
+                "/2?version=3&client_name=sync_v3_app";
+            if (!s_v3.connect(url_v3).has_value()) {
+                ::close(listen_fd);
+                server.join();
+                return false;
+            }
+            (void)s_v3.disconnect();
+
+            galay::redis::RedisSession s_v2;
+            const std::string url_v2 =
+                "redis://:secret@127.0.0.1:" + std::to_string(port) +
+                "/1?client_name=sync_v2_app";
+            if (!s_v2.connect(url_v2).has_value()) {
+                ::close(listen_fd);
+                server.join();
+                return false;
+            }
+            (void)s_v2.disconnect();
+        }
+
+        galay::kernel::Runtime runtime =
+            galay::kernel::RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
+        runtime.start();
+        auto* sched = runtime.get_io_scheduler(0);
+
+        auto async_check = [&]() -> galay::kernel::Task<bool> {
+            // Invalid client_name rejected upfront on RedisClient and RedissClient
+            {
+                galay::redis::RedisClient bad_cli(sched);
+                auto bad_url_res = co_await bad_cli.connect(
+                    "redis://127.0.0.1:" + std::to_string(port) + "/?client_name=bad%20space");
+                if (bad_url_res.has_value() ||
+                    bad_url_res.error().type() != galay::redis::RedisErrorType::kInvalid) {
+                    co_return false;
+                }
+                galay::redis::RedisConnectOptions bad_opts;
+                bad_opts.client_name = "ctrl\x7fname";
+                auto bad_opt_res = co_await bad_cli.connect("127.0.0.1", port, bad_opts);
+                if (bad_opt_res.has_value() ||
+                    bad_opt_res.error().type() != galay::redis::RedisErrorType::kInvalid) {
+                    co_return false;
+                }
+#ifdef GALAY_SSL_FEATURE_ENABLED
+                galay::redis::RedissClient bad_tls_cli(sched);
+                auto bad_tls_res = co_await bad_tls_cli.connect(
+                    "rediss://127.0.0.1:" + std::to_string(port) + "/?client_name=bad%09tab");
+                if (bad_tls_res.has_value() ||
+                    bad_tls_res.error().type() != galay::redis::RedisErrorType::kInvalid) {
+                    co_return false;
+                }
+#endif
+            }
+
+            // Async RESP3 URL with client_name
+            {
+                galay::redis::RedisClient cli_v3(sched);
+                auto res = co_await cli_v3.connect(
+                    "redis://127.0.0.1:" + std::to_string(port) +
+                    "/?version=3&client_name=async_v3_app");
+                if (!res.has_value()) {
+                    co_return false;
+                }
+                (void)co_await cli_v3.close();
+            }
+
+            // Async RESP2 URL with client_name + db_index
+            {
+                galay::redis::RedisClient cli_v2(sched);
+                auto res = co_await cli_v2.connect(
+                    "redis://127.0.0.1:" + std::to_string(port) +
+                    "/3?client_name=async_v2_app");
+                if (!res.has_value()) {
+                    co_return false;
+                }
+                (void)co_await cli_v2.close();
+            }
+
+            // R1-50: initialize() stays lazy (0 connections), warmup() honors initial_connections
+            {
+                auto pool_cfg = galay::redis::ConnectionPoolConfig::create("127.0.0.1", port, 1, 6);
+                pool_cfg.initial_connections = 4;
+                galay::redis::RedisConnectionPool pool(sched, pool_cfg);
+
+                auto init_res = co_await pool.initialize();
+                if (!init_res.has_value()) {
+                    co_return false;
+                }
+                const auto lazy_stats = pool.get_stats();
+                if (lazy_stats.total_connections != 0 || lazy_stats.available_connections != 0) {
+                    co_return false;
+                }
+
+                pool.warmup();
+                const auto warm_stats = pool.get_stats();
+                pool.shutdown();
+                if (warm_stats.total_connections != 4 || warm_stats.available_connections != 4) {
+                    co_return false;
+                }
+            }
+            co_return true;
+        };
+
+        auto checked = runtime.block_on_io(async_check());
+        runtime.stop();
+        ::close(listen_fd);
+        server.join();
+        return checked.has_value() && *checked && server_wire_ok.load(std::memory_order_acquire);
+    }
+
+    bool test_r1_46_47_48_80_batch_readonly_epoch_stopped_rediss_and_protocol_core()
+    {
+        // 1) R1-80: Exercise shared RedisHandshakeProtocolState & RedisExchangeProtocolCore directly
+        {
+            galay::redis::RedisConnectOptions opts;
+            opts.username = "alice";
+            opts.password = "pw";
+            opts.client_name = "core_app";
+            opts.db_index = 2;
+            opts.version = 3;
+            galay::redis::detail::RedisHandshakeProtocolState hs(std::move(opts));
+            if (!hs.prepare_next_command() ||
+                hs.pending_command != galay::redis::detail::RedisHandshakeProtocolState::PendingCommand::Hello ||
+                hs.encoded_cmd.find("HELLO\r\n$1\r\n3\r\n$4\r\nAUTH\r\n$5\r\nalice\r\n$2\r\npw\r\n$7\r\nSETNAME\r\n$8\r\ncore_app\r\n") == std::string::npos) {
+                std::cerr << "[FAIL] R1-80 RedisHandshakeProtocolState HELLO 3 command mismatch\n";
+                return false;
+            }
+            galay::utils::RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent> rb(1024);
+            galay::redis::protocol::RespParser parser;
+            galay::redis::detail::RedisConnectionStateTracker tracker;
+            std::function<void(galay::redis::RedisValue)> push_cb;
+            const std::string_view ok_hello = "%1\r\n$5\r\nproto\r\n:3\r\n";
+            (void)rb.try_write_batch(ok_hello);
+            bool complete = false;
+            auto r1 = hs.try_parse_reply(rb, parser, tracker, push_cb, complete);
+            if (!r1 || !*r1 || complete ||
+                hs.pending_command != galay::redis::detail::RedisHandshakeProtocolState::PendingCommand::Select ||
+                hs.encoded_cmd.find("SELECT\r\n$1\r\n2\r\n") == std::string::npos) {
+                std::cerr << "[FAIL] R1-80 RedisHandshakeProtocolState transition to SELECT failed\n";
+                return false;
+            }
+            (void)rb.try_write_batch("+OK\r\n");
+            auto r2 = hs.try_parse_reply(rb, parser, tracker, push_cb, complete);
+            if (!r2 || !*r2 || !complete) {
+                std::cerr << "[FAIL] R1-80 RedisHandshakeProtocolState completion failed\n";
+                return false;
+            }
+
+            galay::redis::RedisCommandBuilder b;
+            b.append("WATCH", {"k"}).append("MULTI");
+            auto tx_open = b.release();
+            galay::redis::detail::RedisExchangeProtocolCore<galay::redis::detail::RedisExchangeResult> core(
+                &tracker, std::move(tx_open.encoded), tx_open.expected_replies, false, nullptr, tx_open.state_flags);
+            core.enter_initial_phase(tracker);
+            if (core.phase != galay::redis::detail::RedisExchangePhase::Send ||
+                !tracker.in_transaction || !tracker.watched) {
+                std::cerr << "[FAIL] R1-80 RedisExchangeProtocolCore transaction/watch tracking failed\n";
+                return false;
+            }
+        }
+
+        // 2) R1-46 & R1-47: Lazy MasterSlave::batch() connect (after Sentinel discovery) +
+        //    Cluster::batch() replica READONLY routing + remaining timeout budget + concurrent COW slot_publish_epoch
+        auto [sent_fd, sent_port] = create_loopback_listener();
+        auto [ms_master_fd, ms_master_port] = create_loopback_listener();
+        auto [cl_master_fd, cl_master_port] = create_loopback_listener();
+        auto [cl_rep_fd, cl_rep_port] = create_loopback_listener();
+        auto [stall_fd, stall_port] = create_loopback_listener();
+        if (sent_fd < 0 || ms_master_fd < 0 || cl_master_fd < 0 || cl_rep_fd < 0 || stall_fd < 0) {
+            if (sent_fd >= 0) ::close(sent_fd);
+            if (ms_master_fd >= 0) ::close(ms_master_fd);
+            if (cl_master_fd >= 0) ::close(cl_master_fd);
+            if (cl_rep_fd >= 0) ::close(cl_rep_fd);
+            if (stall_fd >= 0) ::close(stall_fd);
+            return false;
+        }
+
+        std::atomic<bool> stop_servers{false};
+        std::atomic<int> ms_master_accepts{0};
+        std::atomic<int> cl_rep_readonly_count{0};
+        std::atomic<int> cl_rep_get_count{0};
+        std::atomic<int> cl_master_set_count{0};
+
+        auto bulk = [](std::string_view s) {
+            return "$" + std::to_string(s.size()) + "\r\n" + std::string(s) + "\r\n";
+        };
+
+        std::thread sent_srv([&]() {
+            const int c = accept_with_timeout(sent_fd, 2000);
+            if (c < 0) return;
+            while (!stop_servers.load(std::memory_order_acquire)) {
+                const std::string req = recv_some(c, 50);
+                if (req.empty()) continue;
+                if (req.find("get-master-addr-by-name") != std::string::npos) {
+                    const std::string mp = std::to_string(ms_master_port);
+                    (void)send_all(c, "*2\r\n" + bulk("127.0.0.1") + bulk(mp));
+                } else if (req.find("replicas") != std::string::npos) {
+                    (void)send_all(c, "*0\r\n");
+                }
+            }
+            ::close(c);
+        });
+
+        std::thread ms_master_srv([&]() {
+            const int c = accept_with_timeout(ms_master_fd, 2000);
+            if (c < 0) return;
+            ms_master_accepts.fetch_add(1, std::memory_order_acq_rel);
+            if (!recv_some(c, 1500).empty()) {
+                (void)send_all(c, "+PONG\r\n$7\r\nlazy-ok\r\n");
+            }
+            ::close(c);
+        });
+
+        std::thread cl_master_srv([&]() {
+            const int c = accept_with_timeout(cl_master_fd, 2000);
+            if (c < 0) return;
+            while (!stop_servers.load(std::memory_order_acquire)) {
+                const std::string req = recv_some(c, 50);
+                if (req.empty()) continue;
+                if (req.find("SLOTS") != std::string::npos) {
+                    const std::string mp = std::to_string(cl_master_port);
+                    const std::string rp = std::to_string(cl_rep_port);
+                    const std::string resp =
+                        "*1\r\n*4\r\n:0\r\n:16383\r\n"
+                        "*2\r\n$9\r\n127.0.0.1\r\n$" + std::to_string(mp.size()) + "\r\n" + mp + "\r\n"
+                        "*2\r\n$9\r\n127.0.0.1\r\n$" + std::to_string(rp.size()) + "\r\n" + rp + "\r\n";
+                    (void)send_all(c, resp);
+                } else if (req.find("SET") != std::string::npos) {
+                    cl_master_set_count.fetch_add(1, std::memory_order_acq_rel);
+                    (void)send_all(c, "+OK\r\n$9\r\nmaster-v1\r\n");
+                }
+            }
+            ::close(c);
+        });
+
+        std::thread cl_rep_srv([&]() {
+            const int c = accept_with_timeout(cl_rep_fd, 2000);
+            if (c < 0) return;
+            bool ro_enabled = false;
+            while (!stop_servers.load(std::memory_order_acquire)) {
+                const std::string req = recv_some(c, 50);
+                if (req.empty()) continue;
+                size_t pos = 0;
+                while (pos < req.size()) {
+                    if (req.compare(pos, 18, "*1\r\n$8\r\nREADONLY\r\n") == 0) {
+                        ro_enabled = true;
+                        cl_rep_readonly_count.fetch_add(1, std::memory_order_acq_rel);
+                        (void)send_all(c, "+OK\r\n");
+                        pos += 18;
+                        continue;
+                    }
+                    if (!ro_enabled) {
+                        const std::string moved =
+                            "-MOVED 12182 127.0.0.1:" + std::to_string(cl_master_port) + "\r\n";
+                        (void)send_all(c, moved);
+                        break;
+                    }
+                    // Count pipelined GET commands in this batch
+                    size_t get_hits = 0;
+                    size_t scan = pos;
+                    while ((scan = req.find("$3\r\nGET\r\n", scan)) != std::string::npos) {
+                        ++get_hits;
+                        scan += 9;
+                    }
+                    std::string out;
+                    for (size_t g = 0; g < get_hits; ++g) {
+                        cl_rep_get_count.fetch_add(1, std::memory_order_acq_rel);
+                        out += "$6\r\nrep-ok\r\n";
+                    }
+                    if (!out.empty()) {
+                        (void)send_all(c, out);
+                    }
+                    break;
+                }
+            }
+            ::close(c);
+        });
+
+        std::thread stall_srv([&]() {
+            const int c = accept_with_timeout(stall_fd, 2000);
+            while (!stop_servers.load(std::memory_order_acquire)) {
+                std::this_thread::sleep_for(10ms);
+            }
+            if (c >= 0) ::close(c);
+        });
+
+        galay::kernel::Runtime rt = galay::kernel::RuntimeBuilder()
+            .io_scheduler_count(1)
+            .parallel_scheduler_count(0)
+            .build();
+        bool topo_ok = false;
+        if (rt.start()) {
+            auto* sched = rt.get_io_scheduler(0);
+            auto coro = [&]() -> galay::kernel::Task<bool> {
+                // A) MasterSlave::batch() on Sentinel-discovered unconnected master must lazily connect!
+                auto ms = galay::redis::RedisMasterSlaveClientBuilder()
+                    .scheduler(sched)
+                    .build();
+                galay::redis::RedisNodeAddress saddr;
+                saddr.host = "127.0.0.1";
+                saddr.port = sent_port;
+                if (!(co_await ms.add_sentinel(saddr).timeout(1000ms))) {
+                    co_return false;
+                }
+                auto rf = co_await ms.refresh_from_sentinel();
+                if (!rf || !rf->has_value() || ms.master().is_connected()) {
+                    co_return false;
+                }
+                galay::redis::RedisCommandBuilder mb;
+                mb.append("PING").append("GET", std::array<std::string_view, 1>{"k"});
+                auto ms_batch = co_await ms.batch(mb.commands(), false, 1500ms);
+                if (!ms_batch || !ms_batch->has_value() || ms_batch->value().size() != 2 ||
+                    ms_batch->value()[0].to_status() != "PONG" ||
+                    ms_batch->value()[1].to_string() != "lazy-ok" ||
+                    ms_master_accepts.load(std::memory_order_acquire) != 1) {
+                    std::cerr << "[FAIL] R1-46 MasterSlave::batch lazy connect failed\n";
+                    co_return false;
+                }
+                (void)co_await ms.master().close();
+
+                // B) Cluster::batch() read-only replica routing + lazy connect + READONLY handshake once
+                auto cluster = galay::redis::RedisClusterClientBuilder()
+                    .scheduler(sched)
+                    .refresh_config({60000ms})
+                    .read_policy(galay::redis::RedisReadPolicy::PreferReplica)
+                    .build();
+                galay::redis::RedisClusterNodeAddress seed;
+                seed.host = "127.0.0.1";
+                seed.port = cl_master_port;
+                seed.slot_start = 0;
+                seed.slot_end = 16383;
+                if (!(co_await cluster.add_node(seed).timeout(1000ms))) {
+                    co_return false;
+                }
+                auto crf = co_await cluster.refresh_slots();
+                if (!crf || !crf->has_value() || cluster.node_count() != 2) {
+                    co_return false;
+                }
+
+                galay::redis::RedisCommandBuilder ro_builder;
+                ro_builder.append("GET", std::array<std::string_view, 1>{"{t}a"})
+                          .append("GET", std::array<std::string_view, 1>{"{t}b"});
+                auto ro_b1 = co_await cluster.batch(ro_builder.commands(), "{t}a", 1500ms);
+                auto ro_b2 = co_await cluster.batch(ro_builder.commands(), "{t}a", 1500ms);
+                if (!ro_b1 || !ro_b1->has_value() || ro_b1->value().size() != 2 ||
+                    ro_b1->value()[0].to_string() != "rep-ok" ||
+                    ro_b1->value()[1].to_string() != "rep-ok" ||
+                    !ro_b2 || !ro_b2->has_value() || ro_b2->value().size() != 2 ||
+                    cl_rep_readonly_count.load(std::memory_order_acquire) != 1 ||
+                    cl_rep_get_count.load(std::memory_order_acquire) != 4) {
+                    std::cerr << "[FAIL] R1-46 Cluster::batch replica READONLY failed (ro="
+                              << cl_rep_readonly_count.load() << " gets=" << cl_rep_get_count.load() << ")\n";
+                    co_return false;
+                }
+
+                // Mixed write+read batch MUST route to master, not replica
+                galay::redis::RedisCommandBuilder rw_builder;
+                rw_builder.append("SET", std::array<std::string_view, 2>{"{t}a", "v1"})
+                          .append("GET", std::array<std::string_view, 1>{"{t}a"});
+                auto rw_b = co_await cluster.batch(rw_builder.commands(), "{t}a", 1500ms);
+                if (!rw_b || !rw_b->has_value() || rw_b->value().size() != 2 ||
+                    rw_b->value()[0].to_status() != "OK" ||
+                    rw_b->value()[1].to_string() != "master-v1" ||
+                    cl_master_set_count.load(std::memory_order_acquire) != 1) {
+                    std::cerr << "[FAIL] R1-46 Cluster::batch mixed write+read routing failed\n";
+                    co_return false;
+                }
+
+                // ReplicaOnly with 0 replicas in Cluster::batch rejects read-only batch with kConnection
+                auto ro_only_cluster = galay::redis::RedisClusterClientBuilder()
+                    .scheduler(sched)
+                    .read_policy(galay::redis::RedisReadPolicy::ReplicaOnly)
+                    .build();
+                if (!(co_await ro_only_cluster.add_node(seed).timeout(1000ms))) {
+                    co_return false;
+                }
+                auto no_rep_batch = co_await ro_only_cluster.batch(ro_builder.commands(), "{t}a", 500ms);
+                if (!no_rep_batch || no_rep_batch->has_value() ||
+                    no_rep_batch->error().type() != galay::redis::RedisErrorType::kConnection) {
+                    std::cerr << "[FAIL] R1-46 ReplicaOnly Cluster::batch with 0 replicas did not fail with kConnection\n";
+                    co_return false;
+                }
+
+                // Timeout budget honored across lazy connect + batch exchange against stalled server
+                auto stall_ms = galay::redis::RedisMasterSlaveClientBuilder()
+                    .scheduler(sched)
+                    .build();
+                galay::redis::RedisNodeAddress stall_addr;
+                stall_addr.host = "127.0.0.1";
+                stall_addr.port = stall_port;
+                (void)co_await stall_ms.connect_master(stall_addr).timeout(500ms);
+                (void)co_await stall_ms.master().close();
+                auto stalled_batch = co_await stall_ms.batch(ro_builder.commands(), false, 30ms);
+                if (!stalled_batch || stalled_batch->has_value() ||
+                    stalled_batch->error().type() != galay::redis::RedisErrorType::kTimeout) {
+                    std::cerr << "[FAIL] R1-46 batch timeout budget after lazy connect was not honored\n";
+                    co_return false;
+                }
+                (void)co_await stall_ms.master().close();
+
+                // R1-47: Concurrent set_slot_range across threads with lock-free slot_publish_epoch
+                std::vector<std::thread> range_threads;
+                for (int t = 0; t < 4; ++t) {
+                    range_threads.emplace_back([&, t]() {
+                        for (int iter = 0; iter < 32; ++iter) {
+                            const uint16_t s = static_cast<uint16_t>(t * 4096);
+                            const uint16_t e = static_cast<uint16_t>(s + 4095);
+                            cluster.set_slot_range(0, s, e);
+                            (void)cluster.get_stats();
+                        }
+                    });
+                }
+                for (auto& th : range_threads) {
+                    th.join();
+                }
+
+                for (size_t i = 0; i < cluster.node_count(); ++i) {
+                    if (auto n = cluster.node(i); n.has_value()) {
+                        (void)co_await n->get().close();
+                    }
+                }
+                for (size_t i = 0; i < ro_only_cluster.node_count(); ++i) {
+                    if (auto n = ro_only_cluster.node(i); n.has_value()) {
+                        (void)co_await n->get().close();
+                    }
+                }
+                co_return true;
+            };
+            if (auto j = rt.spawn_io(coro()); j) {
+                auto r = j->join();
+                topo_ok = r.has_value() && *r;
+            }
+            rt.stop();
+        }
+
+        stop_servers.store(true, std::memory_order_release);
+        sent_srv.join();
+        ms_master_srv.join();
+        cl_master_srv.join();
+        cl_rep_srv.join();
+        stall_srv.join();
+        ::close(sent_fd);
+        ::close(ms_master_fd);
+        ::close(cl_master_fd);
+        ::close(cl_rep_fd);
+        ::close(stall_fd);
+        if (!topo_ok) {
+            return false;
+        }
+
+#ifdef GALAY_SSL_FEATURE_ENABLED
+        // 3) R1-48: Stopped-scheduler RedissClient::shutdown_socket() fallback delivers SHUT_RDWR to peer!
+        {
+            auto [tls_lfd, tls_port] = create_loopback_listener();
+            if (tls_lfd < 0) {
+                return false;
+            }
+            std::atomic<int> accepted_peer_fd{-1};
+            std::thread accept_thr([&]() {
+                const int pfd = accept_with_timeout(tls_lfd, 2000);
+                if (pfd >= 0) {
+                    (void)recv_some(pfd, 1000);
+                }
+                accepted_peer_fd.store(pfd, std::memory_order_release);
+            });
+
+            std::unique_ptr<galay::redis::RedissClient> live_tls_client;
+            {
+                galay::kernel::Runtime tmp_rt = galay::kernel::RuntimeBuilder()
+                    .io_scheduler_count(1)
+                    .parallel_scheduler_count(0)
+                    .build();
+                if (!tmp_rt.start()) {
+                    accept_thr.join();
+                    ::close(tls_lfd);
+                    return false;
+                }
+                auto* tmp_sched = tmp_rt.get_io_scheduler(0);
+                live_tls_client = std::make_unique<galay::redis::RedissClient>(tmp_sched);
+                // Start connect against raw TCP listener (will suspend in TLS handshake after TCP accept!)
+                auto start_tls_tcp = [](galay::redis::RedissClient* c, int32_t port) -> galay::kernel::Task<void> {
+                    (void)co_await c->connect("127.0.0.1", port);
+                };
+                (void)tmp_rt.spawn_io(start_tls_tcp(live_tls_client.get(), tls_port));
+                accept_thr.join();
+                tmp_rt.stop();
+                if (!live_tls_client->has_active_socket()) {
+                    if (int pfd = accepted_peer_fd.load(); pfd >= 0) ::close(pfd);
+                    ::close(tls_lfd);
+                    std::cerr << "[FAIL] R1-48 RedissClient did not retain active socket for stopped-scheduler test\n";
+                    return false;
+                }
+            }
+            const int peer_fd = accepted_peer_fd.load(std::memory_order_acquire);
+            if (peer_fd < 0) {
+                ::close(tls_lfd);
+                return false;
+            }
+
+            // Drain TLS ClientHello bytes sent during handshake attempt, then verify peer_fd is still open (no EOF yet)
+            char drain_buf[1024];
+            for (;;) {
+                pollfd pre_pfd{peer_fd, POLLIN, 0};
+                if (::poll(&pre_pfd, 1, 20) <= 0) {
+                    break;
+                }
+                const ssize_t n = ::recv(peer_fd, drain_buf, sizeof(drain_buf), MSG_DONTWAIT);
+                if (n <= 0) {
+                    break;
+                }
+            }
+            pollfd still_open_pfd{peer_fd, POLLIN, 0};
+            const int pre_shutdown_poll = ::poll(&still_open_pfd, 1, 20);
+
+            // Owner scheduler is now STOPPED and live_tls_client is still alive in memory (simulating held shared_ptr).
+            // Calling shutdown_socket() MUST issue ::shutdown(fd, SHUT_RDWR) so peer immediately observes EOF,
+            // BEFORE ~RedissClient() closes the fd!
+            live_tls_client->shutdown_socket();
+            pollfd pfd{peer_fd, POLLIN, 0};
+            const int poll_rc = ::poll(&pfd, 1, 500);
+            char eof_buf[16];
+            const ssize_t recv_rc = poll_rc > 0 ? ::recv(peer_fd, eof_buf, sizeof(eof_buf), MSG_DONTWAIT) : -1;
+            const bool closed_marked = live_tls_client->is_closed();
+            live_tls_client.reset();
+            ::close(peer_fd);
+            ::close(tls_lfd);
+            if (pre_shutdown_poll != 0 || !closed_marked || poll_rc <= 0 || recv_rc != 0) {
+                std::cerr << "[FAIL] R1-48 RedissClient::shutdown_socket() did not deliver SHUT_RDWR EOF (pre="
+                          << pre_shutdown_poll << " poll=" << poll_rc << " recv=" << recv_rc << ")\n";
+                return false;
+            }
+        }
+#endif
+        return true;
+    }
 } // namespace
 
 int main()
@@ -2116,6 +2969,18 @@ int main()
     }
     if (!test_perf_command_flags_fast_parse_and_topology_span_execute()) {
         std::cerr << "[FAIL] test_perf_command_flags_fast_parse_and_topology_span_execute failed\n";
+        return 1;
+    }
+    if (!test_r1_07_scheduler_affine_close_and_deferred_reset()) {
+        std::cerr << "[FAIL] test_r1_07_scheduler_affine_close_and_deferred_reset failed\n";
+        return 1;
+    }
+    if (!test_r1_49_50_client_name_handshake_and_pool_warmup()) {
+        std::cerr << "[FAIL] test_r1_49_50_client_name_handshake_and_pool_warmup failed\n";
+        return 1;
+    }
+    if (!test_r1_46_47_48_80_batch_readonly_epoch_stopped_rediss_and_protocol_core()) {
+        std::cerr << "[FAIL] test_r1_46_47_48_80_batch_readonly_epoch_stopped_rediss_and_protocol_core failed\n";
         return 1;
     }
 

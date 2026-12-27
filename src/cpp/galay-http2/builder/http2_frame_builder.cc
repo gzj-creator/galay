@@ -96,8 +96,9 @@ std::string Http2FrameBuilder::data_bytes(uint32_t stream_id,
             const size_t chunk_size = std::min<size_t>(
                 payload.size() - offset, kDefaultMaxFrameSize);
             const bool chunk_end_stream = end_stream && offset + chunk_size == payload.size();
-            result.append(data_bytes(
-                stream_id, payload.substr(offset, chunk_size), chunk_end_stream));
+            const auto header = data_header_bytes(stream_id, chunk_size, chunk_end_stream);
+            result.append(header.data(), header.size());
+            result.append(payload.data() + offset, chunk_size);
             offset += chunk_size;
         }
         return result;

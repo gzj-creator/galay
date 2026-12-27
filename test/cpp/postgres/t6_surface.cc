@@ -17,13 +17,12 @@ using galay::utils::RingBufferBackendStrategy;
 namespace
 {
 
-using DefaultClient = AsyncPostgresClient<>;
-using VectorClient = AsyncPostgresClient<RingBufferBackendStrategy::Vector>;
-using DefaultConnect = PostgresConnectAwaitable<>;
-using DefaultQuery = PostgresQueryAwaitable<>;
-using DefaultPrepare = PostgresPrepareAwaitable<>;
-using DefaultExecute = PostgresExecuteAwaitable<>;
-using DefaultPipeline = PostgresPipelineAwaitable<>;
+using DefaultClient = AsyncPostgresClient;
+using DefaultConnect = PostgresConnectAwaitable;
+using DefaultQuery = PostgresQueryAwaitable;
+using DefaultPrepare = PostgresPrepareAwaitable;
+using DefaultExecute = PostgresExecuteAwaitable;
+using DefaultPipeline = PostgresPipelineAwaitable;
 
 static_assert(!std::is_copy_constructible_v<DefaultClient>);
 static_assert(!std::is_copy_assignable_v<DefaultClient>);
@@ -70,8 +69,8 @@ static_assert(requires(DefaultClient& client,
     { client.transaction_status() } -> std::same_as<char>;
 });
 
-static_assert(requires(VectorClient& client) {
-    { client.query("SELECT 1") } -> std::same_as<PostgresQueryAwaitable<RingBufferBackendStrategy::Vector>>;
+static_assert(requires(DefaultClient& client) {
+    { client.query("SELECT 1") } -> std::same_as<PostgresQueryAwaitable>;
     { client.ring_buffer() } ->
         std::same_as<RingBuffer<RingBufferBackendStrategy::Vector, std::dynamic_extent>&>;
 });
@@ -80,7 +79,7 @@ static_assert(requires(VectorClient& client) {
 
 int main()
 {
-    AsyncPostgresClient<> client(nullptr);
+    AsyncPostgresClient client(nullptr);
     auto invalid_query = client.query({});
     if (!invalid_query.is_invalid()) {
         return 1;

@@ -94,8 +94,10 @@ int main() {
         return std::fputs("galay-dpdk requires a Linux target.\n", stderr) < 0 ? 2 : 1;
     }
 
-    const auto cxxflags = query_pkg_config("--cflags 'libdpdk >= 23.11'");
-    const auto ldflags = cxxflags.empty() ? std::string{} : query_pkg_config("--libs libdpdk");
+    const auto version = query_pkg_config("--modversion 'libdpdk >= 23.11'");
+    const auto include_flags = version.empty() ? std::string{} : query_pkg_config("--cflags-only-I 'libdpdk >= 23.11'");
+    const auto other_cflags = version.empty() ? std::string{} : query_pkg_config("--cflags-only-other 'libdpdk >= 23.11'");
+    const auto ldflags = version.empty() ? std::string{} : query_pkg_config("--libs libdpdk");
     const auto lib_dir = ldflags.empty() ? std::string{} : query_pkg_config("--variable=libdir libdpdk");
     if (lib_dir.empty()) {
         return std::fputs("galay-dpdk requires libdpdk >= 23.11 via pkg-config. "
@@ -108,7 +110,30 @@ int main() {
         }
     }
 
-    mcpp::cxxflag(cxxflags.c_str());
+    if (!other_cflags.empty()) {
+        mcpp::cxxflag(other_cflags.c_str());
+    }
+    std::string_view remaining{include_flags};
+    while (!remaining.empty()) {
+        const auto start = remaining.find_first_not_of(" \t\r\n");
+        if (start == std::string_view::npos) {
+            break;
+        }
+        remaining.remove_prefix(start);
+        const auto end = remaining.find_first_of(" \t\r\n");
+        const auto token = remaining.substr(0, end);
+        if (token.starts_with("-I") && token.size() > 2) {
+            const std::string dir{token.substr(2)};
+            mcpp::include_dir_after(dir.c_str());
+        } else {
+            const std::string flag{token};
+            mcpp::cxxflag(flag.c_str());
+        }
+        if (end == std::string_view::npos) {
+            break;
+        }
+        remaining.remove_prefix(end);
+    }
     mcpp::link_search(lib_dir.c_str());
     mcpp::link_flag(ldflags.c_str());
     mcpp::runtime_search_dir(lib_dir.c_str());

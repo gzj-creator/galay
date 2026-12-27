@@ -20,7 +20,6 @@
 #include <memory>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -144,15 +143,27 @@ void set_default_log_writer_ref(ErasedLogWriter writer) {
         return;
     }
 
-    auto next = std::make_unique<DefaultLogWriterSnapshot>(writer);
-    auto* snapshot = next.get();
+    const ErasedLogWriter* target = nullptr;
     {
         std::lock_guard lock(g_defaultWriterConfigMutex);
-        // Keep old snapshots alive for lock-free readers that already loaded
-        // the previous pointer. Default writer configuration is rare.
-        g_defaultWriterSnapshots.push_back(std::move(next));
+        for (const auto& existing : g_defaultWriterSnapshots) {
+            if (existing->writer.object == writer.object &&
+                existing->writer.is_enabled_fn == writer.is_enabled_fn &&
+                existing->writer.write_fn == writer.write_fn &&
+                existing->writer.write_structured_fn == writer.write_structured_fn) {
+                target = &existing->writer;
+                break;
+            }
+        }
+        if (target == nullptr) {
+            auto next = std::make_unique<DefaultLogWriterSnapshot>(writer);
+            target = &next->writer;
+            // Keep old snapshots alive for lock-free readers that already loaded
+            // the previous pointer. Default writer configuration is rare.
+            g_defaultWriterSnapshots.push_back(std::move(next));
+        }
     }
-    g_defaultLogWriterPtr.store(&snapshot->writer, std::memory_order_release);
+    g_defaultLogWriterPtr.store(target, std::memory_order_release);
 }
 
 ErasedLogWriter default_log_writer_ref() {
@@ -177,12 +188,44 @@ Logger::~Logger() {
 
 void Logger::replace_sink_snapshot(const SinkSnapshot* next) noexcept {
     const SinkSnapshot* old = m_sink_snapshot.exchange(next, std::memory_order_seq_cst);
-    while (m_snapshot_pin_count.load(std::memory_order_seq_cst) != 0) {
-        std::this_thread::yield();
+    if (old != nullptr) {
+        const SinkSnapshot* head = m_retired_snapshots.load(std::memory_order_acquire);
+        do {
+            old->retired_next = head;
+        } while (!m_retired_snapshots.compare_exchange_weak(
+            head, old, std::memory_order_seq_cst, std::memory_order_acquire));
     }
-    if (old != nullptr &&
-        old->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-        delete old;
+    collect_retired_snapshots();
+}
+
+void Logger::collect_retired_snapshots() noexcept {
+    for (;;) {
+        const SinkSnapshot* list = m_retired_snapshots.exchange(nullptr, std::memory_order_seq_cst);
+        if (list == nullptr) {
+            return;
+        }
+        if (m_snapshot_pin_count.load(std::memory_order_seq_cst) == 0) {
+            while (list != nullptr) {
+                const SinkSnapshot* next = list->retired_next;
+                if (list->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    delete list;
+                }
+                list = next;
+            }
+            return;
+        }
+        const SinkSnapshot* tail = list;
+        while (tail->retired_next != nullptr) {
+            tail = tail->retired_next;
+        }
+        const SinkSnapshot* head = m_retired_snapshots.load(std::memory_order_acquire);
+        do {
+            tail->retired_next = head;
+        } while (!m_retired_snapshots.compare_exchange_weak(
+            head, list, std::memory_order_seq_cst, std::memory_order_acquire));
+        if (m_snapshot_pin_count.load(std::memory_order_seq_cst) != 0) {
+            return;
+        }
     }
 }
 
@@ -230,7 +273,12 @@ void Logger::publish(LogRecord record) {
     if (snapshot != nullptr) {
         snapshot->refs.fetch_add(1, std::memory_order_relaxed);
     }
-    m_snapshot_pin_count.fetch_sub(1, std::memory_order_release);
+    const bool last_unpin =
+        m_snapshot_pin_count.fetch_sub(1, std::memory_order_seq_cst) == 1;
+    if (last_unpin &&
+        m_retired_snapshots.load(std::memory_order_seq_cst) != nullptr) {
+        collect_retired_snapshots();
+    }
     if (snapshot == nullptr) {
         return;
     }

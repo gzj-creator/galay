@@ -28,35 +28,25 @@
 #define GALAY_RPC_SERVER_H
 
 #include "../common/rpc_log.h"
-#include "../details/kqueue_listener.h"
+#include "../details/rpc_server_core.h"
 #include "rpc_service.h"
 #include "rpc_conn.h"
 #include "rpc_stream.h"
 #include "rpc_interceptor.h"
-#include "../utils/runtime_compat.h"
 #include "../../galay-kernel/core/runtime.h"
-#include "../../galay-kernel/async/async_dns.h"
 #include "../../galay-kernel/async/async_tcp.h"
 #include "../../galay-kernel/async/async_waiter.h"
-#include "../../galay-kernel/common/sleep.hpp"
 #include <cerrno>
 #include <sys/socket.h>
 #include <array>
 #include <cstdint>
 #include <deque>
 #include <expected>
-#include <limits>
 #include <memory>
 #include <optional>
 #include <string_view>
-#include <atomic>
 #include <utility>
 #include <vector>
-
-#if defined(__linux__)
-#include <pthread.h>
-#include <sched.h>
-#endif
 
 namespace galay::rpc
 {
@@ -177,7 +167,8 @@ private:
  */
 class RpcServer {
 public:
-    static constexpr size_t kMaxRegisteredServices = 64;  ///< 单个服务器最多注册的服务数
+    static constexpr size_t kMaxRegisteredServices =
+        detail::RpcServiceRegistry::kMaxRegisteredServices;  ///< 单个服务器最多注册的服务数
 
     /**
      * @brief 构造函数
@@ -185,11 +176,9 @@ public:
      */
     explicit RpcServer(const RpcServerConfig& config)
         : m_config(config)
-        , m_runtime(RuntimeBuilder()
-                        .io_scheduler_count(resolve_io_scheduler_count(config.io_scheduler_count))
-                        .parallel_scheduler_count(config.parallel_scheduler_count)
-                        .apply_affinity(config.affinity)
-                        .build()) {}
+        , m_core(config.io_scheduler_count,
+                 config.parallel_scheduler_count,
+                 config.affinity) {}
 
     ~RpcServer() {
         stop();
@@ -202,28 +191,7 @@ public:
      * @note 注册表使用固定内联存储，调用过程不执行堆分配；仅可在start()之前调用
      */
     std::expected<void, RpcError> register_service(RpcService& service) {
-        if (is_running()) {
-            return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest,
-                                            "Cannot register RPC service after server start"));
-        }
-        if (service.name().empty()) {
-            return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest,
-                                            "RPC service name is empty"));
-        }
-        const size_t initial_index = service_bucket_index(service.name());
-        for (size_t probe = 0; probe < m_services.size(); ++probe) {
-            RpcService*& slot = m_services[(initial_index + probe) % m_services.size()];
-            if (slot == nullptr) {
-                slot = &service;
-                return {};
-            }
-            if (slot->name() == service.name()) {
-                return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest,
-                                                "Duplicate RPC service name"));
-            }
-        }
-        return std::unexpected(RpcError(RpcErrorCode::kResourceExhausted,
-                                        "RPC service registry capacity exceeded"));
+        return m_services.register_service(service, is_running());
     }
 
     /**
@@ -232,158 +200,14 @@ public:
      * @note 返回成功时监听socket已经完成bind/listen；该函数不阻塞等待accept循环结束
      */
     std::expected<void, RpcError> start() {
-        if (is_running()) {
-            return {};
-        }
-        if (m_active_tasks.load(std::memory_order_acquire) != 0) {
-            return std::unexpected(RpcError(RpcErrorCode::kUnavailable, "RPC server shutdown is in progress"));
-        }
-        RPC_LOG_INFO("[server] [start]",
-                     "host={} port={} backlog={}",
-                     m_config.host,
-                     m_config.port,
-                     m_config.backlog);
-        clear_last_error();
-
-        auto runtime_started = m_runtime.start();
-        if (!runtime_started.has_value()) {
-            RpcError error(RpcErrorCode::kInternalError,
-                           runtime_started.error().message());
-            RPC_LOG_ERROR("[server] [runtime] [start-fail]",
-                          "error={}", error.message());
-            return std::unexpected(std::move(error));
-        }
-
-        if (auto prepared = prepare_fd_lanes(); !prepared) {
-            m_runtime.stop();
-            return std::unexpected(std::move(prepared.error()));
-        }
-
-        auto resolved_host = galay::kernel::resolve_host_sync(
-            m_config.host, m_config.port, IPType::AUTO);
-        if (!resolved_host.has_value()) {
-            RpcError error = RpcError::from(resolved_host.error(), RpcErrorCode::kInvalidRequest);
-            RPC_LOG_ERROR("[server] [resolve] [fail]",
-                          "host={} port={} error={}",
-                          m_config.host,
-                          m_config.port,
-                          error.message());
-            m_runtime.stop();
-            return std::unexpected(std::move(error));
-        }
-        const IPType bind_ip_type = resolved_host->is_ipv6() ? IPType::IPV6 : IPType::IPV4;
-
-        auto create_listener = [&](bool reuse_port) -> std::expected<AsyncTcpSocket, RpcError> {
-            auto listener_result = AsyncTcpSocket::create(bind_ip_type);
-            if (!listener_result.has_value()) {
-                return std::unexpected(RpcError::from(listener_result.error()));
-            }
-            AsyncTcpSocket sock = std::move(*listener_result);
-
-            auto reuse_addr_result = sock.option().handle_reuse_addr();
-            if (!reuse_addr_result.has_value()) {
-                return std::unexpected(RpcError::from(reuse_addr_result.error()));
-            }
-            if (reuse_port) {
-                auto reuse_port_result = sock.option().handle_reuse_port();
-                if (!reuse_port_result.has_value()) {
-                    return std::unexpected(RpcError::from(reuse_port_result.error()));
-                }
-            }
-            auto non_block_result = sock.option().handle_non_block();
-            if (!non_block_result.has_value()) {
-                return std::unexpected(RpcError::from(non_block_result.error()));
-            }
-
-            auto bind_result = sock.bind(*resolved_host);
-            if (!bind_result.has_value()) {
-                return std::unexpected(RpcError::from(bind_result.error()));
-            }
-            auto listen_result = sock.listen(m_config.backlog);
-            if (!listen_result.has_value()) {
-                return std::unexpected(RpcError::from(listen_result.error()));
-            }
-            return sock;
-        };
-
-#if defined(__linux__)
-        const size_t io_count = m_runtime.get_io_scheduler_count();
-        if (m_config.port != 0 && io_count > 1) {
-            std::vector<AsyncTcpSocket> listeners;
-            listeners.reserve(io_count);
-            bool reuseport_ok = true;
-            for (size_t i = 0; i < io_count; ++i) {
-                auto sock = create_listener(true);
-                if (!sock.has_value()) {
-                    reuseport_ok = false;
-                    break;
-                }
-                listeners.push_back(std::move(*sock));
-            }
-            if (reuseport_ok) {
-                m_bound_port.store(m_config.port, std::memory_order_release);
-                for (size_t i = 0; i < io_count; ++i) {
-                    auto* scheduler = m_runtime.get_io_scheduler(i);
-                    m_active_tasks.fetch_add(1, std::memory_order_acq_rel);
-                    if (scheduler == nullptr ||
-                        !schedule_task(scheduler, accept_loop(std::move(listeners[i]), scheduler, true))) {
-                        release_active_task();
-                        RpcError error(RpcErrorCode::kInternalError,
-                                       "Failed to schedule accept loop");
-                        RPC_LOG_ERROR("[server] [schedule] [fail]", "accept-loop");
-                        request_stop();
-                        drain_active_tasks();
-                        m_runtime.stop();
-                        return std::unexpected(std::move(error));
-                    }
-                }
-                return {};
-            }
-        }
-#endif
-
-        auto listener_result = create_listener(false);
-        if (!listener_result.has_value()) {
-            RpcError error = listener_result.error();
-            RPC_LOG_ERROR("[server] [listen] [fail]",
-                          "host={} port={} backlog={} error={}",
-                          m_config.host,
-                          m_config.port,
-                          m_config.backlog,
-                          error.message());
-            m_runtime.stop();
-            return std::unexpected(std::move(error));
-        }
-
-        auto address = listener_result->local_addr();
-        if (!address) {
-            m_runtime.stop();
-            return std::unexpected(RpcError::from(address.error()));
-        }
-#ifdef USE_KQUEUE
-        auto prepared = m_listener_stop.prepare_accept(m_runtime, *listener_result, m_active_tasks);
-        if (!prepared) {
-            m_runtime.stop();
-            return std::unexpected(std::move(prepared.error()));
-        }
-        auto* scheduler = *prepared;
-#endif
-        m_bound_port.store(address->port(), std::memory_order_release);
-#ifndef USE_KQUEUE
-        auto* scheduler = m_runtime.get_next_io_scheduler();
-        m_active_tasks.fetch_add(1, std::memory_order_acq_rel);
-#endif
-        if (scheduler == nullptr ||
-            !schedule_task(scheduler, accept_loop(std::move(*listener_result), nullptr, true))) {
-            release_active_task();
-            RpcError error(RpcErrorCode::kInternalError,
-                           "Failed to schedule accept loop");
-            RPC_LOG_ERROR("[server] [schedule] [fail]", "accept-loop");
-            request_stop();
-            m_runtime.stop();
-            return std::unexpected(std::move(error));
-        }
-        return {};
+        return m_core.start(
+            m_config.host,
+            m_config.port,
+            m_config.backlog,
+            "server",
+            [this](GHandle handle, Scheduler* scheduler, bool pre_counted) {
+                return handle_connection(handle, scheduler, pre_counted);
+            });
     }
 
     /**
@@ -391,24 +215,7 @@ public:
      * @return 本次调用是否首次从运行态切换到停止态
      */
     bool request_stop() noexcept {
-        // Keep runtime shutdown from overtaking this request while it submits
-        // the preallocated owner tasks.
-        ActiveTaskGuard submitting{m_active_tasks, false};
-        if (m_bound_port.exchange(0, std::memory_order_acq_rel) == 0) {
-            return false;
-        }
-#ifdef USE_KQUEUE
-        m_listener_stop.request_close();
-#endif
-        for (auto& lane : m_fd_lanes) {
-            m_active_tasks.fetch_add(1, std::memory_order_acq_rel);
-            if (!lane->owner->schedule_resume(std::move(lane->stop_task))) {
-                // A stopped owner drains its registered I/O as it exits.
-                release_active_task();
-                RPC_LOG_WARN("[server] [shutdown-fd]", "owner rejected stop task");
-            }
-        }
-        return true;
+        return m_core.request_stop();
     }
 
     /**
@@ -416,145 +223,41 @@ public:
      * @return 无返回值
      */
     void stop() {
-        const bool should_stop = request_stop();
-        if (is_on_server_runtime_thread()) {
-            if (should_stop) {
-                RPC_LOG_INFO("[server] [stop-inline]", "port={}", m_config.port);
-            }
-            return;
-        }
-        if (should_stop) {
-            RPC_LOG_INFO("[server] [stop]", "port={}", m_config.port);
-        }
-        if (!is_running()) {
-            drain_active_tasks();
-            m_runtime.stop();
-        }
+        m_core.stop("server", m_config.port);
     }
 
     /**
      * @brief 检查是否运行中
      * @return 正在运行时返回 true，否则返回 false
      */
-    bool is_running() const {
-        return bound_port() != 0;
+    bool is_running() const noexcept {
+        return m_core.is_running();
     }
 
     [[nodiscard]] uint16_t bound_port() const noexcept {
-        return m_bound_port.load(std::memory_order_acquire);
+        return m_core.bound_port();
     }
 
     /**
      * @brief 获取Runtime
      * @return Runtime& 引用
      */
-    Runtime& runtime() { return m_runtime; }
+    Runtime& runtime() noexcept { return m_core.runtime(); }
 
     /**
      * @brief 获取最近一次异步运行错误（若有）
      * @return 最近一次异步运行错误；无错误时为 std::nullopt
      * @note 线程安全诊断快照；启动失败必须读取start()返回值。
      */
-    std::optional<RpcError> last_error() const {
-        const uint32_t raw = m_last_error_code.load(std::memory_order_acquire);
-        if (raw == kNoErrorSentinel) {
-            return std::nullopt;
-        }
-        const auto code = static_cast<RpcErrorCode>(raw);
-        return RpcError(code, rpc_error_code_to_string(code));
+    std::optional<RpcError> last_error() const noexcept {
+        return m_core.last_error();
     }
 
 private:
-    static constexpr uint32_t kNoErrorSentinel = std::numeric_limits<uint32_t>::max();
     static constexpr size_t kRouteCacheSize = 8;
     static constexpr size_t kRouteStringReserve = 32;
-    static constexpr uint64_t kFnvOffset = 1469598103934665603ull;
-    static constexpr uint64_t kFnvPrime = 1099511628211ull;
-
-    class TrackedFd;
-
-    struct FdLane {
-        IOScheduler* owner = nullptr;
-        TrackedFd* head = nullptr;
-        TaskRef stop_task;
-    };
-
-    // Registration, removal and shutdown all run on the descriptor's owner.
-    class TrackedFd {
-    public:
-        TrackedFd(FdLane* lane, int fd) noexcept
-            : m_lane(fd >= 0 ? lane : nullptr), m_fd(fd) {
-            if (m_lane == nullptr) {
-                return;
-            }
-            m_next = m_lane->head;
-            if (m_next != nullptr) {
-                m_next->m_prev = this;
-            }
-            m_lane->head = this;
-        }
-
-        TrackedFd(const TrackedFd&) = delete;
-        TrackedFd& operator=(const TrackedFd&) = delete;
-        ~TrackedFd() { release(); }
-
-        [[nodiscard]] bool active() const noexcept { return m_lane != nullptr; }
-
-        void release() noexcept {
-            if (m_lane == nullptr) {
-                return;
-            }
-            if (m_prev != nullptr) {
-                m_prev->m_next = m_next;
-            } else {
-                m_lane->head = m_next;
-            }
-            if (m_next != nullptr) {
-                m_next->m_prev = m_prev;
-            }
-            m_lane = nullptr;
-        }
-
-    private:
-        friend class RpcServer;
-        FdLane* m_lane;
-        TrackedFd* m_prev = nullptr;
-        TrackedFd* m_next = nullptr;
-        int m_fd;
-    };
-
-    FdLane* find_running_fd_lane() noexcept {
-        if (!is_running()) {
-            return nullptr;
-        }
-        auto* owner = galay::kernel::detail::current_scheduler();
-        for (const auto& lane : m_fd_lanes) {
-            if (lane->owner == owner) {
-                return lane.get();
-            }
-        }
-        return nullptr;
-    }
-
-    std::expected<void, RpcError> prepare_fd_lanes() {
-        m_fd_lanes.clear();
-        const size_t count = m_runtime.get_io_scheduler_count();
-        m_fd_lanes.reserve(count);
-        for (size_t i = 0; i < count; ++i) {
-            auto lane = std::make_unique<FdLane>();
-            lane->owner = m_runtime.get_io_scheduler(i);
-            auto task = shutdown_fd_lane(*lane);
-            if (!task.is_valid()) {
-                m_fd_lanes.clear();
-                return std::unexpected(
-                    RpcError(RpcErrorCode::kResourceExhausted, "Failed to allocate RPC socket shutdown task"));
-            }
-            lane->stop_task = galay::kernel::detail::TaskAccess::detach_task(std::move(task));
-            galay::kernel::detail::set_task_scheduler(lane->stop_task, lane->owner);
-            m_fd_lanes.push_back(std::move(lane));
-        }
-        return {};
-    }
+    static constexpr uint64_t kFnvOffset = detail::RpcServiceRegistry::kFnvOffset;
+    static constexpr uint64_t kFnvPrime = detail::RpcServiceRegistry::kFnvPrime;
 
     struct RouteCacheEntry {
         uint64_t route_hash = 0;
@@ -565,16 +268,7 @@ private:
     };
 
     static uint64_t hash_append(uint64_t hash, std::string_view str) {
-        for (unsigned char ch : str) {
-            hash ^= static_cast<uint64_t>(ch);
-            hash *= kFnvPrime;
-        }
-        return hash;
-    }
-
-    static size_t service_bucket_index(std::string_view service_name) {
-        return static_cast<size_t>(hash_append(kFnvOffset, service_name) %
-                                   kMaxRegisteredServices);
+        return detail::RpcServiceRegistry::hash_append(hash, str);
     }
 
     static uint64_t build_route_hash(std::string_view service_name,
@@ -667,40 +361,12 @@ private:
         last_hit = &slot;
     }
 
-    RpcService* find_service(std::string_view service_name) const noexcept {
-        const size_t initial_index = service_bucket_index(service_name);
-        for (size_t probe = 0; probe < m_services.size(); ++probe) {
-            RpcService* service = m_services[(initial_index + probe) % m_services.size()];
-            if (service == nullptr) {
-                break;
-            }
-            if (service->name() == service_name) {
-                return service;
-            }
-        }
-        return nullptr;
-    }
-
     std::expected<RpcMethodHandler*, RpcErrorCode> resolve_method_handler(const RpcRequest& request) const noexcept {
-        auto* service = find_service(request.service_name());
-        if (service == nullptr) {
-            return std::unexpected(RpcErrorCode::kServiceNotFound);
-        }
-        auto* handler = service->find_method(request.method_name(), request.call_mode());
-        return handler != nullptr
-            ? std::expected<RpcMethodHandler*, RpcErrorCode>(handler)
-            : std::unexpected(RpcErrorCode::kMethodNotFound);
+        return m_services.resolve_method_handler(request);
     }
 
     std::expected<RpcStreamHandler*, RpcErrorCode> resolve_stream_handler(const StreamInitRequest& init_req) const noexcept {
-        auto* service = find_service(init_req.service_name());
-        if (service == nullptr) {
-            return std::unexpected(RpcErrorCode::kServiceNotFound);
-        }
-        auto* handler = service->find_stream_method(init_req.method_name());
-        return handler != nullptr
-            ? std::expected<RpcStreamHandler*, RpcErrorCode>(handler)
-            : std::unexpected(RpcErrorCode::kMethodNotFound);
+        return m_services.resolve_stream_handler(init_req);
     }
 
     Task<void> handle_stream_connection(RpcConn& conn) {
@@ -797,145 +463,6 @@ private:
         co_return;
     }
 
-    /**
-     * @brief 接受连接循环
-     * @param listener 监听 socket
-     * @return 执行该操作的协程任务，完成后无结果值
-     */
-    struct ActiveTaskGuard {
-        std::atomic<size_t>& counter;
-        ActiveTaskGuard(std::atomic<size_t>& c, bool pre_counted) noexcept
-            : counter(c)
-        {
-            if (!pre_counted) {
-                counter.fetch_add(1, std::memory_order_acq_rel);
-            }
-        }
-        ~ActiveTaskGuard() {
-            if (counter.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                counter.notify_all();
-            }
-        }
-    };
-
-    bool is_on_server_runtime_thread() noexcept {
-        if (galay::kernel::detail::current_runtime() == &m_runtime) {
-            return true;
-        }
-        auto* cur = galay::kernel::detail::current_scheduler();
-        if (cur == nullptr) {
-            return false;
-        }
-        const size_t io_count = m_runtime.get_io_scheduler_count();
-        for (size_t i = 0; i < io_count; ++i) {
-            if (m_runtime.get_io_scheduler(i) == cur) {
-                return true;
-            }
-        }
-        const size_t parallel_count = m_runtime.get_parallel_scheduler_count();
-        for (size_t i = 0; i < parallel_count; ++i) {
-            if (m_runtime.get_parallel_scheduler(i) == cur) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    void release_active_task() noexcept {
-        if (m_active_tasks.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-            m_active_tasks.notify_all();
-        }
-    }
-
-    void drain_active_tasks() noexcept {
-        size_t active = m_active_tasks.load(std::memory_order_acquire);
-        while (active > 0) {
-            m_active_tasks.wait(active, std::memory_order_acquire);
-            active = m_active_tasks.load(std::memory_order_acquire);
-        }
-    }
-
-    Task<void> accept_loop(AsyncTcpSocket listener,
-                           Scheduler* pinned_scheduler,
-                           bool pre_counted = false) {
-        ActiveTaskGuard task_guard{m_active_tasks, pre_counted};
-#ifndef USE_KQUEUE
-        TrackedFd listener_fd(find_running_fd_lane(), listener.handle().fd);
-        while (listener_fd.active() && is_running()) {
-#else
-        while (is_running()) {
-#endif
-            Host client_host;
-            auto accept_result = co_await listener.accept(&client_host);
-            if (!accept_result) {
-                if (!is_running()) {
-                    break;
-                }
-                const uint32_t sys_err = static_cast<uint32_t>(accept_result.error().code() >> 32);
-                const RpcError accept_err = RpcError::from(accept_result.error());
-                record_last_error(accept_err);
-                RPC_LOG_WARN("[server] [accept] [fail]",
-                             "error={}",
-                             accept_err.message());
-                if (sys_err == EBADF || sys_err == EINVAL || sys_err == ENOTSOCK) {
-                    break;
-                }
-                if (sys_err == EMFILE || sys_err == ENFILE || sys_err == ENOMEM || sys_err == ENOBUFS) {
-                    co_await galay::kernel::sleep(std::chrono::milliseconds(10));
-                }
-                continue;
-            }
-            if (!is_running()) {
-                RpcConn conn(accept_result.value(), RpcReaderSetting{}, RpcWriterSetting{}, m_config.ring_buffer_size);
-                auto close_result = co_await conn.close();
-                if (!close_result) {
-                    record_last_error(RpcError::from(close_result.error()));
-                }
-                break;
-            }
-
-            // SO_REUSEPORT 模式下原地绑定到当前 IO 调度器，避免跨线程迁移；否则轮询分发。
-            auto* scheduler = pinned_scheduler != nullptr
-                ? pinned_scheduler
-                : m_runtime.get_next_io_scheduler();
-            m_active_tasks.fetch_add(1, std::memory_order_acq_rel);
-            if (scheduler == nullptr ||
-                !schedule_task(scheduler, handle_connection(accept_result.value(), scheduler, true))) {
-                release_active_task();
-                record_last_error(RpcErrorCode::kInternalError);
-                RPC_LOG_ERROR("[server] [schedule] [fail]", "connection-handler");
-                GHandle accepted = accept_result.value();
-                RpcConn conn(accepted, RpcReaderSetting{}, RpcWriterSetting{}, m_config.ring_buffer_size);
-                auto close_result = co_await conn.close();
-                if (!close_result) {
-                    const RpcError close_err = RpcError::from(close_result.error());
-                    record_last_error(close_err);
-                    RPC_LOG_WARN("[server] [close] [fail]",
-                                 "error={}",
-                                 close_err.message());
-                }
-            }
-        }
-
-#ifdef USE_KQUEUE
-        if (listener.handle() == GHandle::invalid()) {
-            co_return;
-        }
-        auto close_result = co_await CloseAwaitable(listener.controller());
-#else
-        listener_fd.release();
-        auto close_result = co_await listener.close();
-#endif
-        if (!close_result) {
-            const RpcError close_err = RpcError::from(close_result.error());
-            record_last_error(close_err);
-            RPC_LOG_WARN("[server] [listener] [close-fail]",
-                         "error={}",
-                         close_err.message());
-        }
-        co_return;
-    }
-
     struct InFlightSlot {
         std::vector<char> body_storage;
         RpcRequest request;
@@ -1020,7 +547,7 @@ private:
     };
 
     void abort_connection_socket(ConnPipelineState& state) noexcept {
-        shutdown_raw_fd(state.conn->socket().handle().fd);
+        detail::RpcServerCore::shutdown_raw_fd(state.conn->socket().handle().fd);
     }
 
     bool try_flush_write_buf_inline(ConnPipelineState& state) noexcept {
@@ -1172,11 +699,11 @@ private:
     Task<void> handle_connection(GHandle handle,
                                  Scheduler* scheduler = nullptr,
                                  bool pre_counted = false) {
-        ActiveTaskGuard task_guard{m_active_tasks, pre_counted};
+        detail::RpcServerCore::ActiveTaskGuard task_guard{m_core.active_tasks(), pre_counted};
         if (scheduler == nullptr) {
             scheduler = galay::kernel::detail::current_scheduler();
         }
-        RpcConn conn(handle, RpcReaderSetting{}, RpcWriterSetting{}, m_config.ring_buffer_size);
+        RpcConn conn(handle, RpcReaderSetting{}, m_config.ring_buffer_size);
         if (m_config.tcp_no_delay) {
             auto nodelay_result = conn.socket().option().handle_tcp_no_delay();
             if (!nodelay_result) {
@@ -1186,7 +713,7 @@ private:
             }
         }
 
-        TrackedFd fd_guard(find_running_fd_lane(), conn.socket().handle().fd);
+        detail::RpcServerCore::TrackedFd fd_guard(m_core.find_running_fd_lane(), conn.socket().handle().fd);
         if (!fd_guard.active()) {
             auto close_result = co_await conn.close();
             if (!close_result) {
@@ -1590,52 +1117,17 @@ private:
         co_return;
     }
 
-    void clear_last_error() noexcept {
-        m_last_error_code.store(kNoErrorSentinel, std::memory_order_release);
-    }
-
     void record_last_error(RpcErrorCode code) noexcept {
-        m_last_error_code.store(static_cast<uint32_t>(code), std::memory_order_release);
+        m_core.record_last_error(code);
     }
 
     void record_last_error(const RpcError& err) noexcept {
-        record_last_error(err.code());
-    }
-
-    static void shutdown_raw_fd(int fd) noexcept {
-        if (fd < 0) {
-            return;
-        }
-        int rc = 0;
-        do {
-            rc = ::shutdown(fd, SHUT_RDWR);
-        } while (rc < 0 && errno == EINTR);
-        if (rc < 0 && errno != ENOTCONN && errno != EBADF) {
-            RPC_LOG_DEBUG("[server] [shutdown-fd] [fail]",
-                          "fd={} errno={}",
-                          fd,
-                          errno);
-        }
-    }
-
-    Task<void> shutdown_fd_lane(FdLane& lane) {
-        ActiveTaskGuard task_guard{m_active_tasks, true};
-        for (auto* entry = lane.head; entry != nullptr; entry = entry->m_next) {
-            shutdown_raw_fd(entry->m_fd);
-        }
-        co_return;
+        m_core.record_last_error(err);
     }
 
     RpcServerConfig m_config;          ///< 服务器配置
-    std::array<RpcService*, kMaxRegisteredServices> m_services{};  ///< 无所有权、无分配服务注册表
-#ifdef USE_KQUEUE
-    detail::KqueueListenerStop m_listener_stop;
-#endif
-    std::vector<std::unique_ptr<FdLane>> m_fd_lanes;
-    std::atomic<uint32_t> m_last_error_code{kNoErrorSentinel}; ///< 最后一次错误码（跨调度器无锁原子快照）
-    std::atomic<uint16_t> m_bound_port{0};
-    std::atomic<size_t> m_active_tasks{0}; ///< 活跃服务端协程数
-    Runtime m_runtime;                 ///< 运行时（最后声明，确保先销毁所有挂起协程再销毁成员）
+    detail::RpcServiceRegistry m_services; ///< 无所有权、无分配服务注册表
+    detail::RpcServerCore m_core;      ///< 共享服务端生命周期与运行时（最后声明，确保先销毁挂起协程）
 };
 
 inline RpcServer RpcServerBuilder::build() const { return RpcServer(m_config); }

@@ -240,6 +240,49 @@ int main() {
         assert(flatten_header_and_payload(headers_header, header_block) == headers_bytes &&
                "Segmented HEADERS header bytes must match legacy full-frame bytes");
 
+        // R1-66: multi-frame iterative Http2FrameBuilder::data_bytes (> kDefaultMaxFrameSize)
+        std::string large_payload(kDefaultMaxFrameSize * 2 + 123, '\0');
+        for (size_t i = 0; i < large_payload.size(); ++i) {
+            large_payload[i] = static_cast<char>('A' + (i % 26));
+        }
+        const auto multi_data_bytes = Http2FrameBuilder::data_bytes(7, large_payload, true);
+        assert(multi_data_bytes.size() == large_payload.size() + 3 * kHttp2FrameHeaderLength);
+        {
+            AsyncTcpSocket socket(GHandle{-1});
+            Http2Conn conn(std::move(socket));
+            conn.feed_data(multi_data_bytes.data(), multi_data_bytes.size());
+            auto parsed = conn.parse_buffered_frames(10);
+            assert(parsed.has_value() && parsed->size() == 3);
+            assert(parsed->at(0)->is_data() &&
+                   parsed->at(0)->as_data()->data().size() == kDefaultMaxFrameSize &&
+                   !parsed->at(0)->as_data()->is_end_stream());
+            assert(parsed->at(1)->is_data() &&
+                   parsed->at(1)->as_data()->data().size() == kDefaultMaxFrameSize &&
+                   !parsed->at(1)->as_data()->is_end_stream());
+            assert(parsed->at(2)->is_data() &&
+                   parsed->at(2)->as_data()->data().size() == 123 &&
+                   parsed->at(2)->as_data()->is_end_stream());
+            const std::string reassembled = parsed->at(0)->as_data()->data() +
+                                            parsed->at(1)->as_data()->data() +
+                                            parsed->at(2)->as_data()->data();
+            assert(reassembled == large_payload);
+        }
+
+        // R1-92: Http2Conn(HttpConn&&) uses grow_ring_buffer_preserving_unread for < 64KB ring buffer
+        {
+            galay::utils::RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>
+                small_rb(1024);
+            auto ping = build_ping_frame(0xCAFEBABE12345678ULL);
+            assert(small_rb.try_write_batch(reinterpret_cast<const char*>(ping.data()), ping.size()) == ping.size());
+            galay::http::HttpConnImpl<AsyncTcpSocket> http_conn(
+                AsyncTcpSocket(GHandle{-1}), std::move(small_rb));
+            Http2Conn upgraded_conn(std::move(http_conn));
+            assert(upgraded_conn.ring_buffer().capacity() >= 65536);
+            assert(upgraded_conn.ring_buffer().readable() == ping.size());
+            auto parsed = upgraded_conn.parse_buffered_frames(4);
+            assert(parsed.has_value() && parsed->size() == 1 && parsed->front()->is_ping());
+        }
+
         std::cout << "[T37] Scenario 5.5 PASS: segmented header bytes match legacy builders\n";
     }
 
@@ -319,6 +362,75 @@ int main() {
         assert(awaitable.await_ready() && "Should be ready when frames available");
 
         std::cout << "[T37] Scenario 9 PASS: await_ready() works with max_frames limit\n";
+    }
+
+    // ========== Scenario 10: R1-30 valid frames delivered before trailing frame errors ==========
+    {
+        std::cout << "[T37] Scenario 10: R1-30 valid frames preserved before trailing error\n";
+
+        // 10a. parse_buffered_frames: [PING, SETTINGS, oversized frame header]
+        {
+            AsyncTcpSocket socket(GHandle{-1});
+            Http2Conn conn(std::move(socket));
+
+            auto ping = build_ping_frame(0x5555555555555555ULL);
+            auto settings = build_settings_frame();
+            auto oversize = build_oversize_frame(conn.local_settings().max_frame_size + 1);
+
+            conn.feed_data(reinterpret_cast<const char*>(ping.data()), ping.size());
+            conn.feed_data(reinterpret_cast<const char*>(settings.data()), settings.size());
+            conn.feed_data(reinterpret_cast<const char*>(oversize.data()), kHttp2FrameHeaderLength);
+
+            auto first = conn.parse_buffered_frames(10);
+            assert(first.has_value() && first->size() == 2);
+            assert(first->at(0)->is_ping());
+            assert(first->at(1)->is_settings());
+            assert(conn.ring_buffer().readable() == kHttp2FrameHeaderLength);
+
+            auto second = conn.parse_buffered_frames(10);
+            assert(!second.has_value() && second.error() == Http2ErrorCode::kFrameSizeError);
+        }
+
+        // 10b. parse_buffered_frames: [PING, malformed PRIORITY (len=3)]
+        {
+            AsyncTcpSocket socket(GHandle{-1});
+            Http2Conn conn(std::move(socket));
+
+            auto ping = build_ping_frame(0x6666666666666666ULL);
+            std::array<uint8_t, 12> bad_prio{0, 0, 3, static_cast<uint8_t>(Http2FrameType::Priority), 0, 0, 0, 0, 1, 0, 0, 0};
+            conn.feed_data(reinterpret_cast<const char*>(ping.data()), ping.size());
+            conn.feed_data(reinterpret_cast<const char*>(bad_prio.data()), bad_prio.size());
+
+            auto first = conn.parse_buffered_frames(10);
+            assert(first.has_value() && first->size() == 1 && first->front()->is_ping());
+            assert(conn.ring_buffer().readable() == bad_prio.size());
+
+            auto second = conn.parse_buffered_frames(10);
+            assert(!second.has_value() && second.error() == Http2ErrorCode::kFrameSizeError);
+        }
+
+        // 10c. parse_buffered_frame_views: [PING, stray CONTINUATION]
+        {
+            AsyncTcpSocket socket(GHandle{-1});
+            Http2Conn conn(std::move(socket));
+
+            auto ping = build_ping_frame(0x7777777777777777ULL);
+            std::array<uint8_t, 10> stray_cont{
+                0, 0, 1, static_cast<uint8_t>(Http2FrameType::Continuation),
+                Http2FrameFlags::kEndHeaders, 0, 0, 0, 1, 0x82};
+            conn.feed_data(reinterpret_cast<const char*>(ping.data()), ping.size());
+            conn.feed_data(reinterpret_cast<const char*>(stray_cont.data()), stray_cont.size());
+
+            auto first = conn.parse_buffered_frame_views(10);
+            assert(first.has_value() && first->size() == 1 &&
+                   first->front().header.type == Http2FrameType::Ping);
+            assert(conn.ring_buffer().readable() == stray_cont.size());
+
+            auto second = conn.parse_buffered_frame_views(10);
+            assert(!second.has_value() && second.error() == Http2ErrorCode::kProtocolError);
+        }
+
+        std::cout << "[T37] Scenario 10 PASS: R1-30 trailing error deferred until valid prefix consumed\n";
     }
 
     std::cout << "[T37] All batch awaitable contract tests PASS\n";

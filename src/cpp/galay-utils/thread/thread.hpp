@@ -3,6 +3,7 @@
 
 #include "../common/defn.hpp"
 #include <galay/thirdparty/concurrentqueue/moodycamel/blockingconcurrentqueue.h>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -88,13 +89,20 @@ public:
             return std::unexpected(ThreadPoolError::kStopped);
         }
 
-        auto task = std::make_shared<std::packaged_task<ReturnType()>>(
-            std::bind(std::forward<F>(f), std::forward<Args>(args)...)
-        );
+        std::packaged_task<ReturnType()> task = [&]() {
+            if constexpr (sizeof...(Args) == 0) {
+                return std::packaged_task<ReturnType()>(std::forward<F>(f));
+            } else {
+                return std::packaged_task<ReturnType()>(
+                    [fn = std::forward<F>(f), ...bound = std::forward<Args>(args)]() mutable -> ReturnType {
+                        return std::invoke(std::forward<F>(fn), std::forward<Args>(bound)...);
+                    });
+            }
+        }();
 
-        std::future<ReturnType> result = task->get_future();
+        std::future<ReturnType> result = task.get_future();
 
-        auto enqueued = enqueue_task(TaskFn([task]() { (*task)(); }));
+        auto enqueued = enqueue_task(TaskFn(std::move(task)));
         if (!enqueued) {
             return std::unexpected(enqueued.error());
         }
@@ -116,6 +124,9 @@ public:
      */
     template<typename F>
     [[nodiscard]] std::expected<void, ThreadPoolError> submit(F&& f) {
+        if (!m_accepting.load(std::memory_order_acquire)) {
+            return std::unexpected(ThreadPoolError::kStopped);
+        }
         return enqueue_task(TaskFn(std::forward<F>(f)));
     }
 
@@ -259,7 +270,11 @@ private:
                 std::construct_at(reinterpret_cast<Decayed*>(m_storage), std::forward<F>(f));
                 m_ops = &kInlineOps<Decayed>;
             } else {
-                auto* heap_fn = new Decayed(std::forward<F>(f));
+                auto* heap_fn = new (std::nothrow) Decayed(std::forward<F>(f));
+                if (heap_fn == nullptr) {
+                    m_ops = &kAllocFailedOps;
+                    return;
+                }
                 *reinterpret_cast<Decayed**>(m_storage) = heap_fn;
                 m_ops = &kHeapOps<Decayed>;
             }
@@ -296,8 +311,12 @@ private:
             }
         }
 
+        [[nodiscard]] bool alloc_failed() const noexcept {
+            return m_ops == &kAllocFailedOps;
+        }
+
         [[nodiscard]] explicit operator bool() const noexcept {
-            return m_ops != nullptr;
+            return m_ops != nullptr && m_ops != &kAllocFailedOps;
         }
 
         void operator()() {
@@ -305,7 +324,8 @@ private:
         }
 
     private:
-        static constexpr size_t kInlineSize = 4 * sizeof(void*);
+        static constexpr size_t kInlineSize =
+            std::max(4 * sizeof(void*), sizeof(std::packaged_task<void()>));
         using Storage = std::byte[kInlineSize];
 
         template<typename T>
@@ -318,6 +338,12 @@ private:
             void (*call)(Storage&);
             void (*move_to)(Storage& src, Storage& dst) noexcept;
             void (*destroy)(Storage&) noexcept;
+        };
+
+        static constexpr Ops kAllocFailedOps = {
+            [](Storage&) {},
+            [](Storage&, Storage&) noexcept {},
+            [](Storage&) noexcept {},
         };
 
         template<typename T>
@@ -380,6 +406,9 @@ private:
     };
 
     std::expected<void, ThreadPoolError> enqueue_task(TaskFn task) {
+        if (task.alloc_failed()) {
+            return std::unexpected(ThreadPoolError::kEnqueueFailed);
+        }
         if (!begin_submit()) {
             return std::unexpected(ThreadPoolError::kStopped);
         }
@@ -415,11 +444,6 @@ private:
         }
     }
 
-    void finish_active_task() noexcept {
-        m_activeTasks.fetch_sub(1, std::memory_order_acq_rel);
-        finish_queued_task();
-    }
-
     void worker_loop() {
         while (true) {
             QueueItem item;
@@ -438,13 +462,12 @@ private:
             }
 
             m_pendingTasks.fetch_sub(1, std::memory_order_acq_rel);
-            m_activeTasks.fetch_add(1, std::memory_order_acq_rel);
 
             if (item.fn) {
                 item.fn();
                 item.fn.reset();
             }
-            finish_active_task();
+            finish_queued_task();
         }
     }
 
@@ -456,7 +479,6 @@ private:
     std::atomic<size_t> m_submitters{0};
     std::atomic<size_t> m_pendingTasks{0};
     std::atomic<size_t> m_unfinishedTasks{0};
-    std::atomic<size_t> m_activeTasks{0};
 };
 
 /**

@@ -143,6 +143,9 @@
 #if __has_include(<netdb.h>)
 #include <netdb.h>
 #endif
+#if __has_include(<netinet/in.h>)
+#include <netinet/in.h>
+#endif
 #if __has_include(<new>)
 #include <new>
 #endif

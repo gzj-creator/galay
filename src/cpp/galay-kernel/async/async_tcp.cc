@@ -72,6 +72,15 @@ void AsyncTcpSocket::release_shared_ownership() noexcept
         const int fd = m_controller->m_handle.fd;
 #ifdef USE_IOURING
         if (m_controller->m_buffer_recv_handle != nullptr || m_controller->m_accept_multishot_armed) {
+            if (auto* owner = m_controller->m_uring_multishot_scheduler;
+                owner != nullptr && detail::current_scheduler() == owner) {
+                const int rc = detail::register_io_scheduler_close(owner, m_controller.get());
+                if (rc < 0) {
+                    GALAY_KERNEL_LOG_WARN("[tcp] [close]", "close fd={} failed errno={}", fd, -rc);
+                }
+                m_controller.reset();
+                return;
+            }
             // 触发内核中挂起的 multishot 请求立即结束并释放 struct file* 引用。
             if (::shutdown(fd, SHUT_RDWR) != 0 && errno != ENOTCONN && errno != EINVAL) {
                 GALAY_KERNEL_LOG_WARN("[tcp] [shutdown]", "shutdown fd={} failed errno={}", fd, errno);

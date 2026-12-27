@@ -61,14 +61,24 @@ std::string compute_etag(std::string_view bytes)
 }
 
 struct Resource {
-    std::shared_ptr<const std::string> bytes;
+    std::shared_ptr<const std::string> owned;
+    std::string_view bytes;
     std::string content_type;
     std::string etag;
 
-    Resource(std::shared_ptr<const std::string> b, std::string ct)
-        : bytes(std::move(b))
+    Resource(std::shared_ptr<const std::string> o, std::string ct)
+        : owned(std::move(o))
+        , bytes(owned ? std::string_view(*owned) : std::string_view{})
         , content_type(std::move(ct))
-        , etag(bytes ? compute_etag(*bytes) : std::string("\"0000000000000000\""))
+        , etag(owned ? compute_etag(bytes) : std::string("\"0000000000000000\""))
+    {
+    }
+
+    Resource(std::string_view borrowed, std::string ct)
+        : owned(nullptr)
+        , bytes(borrowed)
+        , content_type(std::move(ct))
+        , etag(compute_etag(bytes))
     {
     }
 };
@@ -237,14 +247,12 @@ ApiResult<void> install_resources(PreparedRoutes& api, const DocsConfig& config,
     }
     const auto assets = docs_detail::embedded_assets();
     std::vector<std::shared_ptr<const std::string>> loaded;
-    loaded.reserve(assets.size());
-    for (const auto& asset : assets) {
-        if (directory) {
+    if (directory) {
+        loaded.reserve(assets.size());
+        for (const auto& asset : assets) {
             auto bytes = load_asset(*directory, asset.name);
             if (!bytes) return std::unexpected(std::move(bytes.error()));
             loaded.push_back(std::move(*bytes));
-        } else {
-            loaded.push_back(std::make_shared<const std::string>(asset.bytes));
         }
     }
     auto initializer = make_initializer(config.spec_path);
@@ -265,7 +273,11 @@ ApiResult<void> install_resources(PreparedRoutes& api, const DocsConfig& config,
                                         "application/javascript; charset=utf-8")});
     for (std::size_t index = 0; index < assets.size(); ++index) {
         routes.push_back({resource_path(config.ui_path, assets[index].name),
-            std::make_shared<const Resource>(std::move(loaded[index]), std::string(assets[index].content_type))});
+            directory
+                ? std::make_shared<const Resource>(std::move(loaded[index]),
+                                                   std::string(assets[index].content_type))
+                : std::make_shared<const Resource>(assets[index].bytes,
+                                                   std::string(assets[index].content_type))});
     }
     for (std::size_t index = 0; index < routes.size(); ++index) {
         const auto& path = routes[index].path;
@@ -305,13 +317,13 @@ ApiResult<void> install_resources(PreparedRoutes& api, const DocsConfig& config,
                       .header("ETag", resource->etag);
                 const std::string_view inm = req.header("If-None-Match");
                 if (!inm.empty() &&
-                    http::ETagGenerator::match_if_none_match(resource->etag, std::string(inm))) {
+                    http::ETagGenerator::match_if_none_match(resource->etag, inm)) {
                     writer.status(http::HttpStatusCode::NotModified_304).body({});
                     return;
                 }
                 writer.write_body(http::HttpStatusCode::OK_200,
                                   resource->content_type,
-                                  *resource->bytes);
+                                  resource->bytes);
             });
     }
     api.docs_installed = true;

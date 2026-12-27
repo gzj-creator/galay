@@ -568,6 +568,248 @@ bool test_p2_ssl_context_alpn_bio_error_and_deferred_read_error()
                         "PERF-07: total sent bytes mismatch");
 }
 
+struct MockDecryptRingBuf {
+    std::array<char, 256> storage{};
+    size_t written = 0;
+
+    size_t get_write_iovecs(struct iovec* out, size_t max_iovecs) noexcept
+    {
+        if (max_iovecs == 0 || written >= storage.size()) {
+            return 0;
+        }
+        out[0].iov_base = storage.data() + written;
+        out[0].iov_len = storage.size() - written;
+        return 1;
+    }
+
+    void produce(size_t n) noexcept
+    {
+        written += n;
+    }
+
+    std::string_view view() const noexcept
+    {
+        return std::string_view(storage.data(), written);
+    }
+};
+
+long retry_bio_write_cb(BIO* bio, int operation, const char*, size_t, int, long, int result, size_t*)
+{
+    if (operation == BIO_CB_WRITE) {
+        BIO_set_retry_write(bio);
+        return -1;
+    }
+    return result;
+}
+
+bool pump_bio_session_handshake(SslMemoryBioSession& cli, SslEngine& srv)
+{
+    for (int round = 0; round < 32; ++round) {
+        std::string cli_tx;
+        if (!cli.active) {
+            auto step = cli.advance_handshake(cli_tx);
+            if (!step.has_value()) {
+                return false;
+            }
+        } else {
+            if (!cli.drain_wbio(cli_tx).has_value()) {
+                return false;
+            }
+        }
+        if (!cli_tx.empty()) {
+            if (!srv.feed_encrypted_input(cli_tx.data(), cli_tx.size()).has_value()) {
+                return false;
+            }
+        }
+
+        if (!srv.is_handshake_completed()) {
+            const auto sr = srv.do_handshake();
+            if (sr == SslIOResult::Error || sr == SslIOResult::Syscall) {
+                return false;
+            }
+        }
+        while (srv.pending_encrypted_output() > 0) {
+            const auto view = srv.peek_encrypted_output();
+            if (view.empty() || view.size() > cli.rx_cipher.size()) {
+                return false;
+            }
+            std::memcpy(cli.rx_cipher.data(), view.data(), view.size());
+            if (!cli.feed_ciphertext(view.size()).has_value()) {
+                return false;
+            }
+            srv.consume_encrypted_output(view.size());
+        }
+
+        if (cli.active && srv.is_handshake_completed() &&
+            !cli.has_pending_encrypted_output() && srv.pending_encrypted_output() == 0 &&
+            cli.engine.pending_encrypted_input() == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool test_r1_batch6_deferred_decrypt_key_update_flush_and_ctx_lifetime()
+{
+    // R1-89: SslEngine outliving destroyed SslContext holds no dangling m_ctx field.
+    {
+        SslEngine survivor(nullptr);
+        {
+            SslContext ephemeral_ctx(SslMethod::TLS_Client);
+            if (!require_cond(ephemeral_ctx.is_valid(), "R1-89 ephemeral_ctx invalid")) {
+                return false;
+            }
+            survivor = SslEngine(&ephemeral_ctx);
+        }
+        if (!require_cond(survivor.is_valid() && survivor.init_memory_bio().has_value(),
+                          "R1-89 SslEngine failed after SslContext destruction")) {
+            return false;
+        }
+    }
+
+    // R1-12: SslMemoryBioSession::decrypt_into preserves decrypted plaintext when a trailing
+    // TLS record in the same recv batch fails, deferring the read error to the next decrypt_into.
+    {
+        SslContext srv_ctx(SslMethod::TLS_1_3_Server);
+        if (!require_cond(srv_ctx.is_valid() &&
+                              srv_ctx.load_certificate("test/cpp/ssl/certs/server.crt").has_value() &&
+                              srv_ctx.load_private_key("test/cpp/ssl/certs/server.key").has_value(),
+                          "R1-12 server context setup failed")) {
+            return false;
+        }
+        SslEngine srv(&srv_ctx);
+        if (!require_cond(srv.init_memory_bio().has_value(), "R1-12 server memory BIO failed")) {
+            return false;
+        }
+        srv.set_accept_state();
+
+        SslMemoryBioSession cli;
+        if (!require_cond(cli.configure_client_tls(
+                              "test/cpp/ssl/certs/ca.crt", "", "", "localhost", true, true).has_value(),
+                          "R1-12 client configure_client_tls failed")) {
+            return false;
+        }
+        if (!require_cond(pump_bio_session_handshake(cli, srv), "R1-12 handshake failed")) {
+            return false;
+        }
+
+        static constexpr std::string_view kErrPacket = "ERR_1045_ACCESS_DENIED";
+        size_t srv_written = 0;
+        if (!require_cond(srv.write(kErrPacket.data(), kErrPacket.size(), srv_written) == SslIOResult::Success &&
+                              srv_written == kErrPacket.size(),
+                          "R1-12 server write failed")) {
+            return false;
+        }
+        const auto valid_record = srv.peek_encrypted_output();
+        static constexpr std::string_view kCorruptRecord("\x17\x03\x03\x00\x05" "zzzzz", 10);
+        if (!require_cond(!valid_record.empty() &&
+                              valid_record.size() + kCorruptRecord.size() <= cli.rx_cipher.size(),
+                          "R1-12 combined ciphertext size invalid")) {
+            return false;
+        }
+        std::memcpy(cli.rx_cipher.data(), valid_record.data(), valid_record.size());
+        std::memcpy(cli.rx_cipher.data() + valid_record.size(),
+                    kCorruptRecord.data(), kCorruptRecord.size());
+        const size_t burst_len = valid_record.size() + kCorruptRecord.size();
+        srv.consume_encrypted_output(valid_record.size());
+
+        if (!require_cond(cli.feed_ciphertext(burst_len).has_value(), "R1-12 feed_ciphertext failed")) {
+            return false;
+        }
+
+        MockDecryptRingBuf ring;
+        const auto first_dec = cli.decrypt_into(ring);
+        if (!require_cond(first_dec.has_value() && *first_dec &&
+                              ring.view() == kErrPacket &&
+                              cli.has_pending_plaintext,
+                          "R1-12 decrypt_into did not preserve plaintext or set has_pending_plaintext")) {
+            return false;
+        }
+
+        const auto second_dec = cli.decrypt_into(ring);
+        if (!require_cond(!second_dec.has_value() &&
+                              second_dec.error().code() == SslErrorCode::kReadFailed &&
+                              second_dec.error().ssl_error() != 0 &&
+                              !cli.has_pending_plaintext,
+                          "R1-12 second decrypt_into did not surface deferred read error")) {
+            return false;
+        }
+    }
+
+    // R1-74: Unified SslEngine::flush_post_handshake_control clears error stack on WANT_WRITE
+    // and respects is_write_corrupted().
+    {
+        SslContext srv_ctx(SslMethod::TLS_1_3_Server);
+        if (!require_cond(srv_ctx.is_valid() &&
+                              srv_ctx.load_certificate("test/cpp/ssl/certs/server.crt").has_value() &&
+                              srv_ctx.load_private_key("test/cpp/ssl/certs/server.key").has_value(),
+                          "R1-74 server context setup failed")) {
+            return false;
+        }
+        SslEngine srv(&srv_ctx);
+        if (!require_cond(srv.init_memory_bio().has_value(), "R1-74 server memory BIO failed")) {
+            return false;
+        }
+        srv.set_accept_state();
+
+        SslMemoryBioSession cli;
+        if (!require_cond(cli.configure_client_tls(
+                              "test/cpp/ssl/certs/ca.crt", "", "", "localhost", true, true).has_value() &&
+                              pump_bio_session_handshake(cli, srv),
+                          "R1-74 handshake failed")) {
+            return false;
+        }
+
+        if (!require_cond(SSL_key_update(srv.native(), SSL_KEY_UPDATE_REQUESTED) == 1 &&
+                              srv.do_handshake() == SslIOResult::Success,
+                          "R1-74 server SSL_key_update failed")) {
+            return false;
+        }
+        size_t ku_written = 0;
+        if (!require_cond(srv.write("ku", 2, ku_written) == SslIOResult::Success && ku_written == 2,
+                          "R1-74 server post-KeyUpdate write failed")) {
+            return false;
+        }
+        const auto ku_cipher = srv.peek_encrypted_output();
+        std::memcpy(cli.rx_cipher.data(), ku_cipher.data(), ku_cipher.size());
+        if (!require_cond(cli.feed_ciphertext(ku_cipher.size()).has_value(), "R1-74 feed KeyUpdate failed")) {
+            return false;
+        }
+        srv.consume_encrypted_output(ku_cipher.size());
+
+        char plain[8]{};
+        size_t plain_read = 0;
+        if (!require_cond(cli.engine.read(plain, sizeof(plain), plain_read) == SslIOResult::Success &&
+                              plain_read == 2 &&
+                              SSL_get_key_update_type(cli.engine.native()) != SSL_KEY_UPDATE_NONE,
+                          "R1-74 client did not queue KeyUpdate response")) {
+            return false;
+        }
+
+        BIO* cli_wbio = SSL_get_wbio(cli.engine.native());
+        BIO_set_callback_ex(cli_wbio, retry_bio_write_cb);
+        const auto want_write_flush = cli.engine.flush_post_handshake_control(SslErrorCode::kReadFailed);
+        BIO_set_callback_ex(cli_wbio, nullptr);
+        if (!require_cond(want_write_flush.has_value() &&
+                              ERR_peek_error() == 0 &&
+                              cli.engine.pending_encrypted_output() == 0,
+                          "R1-74 flush_post_handshake_control failed on WANT_WRITE or leaked OpenSSL error")) {
+            return false;
+        }
+
+        cli.engine.mark_write_corrupted();
+        const auto corrupted_flush = cli.flush_post_handshake_control();
+        if (!require_cond(corrupted_flush.has_value() &&
+                              ERR_peek_error() == 0 &&
+                              cli.engine.pending_encrypted_output() == 0,
+                          "R1-74 flush_post_handshake_control wrote to wbio despite is_write_corrupted()")) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -582,6 +824,9 @@ int main()
         return 1;
     }
     if (!test_p2_ssl_context_alpn_bio_error_and_deferred_read_error()) {
+        return 1;
+    }
+    if (!test_r1_batch6_deferred_decrypt_key_update_flush_and_ctx_lifetime()) {
         return 1;
     }
     std::cout << "t17_bio_zerocopy_and_eof PASS\n";

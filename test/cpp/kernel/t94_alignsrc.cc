@@ -129,6 +129,14 @@ int main() {
                        utils_defn_content,
                        "inline constexpr size_t kCacheLineSize",
                        "cache-line size must be defined only by cache_line.hpp");
+    for (const auto* pruned_symbol : {"UniquePtr", "SharedPtr", "WeakPtr",
+                                      "class NonCopyable", "class NonMovable", "class Singleton"}) {
+        require_not_contains(failures,
+                           utils_defn_hpp,
+                           utils_defn_content,
+                           pruned_symbol,
+                           std::string("pruned defn.hpp symbol reintroduced: ") + pruned_symbol);
+    }
     require_contains(failures,
                     task_ref_h,
                     task_ref_content,

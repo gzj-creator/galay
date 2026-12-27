@@ -107,6 +107,31 @@ public:
         return read_bytes(&out, 1);
     }
 
+    bool skip_bytes(size_t len) noexcept {
+        size_t need = len;
+        while (need > 0) {
+            if (m_iovecs == nullptr || m_iov_index >= m_iov_count) {
+                return false;
+            }
+            const auto& iov = m_iovecs[m_iov_index];
+            if (m_iov_offset >= iov.iov_len) {
+                ++m_iov_index;
+                m_iov_offset = 0;
+                continue;
+            }
+            const size_t available = iov.iov_len - m_iov_offset;
+            const size_t take = std::min(available, need);
+            need -= take;
+            m_iov_offset += take;
+            m_consumed += take;
+            if (m_iov_offset == iov.iov_len) {
+                ++m_iov_index;
+                m_iov_offset = 0;
+            }
+        }
+        return true;
+    }
+
     bool read_bytes(void* dst, size_t len) {
         uint8_t* out = static_cast<uint8_t*>(dst);
         size_t need = len;
@@ -411,6 +436,30 @@ WsFrameParser::parse_header_from_io_vec(const struct iovec* iovecs,
     return {};
 }
 
+std::expected<void, WsError> WsFrameParser::validate_close_payload(std::string_view payload)
+{
+    if (payload.empty()) {
+        return {};
+    }
+    if (payload.size() == 1) {
+        return std::unexpected(WsError(kWsInvalidPayloadLength));
+    }
+    if (payload.size() > 125) {
+        return std::unexpected(WsError(kWsControlFrameTooLarge));
+    }
+    const uint16_t code =
+        (static_cast<uint16_t>(static_cast<uint8_t>(payload[0])) << 8) |
+        static_cast<uint8_t>(payload[1]);
+    if (!is_valid_ws_wire_close_code(code)) {
+        return std::unexpected(WsError(kWsInvalidCloseCode));
+    }
+    if (payload.size() > 2 &&
+        !is_valid_utf8_bytes(payload.data() + 2, payload.size() - 2)) {
+        return std::unexpected(WsError(kWsInvalidUtf8));
+    }
+    return {};
+}
+
 std::expected<size_t, WsError>
 WsFrameParser::from_io_vec(const std::vector<iovec>& iovecs, WsFrame& frame, bool is_server)
 {
@@ -420,112 +469,23 @@ WsFrameParser::from_io_vec(const std::vector<iovec>& iovecs, WsFrame& frame, boo
 std::expected<size_t, WsError>
 WsFrameParser::from_io_vec(const struct iovec* iovecs, size_t iovec_count, WsFrame& frame, bool is_server)
 {
+    size_t header_bytes = 0;
+    if (auto header_res = parse_header_from_io_vec(
+            iovecs, iovec_count, frame.header, header_bytes, is_server);
+        !header_res) {
+        return std::unexpected(std::move(header_res.error()));
+    }
+
     const size_t total_length = get_total_length(iovecs, iovec_count);
-    if (total_length < 2) {
+    const size_t payload_size = static_cast<size_t>(frame.header.payload_length);
+    if (total_length < header_bytes || total_length - header_bytes < payload_size) {
         return std::unexpected(WsError(kWsIncomplete));
     }
 
     IovecCursor cursor(iovecs, iovec_count, total_length);
-    uint8_t byte1 = 0;
-    uint8_t byte2 = 0;
-
-    if (!cursor.read_byte(byte1)) {
+    if (!cursor.skip_bytes(header_bytes)) {
         return std::unexpected(WsError(kWsIncomplete));
     }
-
-    // 解析FIN和RSV位
-    frame.header.fin = (byte1 & 0x80) != 0;
-    frame.header.rsv1 = (byte1 & 0x40) != 0;
-    frame.header.rsv2 = (byte1 & 0x20) != 0;
-    frame.header.rsv3 = (byte1 & 0x10) != 0;
-
-    // 检查保留位（如果没有协商扩展，保留位必须为0）
-    if (frame.header.rsv1 || frame.header.rsv2 || frame.header.rsv3) {
-        return std::unexpected(WsError(kWsReservedBitsSet));
-    }
-
-    // 解析操作码
-    uint8_t opcode_value = byte1 & 0x0F;
-    if (opcode_value > 0x0A || (opcode_value > 0x02 && opcode_value < 0x08)) {
-        return std::unexpected(WsError(kWsInvalidOpcode));
-    }
-    frame.header.opcode = static_cast<WsOpcode>(opcode_value);
-
-    // 控制帧必须设置FIN位
-    if (is_control_frame(frame.header.opcode) && !frame.header.fin) {
-        return std::unexpected(WsError(kWsControlFrameFragmented));
-    }
-
-    if (!cursor.read_byte(byte2)) {
-        return std::unexpected(WsError(kWsIncomplete));
-    }
-
-    // 解析MASK位
-    frame.header.mask = (byte2 & 0x80) != 0;
-
-    // 服务器端要求客户端必须使用掩码
-    if (is_server && !frame.header.mask) {
-        return std::unexpected(WsError(kWsMaskRequired));
-    }
-
-    // 客户端不应该收到带掩码的帧
-    if (!is_server && frame.header.mask) {
-        return std::unexpected(WsError(kWsMaskNotAllowed));
-    }
-
-    // 解析payload长度
-    uint8_t payload_len = byte2 & 0x7F;
-
-    if (payload_len < 126) {
-        frame.header.payload_length = payload_len;
-    } else if (payload_len == 126) {
-        uint8_t len_buf[2];
-        if (!cursor.read_bytes(len_buf, sizeof(len_buf))) {
-            return std::unexpected(WsError(kWsIncomplete));
-        }
-        const uint16_t extended_len = (static_cast<uint16_t>(len_buf[0]) << 8) | len_buf[1];
-        if (extended_len < 126) {
-            return std::unexpected(WsError(kWsInvalidPayloadLength));
-        }
-        frame.header.payload_length = extended_len;
-    } else {
-        uint8_t len_buf[8];
-        if (!cursor.read_bytes(len_buf, sizeof(len_buf))) {
-            return std::unexpected(WsError(kWsIncomplete));
-        }
-        if ((len_buf[0] & 0x80) != 0) {
-            return std::unexpected(WsError(kWsInvalidPayloadLength));
-        }
-        uint64_t extended_len = 0;
-        for (size_t i = 0; i < sizeof(len_buf); ++i) {
-            extended_len = (extended_len << 8) | len_buf[i];
-        }
-        if (extended_len <= 0xFFFF) {
-            return std::unexpected(WsError(kWsInvalidPayloadLength));
-        }
-        frame.header.payload_length = extended_len;
-    }
-
-    // 控制帧的payload不能超过125字节
-    if (is_control_frame(frame.header.opcode) && frame.header.payload_length > 125) {
-        return std::unexpected(WsError(kWsControlFrameTooLarge));
-    }
-
-    // 读取掩码密钥（如果有）
-    if (frame.header.mask) {
-        if (!cursor.read_bytes(frame.header.masking_key, sizeof(frame.header.masking_key))) {
-            return std::unexpected(WsError(kWsIncomplete));
-        }
-    }
-
-    if (cursor.remaining() < frame.header.payload_length) {
-        return std::unexpected(WsError(kWsIncomplete));
-    }
-
-    if (frame.header.payload_length > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
-        return std::unexpected(WsError(kWsInvalidFrame));
-    }
-    const size_t payload_size = static_cast<size_t>(frame.header.payload_length);
 
     frame.payload.clear();
     frame.payload.resize(payload_size);
@@ -533,26 +493,13 @@ WsFrameParser::from_io_vec(const struct iovec* iovecs, size_t iovec_count, WsFra
         return std::unexpected(WsError(kWsInvalidFrame));
     }
 
-    // 如果有掩码，解除掩码
     if (frame.header.mask) {
         apply_mask(frame.payload, frame.header.masking_key);
     }
 
     if (frame.header.opcode == WsOpcode::Close) {
-        if (payload_size == 1) {
-            return std::unexpected(WsError(kWsInvalidPayloadLength));
-        }
-        if (payload_size >= 2) {
-            const uint16_t code =
-                (static_cast<uint16_t>(static_cast<uint8_t>(frame.payload[0])) << 8) |
-                static_cast<uint8_t>(frame.payload[1]);
-            if (!is_valid_ws_wire_close_code(code)) {
-                return std::unexpected(WsError(kWsInvalidCloseCode));
-            }
-            if (payload_size > 2 &&
-                !is_valid_utf8_bytes(frame.payload.data() + 2, payload_size - 2)) {
-                return std::unexpected(WsError(kWsInvalidUtf8));
-            }
+        if (auto valid = validate_close_payload(frame.payload); !valid) {
+            return std::unexpected(std::move(valid.error()));
         }
     }
 
@@ -708,196 +655,25 @@ bool WsFrameParser::is_valid_utf8_bytes(const char* data, size_t len)
     if (data == nullptr) {
         return len == 0;
     }
-
-    const uint8_t* ptr = reinterpret_cast<const uint8_t*>(data);
-    size_t i = 0;
-
-#if defined(GALAY_WS_SIMD_NEON)
-    // ARM NEON 优化：快速检测 ASCII 字符（0x00-0x7F）
-    if (len >= 16) {
-        for (; i + 16 <= len; i += 16) {
-            uint8x16_t chunk = vld1q_u8(ptr + i);
-            // 检查是否所有字节都是 ASCII (最高位为 0)
-            uint8x16_t high_bits = vandq_u8(chunk, vdupq_n_u8(0x80));
-            // 如果有任何非 ASCII 字符，跳出 SIMD 处理
-            uint64x2_t result = vreinterpretq_u64_u8(high_bits);
-            if (vgetq_lane_u64(result, 0) != 0 || vgetq_lane_u64(result, 1) != 0) {
-                break;
-            }
-        }
-    }
-#elif defined(GALAY_WS_SIMD_X86)
-    // x86 SSE2 优化：快速检测 ASCII 字符
-    if (len >= 16) {
-        __m128i high_bit_mask = _mm_set1_epi8(0x80);
-        for (; i + 16 <= len; i += 16) {
-            __m128i chunk = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr + i));
-            __m128i high_bits = _mm_and_si128(chunk, high_bit_mask);
-            // 如果有任何非 ASCII 字符，跳出 SIMD 处理
-            if (_mm_movemask_epi8(high_bits) != 0) {
-                break;
-            }
-        }
-    }
-#endif
-
-    // 标量处理剩余字节和多字节 UTF-8 序列
-    while (i < len) {
-        uint8_t byte = ptr[i];
-
-        if (byte <= 0x7F) {
-            // 单字节字符 (0xxxxxxx)
-            i++;
-        } else if ((byte & 0xE0) == 0xC0) {
-            // 双字节字符 (110xxxxx 10xxxxxx)
-            if (i + 1 >= len) return false;
-            uint8_t byte2 = ptr[i + 1];
-            if ((byte2 & 0xC0) != 0x80) return false;
-
-            // 检查过长编码：双字节序列的最小值是 0x80
-            uint32_t codepoint = ((byte & 0x1F) << 6) | (byte2 & 0x3F);
-            if (codepoint < 0x80) return false;
-
-            i += 2;
-        } else if ((byte & 0xF0) == 0xE0) {
-            // 三字节字符 (1110xxxx 10xxxxxx 10xxxxxx)
-            if (i + 2 >= len) return false;
-            uint8_t byte2 = ptr[i + 1];
-            uint8_t byte3 = ptr[i + 2];
-            if ((byte2 & 0xC0) != 0x80) return false;
-            if ((byte3 & 0xC0) != 0x80) return false;
-
-            // 检查过长编码：三字节序列的最小值是 0x800
-            uint32_t codepoint = ((byte & 0x0F) << 12) | ((byte2 & 0x3F) << 6) | (byte3 & 0x3F);
-            if (codepoint < 0x800) return false;
-
-            // 检查代理对范围 (U+D800 到 U+DFFF 是无效的)
-            if (codepoint >= 0xD800 && codepoint <= 0xDFFF) return false;
-
-            i += 3;
-        } else if ((byte & 0xF8) == 0xF0) {
-            // 四字节字符 (11110xxx 10xxxxxx 10xxxxxx 10xxxxxx)
-            if (i + 3 >= len) return false;
-            uint8_t byte2 = ptr[i + 1];
-            uint8_t byte3 = ptr[i + 2];
-            uint8_t byte4 = ptr[i + 3];
-            if ((byte2 & 0xC0) != 0x80) return false;
-            if ((byte3 & 0xC0) != 0x80) return false;
-            if ((byte4 & 0xC0) != 0x80) return false;
-
-            // 检查过长编码：四字节序列的最小值是 0x10000
-            uint32_t codepoint = ((byte & 0x07) << 18) | ((byte2 & 0x3F) << 12) |
-                                ((byte3 & 0x3F) << 6) | (byte4 & 0x3F);
-            if (codepoint < 0x10000) return false;
-
-            // 检查最大值：Unicode 最大码点是 U+10FFFF
-            if (codepoint > 0x10FFFF) return false;
-
-            i += 4;
-        } else {
-            return false;
-        }
-    }
-    return true;
+    WsUtf8Validator validator;
+    return validator.feed(data, len) && validator.accepted();
 }
 
 bool WsFrameParser::is_valid_utf8_masked_bytes(const char* data,
-                                           size_t len,
-                                           const uint8_t masking_key[4])
+                                               size_t len,
+                                               const uint8_t masking_key[4])
 {
     if (data == nullptr) {
         return len == 0;
     }
-
-    const uint8_t* ptr = reinterpret_cast<const uint8_t*>(data);
-    size_t i = 0;
-
-#if defined(GALAY_WS_SIMD_NEON)
-    if (len >= 16) {
-        uint8_t mask_array[16];
-        for (int j = 0; j < 16; ++j) {
-            mask_array[j] = masking_key[j % 4];
-        }
-        uint8x16_t mask_vec = vld1q_u8(mask_array);
-        const uint8x16_t high_bit_mask = vdupq_n_u8(0x80);
-
-        for (; i + 16 <= len; i += 16) {
-            const uint8x16_t chunk = vld1q_u8(ptr + i);
-            const uint8x16_t unmasked = veorq_u8(chunk, mask_vec);
-            const uint8x16_t high_bits = vandq_u8(unmasked, high_bit_mask);
-            const uint64x2_t result = vreinterpretq_u64_u8(high_bits);
-            if (vgetq_lane_u64(result, 0) != 0 || vgetq_lane_u64(result, 1) != 0) {
-                break;
-            }
-        }
+    if (len == 0) {
+        return true;
     }
-#elif defined(GALAY_WS_SIMD_X86)
-    if (len >= 16) {
-        uint8_t mask_array[16];
-        for (int j = 0; j < 16; ++j) {
-            mask_array[j] = masking_key[j % 4];
-        }
-        const __m128i mask_vec = _mm_loadu_si128(reinterpret_cast<const __m128i*>(mask_array));
-        const __m128i high_bit_mask = _mm_set1_epi8(0x80);
-
-        for (; i + 16 <= len; i += 16) {
-            const __m128i chunk = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr + i));
-            const __m128i unmasked = _mm_xor_si128(chunk, mask_vec);
-            const __m128i high_bits = _mm_and_si128(unmasked, high_bit_mask);
-            if (_mm_movemask_epi8(high_bits) != 0) {
-                break;
-            }
-        }
+    if (masking_key == nullptr) {
+        return is_valid_utf8_bytes(data, len);
     }
-#endif
-
-    const auto masked = [&](size_t index) noexcept -> uint8_t {
-        return ptr[index] ^ masking_key[index % 4];
-    };
-
-    while (i < len) {
-        const uint8_t byte = masked(i);
-
-        if (byte <= 0x7F) {
-            ++i;
-        } else if ((byte & 0xE0) == 0xC0) {
-            if (i + 1 >= len) return false;
-            const uint8_t byte2 = masked(i + 1);
-            if ((byte2 & 0xC0) != 0x80) return false;
-            const uint32_t codepoint = ((byte & 0x1F) << 6) | (byte2 & 0x3F);
-            if (codepoint < 0x80) return false;
-            i += 2;
-        } else if ((byte & 0xF0) == 0xE0) {
-            if (i + 2 >= len) return false;
-            const uint8_t byte2 = masked(i + 1);
-            const uint8_t byte3 = masked(i + 2);
-            if ((byte2 & 0xC0) != 0x80) return false;
-            if ((byte3 & 0xC0) != 0x80) return false;
-            const uint32_t codepoint = ((byte & 0x0F) << 12) |
-                                       ((byte2 & 0x3F) << 6) |
-                                       (byte3 & 0x3F);
-            if (codepoint < 0x800) return false;
-            if (codepoint >= 0xD800 && codepoint <= 0xDFFF) return false;
-            i += 3;
-        } else if ((byte & 0xF8) == 0xF0) {
-            if (i + 3 >= len) return false;
-            const uint8_t byte2 = masked(i + 1);
-            const uint8_t byte3 = masked(i + 2);
-            const uint8_t byte4 = masked(i + 3);
-            if ((byte2 & 0xC0) != 0x80) return false;
-            if ((byte3 & 0xC0) != 0x80) return false;
-            if ((byte4 & 0xC0) != 0x80) return false;
-            const uint32_t codepoint = ((byte & 0x07) << 18) |
-                                       ((byte2 & 0x3F) << 12) |
-                                       ((byte3 & 0x3F) << 6) |
-                                       (byte4 & 0x3F);
-            if (codepoint < 0x10000 || codepoint > 0x10FFFF) return false;
-            i += 4;
-        } else {
-            return false;
-        }
-    }
-    return true;
+    WsUtf8Validator validator;
+    return validator.feed_masked(data, len, masking_key) && validator.accepted();
 }
 
 bool WsFrameParser::is_valid_utf8(const std::string& data)

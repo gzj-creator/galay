@@ -1,5 +1,6 @@
 #include "http_chunk.h"
 #include "http_base.h"
+#include "parse_utils.h"
 #include "../common/macro.hpp"
 #include <charconv>
 #include <limits>
@@ -17,43 +18,6 @@ namespace {
 
 constexpr size_t kMaxChunkLineSize = 1024;
 constexpr size_t kMaxChunkTrailerLines = 64;
-
-bool is_valid_trailer_tchar(unsigned char c) noexcept
-{
-    if ((c >= '0' && c <= '9') ||
-        (c >= 'A' && c <= 'Z') ||
-        (c >= 'a' && c <= 'z')) {
-        return true;
-    }
-    switch (c) {
-    case '!': case '#': case '$': case '%': case '&': case '\'':
-    case '*': case '+': case '-': case '.': case '^': case '_':
-    case '`': case '|': case '~':
-        return true;
-    default:
-        return false;
-    }
-}
-
-bool is_valid_chunk_trailer_line(std::string_view line) noexcept
-{
-    const size_t colon = line.find(':');
-    if (colon == std::string_view::npos || colon == 0 || colon > 256) {
-        return false;
-    }
-    for (size_t i = 0; i < colon; ++i) {
-        if (!is_valid_trailer_tchar(static_cast<unsigned char>(line[i]))) {
-            return false;
-        }
-    }
-    for (size_t i = colon + 1; i < line.size(); ++i) {
-        const auto ch = static_cast<unsigned char>(line[i]);
-        if (detail::is_invalid_field_byte(ch)) {
-            return false;
-        }
-    }
-    return true;
-}
 
 std::expected<size_t, HttpError> parse_chunk_size_line(const std::string& size_buffer)
 {
@@ -305,7 +269,7 @@ Chunk::from_io_vec(const std::vector<iovec>& iovecs, std::string& chunk_data)
                     return std::pair<bool, size_t>{true, total_consumed};
                 }
                 if (++trailer_lines > kMaxChunkTrailerLines ||
-                    !is_valid_chunk_trailer_line(trailing_buffer)) {
+                    !detail::is_valid_chunk_trailer_line(trailing_buffer)) {
                     return std::unexpected(HttpError(kInvalidChunkFormat));
                 }
             }
@@ -385,8 +349,6 @@ ChunkParser::parse(std::span<const iovec> iovecs,
                    size_t max_body_size)
 {
     size_t consumed = 0;
-    m_last_consumed = 0;
-    m_last_produced_chunk = false;
 
     for (const auto& iov : iovecs) {
         const char* data = static_cast<const char*>(iov.iov_base);
@@ -481,7 +443,6 @@ ChunkParser::parse(std::span<const iovec> iovecs,
 
                 m_current_chunk_size = 0;
                 m_current_chunk_read = 0;
-                m_last_produced_chunk = true;
                 m_phase = Phase::kSizeLine;
                 continue;
             }
@@ -500,7 +461,7 @@ ChunkParser::parse(std::span<const iovec> iovecs,
                         return std::pair<bool, size_t>{true, consumed};
                     }
                     if (++m_trailer_count > kMaxChunkTrailerLines ||
-                        !is_valid_chunk_trailer_line(m_line_buffer)) {
+                        !detail::is_valid_chunk_trailer_line(m_line_buffer)) {
                         return std::unexpected(HttpError(kInvalidChunkFormat));
                     }
                     m_line_buffer.clear();
@@ -523,7 +484,6 @@ ChunkParser::parse(std::span<const iovec> iovecs,
         }
     }
 
-    m_last_consumed = consumed;
     return std::pair<bool, size_t>{m_phase == Phase::kDone, consumed};
 }
 
@@ -536,9 +496,7 @@ ChunkParser ChunkParser::clone() const
     copy.m_total_body_bytes = m_total_body_bytes;
     copy.m_phase = m_phase;
     copy.m_pending_cr = m_pending_cr;
-    copy.m_last_consumed = m_last_consumed;
     copy.m_trailer_count = m_trailer_count;
-    copy.m_last_produced_chunk = m_last_produced_chunk;
     return copy;
 }
 
@@ -550,9 +508,7 @@ void ChunkParser::reset()
     m_current_chunk_read = 0;
     m_total_body_bytes = 0;
     m_pending_cr = false;
-    m_last_consumed = 0;
     m_trailer_count = 0;
-    m_last_produced_chunk = false;
 }
 
 std::string Chunk::to_chunk(const std::string& data, bool is_last)
@@ -589,16 +545,6 @@ std::string Chunk::to_chunk(const char* data, size_t length, bool is_last)
     result.append(data, length);
     result.append("\r\n");
     return result;
-}
-
-bool Chunk::find_crlf(const std::vector<iovec>& iovecs,
-                     size_t start_iov,
-                     size_t start_byte,
-                     std::string& buffer,
-                     size_t& consumed)
-{
-    return scan_chunk_line_crlf(iovecs, start_iov, start_byte, buffer, consumed) ==
-           ChunkLineScanResult::kFound;
 }
 
 size_t Chunk::read_data(const std::vector<iovec>& iovecs,

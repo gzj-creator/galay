@@ -11,6 +11,7 @@
 #ifndef GALAY_UTILS_HMAC_H
 #define GALAY_UTILS_HMAC_H
 
+#include "../common/string.hpp"
 #include <string>
 #include <cstring>
 #include <cstdint>
@@ -266,19 +267,8 @@ namespace galay::utils
 
     inline std::string SHA256::hash_hex(const uint8_t* data, size_t length)
     {
-        auto hashBytes = hash(data, length);
-
-        static const char hexChars[] = "0123456789abcdef";
-        std::string result;
-        result.reserve(64);
-
-        for (uint8_t byte : hashBytes)
-        {
-            result.push_back(hexChars[byte >> 4]);
-            result.push_back(hexChars[byte & 0x0F]);
-        }
-
-        return result;
+        const auto hash_bytes = hash(data, length);
+        return detail::bytes_to_hex(hash_bytes.data(), hash_bytes.size());
     }
 
     inline std::string SHA256::hash_hex(const std::string& data)
@@ -325,19 +315,8 @@ namespace galay::utils
 
     inline std::string HMAC::hmac_sha256_hex(const std::string& key, const std::string& data)
     {
-        auto hmac = hmac_sha256(key, data);
-
-        static const char hexChars[] = "0123456789abcdef";
-        std::string result;
-        result.reserve(64);
-
-        for (uint8_t byte : hmac)
-        {
-            result.push_back(hexChars[byte >> 4]);
-            result.push_back(hexChars[byte & 0x0F]);
-        }
-
-        return result;
+        const auto mac = hmac_sha256(key, data);
+        return detail::bytes_to_hex(mac.data(), mac.size());
     }
 
     inline HMAC::PrecomputedKey HMAC::prepare_key(const uint8_t* key, size_t keyLen) noexcept

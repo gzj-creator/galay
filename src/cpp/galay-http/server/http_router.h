@@ -189,7 +189,6 @@ public:
     }
 
     bool has_connection_handlers() const;
-    bool has_unmanaged_connection_handlers() const;
 
     /**
      * @brief 零分配路由匹配（热路径专用，直接填充 RouteParamsView 并返回路由条目指针）
@@ -384,16 +383,6 @@ private:
                      HttpRouteEntry handlers);
 
     /**
-     * @brief 在Trie树中查找路由
-     * @param root Trie树根节点
-     * @param segments 路径段列表
-     * @param params 输出参数：提取的路径参数
-     * @return 处理函数指针，未找到返回nullptr
-     */
-    HttpRouteEntry* search_route(RouteTrieNode* root, const std::vector<std::string>& segments,
-                                  RouteParams& params);
-
-    /**
      * @brief 使用 string_view 段扫描在 Trie 树中查找路由，避免请求热路径分配路径段。
      * @param root Trie树根节点
      * @param path 请求路径；只在本次调用栈内借用
@@ -435,22 +424,28 @@ private:
      * @brief 递归遍历目录并注册所有文件
      * @param routePrefix 路由前缀
      * @param dirPath 文件系统目录路径
+     * @param canonicalRoot 规范化挂载根目录
      * @param config 静态文件传输配置
-     * @param currentPath 当前遍历的相对路径
      * @return 无返回值
      */
     void register_files_recursively(const std::string& routePrefix,
                                    const std::string& dirPath,
-                                   const StaticFileSetting& config,
-                                   const std::string& currentPath = "");
+                                   const std::string& canonicalRoot,
+                                   const StaticFileSetting& config);
 
     /**
      * @brief 创建单个文件的处理器
-     * @param filePath 文件完整路径
+     * @param lookupPath 运行时元数据检查路径
+     * @param precomputedCanonicalFile 注册期预计算的规范化文件路径
+     * @param canonicalRoot 规范化挂载根目录
+     * @param precomputedMimeType 注册期预计算的 MIME 类型
      * @param config 静态文件传输配置
      * @return 处理函数
      */
-    HttpRouteHandler create_single_file_handler(const std::string& filePath,
+    HttpRouteHandler create_single_file_handler(const std::string& lookupPath,
+                                             const std::string& precomputedCanonicalFile,
+                                             const std::string& canonicalRoot,
+                                             const std::string& precomputedMimeType,
                                              const StaticFileSetting& config);
 
     /**
@@ -549,9 +544,6 @@ private:
 
     // 模糊匹配路由树：按 HttpMethod 直接数组索引
     std::array<std::unique_ptr<RouteTrieNode>, kHttpMethodCount> m_fuzzyRoutes;
-
-    // 动态挂载的目录映射：路由前缀 -> 文件系统目录路径
-    std::unordered_map<std::string, std::string> m_mountedDirs;
 
     // 默认回退代理（本地路由 miss 或 mount 文件未命中时使用）
     std::shared_ptr<std::optional<HttpRouteHandler>> m_fallbackProxyHandlerState;

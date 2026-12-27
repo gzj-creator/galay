@@ -7,7 +7,6 @@
 #include <sys/uio.h>
 
 #include <galay/cpp/galay-http/builder/http_builder.h>
-#include <galay/cpp/galay-http/protoc/http_body.h>
 #include <galay/cpp/galay-http/protoc/http_chunk.h>
 #include <galay/cpp/galay-http/protoc/http_header.h>
 #include <galay/cpp/galay-http/protoc/http_request.h>
@@ -48,7 +47,6 @@ static void test_move_only_clone_traits()
     assert_move_only_clone_type<HttpRequest>();
     assert_move_only_clone_type<HttpResponse>();
     assert_move_only_clone_type<ChunkParser>();
-    assert_move_only_clone_type<PlainBody>();
     assert_move_only_clone_type<Http1_1RequestBuilder>();
     assert_move_only_clone_type<Http1_1ResponseBuilder>();
 
@@ -109,20 +107,6 @@ static void test_response_header_clone_is_independent()
 
     assert(cloned.code() == HttpStatusCode::Created_201);
     assert(cloned.header_pairs().get_value("content-type") == "text/plain");
-}
-
-static void test_plain_body_clone_is_independent()
-{
-    PlainBody original;
-    std::string body = "plain-body";
-    assert(original.from_string(std::move(body)));
-
-    PlainBody cloned = original.clone();
-    std::string changed = "changed-body";
-    assert(original.from_string(std::move(changed)));
-
-    assert(original.to_string() == "changed-body");
-    assert(cloned.to_string() == "plain-body");
 }
 
 static void test_request_clone_is_independent()
@@ -231,7 +215,6 @@ int main()
     test_header_pair_clone_is_independent();
     test_request_header_clone_is_independent();
     test_response_header_clone_is_independent();
-    test_plain_body_clone_is_independent();
     test_request_clone_is_independent();
     test_response_clone_is_independent();
     test_chunk_parser_clone_keeps_independent_state();

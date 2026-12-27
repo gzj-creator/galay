@@ -1024,6 +1024,744 @@ void test_p2_http_router_url_and_response_status_regressions()
     }
 }
 
+size_t count_occurrences(std::string_view haystack, std::string_view needle)
+{
+    size_t count = 0;
+    size_t pos = 0;
+    while ((pos = haystack.find(needle, pos)) != std::string_view::npos) {
+        ++count;
+        pos += needle.size();
+    }
+    return count;
+}
+
+void test_r1_03_large_bodiless_response_single_header_and_r1_25_ipv6()
+{
+    // R1-03: Async request_handler returning 304 / 204 / 205 with body > 16 KiB (suppress_body == true)
+    // must NOT serialize a second HTTP response onto keep-alive / pipelined streams.
+    {
+        const uint16_t port = reserve_loopback_port();
+        HttpRouter router;
+        router.add_request_handler<HttpMethod::GET>(
+            "/not-modified-large",
+            [](HttpRequest) -> Task<std::expected<HttpResponse, HttpError>> {
+                auto resp = Http1_1ResponseBuilder()
+                    .status(HttpStatusCode::NotModified_304)
+                    .header("ETag", "\"r1-03-etag\"")
+                    .body(std::string(20 * 1024, 'M'))
+                    .build_move();
+                co_return resp;
+            });
+        router.add_request_handler<HttpMethod::GET>(
+            "/no-content-large",
+            [](HttpRequest) -> Task<std::expected<HttpResponse, HttpError>> {
+                auto resp = Http1_1ResponseBuilder()
+                    .status(HttpStatusCode::NoContent_204)
+                    .body(std::string(20 * 1024, 'N'))
+                    .build_move();
+                co_return resp;
+            });
+        router.add_request_handler<HttpMethod::GET>(
+            "/after",
+            [](HttpRequest) -> Task<std::expected<HttpResponse, HttpError>> {
+                auto resp = Http1_1ResponseBuilder::ok()
+                    .header("Connection", "close")
+                    .text("after-bodiless-ok")
+                    .build_move();
+                co_return resp;
+            });
+
+        HttpServer server(HttpServerBuilder<>()
+            .host("127.0.0.1")
+            .port(port)
+            .io_scheduler_count(1)
+            .build_config());
+        server.start(std::move(router));
+        check(server.is_running(), "R1-03 server failed to start");
+
+        const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        check(fd >= 0, "R1-03 client socket failed");
+        timeval tv{3, 0};
+        (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(port);
+        (void)::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        check(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0,
+              "R1-03 client connect failed");
+
+        const std::string_view pipelined =
+            "GET /not-modified-large HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n"
+            "GET /no-content-large HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n"
+            "GET /after HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+        size_t sent = 0;
+        while (sent < pipelined.size()) {
+            const ssize_t n = ::send(fd, pipelined.data() + sent, pipelined.size() - sent, 0);
+            check(n > 0, "R1-03 pipelined send failed");
+            sent += static_cast<size_t>(n);
+        }
+
+        std::string wire;
+        char buf[2048];
+        while (true) {
+            const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+            if (n <= 0) {
+                break;
+            }
+            wire.append(buf, static_cast<size_t>(n));
+        }
+        ::close(fd);
+        server.stop();
+
+        check(count_occurrences(wire, "HTTP/1.1 304 Not Modified") == 1,
+              "R1-03: 304 response with >16 KiB body must emit status/headers exactly once");
+        check(count_occurrences(wire, "HTTP/1.1 204 No Content") == 1,
+              "R1-03: 204 response with >16 KiB body must emit status/headers exactly once");
+        check(count_occurrences(wire, "HTTP/1.1 200 OK") == 1,
+              "R1-03: trailing pipelined 200 OK response must emit exactly once");
+        check(count_occurrences(wire, "HTTP/1.1 ") == 3,
+              "R1-03: 3 pipelined requests must produce exactly 3 HTTP/1.1 status lines");
+        check(wire.find("MMMM") == std::string::npos && wire.find("NNNN") == std::string::npos,
+              "R1-03: suppressed >16 KiB bodies must not be written to wire");
+        check(wire.find("after-bodiless-ok") != std::string::npos,
+              "R1-03: trailing keep-alive response body missing");
+    }
+
+    // R1-25: server_detail::create_listener rejects invalid hosts and supports IPv6 ("::1", "[::1]", "::")
+    {
+        auto invalid_host = server_detail::create_listener("not-a-valid-ip", 0, 16);
+        check(!invalid_host.has_value() &&
+                  IOError::contains(invalid_host.error().code(), kParamInvalid) &&
+                  (invalid_host.error().code() >> 32) == static_cast<uint64_t>(EINVAL),
+              "R1-25: create_listener must reject invalid host with kParamInvalid");
+
+        auto bracketed_ipv4 = server_detail::create_listener("[127.0.0.1]", 0, 16);
+        check(!bracketed_ipv4.has_value() &&
+                  IOError::contains(bracketed_ipv4.error().code(), kParamInvalid),
+              "R1-25: create_listener must reject bracketed IPv4 literal");
+
+        const int v6_probe = ::socket(AF_INET6, SOCK_STREAM, 0);
+        if (v6_probe >= 0) {
+            sockaddr_in6 v6_addr{};
+            v6_addr.sin6_family = AF_INET6;
+            v6_addr.sin6_port = 0;
+            (void)::inet_pton(AF_INET6, "::1", &v6_addr.sin6_addr);
+            if (::bind(v6_probe, reinterpret_cast<sockaddr*>(&v6_addr), sizeof(v6_addr)) == 0) {
+                socklen_t v6_len = sizeof(v6_addr);
+                check(::getsockname(v6_probe, reinterpret_cast<sockaddr*>(&v6_addr), &v6_len) == 0,
+                      "R1-25 IPv6 getsockname failed");
+                const uint16_t v6_port = ntohs(v6_addr.sin6_port);
+                ::close(v6_probe);
+
+                auto dual_listener = server_detail::create_listener("::", 0, 16);
+                check(dual_listener.has_value() &&
+                          dual_listener->local_addr().has_value() &&
+                          dual_listener->local_addr()->is_ipv6(),
+                      "R1-25: create_listener('::') must open dual-stack IPv6 listener");
+
+                HttpRouter router;
+                router.add_fast_handler<HttpMethod::GET>(
+                    "/ipv6-ping",
+                    [](const HttpRequestView&, HttpResponseWriter& w) {
+                        w.write_text(HttpStatusCode::OK_200, "pong-ipv6");
+                    });
+
+                HttpServer server(HttpServerBuilder<>()
+                    .host("[::1]")
+                    .port(v6_port)
+                    .io_scheduler_count(1)
+                    .build_config());
+                server.start(std::move(router));
+                check(server.is_running(), "R1-25: HttpServer failed to listen on [::1]");
+
+                Runtime rt = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
+                check(rt.start().has_value(), "R1-25 runtime start failed");
+                auto ipv6_ok = rt.block_on_io([v6_port]() -> Task<bool> {
+                    HttpClient client = HttpClientBuilder().build();
+                    const std::string url = "http://[::1]:" + std::to_string(v6_port) + "/ipv6-ping";
+                    auto connected = co_await client.connect(url);
+                    if (!connected) {
+                        co_return false;
+                    }
+                    auto session_res = client.get_session();
+                    if (!session_res) {
+                        (void)co_await client.close();
+                        co_return false;
+                    }
+                    bool ok = false;
+                    auto req_task = (*session_res)->get("/ipv6-ping");
+                    while (true) {
+                        auto resp = co_await req_task;
+                        if (!resp) {
+                            break;
+                        }
+                        if (!*resp) {
+                            continue;
+                        }
+                        ok = ((*resp)->body_str() == "pong-ipv6");
+                        break;
+                    }
+                    auto closed = co_await client.close();
+                    co_return ok && closed.has_value();
+                }());
+                rt.stop();
+                server.stop();
+                check(ipv6_ok.has_value() && *ipv6_ok,
+                      "R1-25: HttpClient must round-trip against HttpServer listening on [::1]");
+            } else {
+                ::close(v6_probe);
+            }
+        }
+    }
+}
+
+void test_r1_23_proxy_streaming_static_close_pool_sweep_and_r1_26_zero_timeouts()
+{
+    using namespace std::chrono_literals;
+
+    // 1. R1-26: HttpWriter with send_timeout <= 0 (0 and -1) succeeds without immediate timeout,
+    //           while explicit .timeout(0ms) on blocked write still expires immediately per C-05.
+    {
+        Runtime rt = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
+        check(rt.start().has_value(), "R1-26 writer runtime start failed");
+        auto writer_checks = rt.block_on_io([]() -> Task<bool> {
+            for (const int cfg_ms : {0, -1}) {
+                int fds[2]{-1, -1};
+                if (test_socket_pair(fds) != 0) {
+                    co_return false;
+                }
+                galay::async::AsyncTcpSocket w_sock(GHandle{fds[0]});
+                (void)w_sock.option().handle_non_block();
+                HttpWriterSetting w_set;
+                w_set.set_send_timeout(cfg_ms);
+                HttpWriterImpl<galay::async::AsyncTcpSocket> writer(w_set, w_sock);
+                auto resp = Http1_1ResponseBuilder::ok().text("zero-timeout-ok").build();
+                auto sent = co_await writer.send_response(resp);
+                char recv_buf[256]{};
+                const ssize_t n = ::recv(fds[1], recv_buf, sizeof(recv_buf), 0);
+                ::close(fds[1]);
+                (void)co_await w_sock.close();
+                if (!sent || !*sent || n <= 0 ||
+                    std::string_view(recv_buf, static_cast<size_t>(n)).find("zero-timeout-ok") ==
+                        std::string_view::npos) {
+                    co_return false;
+                }
+            }
+
+            // Explicit .timeout(0ms) on saturated socket buffer must still fail with kSendTimeOut (C-05)
+            int fds[2]{-1, -1};
+            if (test_socket_pair(fds) != 0) {
+                co_return false;
+            }
+            int tiny_buf = 1024;
+            (void)::setsockopt(fds[0], SOL_SOCKET, SO_SNDBUF, &tiny_buf, sizeof(tiny_buf));
+            (void)::setsockopt(fds[1], SOL_SOCKET, SO_RCVBUF, &tiny_buf, sizeof(tiny_buf));
+            galay::async::AsyncTcpSocket w_sock(GHandle{fds[0]});
+            (void)w_sock.option().handle_non_block();
+            HttpWriterSetting w_set;
+            w_set.set_send_timeout(0);
+            HttpWriterImpl<galay::async::AsyncTcpSocket> writer(w_set, w_sock);
+            const std::string huge_body(4 * 1024 * 1024, 'Z');
+            auto resp = Http1_1ResponseBuilder::ok().body(huge_body).build_move();
+            auto c05_res = co_await writer.send_response(std::move(resp)).timeout(0ms);
+            ::close(fds[1]);
+            (void)co_await w_sock.close();
+            co_return !c05_res.has_value() && c05_res.error().code() == kSendTimeOut;
+        }());
+        rt.stop();
+        check(writer_checks.has_value() && *writer_checks,
+              "R1-26: HttpWriter send_timeout<=0 disable & explicit .timeout(0ms) C-05 failed");
+    }
+
+    // 2. R1-23: Failed static-file send_response / send_header closes downstream HttpConn
+    {
+        const auto tmp_dir = std::filesystem::temp_directory_path() /
+                             ("galay_r1_23_static_" + std::to_string(::getpid()));
+        std::error_code ec;
+        std::filesystem::remove_all(tmp_dir, ec);
+        std::filesystem::create_directories(tmp_dir, ec);
+        {
+            std::ofstream(tmp_dir / "item.txt") << "hello-item";
+        }
+
+        HttpRouter router;
+        router.mount("/dyn", tmp_dir.string());
+        router.mount_hardly("/hard", tmp_dir.string());
+
+        Runtime rt = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
+        check(rt.start().has_value(), "R1-23 static close runtime start failed");
+
+        auto run_failed_static = [&](HttpMethod method,
+                                     const std::string& uri,
+                                     const std::string& hdr_key = "",
+                                     const std::string& hdr_val = "") -> bool {
+            RouteMatch match = router.find_handler(method, uri);
+            if (match.handler == nullptr) {
+                return false;
+            }
+            auto ok = rt.block_on_io([](HttpRouteHandler h,
+                                        HttpMethod m,
+                                        std::string u,
+                                        std::string hk,
+                                        std::string hv) -> Task<bool> {
+                int fds[2]{-1, -1};
+                if (test_socket_pair(fds) != 0) {
+                    co_return false;
+                }
+                ::close(fds[1]); // Peer closed immediately -> send fails with EPIPE/ECONNRESET
+                galay::async::AsyncTcpSocket sock(GHandle{fds[0]});
+                (void)sock.option().handle_non_block();
+                HttpConn conn(std::move(sock));
+                HttpRequest req;
+                req.header().method() = m;
+                req.header().uri() = std::move(u);
+                req.header().version() = HttpVersion::HttpVersion_1_1;
+                (void)req.header().header_pairs().set_header_pair("Host", "127.0.0.1");
+                if (!hk.empty()) {
+                    (void)req.header().header_pairs().set_header_pair(hk, hv);
+                }
+                co_await h(conn, std::move(req));
+                const bool closed = (conn.get_socket().handle() == GHandle::invalid());
+                if (!closed) {
+                    (void)co_await conn.close();
+                }
+                co_return closed;
+            }(*match.handler, method, uri, hdr_key, hdr_val));
+            return ok.has_value() && *ok;
+        };
+
+        // Cover 404 (mount), 403 (traversal), 404 (mount_hardly vanished), 412 (If-Match), 416 (HEAD & GET), 200 (HEAD)
+        check(run_failed_static(HttpMethod::GET, "/dyn/missing.txt"),
+              "R1-23: mount 404 send failure must close downstream HttpConn");
+        check(run_failed_static(HttpMethod::GET, "/dyn/../secret.txt"),
+              "R1-23: static 403 send failure must close downstream HttpConn");
+        check(run_failed_static(HttpMethod::GET, "/dyn/item.txt", "If-Match", "\"mismatch-etag\""),
+              "R1-23: static 412 send failure must close downstream HttpConn");
+        check(run_failed_static(HttpMethod::GET, "/dyn/item.txt", "Range", "bytes=999-1000"),
+              "R1-23: static 416 GET send failure must close downstream HttpConn");
+        check(run_failed_static(HttpMethod::HEAD, "/dyn/item.txt", "Range", "bytes=999-1000"),
+              "R1-23: static 416 HEAD send failure must close downstream HttpConn");
+        check(run_failed_static(HttpMethod::HEAD, "/dyn/item.txt"),
+              "R1-23: static 200 HEAD send failure must close downstream HttpConn");
+        std::filesystem::remove(tmp_dir / "item.txt", ec);
+        check(run_failed_static(HttpMethod::GET, "/hard/item.txt"),
+              "R1-23: mount_hardly 404 send failure must close downstream HttpConn");
+
+        rt.stop();
+        std::filesystem::remove_all(tmp_dir, ec);
+    }
+
+    // 3. R1-23 & R1-26: Proxy exact '/stream' segment vs '/streamline' & '?upstream=1' pooling,
+    //                   zero-timeout server/proxy/sendfile operation, and weak_ptr thread_local pool sweep!
+    {
+        std::atomic<int> upstream_accepts{0};
+        std::atomic<int> upstream_active_conns{0};
+        const uint16_t upstream_port = reserve_loopback_port();
+        HttpServer upstream(HttpServerBuilder<>()
+            .host("127.0.0.1")
+            .port(upstream_port)
+            .io_scheduler_count(1)
+            .build_config());
+        upstream.start([&](HttpConn conn) -> Task<void> {
+            const int conn_num = upstream_accepts.fetch_add(1, std::memory_order_acq_rel) + 1;
+            upstream_active_conns.fetch_add(1, std::memory_order_acq_rel);
+            auto reader = conn.get_reader();
+            auto writer = conn.get_writer();
+            while (true) {
+                HttpRequest req;
+                auto r = co_await reader.get_request(req);
+                if (!r) {
+                    break;
+                }
+                const bool peer_wants_close = req.header().is_connection_close();
+                auto resp = Http1_1ResponseBuilder::ok()
+                    .header("X-Upstream-Conn", std::to_string(conn_num))
+                    .header("Connection", peer_wants_close ? "close" : "keep-alive")
+                    .text("uri=" + req.header().uri())
+                    .build_move();
+                auto s = co_await writer.send_response(resp);
+                if (!s || peer_wants_close) {
+                    break;
+                }
+            }
+            (void)co_await conn.close();
+            upstream_active_conns.fetch_sub(1, std::memory_order_acq_rel);
+        });
+
+        const auto sf_dir = std::filesystem::temp_directory_path() /
+                            ("galay_r1_26_sf_" + std::to_string(::getpid()));
+        std::error_code ec;
+        std::filesystem::remove_all(sf_dir, ec);
+        std::filesystem::create_directories(sf_dir, ec);
+        {
+            std::ofstream(sf_dir / "asset.bin") << "sendfile-zero-timeout-body";
+        }
+
+        // Configure ALL server & proxy timeouts to 0ms (disabled!)
+        HttpServerPolicy zero_policy;
+        zero_policy.timeouts.request_header_timeout = 0ms;
+        zero_policy.timeouts.request_body_timeout = 0ms;
+        zero_policy.timeouts.response_write_timeout = 0ms;
+        zero_policy.keep_alive.keep_alive_idle_timeout = 0ms;
+        zero_policy.proxy.connect_timeout = 0ms;
+        zero_policy.proxy.upstream_write_timeout = 0ms;
+        zero_policy.proxy.upstream_read_timeout = 0ms;
+        zero_policy.proxy.downstream_write_timeout = 0ms;
+
+        HttpRouter proxy_router;
+        proxy_router.proxy("/api", "127.0.0.1", upstream_port, ProxyMode::Http);
+        StaticFileSetting sf_cfg;
+        sf_cfg.set_transfer_mode(FileTransferMode::SENDFILE);
+        proxy_router.mount("/sf", sf_dir.string(), sf_cfg);
+
+        const uint16_t proxy_port = reserve_loopback_port();
+        HttpServer proxy_server(HttpServerBuilder<>()
+            .host("127.0.0.1")
+            .port(proxy_port)
+            .io_scheduler_count(1)
+            .policy(zero_policy)
+            .build_config());
+        proxy_server.start(std::move(proxy_router));
+        check(proxy_server.is_running(), "R1-23/R1-26 proxy server failed to start");
+
+        auto raw_http = [&](const std::string& req_wire) -> std::string {
+            const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+            check(fd >= 0, "R1-23 raw client socket failed");
+            timeval tv{2, 0};
+            (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            sockaddr_in sa{};
+            sa.sin_family = AF_INET;
+            sa.sin_port = htons(proxy_port);
+            (void)::inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
+            check(::connect(fd, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) == 0,
+                  "R1-23 raw client connect failed");
+            (void)::send(fd, req_wire.data(), req_wire.size(), 0);
+            std::string acc;
+            char buf[1024];
+            while (true) {
+                const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+                if (n <= 0) break;
+                acc.append(buf, static_cast<size_t>(n));
+            }
+            ::close(fd);
+            return acc;
+        };
+
+        // R1-26: Static SENDFILE with 0ms response_write_timeout & 0ms request_header_timeout succeeds
+        const std::string sf_resp = raw_http(
+            "GET /sf/asset.bin HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        check(sf_resp.find("200 OK") != std::string::npos &&
+                  sf_resp.find("sendfile-zero-timeout-body") != std::string::npos,
+              "R1-26: zero-timeout route server + SENDFILE must succeed without spurious 408/timeout");
+
+        // R1-23: /api/streamline and /api/items?upstream=1 must NOT be hijacked into Raw mode —
+        //        both must share the SAME pooled upstream connection!
+        const std::string r_streamline = raw_http(
+            "GET /api/streamline HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        const std::string r_upstream_q = raw_http(
+            "GET /api/items?upstream=1&stream=10 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        check(r_streamline.find("200 OK") != std::string::npos &&
+                  r_upstream_q.find("200 OK") != std::string::npos &&
+                  upstream_accepts.load(std::memory_order_acquire) == 1,
+              "R1-23: /streamline and ?upstream=1 must stay in pooled ProxyMode::Http instead of Raw mode");
+
+        // R1-23: Exact segment /api/stream and exact query ?a=1&stream=1 MUST upgrade to Raw mode (new conn + close)
+        const std::string r_stream_seg = raw_http(
+            "GET /api/stream HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        check(r_stream_seg.find("200 OK") != std::string::npos &&
+                  upstream_accepts.load(std::memory_order_acquire) == 2,
+              "R1-23: exact /api/stream segment must upgrade to unpooled ProxyMode::Raw");
+        const std::string r_stream_q = raw_http(
+            "GET /api/events?a=1&stream=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        check(r_stream_q.find("200 OK") != std::string::npos &&
+                  upstream_accepts.load(std::memory_order_acquire) == 3,
+              "R1-23: exact ?stream=1 query param must upgrade to unpooled ProxyMode::Raw");
+
+        proxy_server.stop();
+        std::filesystem::remove_all(sf_dir, ec);
+
+        // Wait for proxy_server's pooled connection to drain
+        const auto drain_deadline = std::chrono::steady_clock::now() + 2s;
+        while (upstream_active_conns.load(std::memory_order_acquire) != 0 &&
+               std::chrono::steady_clock::now() < drain_deadline) {
+            std::this_thread::sleep_for(5ms);
+        }
+        check(upstream_active_conns.load(std::memory_order_acquire) == 0,
+              "proxy_server stop must drain active upstream connections");
+
+        // R1-23: Destroy an HttpRouter on main thread WITHOUT close_proxy_pools after it pools an upstream
+        //        connection on a worker IOScheduler thread, then verify lazy weak_ptr sweep closes it!
+        Runtime sweep_rt = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
+        check(sweep_rt.start().has_value(), "R1-23 sweep runtime start failed");
+
+        auto invoke_router_proxy_once = [&](HttpRouter& r) -> bool {
+            RouteMatch m = r.find_handler(HttpMethod::GET, "/api/ping");
+            if (m.handler == nullptr) {
+                return false;
+            }
+            auto ok = sweep_rt.block_on_io([](HttpRouteHandler h) -> Task<bool> {
+                int fds[2]{-1, -1};
+                if (test_socket_pair(fds) != 0) {
+                    co_return false;
+                }
+                galay::async::AsyncTcpSocket downstream_sock(GHandle{fds[0]});
+                (void)downstream_sock.option().handle_non_block();
+                HttpConn downstream_conn(std::move(downstream_sock));
+                HttpRequest req;
+                req.header().method() = HttpMethod::GET;
+                req.header().uri() = "/api/ping";
+                req.header().version() = HttpVersion::HttpVersion_1_1;
+                (void)req.header().header_pairs().set_header_pair("Host", "127.0.0.1");
+                co_await h(downstream_conn, std::move(req));
+                char buf[512]{};
+                const ssize_t n = ::recv(fds[1], buf, sizeof(buf), 0);
+                ::close(fds[1]);
+                (void)co_await downstream_conn.close();
+                co_return n > 0 &&
+                          std::string_view(buf, static_cast<size_t>(n)).find("200 OK") !=
+                              std::string_view::npos;
+            }(*m.handler));
+            return ok.has_value() && *ok;
+        };
+
+        const int accepts_before_a = upstream_accepts.load(std::memory_order_acquire);
+        {
+            HttpRouter router_a;
+            router_a.proxy("/api", "127.0.0.1", upstream_port, ProxyMode::Http);
+            check(invoke_router_proxy_once(router_a), "R1-23 router_a proxy call failed");
+            check(upstream_active_conns.load(std::memory_order_acquire) == 1,
+                  "R1-23 router_a must leave 1 pooled upstream connection alive");
+            // router_a is destroyed here on main thread WITHOUT close_proxy_pools(sweep_rt)!
+        }
+
+        {
+            HttpRouter router_b;
+            HttpServerPolicy no_pool_policy;
+            no_pool_policy.proxy.max_idle_connections_per_upstream = 0; // router_b won't keep its own conn
+            router_b.set_default_policy(no_pool_policy);
+            router_b.proxy("/api", "127.0.0.1", upstream_port, ProxyMode::Http);
+            check(invoke_router_proxy_once(router_b), "R1-23 router_b proxy call failed");
+        }
+
+        const auto sweep_deadline = std::chrono::steady_clock::now() + 2s;
+        while (upstream_active_conns.load(std::memory_order_acquire) != 0 &&
+               std::chrono::steady_clock::now() < sweep_deadline) {
+            std::this_thread::sleep_for(5ms);
+        }
+        const int active_after_sweep = upstream_active_conns.load(std::memory_order_acquire);
+        const int accepts_after_b = upstream_accepts.load(std::memory_order_acquire);
+        sweep_rt.stop();
+        upstream.stop();
+
+        check(accepts_after_b == accepts_before_a + 2 && active_after_sweep == 0,
+              "R1-23: expired router_a thread_local proxy pool bucket must be swept and closed on worker IOScheduler");
+    }
+}
+
+void test_r1_51_protocol_edges_and_r1_56_proxy_seqlock()
+{
+    // 1. R1-51 (1) & (2): HttpResponseWriter outbound CR/LF/NUL rejection & Connection: close sync
+    {
+        std::string out;
+        HttpResponseWriter writer(out, /*keep_alive=*/true, /*head_only=*/false);
+        const std::string nul_hdr("val\0bad", 7);
+        writer.header("X-Inject", "ok\r\nX-Split: 1")
+              .header("Bad Key", "1")
+              .header("X-Nul", nul_hdr)
+              .content_type("text/plain\r\nX-Evil: 1")
+              .header("X-Safe", "clean")
+              .header("Connection", "close");
+        check(writer.wants_close(),
+              "R1-51: HttpResponseWriter::header('Connection', 'close') must set wants_close()==true");
+        writer.body("done");
+
+        check(out.find("X-Split") == std::string::npos &&
+                  out.find("X-Evil") == std::string::npos &&
+                  out.find("Bad Key") == std::string::npos &&
+                  out.find("X-Nul") == std::string::npos &&
+                  out.find("X-Safe: clean\r\n") != std::string::npos,
+              "R1-51: HttpResponseWriter must reject CR/LF/NUL header/content_type injection");
+
+        const size_t first_conn = out.find("Connection: close\r\n");
+        check(first_conn != std::string::npos &&
+                  out.find("Connection:", first_conn + 1) == std::string::npos,
+              "R1-51: HttpResponseWriter must emit exactly one Connection: close header without duplicates");
+    }
+
+    // 2. R1-51 (4): HttpResponseHeaderReadState & HttpChunkReadState disconnect / TLS kPeerClosed mapping
+    {
+        galay::utils::RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent> rb(256);
+        HttpReaderSetting setting;
+        HttpResponseHeader hdr;
+        galay::http::detail::HttpResponseHeaderReadState hdr_state(rb, setting, hdr);
+        hdr_state.set_recv_error(IOError(kDisconnectError, 0));
+        auto hdr_res = hdr_state.take_result();
+        check(!hdr_res.has_value() && hdr_res.error().code() == kConnectionClose,
+              "R1-51: HttpResponseHeaderReadState must map kDisconnectError to kConnectionClose");
+
+        std::string chunk_out;
+        galay::http::detail::HttpChunkReadState chunk_state(rb, setting, chunk_out);
+        chunk_state.set_recv_error(IOError(kDisconnectError, 0));
+        auto chunk_res = chunk_state.take_result();
+        check(!chunk_res.has_value() && chunk_res.error().code() == kConnectionClose,
+              "R1-51: HttpChunkReadState must map kDisconnectError to kConnectionClose");
+
+#ifdef GALAY_SSL_FEATURE_ENABLED
+        // Buffered terminal chunk in ring buffer before TLS close_notify must complete cleanly!
+        static constexpr std::string_view kFinalChunk = "3\r\nabc\r\n0\r\n\r\n";
+        check(rb.try_write_batch(kFinalChunk.data(), kFinalChunk.size()) == kFinalChunk.size(),
+              "seed final chunk into ring buffer");
+        std::string ssl_chunk_out;
+        galay::http::detail::HttpChunkReadState ssl_chunk_state(rb, setting, ssl_chunk_out);
+        ssl_chunk_state.set_ssl_recv_error(galay::ssl::SslError(galay::ssl::SslErrorCode::kPeerClosed));
+        auto ssl_chunk_res = ssl_chunk_state.take_result();
+        check(ssl_chunk_res.has_value() && *ssl_chunk_res && ssl_chunk_out == "abc",
+              "R1-51: HttpChunkReadState::set_ssl_recv_error(kPeerClosed) must drain complete buffered chunks");
+
+        galay::http::detail::HttpResponseHeaderReadState ssl_hdr_state(rb, setting, hdr);
+        ssl_hdr_state.set_ssl_recv_error(galay::ssl::SslError(galay::ssl::SslErrorCode::kPeerClosed));
+        auto ssl_hdr_res = ssl_hdr_state.take_result();
+        check(!ssl_hdr_res.has_value() && ssl_hdr_res.error().code() == kConnectionClose,
+              "R1-51: HttpResponseHeaderReadState::set_ssl_recv_error(kPeerClosed) must map to kConnectionClose");
+#endif
+    }
+
+    // 3. R1-51 (6): MimeType case-insensitivity & deduplicated "wav" -> "audio/wav"
+    {
+        check(MimeType::convert_to_mime_type("HTML") == "text/html" &&
+                  MimeType::convert_to_mime_type(".Json") == "application/json" &&
+                  MimeType::convert_to_mime_type("PNG") == "image/png" &&
+                  MimeType::convert_to_mime_type("WAV") == "audio/wav" &&
+                  MimeType::convert_to_mime_type("MAP.JSON") == "application/json",
+              "R1-51: MimeType::convert_to_mime_type must be case-insensitive and deduplicated");
+    }
+
+    // 4. R1-51 (7): ETagGenerator missing-file inode==0, generate_strong mtime_nsec, generate_weak no-stat/no-inode
+    {
+        namespace fs = std::filesystem;
+        const fs::path missing = fs::temp_directory_path() /
+            ("galay-etag-missing-" + std::to_string(static_cast<long long>(::getpid())) + ".nope");
+        fs::remove(missing);
+
+        const std::string missing_strong = ETagGenerator::generate_strong(missing, 16, 256);
+        check(missing_strong == "\"0-10-100\"",
+              "R1-51: ETagGenerator::generate_strong on missing file must use inode 0 instead of path hash");
+
+        const std::string weak_tag = ETagGenerator::generate_weak(missing, 16, 256);
+        check(weak_tag == "W/\"10-100\"",
+              "R1-51: ETagGenerator::generate_weak must format size+mtime without stat or inode");
+
+        const fs::path tmp_file = fs::temp_directory_path() /
+            ("galay-etag-nsec-" + std::to_string(static_cast<long long>(::getpid())) + ".txt");
+        {
+            std::ofstream ofs(tmp_file, std::ios::binary);
+            ofs << "etag-nsec";
+        }
+        struct stat st{};
+        check(::stat(tmp_file.c_str(), &st) == 0, "stat tmp_file failed");
+        const std::string via_generate = ETagGenerator::generate(tmp_file, ETagGenerator::Type::STRONG);
+        const std::string via_generate_strong =
+            ETagGenerator::generate_strong(tmp_file, static_cast<size_t>(st.st_size), st.st_mtime);
+        fs::remove(tmp_file);
+        check(via_generate == via_generate_strong,
+              "R1-51: ETagGenerator::generate_strong must preserve mtime_nsec matching generate(STRONG)");
+    }
+
+    // 5. R1-51 (8): HttpRangeParser must reject syntactically malformed sub-ranges in multi-range headers
+    {
+        for (const std::string& bad_range : {
+                 std::string("bytes=0-4,abc"),
+                 std::string("bytes=0-4,10-5"),
+                 std::string("bytes=0-4,-"),
+                 std::string("bytes=0-4,1 2-5"),
+                 std::string("bytes=0-4,"),
+                 std::string("bytes=,0-4"),
+             }) {
+            const auto parsed = HttpRangeParser::parse(bad_range, 100);
+            check(!parsed.is_valid() && parsed.type == RangeType::INVALID,
+                  "R1-51: HttpRangeParser must return INVALID when any sub-range is syntactically malformed: " +
+                      bad_range);
+        }
+        // Syntactically valid multi-range with one unsatisfiable tail sub-range remains valid per RFC 9110 §14.1.2
+        const auto valid_partial = HttpRangeParser::parse("bytes=0-4, 500-600", 100);
+        check(valid_partial.is_valid() && valid_partial.ranges.size() == 1 &&
+                  valid_partial.ranges[0].start == 0 && valid_partial.ranges[0].end == 4,
+              "R1-51: syntactically valid multi-range with one satisfiable range must remain valid");
+    }
+
+    // 6. R1-56: ProxyRuntimeState lock-free seqlock concurrent policy updates while proxying
+    {
+        using namespace std::chrono_literals;
+        const uint16_t up_port = reserve_loopback_port();
+        HttpServer upstream(HttpServerBuilder<>()
+            .host("127.0.0.1")
+            .port(up_port)
+            .io_scheduler_count(1)
+            .build_config());
+        HttpRouter up_router;
+        up_router.add_fast_handler<HttpMethod::GET>("/ping", [](const HttpRequestView&, HttpResponseWriter& w) {
+            w.write_text(HttpStatusCode::OK_200, "seqlock-ok");
+        });
+        upstream.start(std::move(up_router));
+
+        HttpRouter proxy_router;
+        proxy_router.proxy("/api", "127.0.0.1", up_port, ProxyMode::Http);
+
+        std::atomic<bool> stop_writer{false};
+        std::thread policy_writer([&]() {
+            size_t iter = 0;
+            while (!stop_writer.load(std::memory_order_relaxed)) {
+                HttpServerPolicy pol;
+                pol.proxy.max_idle_connections_per_upstream = (iter % 2 == 0) ? 8 : 16;
+                pol.proxy.idle_ttl = (iter % 2 == 0) ? 5000ms : 10000ms;
+                pol.proxy.connect_timeout = 2000ms;
+                pol.proxy.upstream_write_timeout = 2000ms;
+                pol.proxy.upstream_read_timeout = 2000ms;
+                pol.proxy.downstream_write_timeout = 2000ms;
+                pol.proxy.retry_stale_pooled_connection = (iter % 2 == 0);
+                proxy_router.set_default_policy(pol);
+                ++iter;
+            }
+        });
+
+        Runtime rt = RuntimeBuilder().io_scheduler_count(2).parallel_scheduler_count(0).build();
+        check(rt.start().has_value(), "R1-56 proxy seqlock runtime start failed");
+
+        auto match = proxy_router.find_handler(HttpMethod::GET, "/api/ping");
+        check(match.handler != nullptr, "R1-56 proxy handler missing");
+
+        for (int i = 0; i < 8; ++i) {
+            auto ok = rt.block_on_io([](HttpRouteHandler h) -> Task<bool> {
+                int fds[2]{-1, -1};
+                if (test_socket_pair(fds) != 0) co_return false;
+                galay::async::AsyncTcpSocket sock(GHandle{fds[0]});
+                (void)sock.option().handle_non_block();
+                HttpConn conn(std::move(sock));
+                HttpRequest req;
+                req.header().method() = HttpMethod::GET;
+                req.header().uri() = "/api/ping";
+                req.header().version() = HttpVersion::HttpVersion_1_1;
+                (void)req.header().header_pairs().set_header_pair("Host", "127.0.0.1");
+                co_await h(conn, std::move(req));
+                char buf[512]{};
+                const ssize_t n = ::recv(fds[1], buf, sizeof(buf), 0);
+                ::close(fds[1]);
+                (void)co_await conn.close();
+                co_return n > 0 &&
+                    std::string_view(buf, static_cast<size_t>(n)).find("seqlock-ok") !=
+                        std::string_view::npos;
+            }(*match.handler));
+            check(ok.has_value() && *ok, "R1-56 concurrent seqlock proxy request failed");
+        }
+
+        stop_writer.store(true, std::memory_order_relaxed);
+        policy_writer.join();
+        proxy_router.close_proxy_pools(rt);
+        rt.stop();
+        upstream.stop();
+    }
+}
+
 } // namespace
 
 int main()
@@ -1037,6 +1775,9 @@ int main()
     test_p0_header_token_limits_writer_and_plugin_stop_order();
     test_p1_http_protocol_reader_writer_session_and_server_regressions();
     test_p2_http_router_url_and_response_status_regressions();
+    test_r1_03_large_bodiless_response_single_header_and_r1_25_ipv6();
+    test_r1_23_proxy_streaming_static_close_pool_sweep_and_r1_26_zero_timeouts();
+    test_r1_51_protocol_edges_and_r1_56_proxy_seqlock();
     std::cout << "T91-RfcSecurityRegressions PASS\n";
     return 0;
 }

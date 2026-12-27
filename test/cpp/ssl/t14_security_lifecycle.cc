@@ -14,11 +14,13 @@
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/rsa.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 #include <atomic>
 #include <cassert>
+#include <concepts>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -160,6 +162,42 @@ void rsa_oaep_sha1_variant_uses_sha1_for_oaep_and_mgf1()
     assert(decrypts_with_oaep(key.get(), *encrypted, EVP_sha1(), "galay-rsa-oaep-sha1"));
 }
 
+void rsa_oaep_rejects_empty_and_oversized_pem_public_key()
+{
+    const auto empty_sha256 = galay::ssl::rsa_oaep_encrypt_with_pem_public_key("payload", "");
+    assert(!empty_sha256.has_value() && empty_sha256.error() == "empty RSA public key");
+    const auto empty_sha1 = galay::ssl::rsa_oaep_sha1_encrypt_with_pem_public_key("payload", "");
+    assert(!empty_sha1.has_value() && empty_sha1.error() == "empty RSA public key");
+
+    const size_t oversized_len = static_cast<size_t>(std::numeric_limits<int>::max()) + 1U;
+    void* mapped = ::mmap(nullptr, oversized_len, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    const char fallback_byte = 'x';
+    const std::string_view oversized_pem(
+        mapped != MAP_FAILED ? static_cast<const char*>(mapped) : &fallback_byte,
+        oversized_len);
+
+    const auto over_sha256 = galay::ssl::rsa_oaep_encrypt_with_pem_public_key("payload", oversized_pem);
+    assert(!over_sha256.has_value() && over_sha256.error() == "RSA public key exceeds maximum BIO size");
+    const auto over_sha1 = galay::ssl::rsa_oaep_sha1_encrypt_with_pem_public_key("payload", oversized_pem);
+    assert(!over_sha1.has_value() && over_sha1.error() == "RSA public key exceeds maximum BIO size");
+
+    if (mapped != MAP_FAILED) {
+        assert(::munmap(mapped, oversized_len) == 0);
+    }
+}
+
+template <typename T>
+concept HasLegacySetSessionTickets = requires(T& ctx) {
+    ctx.set_session_tickets(true, 2);
+};
+static_assert(!HasLegacySetSessionTickets<galay::ssl::SslContext>);
+static_assert(std::same_as<
+              decltype(std::declval<galay::ssl::SslContext&>().enable_session_tickets(2)),
+              std::expected<void, galay::ssl::SslError>>);
+static_assert(std::same_as<
+              decltype(std::declval<galay::ssl::SslContext&>().disable_session_tickets()),
+              std::expected<void, galay::ssl::SslError>>);
+
 void ktls_and_session_tickets_controls_work()
 {
     galay::ssl::SslContext serverCtx(galay::ssl::SslMethod::TLS_Server);
@@ -168,13 +206,37 @@ void ktls_and_session_tickets_controls_work()
     assert((SSL_CTX_get_options(serverCtx.native()) & SSL_OP_NO_TICKET) != 0);
     assert(SSL_CTX_get_num_tickets(serverCtx.native()) == 0);
 
-    serverCtx.enable_session_tickets(2);
+    assert(serverCtx.enable_session_tickets(2).has_value());
     assert((SSL_CTX_get_options(serverCtx.native()) & SSL_OP_NO_TICKET) == 0);
     assert(SSL_CTX_get_num_tickets(serverCtx.native()) == 2);
+    assert(serverCtx.error().is_success());
 
-    serverCtx.disable_session_tickets();
+    assert(serverCtx.disable_session_tickets().has_value());
     assert((SSL_CTX_get_options(serverCtx.native()) & SSL_OP_NO_TICKET) != 0);
     assert(SSL_CTX_get_num_tickets(serverCtx.native()) == 0);
+    assert(serverCtx.error().is_success());
+
+    {
+        galay::ssl::SslContext tempCtx(galay::ssl::SslMethod::TLS_Server);
+        galay::ssl::SslContext movedTarget(std::move(tempCtx));
+        assert(movedTarget.is_valid() && !tempCtx.is_valid());
+        const auto enableOnMoved = tempCtx.enable_session_tickets(2);
+        assert(!enableOnMoved.has_value() &&
+               enableOnMoved.error().code() == galay::ssl::SslErrorCode::kContextCreateFailed);
+        const auto disableOnMoved = tempCtx.disable_session_tickets();
+        assert(!disableOnMoved.has_value() &&
+               disableOnMoved.error().code() == galay::ssl::SslErrorCode::kContextCreateFailed);
+        assert(tempCtx.error().is_success());
+    }
+
+    {
+        const auto ctxSource = read_all(project_root() / "src/cpp/galay-ssl/ssl/ssl_context.cc");
+        const auto fnPos = ctxSource.find("SslContext::enable_session_tickets");
+        assert(fnPos != std::string::npos);
+        const auto setNumPos = ctxSource.find("SSL_CTX_set_num_tickets(m_ctx, num_tickets)", fnPos);
+        const auto clearOptPos = ctxSource.find("SSL_CTX_clear_options(m_ctx, SSL_OP_NO_TICKET)", fnPos);
+        assert(setNumPos != std::string::npos && clearOptPos != std::string::npos && setNumPos < clearOptPos);
+    }
 
 #ifdef SSL_OP_ENABLE_KTLS
     auto ktlsRes = serverCtx.enable_ktls(true);
@@ -329,7 +391,7 @@ void write_timeout_latches_write_corruption_and_ctx_callbacks_outlive_ssl_contex
         assert(srv_ctx->load_private_key((certs_dir / "server.key").string()).has_value());
         assert(cli_ctx->load_ca_certificate((certs_dir / "ca.crt").string()).has_value());
 
-        srv_ctx->enable_session_tickets(1);
+        assert(srv_ctx->enable_session_tickets(1).has_value());
         assert(srv_ctx->set_alpn_select_protocols({"h2", "http/1.1"}).has_value());
         cli_ctx->set_verify_mode(galay::ssl::SslVerifyMode::Peer, [&verify_hits](bool, X509_STORE_CTX*) -> bool {
             verify_hits.fetch_add(1, std::memory_order_relaxed);
@@ -661,6 +723,7 @@ int main()
     memory_bio_initialization_is_idempotent();
     rsa_oaep_uses_sha256_for_oaep_and_mgf1();
     rsa_oaep_sha1_variant_uses_sha1_for_oaep_and_mgf1();
+    rsa_oaep_rejects_empty_and_oversized_pem_public_key();
     ktls_and_session_tickets_controls_work();
     engine_read_write_clamp_oversized_length();
     poll_recv_flushes_pending_wbio_before_read();

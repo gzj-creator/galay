@@ -125,6 +125,49 @@ void test_writer_unified_send_and_batch() {
     require(writer.get_iovecs_data()[1].iov_base == resp2_body_ptr,
             "send_responses must borrow large response body directly");
     writer.update_remaining_writev(writer.get_remaining_bytes());
+
+    // 6. R1-22: Un-awaited send*(string_view) followed by a new send*() must discard stale
+    // external pointer / remaining_bytes, and empty/invalid segment errors must reset staging.
+    {
+        std::string ephemeral = "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nephemeral";
+        (void)writer.send(std::string_view(ephemeral));
+        require(writer.get_remaining_bytes() == ephemeral.size() &&
+                    writer.m_external_buffer == ephemeral.data(),
+                "R1-22 precondition: borrowed view staged");
+        ephemeral.assign(ephemeral.size(), 'X');
+
+        const std::string replacement = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nsafe";
+        (void)writer.send(replacement);
+        require(writer.m_external_buffer == nullptr && writer.m_external_buffer_size == 0,
+                "R1-22 new send() must clear stale m_external_buffer from un-awaited send");
+        require(std::string_view(writer.buffer_data(), writer.get_remaining_bytes()) == replacement,
+                "R1-22 new send() must replace stale un-awaited payload instead of keeping old remaining_bytes");
+
+        // Force inconsistent empty iovec cursor with non-zero m_remaining_bytes on TCP writev machine
+        writer.m_writev_cursor.clear();
+        writer.m_remaining_bytes = 16;
+        galay::http::detail::HttpTcpWriteMachine<AsyncTcpSocket, true> bad_tcp_writev(&writer);
+        auto tcp_act = bad_tcp_writev.advance();
+        require(tcp_act.signal == galay::kernel::MachineSignal::kComplete &&
+                    tcp_act.result.has_value() && !tcp_act.result->has_value() &&
+                    writer.get_remaining_bytes() == 0,
+                "R1-22 HttpTcpWriteMachine empty iovec error must reset pending write state");
+
+#ifdef GALAY_SSL_FEATURE_ENABLED
+        galay::ssl::SslSocket ssl_sock(nullptr);
+        HttpWriterImpl<galay::ssl::SslSocket> ssl_writer(HttpWriterSetting(), ssl_sock);
+        std::array<iovec, 1> invalid_iov{{{nullptr, 12}}};
+        ssl_writer.m_writev_cursor.reset(invalid_iov, 1);
+        ssl_writer.m_remaining_bytes = 12;
+        galay::http::detail::HttpSslSendMachine<galay::ssl::SslSocket> bad_ssl_send(&ssl_writer);
+        auto ssl_act = bad_ssl_send.advance();
+        require(ssl_act.signal == galay::ssl::SslMachineSignal::kComplete &&
+                    ssl_act.result.has_value() && !ssl_act.result->has_value() &&
+                    ssl_writer.get_remaining_bytes() == 0 &&
+                    ssl_writer.get_iovecs_count() == 0,
+                "R1-22 HttpSslSendMachine invalid_segment error must reset pending write state");
+#endif
+    }
 }
 
 void test_reader_batch_requests_and_chunks() {

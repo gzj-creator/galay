@@ -1,8 +1,6 @@
 #ifndef GALAY_WS_WRITER_SETTING_H
 #define GALAY_WS_WRITER_SETTING_H
 
-#include <cstddef>
-
 namespace galay::websocket
 {
 
@@ -11,8 +9,6 @@ namespace galay::websocket
  */
 struct WsWriterSetting
 {
-    size_t max_frame_size;       ///< 单个帧的最大大小（默认 10MB）
-    bool auto_fragment;          ///< 是否自动分片大消息（默认 true）
     bool use_mask;               ///< 是否使用掩码（客户端必须为true，服务器必须为false）
 
     /**
@@ -20,9 +16,7 @@ struct WsWriterSetting
      * @param is_client 是否为客户端模式
      */
     WsWriterSetting(bool is_client)
-        : max_frame_size(10 * 1024 * 1024)  // 10MB
-        , auto_fragment(true)
-        , use_mask(is_client)
+        : use_mask(is_client)
     {
     }
 

@@ -10,7 +10,6 @@ export module galay.http;
 // which cannot be resolved by libgalay-http's ordinary C++ symbols.
 export extern "C++" {
 #include "../protoc/http_base.h"
-#include "../protoc/http_body.h"
 #include "../protoc/http_chunk.h"
 #include "../protoc/http_error.h"
 #include "../protoc/http_header.h"

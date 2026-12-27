@@ -1,3 +1,4 @@
+#include <galay/cpp/galay-kernel/common/sleep.hpp>
 #include <galay/cpp/galay-kernel/core/runtime.h>
 #include <galay/cpp/galay-mysql/async/client.h>
 #include <galay/cpp/galay-mysql/async/conn_pool.h>
@@ -428,6 +429,10 @@ private:
             (void)::close(fd);
             return;
         }
+        if (hs_resp.size() >= 9) {
+            m_last_handshake_charset.store(
+                static_cast<uint8_t>(hs_resp[8]), std::memory_order_release);
+        }
         uint8_t sequence = 2;
         for (unsigned i = 0; i < m_switches; ++i) {
             std::string change(1, static_cast<char>(0xfe));
@@ -557,6 +562,7 @@ public:
     std::atomic<bool> m_fail_next_commit{false};
     std::atomic<int> m_init_db_count{0};
     std::atomic<bool> m_last_init_db_matches_special{false};
+    std::atomic<uint8_t> m_last_handshake_charset{0};
 
 private:
     const unsigned m_switches;
@@ -572,7 +578,7 @@ private:
 
 Task<bool> check_async_auth_switch(IOScheduler* owner, uint16_t port, bool valid)
 {
-    AsyncMysqlClient<> client(owner);
+    AsyncMysqlClient client(owner);
     auto connected = co_await client.connect(
         MysqlConfig::create("127.0.0.1", port, "test", "", "test")).timeout(3s);
     if (!connected) co_return !valid && connected.error().type() == MysqlErrorType::kAuth;
@@ -637,7 +643,7 @@ Task<int> test_async_and_pool_regressions(IOScheduler* sched0,
 {
 #if defined(GALAY_SSL_FEATURE_ENABLED)
     {
-        AsyncMysqlClient<> tls_client(sched0);
+        AsyncMysqlClient tls_client(sched0);
         MysqlConfig tls_cfg = MysqlConfig::create("127.0.0.1", server->port(), "root", "", "test");
         tls_cfg.ssl_mode = MysqlSslMode::kPrefer;
         auto inited = tls_client.init_tls(tls_cfg);
@@ -690,7 +696,7 @@ Task<int> test_async_and_pool_regressions(IOScheduler* sched0,
     // DB-B3, DB-B4, DB-B5 on 256-byte RingBuffer via "localhost"
     AsyncMysqlConfig async_cfg = AsyncMysqlConfig::no_timeout();
     async_cfg.buffer_size = 256;
-    AsyncMysqlClient<> client(sched0, async_cfg);
+    AsyncMysqlClient client(sched0, async_cfg);
     auto connected = co_await client
                          .connect(MysqlConfig::create("localhost", server->port(), "root", "", "test"))
                          .timeout(3s);
@@ -718,7 +724,7 @@ Task<int> test_async_and_pool_regressions(IOScheduler* sched0,
 
     // DB-B4: MysqlTransactionGuard remains active if COMMIT fails while still in transaction
     {
-        MysqlTransactionGuard<> guard(client);
+        MysqlTransactionGuard guard(client);
         auto b = co_await guard.begin();
         if (!b || !b->has_value() || !guard.is_active()) {
             co_return 19;
@@ -759,7 +765,7 @@ Task<int> test_async_and_pool_regressions(IOScheduler* sched0,
         }
         const uint16_t silent_port = ntohs(saddr.sin_port);
         {
-            auto ephemeral_client = std::make_unique<AsyncMysqlClient<>>(sched0, AsyncMysqlConfig::no_timeout());
+            auto ephemeral_client = std::make_unique<AsyncMysqlClient>(sched0, AsyncMysqlConfig::no_timeout());
             auto timed_conn = co_await ephemeral_client
                                   ->connect(MysqlConfig::create("localhost", silent_port, "root", "", "test"))
                                   .timeout(15ms);
@@ -838,6 +844,191 @@ Task<int> test_async_and_pool_regressions(IOScheduler* sched0,
     co_return 0;
 }
 
+Task<int> test_r1_batch8_mysql_pool_timeout_and_close(
+    Runtime* runtime,
+    IOScheduler* sched0,
+    IOScheduler* sched1,
+    MockMysqlRegressionServer* server)
+{
+    // 1) R1-01: MysqlConnectionPool State::kCreating timeout against silent listener
+    {
+        const int silent_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (silent_fd < 0) {
+            co_return 101;
+        }
+        const int one = 1;
+        (void)::setsockopt(silent_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        sockaddr_in saddr{};
+        saddr.sin_family = AF_INET;
+        saddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        saddr.sin_port = 0;
+        socklen_t slen = sizeof(saddr);
+        if (::bind(silent_fd, reinterpret_cast<sockaddr*>(&saddr), sizeof(saddr)) != 0 ||
+            ::listen(silent_fd, 4) != 0 ||
+            ::getsockname(silent_fd, reinterpret_cast<sockaddr*>(&saddr), &slen) != 0) {
+            ::close(silent_fd);
+            co_return 102;
+        }
+        const uint16_t silent_port = ntohs(saddr.sin_port);
+
+        MysqlConnectionPoolConfig pcfg;
+        pcfg.mysql_config = MysqlConfig::create("127.0.0.1", silent_port, "root", "", "test");
+        pcfg.min_connections = 0;
+        pcfg.max_connections = 1;
+        {
+            MysqlConnectionPool pool(sched0, pcfg);
+            auto t1 = co_await pool.acquire_lease().timeout(25ms);
+            if (t1.has_value() || t1.error().type() != MysqlErrorType::kTimeout) {
+                ::close(silent_fd);
+                co_return 103;
+            }
+            auto t2 = co_await pool.acquire().timeout(25ms);
+            if (t2.has_value() || t2.error().type() != MysqlErrorType::kTimeout) {
+                ::close(silent_fd);
+                co_return 104;
+            }
+        }
+        ::close(silent_fd);
+    }
+
+    // 2) R1-01: MysqlConnectionPool State::kWaiting timeout skips expired waiter and hands slot to live waiter
+    {
+        MysqlConnectionPoolConfig pcfg;
+        pcfg.mysql_config = MysqlConfig::create("127.0.0.1", server->port(), "root", "", "test");
+        pcfg.min_connections = 0;
+        pcfg.max_connections = 1;
+        MysqlConnectionPool pool(sched0, pcfg);
+
+        auto first = co_await pool.acquire_lease().timeout(2s);
+        if (!first || !first->has_value()) {
+            co_return 105;
+        }
+
+        auto expired_cpu = runtime->spawn_cpu([](MysqlConnectionPool* p) -> Task<int> {
+            auto r = co_await p->acquire_lease().timeout(20ms);
+            co_return (!r.has_value() && r.error().type() == MysqlErrorType::kTimeout) ? 0 : 1;
+        }(&pool));
+        if (!expired_cpu) {
+            co_return 106;
+        }
+        auto exp_cpu_rc = co_await std::move(*expired_cpu);
+        if (!exp_cpu_rc || *exp_cpu_rc != 0) {
+            co_return 107;
+        }
+
+        auto expired_io = runtime->spawn_io([](MysqlConnectionPool* p) -> Task<int> {
+            auto r = co_await p->acquire_lease().timeout(20ms);
+            co_return (!r.has_value() && r.error().type() == MysqlErrorType::kTimeout) ? 0 : 1;
+        }(&pool));
+        auto live_io = runtime->spawn_io([](MysqlConnectionPool* p) -> Task<int> {
+            auto r = co_await p->acquire_lease().timeout(2s);
+            if (!r || !r->has_value()) {
+                co_return 1;
+            }
+            auto q = co_await (*r)->get()->query("SELECT 42").timeout(2s);
+            co_return (q && q->has_value() && q->value().row_count() == 1) ? 0 : 2;
+        }(&pool));
+        if (!expired_io || !live_io) {
+            co_return 108;
+        }
+        auto exp_io_rc = co_await std::move(*expired_io);
+        if (!exp_io_rc || *exp_io_rc != 0) {
+            co_return 109;
+        }
+        first->value().release();
+        auto live_io_rc = co_await std::move(*live_io);
+        if (!live_io_rc || *live_io_rc != 0) {
+            co_return 110;
+        }
+    }
+
+    // 3) R1-07: Zero mutation before co_await + off-owner close from CPU scheduler & second IOScheduler
+    {
+        AsyncMysqlClient cli1(sched0);
+        auto conn1 = co_await cli1
+                         .connect(MysqlConfig::create("127.0.0.1", server->port(), "root", "", "test"))
+                         .timeout(2s);
+        if (!conn1 || !conn1->has_value()) {
+            co_return 111;
+        }
+        // Calling close() without co_await must NOT mutate closed state or invalidate handle prematurely
+        auto pending_close = cli1.close();
+        if (cli1.is_closed() || cli1.socket().handle() == GHandle::invalid()) {
+            co_return 112;
+        }
+        // Await pending_close off-owner on CPU scheduler!
+        auto cpu_close = runtime->spawn_cpu(
+            [](AsyncMysqlClient* c, AsyncMysqlClient::CloseAwaitable aw) -> Task<int> {
+                auto r = co_await std::move(aw);
+                if (!r.has_value()) {
+                    co_return 1;
+                }
+                co_return (c->is_closed() && c->socket().handle() == GHandle::invalid()) ? 0 : 2;
+            }(&cli1, std::move(pending_close)));
+        if (!cpu_close) {
+            co_return 113;
+        }
+        auto cpu_close_rc = co_await std::move(*cpu_close);
+        if (!cpu_close_rc || *cpu_close_rc != 0) {
+            co_return 114;
+        }
+
+        // Off-owner close from second IOScheduler (sched1)
+        AsyncMysqlClient cli2(sched0);
+        auto conn2 = co_await cli2
+                         .connect(MysqlConfig::create("127.0.0.1", server->port(), "root", "", "test"))
+                         .timeout(2s);
+        if (!conn2 || !conn2->has_value()) {
+            co_return 115;
+        }
+        std::atomic<int> sched1_rc{-1};
+        std::atomic<bool> sched1_done{false};
+        if (!schedule_task(
+                sched1,
+                [](AsyncMysqlClient* c,
+                   std::atomic<int>* rc_out,
+                   std::atomic<bool>* done_out) -> Task<void> {
+                    auto r = co_await c->close();
+                    rc_out->store(
+                        (r.has_value() && c->is_closed() &&
+                         c->socket().handle() == GHandle::invalid())
+                            ? 0
+                            : 1,
+                        std::memory_order_release);
+                    done_out->store(true, std::memory_order_release);
+                    co_return;
+                }(&cli2, &sched1_rc, &sched1_done))) {
+            co_return 116;
+        }
+        while (!sched1_done.load(std::memory_order_acquire)) {
+            co_await galay::kernel::sleep(5ms);
+        }
+        if (sched1_rc.load(std::memory_order_acquire) != 0) {
+            co_return 117;
+        }
+
+        // Stopped-owner fallback: client bound to a stopped Runtime closes inline cleanly
+        std::optional<AsyncMysqlClient> stopped_owner_cli;
+        {
+            Runtime ephemeral_rt =
+                RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
+            if (!ephemeral_rt.start()) {
+                co_return 118;
+            }
+            stopped_owner_cli.emplace(ephemeral_rt.get_io_scheduler(0));
+            ephemeral_rt.stop();
+        }
+        auto inline_closed = co_await stopped_owner_cli->close();
+        if (!inline_closed.has_value() ||
+            !stopped_owner_cli->is_closed() ||
+            stopped_owner_cli->socket().handle() != GHandle::invalid()) {
+            co_return 119;
+        }
+    }
+
+    co_return 0;
+}
+
 void test_p1_sync_init_db_and_batch_rejections(MockMysqlRegressionServer& server)
 {
     MysqlClient client;
@@ -904,6 +1095,103 @@ void test_p2_prehandshake_err_and_lenenc_null_sentinel()
                  "P2-43: 3-byte lenenc integer 251 failed to decode");
 }
 
+void test_r1_49_mysql_charset_resolution_and_sync_handshake(MockMysqlRegressionServer& server)
+{
+    auto check_id = [](std::string_view name, uint8_t expected) {
+        auto id = protocol::resolve_charset_id(name);
+        require_true(id.has_value() && *id == expected,
+                     "R1-49: resolve_charset_id mismatch for " + std::string(name));
+    };
+    check_id("utf8mb4", 45);
+    check_id("UTF8MB4", 45);
+    check_id("utf8mb4_0900_ai_ci", 255);
+    check_id("utf8mb4_unicode_ci", 224);
+    check_id("utf8mb4_bin", 46);
+    check_id("utf8", 33);
+    check_id("utf8mb3", 33);
+    check_id("binary", 63);
+    check_id("latin1", 8);
+    check_id("ascii", 11);
+    check_id("gbk", 28);
+
+    auto bad_empty = protocol::resolve_charset_id("");
+    require_true(!bad_empty.has_value() && bad_empty.error().type() == MysqlErrorType::kInvalidParam,
+                 "R1-49: empty charset must fail with kInvalidParam");
+    auto bad_unknown = protocol::resolve_charset_id("utf16_invalid");
+    require_true(!bad_unknown.has_value() && bad_unknown.error().type() == MysqlErrorType::kInvalidParam,
+                 "R1-49: unknown charset must fail with kInvalidParam");
+
+    // Sync MysqlClient must reject unknown charset upfront and wire configured charset ID
+    {
+        auto bad_cfg = MysqlConfig::create("127.0.0.1", server.port(), "root", "", "test");
+        bad_cfg.charset = "unknown_charset";
+        MysqlClient bad_cli;
+        auto bad_conn = bad_cli.connect(bad_cfg);
+        require_true(!bad_conn.has_value() && bad_conn.error().type() == MysqlErrorType::kInvalidParam,
+                     "R1-49: sync MysqlClient::connect must reject unknown charset with kInvalidParam");
+
+        auto cfg_255 = MysqlConfig::create("127.0.0.1", server.port(), "root", "", "test");
+        cfg_255.charset = "utf8mb4_0900_ai_ci";
+        server.m_last_handshake_charset.store(0, std::memory_order_release);
+        MysqlClient cli_255;
+        require_true(cli_255.connect(cfg_255).has_value(), "R1-49: sync utf8mb4_0900_ai_ci connect failed");
+        require_true(server.m_last_handshake_charset.load(std::memory_order_acquire) == 255,
+                     "R1-49: sync handshake did not wire utf8mb4_0900_ai_ci (255)");
+        cli_255.close();
+
+        auto cfg_latin1 = MysqlConfig::create("127.0.0.1", server.port(), "root", "", "test");
+        cfg_latin1.charset = "latin1";
+        server.m_last_handshake_charset.store(0, std::memory_order_release);
+        MysqlClient cli_latin1;
+        require_true(cli_latin1.connect(cfg_latin1).has_value(), "R1-49: sync latin1 connect failed");
+        require_true(server.m_last_handshake_charset.load(std::memory_order_acquire) == 8,
+                     "R1-49: sync handshake did not wire latin1 (8)");
+        cli_latin1.close();
+    }
+}
+
+Task<int> test_r1_49_async_mysql_charset_handshake(IOScheduler* sched, MockMysqlRegressionServer* server)
+{
+    {
+        auto bad_cfg = MysqlConfig::create("127.0.0.1", server->port(), "root", "", "test");
+        bad_cfg.charset = "bogus_charset";
+        AsyncMysqlClient bad_cli(sched);
+        auto bad_conn = co_await bad_cli.connect(bad_cfg);
+        if (bad_conn.has_value() || bad_conn.error().type() != MysqlErrorType::kInvalidParam) {
+            co_return 1;
+        }
+    }
+    {
+        auto cfg_224 = MysqlConfig::create("127.0.0.1", server->port(), "root", "", "test");
+        cfg_224.charset = "utf8mb4_unicode_ci";
+        server->m_last_handshake_charset.store(0, std::memory_order_release);
+        AsyncMysqlClient cli(sched);
+        auto conn = co_await cli.connect(cfg_224);
+        if (!conn.has_value() || server->m_last_handshake_charset.load(std::memory_order_acquire) != 224) {
+            co_return 2;
+        }
+        auto cl = co_await cli.close();
+        if (!cl.has_value()) {
+            co_return 3;
+        }
+    }
+    {
+        auto cfg_28 = MysqlConfig::create("127.0.0.1", server->port(), "root", "", "test");
+        cfg_28.charset = "gbk";
+        server->m_last_handshake_charset.store(0, std::memory_order_release);
+        AsyncMysqlClient cli(sched);
+        auto conn = co_await cli.connect(cfg_28);
+        if (!conn.has_value() || server->m_last_handshake_charset.load(std::memory_order_acquire) != 28) {
+            co_return 4;
+        }
+        auto cl = co_await cli.close();
+        if (!cl.has_value()) {
+            co_return 5;
+        }
+    }
+    co_return 0;
+}
+
 } // namespace
 
 int main()
@@ -916,14 +1204,25 @@ int main()
     MockMysqlRegressionServer server;
     test_sync_client_regressions(server.port());
     test_p1_sync_init_db_and_batch_rejections(server);
+    test_r1_49_mysql_charset_resolution_and_sync_handshake(server);
 
-    Runtime runtime = RuntimeBuilder().io_scheduler_count(2).parallel_scheduler_count(0).build();
+    Runtime runtime = RuntimeBuilder().io_scheduler_count(2).parallel_scheduler_count(1).build();
     require_true(static_cast<bool>(runtime.start()), "runtime.start() failed");
     auto* sched0 = runtime.get_io_scheduler(0);
     auto* sched1 = runtime.get_io_scheduler(1);
     auto rc = runtime.block_on_io(test_async_and_pool_regressions(sched0, sched1, &server));
-    runtime.stop();
     require_true(rc.has_value() && *rc == 0,
                  "async/pool regressions failed with code " + std::to_string(rc ? *rc : -1));
+    auto r1_rc = runtime.block_on_io(
+        test_r1_batch8_mysql_pool_timeout_and_close(&runtime, sched0, sched1, &server));
+    auto r1_49_rc = runtime.block_on_io(
+        test_r1_49_async_mysql_charset_handshake(sched0, &server));
+    runtime.stop();
+    require_true(r1_rc.has_value() && *r1_rc == 0,
+                 "R1 batch8 mysql regressions failed with code " +
+                     std::to_string(r1_rc ? *r1_rc : -1));
+    require_true(r1_49_rc.has_value() && *r1_49_rc == 0,
+                 "R1-49 async mysql charset regression failed with code " +
+                     std::to_string(r1_49_rc ? *r1_49_rc : -1));
     return EXIT_SUCCESS;
 }

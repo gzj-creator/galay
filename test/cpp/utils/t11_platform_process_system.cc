@@ -48,6 +48,55 @@ void test_system() {
     assert(System::file_size("/tmp/empty_file.txt") == 0);
     System::remove("/tmp/empty_file.txt");
 
+    // R1-11: System::check_address_type RFC 1123 / RFC 3696 & embedded-NUL validation
+    using AddrType = System::AddressType;
+    assert(System::check_address_type("127.0.0.1") == AddrType::IPv4);
+    assert(System::check_address_type("255.255.255.255") == AddrType::IPv4);
+    assert(System::check_address_type("::1") == AddrType::IPv6);
+    assert(System::check_address_type("2001:db8::8a2e:370:7334") == AddrType::IPv6);
+    assert(System::check_address_type("::ffff:192.0.2.128") == AddrType::IPv6);
+
+    assert(System::check_address_type("localhost") == AddrType::Domain);
+    assert(System::check_address_type("localhost.") == AddrType::Domain);
+    assert(System::check_address_type("redis") == AddrType::Domain);
+    assert(System::check_address_type("api-1.internal.example.com") == AddrType::Domain);
+    assert(System::check_address_type("api-1.internal.example.com.") == AddrType::Domain);
+    assert(System::check_address_type("1a.2b.3com") == AddrType::Domain);
+
+    const std::string label63(63, 'a');
+    assert(System::check_address_type(label63) == AddrType::Domain);
+    const std::string label64(64, 'a');
+    assert(System::check_address_type(label64) == AddrType::Invalid);
+
+    // 253-char hostname (63 + 1 + 63 + 1 + 63 + 1 + 61 = 253) and 254-char FQDN with trailing '.'
+    const std::string domain253 = label63 + "." + label63 + "." + label63 + "." + std::string(61, 'b');
+    assert(domain253.size() == 253);
+    assert(System::check_address_type(domain253) == AddrType::Domain);
+    assert(System::check_address_type(domain253 + ".") == AddrType::Domain);
+    const std::string domain254 = domain253 + "b";
+    assert(domain254.size() == 254);
+    assert(System::check_address_type(domain254) == AddrType::Invalid);
+    assert(System::check_address_type(domain254 + ".") == AddrType::Invalid);
+
+    assert(System::check_address_type("") == AddrType::Invalid);
+    assert(System::check_address_type(".") == AddrType::Invalid);
+    assert(System::check_address_type("..") == AddrType::Invalid);
+    assert(System::check_address_type("...") == AddrType::Invalid);
+    assert(System::check_address_type(".example.com") == AddrType::Invalid);
+    assert(System::check_address_type("example..com") == AddrType::Invalid);
+    assert(System::check_address_type("example.com..") == AddrType::Invalid);
+    assert(System::check_address_type("-bad.example.com") == AddrType::Invalid);
+    assert(System::check_address_type("bad-.example.com") == AddrType::Invalid);
+    assert(System::check_address_type("-bad-.example.") == AddrType::Invalid);
+    assert(System::check_address_type("999.999.999.999") == AddrType::Invalid);
+    assert(System::check_address_type("127.0.0.1.") == AddrType::Invalid);
+    assert(System::check_address_type("12345") == AddrType::Invalid);
+    assert(System::check_address_type("host.123") == AddrType::Invalid);
+    assert(System::check_address_type("bad_host.example.com") == AddrType::Invalid);
+    assert(System::check_address_type(std::string_view("127.0.0.1\0evil", 14)) == AddrType::Invalid);
+    assert(System::check_address_type(std::string_view("example.com\0evil", 16)) == AddrType::Invalid);
+    assert(System::check_address_type(std::string_view("::1\0evil", 8)) == AddrType::Invalid);
+
     std::cout << "System tests passed!" << std::endl;
 }
 

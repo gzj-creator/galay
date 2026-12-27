@@ -216,6 +216,108 @@ std::expected<T, TaskResultError> try_take_task_result(const TaskRef& task)
     }
 }
 
+struct TaskCompletionStateBase
+{
+    void set_error(TaskResultError error)
+    {
+        m_error = std::move(error);
+        finish_publish();
+    }
+
+    bool is_done() const noexcept
+    {
+        return m_completion_status.load(std::memory_order_acquire) ==
+               TaskCompletionStatus::kDone;
+    }
+
+    bool attach_awaiter(TaskRef waiter) noexcept
+    {
+        if (!begin_attach_task_waiter(m_completion_status)) {
+            return false;
+        }
+        m_async_waiter = std::move(waiter);
+        m_completion_status.store(TaskCompletionStatus::kAwaiterAttached,
+                                  std::memory_order_release);
+        return true;
+    }
+
+    void wait() const
+    {
+        wait_ready();
+    }
+
+protected:
+    void finish_publish() noexcept
+    {
+        // 必须以 CAS 抢占终态：若“检查 kAttachingAwaiter”与 exchange(kDone) 分离，
+        // 窗口内晚到的 attach_awaiter 会挂接后永久挂起，且其 kAwaiterAttached 写入会覆盖 kDone。
+        auto prev = m_completion_status.load(std::memory_order_acquire);
+        for (;;) {
+            if (prev == TaskCompletionStatus::kAttachingAwaiter) {
+                prev = m_completion_status.load(std::memory_order_acquire);
+                continue;
+            }
+            if (m_completion_status.compare_exchange_weak(prev,
+                                                          TaskCompletionStatus::kDone,
+                                                          std::memory_order_acq_rel,
+                                                          std::memory_order_acquire)) {
+                break;
+            }
+        }
+        // A blocking observer can coexist with an attached coroutine.
+        if (prev != TaskCompletionStatus::kPending) {
+            m_completion_status.notify_all();
+        }
+        if (prev == TaskCompletionStatus::kAwaiterAttached) {
+            TaskRef waiter = std::move(m_async_waiter);
+            m_async_waiter = TaskRef{};
+            if (waiter.is_valid()) {
+                (void)request_task_resume(waiter);
+            }
+        }
+    }
+
+    void wait_ready() const
+    {
+        auto status = m_completion_status.load(std::memory_order_acquire);
+        while (status != TaskCompletionStatus::kDone) {
+            if (status == TaskCompletionStatus::kPending) {
+                if (m_completion_status.compare_exchange_strong(
+                        status,
+                        TaskCompletionStatus::kWaiting,
+                        std::memory_order_acquire,
+                        std::memory_order_acquire)) {
+                    status = TaskCompletionStatus::kWaiting;
+                }
+            }
+            if (status == TaskCompletionStatus::kDone) {
+                break;
+            }
+            m_completion_status.wait(status, std::memory_order_acquire);
+            status = m_completion_status.load(std::memory_order_acquire);
+        }
+    }
+
+    std::expected<void, TaskResultError> consume_ready()
+    {
+        wait_ready();
+        if (m_consumed.exchange(true, std::memory_order_acq_rel)) {
+            return std::unexpected(TaskResultError(TaskResultErrorCode::kAlreadyConsumed));
+        }
+        if (m_error.has_value()) {
+            return std::unexpected(*m_error);
+        }
+        return {};
+    }
+
+private:
+    std::optional<TaskResultError> m_error;
+    TaskRef m_async_waiter;
+    mutable std::atomic<TaskCompletionStatus> m_completion_status{
+        TaskCompletionStatus::kPending};  ///< 完成状态与等待通知共享同一原子地址
+    std::atomic<bool> m_consumed{false};  ///< 保证并发 take() 只有一个消费者取得结果
+};
+
 } // namespace detail
 
 /**
@@ -224,7 +326,7 @@ std::expected<T, TaskResultError> try_take_task_result(const TaskRef& task)
  * @details 为 `JoinHandle<T>` 和 `TaskAwaiter<T>` 提供线程安全的结果/异常交付。
  */
 template <typename T>
-struct TaskCompletionState
+struct TaskCompletionState : detail::TaskCompletionStateBase
 {
     static_assert(!std::is_reference_v<T>, "Task<T> does not support reference results");
 
@@ -235,42 +337,10 @@ struct TaskCompletionState
         finish_publish();
     }
 
-    void set_error(detail::TaskResultError error)
-    {
-        m_error = std::move(error);
-        finish_publish();
-    }
-
-    bool is_done() const noexcept
-    {
-        return m_completion_status.load(std::memory_order_acquire) ==
-               detail::TaskCompletionStatus::kDone;
-    }
-
-    bool attach_awaiter(TaskRef waiter) noexcept
-    {
-        if (!detail::begin_attach_task_waiter(m_completion_status)) {
-            return false;
-        }
-        m_async_waiter = std::move(waiter);
-        m_completion_status.store(detail::TaskCompletionStatus::kAwaiterAttached,
-                                  std::memory_order_release);
-        return true;
-    }
-
-    void wait() const
-    {
-        wait_ready();
-    }
-
     std::expected<T, detail::TaskResultError> take()
     {
-        wait_ready();
-        if (m_consumed.exchange(true, std::memory_order_acq_rel)) {
-            return std::unexpected(detail::TaskResultError(detail::TaskResultErrorCode::kAlreadyConsumed));
-        }
-        if (m_error.has_value()) {
-            return std::unexpected(*m_error);
+        if (auto ready = consume_ready(); !ready.has_value()) {
+            return std::unexpected(ready.error());
         }
         if (!m_value.has_value()) {
             return std::unexpected(detail::TaskResultError(detail::TaskResultErrorCode::kResultUnavailable));
@@ -279,63 +349,7 @@ struct TaskCompletionState
     }
 
 private:
-    void finish_publish() noexcept
-    {
-        // 必须以 CAS 抢占终态：若“检查 kAttachingAwaiter”与 exchange(kDone) 分离，
-        // 窗口内晚到的 attach_awaiter 会挂接后永久挂起，且其 kAwaiterAttached 写入会覆盖 kDone。
-        auto prev = m_completion_status.load(std::memory_order_acquire);
-        for (;;) {
-            if (prev == detail::TaskCompletionStatus::kAttachingAwaiter) {
-                prev = m_completion_status.load(std::memory_order_acquire);
-                continue;
-            }
-            if (m_completion_status.compare_exchange_weak(prev,
-                                                          detail::TaskCompletionStatus::kDone,
-                                                          std::memory_order_acq_rel,
-                                                          std::memory_order_acquire)) {
-                break;
-            }
-        }
-        // A blocking observer can coexist with an attached coroutine.
-        if (prev != detail::TaskCompletionStatus::kPending) {
-            m_completion_status.notify_all();
-        }
-        if (prev == detail::TaskCompletionStatus::kAwaiterAttached) {
-            TaskRef waiter = std::move(m_async_waiter);
-            m_async_waiter = TaskRef{};
-            if (waiter.is_valid()) {
-                (void)detail::request_task_resume(waiter);
-            }
-        }
-    }
-
-    void wait_ready() const
-    {
-        auto status = m_completion_status.load(std::memory_order_acquire);
-        while (status != detail::TaskCompletionStatus::kDone) {
-            if (status == detail::TaskCompletionStatus::kPending) {
-                if (m_completion_status.compare_exchange_strong(
-                        status,
-                        detail::TaskCompletionStatus::kWaiting,
-                        std::memory_order_acquire,
-                        std::memory_order_acquire)) {
-                    status = detail::TaskCompletionStatus::kWaiting;
-                }
-            }
-            if (status == detail::TaskCompletionStatus::kDone) {
-                break;
-            }
-            m_completion_status.wait(status, std::memory_order_acquire);
-            status = m_completion_status.load(std::memory_order_acquire);
-        }
-    }
-
     std::optional<T> m_value;
-    std::optional<detail::TaskResultError> m_error;
-    TaskRef m_async_waiter;
-    mutable std::atomic<detail::TaskCompletionStatus> m_completion_status{
-        detail::TaskCompletionStatus::kPending};  ///< 完成状态与等待通知共享同一原子地址
-    std::atomic<bool> m_consumed{false};  ///< 保证并发 take() 只有一个消费者取得结果
 };
 
 /**
@@ -343,110 +357,17 @@ private:
  * @details 只传递完成/异常信号，不保存值。
  */
 template <>
-struct TaskCompletionState<void>
+struct TaskCompletionState<void> : detail::TaskCompletionStateBase
 {
     void set_value()  ///< 标记任务成功完成并唤醒等待者
     {
         finish_publish();
     }
 
-    void set_error(detail::TaskResultError error)  ///< 写入任务错误并唤醒等待者
-    {
-        m_error = std::move(error);
-        finish_publish();
-    }
-
-    bool is_done() const noexcept
-    {
-        return m_completion_status.load(std::memory_order_acquire) ==
-               detail::TaskCompletionStatus::kDone;
-    }
-
-    bool attach_awaiter(TaskRef waiter) noexcept
-    {
-        if (!detail::begin_attach_task_waiter(m_completion_status)) {
-            return false;
-        }
-        m_async_waiter = std::move(waiter);
-        m_completion_status.store(detail::TaskCompletionStatus::kAwaiterAttached,
-                                  std::memory_order_release);
-        return true;
-    }
-
-    void wait() const  ///< 阻塞等待任务结束，不消耗完成状态
-    {
-        wait_ready();
-    }
-
     std::expected<void, detail::TaskResultError> take()  ///< 消费完成状态；重复消费时返回错误
     {
-        wait_ready();
-        if (m_consumed.exchange(true, std::memory_order_acq_rel)) {
-            return std::unexpected(detail::TaskResultError(detail::TaskResultErrorCode::kAlreadyConsumed));
-        }
-        if (m_error.has_value()) {
-            return std::unexpected(*m_error);
-        }
-        return {};
+        return consume_ready();
     }
-
-private:
-    void finish_publish() noexcept
-    {
-        // 必须以 CAS 抢占终态：若“检查 kAttachingAwaiter”与 exchange(kDone) 分离，
-        // 窗口内晚到的 attach_awaiter 会挂接后永久挂起，且其 kAwaiterAttached 写入会覆盖 kDone。
-        auto prev = m_completion_status.load(std::memory_order_acquire);
-        for (;;) {
-            if (prev == detail::TaskCompletionStatus::kAttachingAwaiter) {
-                prev = m_completion_status.load(std::memory_order_acquire);
-                continue;
-            }
-            if (m_completion_status.compare_exchange_weak(prev,
-                                                          detail::TaskCompletionStatus::kDone,
-                                                          std::memory_order_acq_rel,
-                                                          std::memory_order_acquire)) {
-                break;
-            }
-        }
-        // A blocking observer can coexist with an attached coroutine.
-        if (prev != detail::TaskCompletionStatus::kPending) {
-            m_completion_status.notify_all();
-        }
-        if (prev == detail::TaskCompletionStatus::kAwaiterAttached) {
-            TaskRef waiter = std::move(m_async_waiter);
-            m_async_waiter = TaskRef{};
-            if (waiter.is_valid()) {
-                (void)detail::request_task_resume(waiter);
-            }
-        }
-    }
-
-    void wait_ready() const
-    {
-        auto status = m_completion_status.load(std::memory_order_acquire);
-        while (status != detail::TaskCompletionStatus::kDone) {
-            if (status == detail::TaskCompletionStatus::kPending) {
-                if (m_completion_status.compare_exchange_strong(
-                        status,
-                        detail::TaskCompletionStatus::kWaiting,
-                        std::memory_order_acquire,
-                        std::memory_order_acquire)) {
-                    status = detail::TaskCompletionStatus::kWaiting;
-                }
-            }
-            if (status == detail::TaskCompletionStatus::kDone) {
-                break;
-            }
-            m_completion_status.wait(status, std::memory_order_acquire);
-            status = m_completion_status.load(std::memory_order_acquire);
-        }
-    }
-
-    std::optional<detail::TaskResultError> m_error;
-    TaskRef m_async_waiter;
-    mutable std::atomic<detail::TaskCompletionStatus> m_completion_status{
-        detail::TaskCompletionStatus::kPending};  ///< 完成状态与等待通知共享同一原子地址
-    std::atomic<bool> m_consumed{false};  ///< 保证并发 take() 只有一个消费者取得结果
 };
 
 /**

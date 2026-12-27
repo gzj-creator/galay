@@ -17,25 +17,27 @@ namespace galay::http
         return ch;
     }
 
-    // RFC 9110 §5.6.2 token character (tchar) lookup table for HTTP header field names.
-    constexpr std::array<bool, 256> make_http_tchar_table() noexcept
+    inline bool is_valid_outbound_header_key(std::string_view key) noexcept
     {
-        std::array<bool, 256> table{};
-        for (int c = '0'; c <= '9'; ++c) table[static_cast<size_t>(c)] = true;
-        for (int c = 'A'; c <= 'Z'; ++c) table[static_cast<size_t>(c)] = true;
-        for (int c = 'a'; c <= 'z'; ++c) table[static_cast<size_t>(c)] = true;
-        constexpr std::string_view kExtra = "!#$%&'*+-.^_`|~";
-        for (char c : kExtra) {
-            table[static_cast<unsigned char>(c)] = true;
+        if (key.empty() || key.size() > 256) {
+            return false;
         }
-        return table;
+        for (const char ch : key) {
+            if (!detail::is_tchar(ch)) {
+                return false;
+            }
+        }
+        return true;
     }
 
-    constexpr auto kHttpTcharTable = make_http_tchar_table();
-
-    inline bool is_http_tchar(char ch) noexcept
+    inline bool is_valid_outbound_header_value(std::string_view value) noexcept
     {
-        return kHttpTcharTable[static_cast<unsigned char>(ch)];
+        for (const char ch : value) {
+            if (detail::is_invalid_field_byte(static_cast<unsigned char>(ch))) {
+                return false;
+            }
+        }
+        return true;
     }
 
     bool parse_http_status_code(std::string_view text, HttpStatusCode& code)
@@ -126,28 +128,6 @@ namespace galay::http
         return CommonHeaderIndex::NotCommon;
     }
 
-    // 获取常见 header 的标准名称（小写）
-    std::string_view get_common_header_name(CommonHeaderIndex idx) noexcept {
-        static constexpr std::array<std::string_view, 15> names = {
-            "host",
-            "content-length",
-            "content-type",
-            "user-agent",
-            "accept",
-            "accept-encoding",
-            "connection",
-            "cache-control",
-            "cookie",
-            "authorization",
-            "if-modified-since",
-            "if-none-match",
-            "referer",
-            "accept-language",
-            "range"
-        };
-        return names[static_cast<size_t>(idx)];
-    }
-
     inline char to_upper_ascii_char(char ch) noexcept
     {
         if (ch >= 'a' && ch <= 'z') {
@@ -235,58 +215,6 @@ namespace galay::http
         }
 
         return false;
-    }
-
-    HttpMethod parse_http_method_fast(std::string_view method)
-    {
-        if (method == "GET") {
-            return HttpMethod::GET;
-        }
-        if (method == "POST") {
-            return HttpMethod::POST;
-        }
-        if (method == "HEAD") {
-            return HttpMethod::HEAD;
-        }
-        if (method == "PUT") {
-            return HttpMethod::PUT;
-        }
-        if (method == "DELETE") {
-            return HttpMethod::DELETE;
-        }
-        if (method == "TRACE") {
-            return HttpMethod::TRACE;
-        }
-        if (method == "OPTIONS") {
-            return HttpMethod::OPTIONS;
-        }
-        if (method == "CONNECT") {
-            return HttpMethod::CONNECT;
-        }
-        if (method == "PATCH") {
-            return HttpMethod::PATCH;
-        }
-        if (method == "PRI") {
-            return HttpMethod::PRI;
-        }
-        return HttpMethod::UNKNOWN;
-    }
-
-    HttpVersion parse_http_version_fast(std::string_view version)
-    {
-        if (version == "HTTP/1.1") {
-            return HttpVersion::HttpVersion_1_1;
-        }
-        if (version == "HTTP/1.0") {
-            return HttpVersion::HttpVersion_1_0;
-        }
-        if (version == "HTTP/2.0") {
-            return HttpVersion::HttpVersion_2_0;
-        }
-        if (version == "HTTP/3.0") {
-            return HttpVersion::HttpVersion_3_0;
-        }
-        return HttpVersion::HttpVersion_Unknown;
     }
 
     bool is_hex_digit_ascii(char ch) noexcept
@@ -425,24 +353,6 @@ namespace galay::http
     }
 
     std::string* HeaderPair::find_common_mutable(size_t common_idx) noexcept
-    {
-        if (common_idx >= kCommonHeaderCount) {
-            return nullptr;
-        }
-        const uint8_t slot = m_commonSlots[common_idx];
-        if (slot == kNoCommonSlot) {
-            return nullptr;
-        }
-        if (slot < kInlineCommonCapacity) {
-            return &m_inlineCommonValues[slot];
-        }
-        const size_t overflow_idx = static_cast<size_t>(slot) - kInlineCommonCapacity;
-        return overflow_idx < m_overflowCommonValues.size()
-            ? &m_overflowCommonValues[overflow_idx]
-            : nullptr;
-    }
-
-    const std::string* HeaderPair::find_common_const(size_t common_idx) const noexcept
     {
         if (common_idx >= kCommonHeaderCount) {
             return nullptr;
@@ -659,6 +569,9 @@ namespace galay::http
 
     HttpErrorCode HeaderPair::add_header_pair_if_not_exist(std::string_view key, std::string_view value)
     {
+        if (!is_valid_outbound_header_key(key) || !is_valid_outbound_header_value(value)) {
+            return kBadRequest;
+        }
         if (m_mode == Mode::ServerSide) {
             const CommonHeaderIndex idx = match_common_header(key);
             if (idx != CommonHeaderIndex::NotCommon) {
@@ -679,6 +592,9 @@ namespace galay::http
 
     HttpErrorCode HeaderPair::add_header_pair(std::string_view key, std::string_view value)
     {
+        if (!is_valid_outbound_header_key(key) || !is_valid_outbound_header_value(value)) {
+            return kBadRequest;
+        }
         if (equals_ignore_case_ascii(key, "set-cookie")) {
             emplace_uncommon_entry(key, value);
             return kNoError;
@@ -707,6 +623,9 @@ namespace galay::http
 
     HttpErrorCode HeaderPair::merge_wire_header_pair(std::string_view key, std::string_view value)
     {
+        if (!is_valid_outbound_header_key(key) || !is_valid_outbound_header_value(value)) {
+            return kBadRequest;
+        }
         if (equals_ignore_case_ascii(key, "set-cookie")) {
             emplace_uncommon_entry(key, value);
             return kNoError;
@@ -732,6 +651,9 @@ namespace galay::http
 
     HttpErrorCode HeaderPair::set_header_pair(std::string_view key, std::string_view value)
     {
+        if (!is_valid_outbound_header_key(key) || !is_valid_outbound_header_value(value)) {
+            return kBadRequest;
+        }
         if (equals_ignore_case_ascii(key, "set-cookie")) {
             (void)remove_header_pair(key);
             emplace_uncommon_entry(key, value);
@@ -779,6 +701,9 @@ namespace galay::http
 
     HttpErrorCode HeaderPair::add_normalized_header_pair(std::string key, std::string value)
     {
+        if (!is_valid_outbound_header_key(key) || !is_valid_outbound_header_value(value)) {
+            return kBadRequest;
+        }
         if (equals_ignore_case_ascii(key, "set-cookie")) {
             emplace_uncommon_entry_move(std::move(key), std::move(value));
             return kNoError;
@@ -830,7 +755,7 @@ namespace galay::http
         if (m_commonHeaderMask != 0) {
             for (size_t i = 0; i < kCommonHeaderCount; ++i) {
                 if (const std::string* val = find_common_const(i); val != nullptr) {
-                    estimated_size += get_common_header_name(static_cast<CommonHeaderIndex>(i)).size();
+                    estimated_size += common_header_name(static_cast<CommonHeaderIndex>(i)).size();
                     estimated_size += val->size();
                     estimated_size += 4; // ": " + "\r\n"
                 }
@@ -851,7 +776,7 @@ namespace galay::http
         if (m_commonHeaderMask != 0) {
             for (size_t i = 0; i < kCommonHeaderCount; ++i) {
                 if (const std::string* val = find_common_const(i); val != nullptr) {
-                    const std::string_view name = get_common_header_name(static_cast<CommonHeaderIndex>(i));
+                    const std::string_view name = common_header_name(static_cast<CommonHeaderIndex>(i));
                     out.append(name.data(), name.size());
                     out.append(": ", 2);
                     out.append(*val);
@@ -912,7 +837,7 @@ namespace galay::http
     void HeaderPair::set_common_header(CommonHeaderIndex idx, std::string value)
     {
         const size_t i = static_cast<size_t>(idx);
-        if (i >= kCommonHeaderCount) {
+        if (i >= kCommonHeaderCount || !is_valid_outbound_header_value(value)) {
             return;
         }
 
@@ -928,7 +853,7 @@ namespace galay::http
     void HeaderPair::set_common_header_view(CommonHeaderIndex idx, std::string_view value)
     {
         const size_t i = static_cast<size_t>(idx);
-        if (i >= kCommonHeaderCount) {
+        if (i >= kCommonHeaderCount || !is_valid_outbound_header_value(value)) {
             return;
         }
 
@@ -953,23 +878,6 @@ namespace galay::http
     {
         const size_t i = static_cast<size_t>(idx);
         return i < kCommonHeaderCount && (m_commonHeaderMask & (uint16_t{1} << i)) != 0;
-    }
-
-    void HeaderPair::for_each_header(std::function<void(std::string_view, std::string_view)> callback) const
-    {
-        if (m_mode == Mode::ServerSide && m_commonHeaderMask != 0) {
-            for (size_t i = 0; i < kCommonHeaderCount; ++i) {
-                if (const std::string* val = find_common_const(i); val != nullptr) {
-                    callback(get_common_header_name(static_cast<CommonHeaderIndex>(i)), *val);
-                }
-            }
-        }
-        for (size_t i = 0; i < m_inlineHeaderCount; ++i) {
-            callback(m_inlineHeaders[i].first, m_inlineHeaders[i].second);
-        }
-        for (const auto& [k, v] : m_overflowHeaders) {
-            callback(k, v);
-        }
     }
 
     HttpMethod& HttpRequestHeader::method()
@@ -1005,7 +913,6 @@ namespace galay::http
         m_uri.clear();
         m_rawTarget.clear();
         m_argList.clear();
-        m_uriDecodeError = false;
 
         // 先按原始 '?' 拆分 path 与 query，避免编码后的 %3F/%26/%3D 破坏路径边界或注入查询参数。
         const size_t qpos = target.find('?');
@@ -1017,9 +924,11 @@ namespace galay::http
         if (raw_path.find('%') == std::string_view::npos) {
             m_uri.assign(raw_path.data(), raw_path.size());
         } else {
-            auto decoded_path = convert_from_uri(raw_path, false);
-            if (m_uriDecodeError) return kUriEncodeError;
-            m_uri = std::move(decoded_path);
+            m_uri.reserve(raw_path.size());
+            if (!detail::append_decoded_uri(raw_path, m_uri)) {
+                m_uri.clear();
+                return kUriEncodeError;
+            }
         }
 
         if (raw_query.empty()) {
@@ -1040,22 +949,20 @@ namespace galay::http
                 std::string_view final_k = raw_k;
                 std::string_view final_v = raw_v;
                 if (raw_k.find('%') != std::string_view::npos) {
-                    decoded_k = convert_from_uri(raw_k, false);
-                    if (m_uriDecodeError) return kUriEncodeError;
+                    decoded_k.reserve(raw_k.size());
+                    if (!detail::append_decoded_uri(raw_k, decoded_k)) return kUriEncodeError;
                     final_k = decoded_k;
                 }
                 if (raw_v.find('%') != std::string_view::npos) {
-                    decoded_v = convert_from_uri(raw_v, false);
-                    if (m_uriDecodeError) return kUriEncodeError;
+                    decoded_v.reserve(raw_v.size());
+                    if (!detail::append_decoded_uri(raw_v, decoded_v)) return kUriEncodeError;
                     final_v = decoded_v;
                 }
                 if (!this->m_argList.emplace(final_k, final_v)) {
                     return kBadRequest;
                 }
             } else if (segment.find('%') != std::string_view::npos) {
-                const std::string decoded_seg = convert_from_uri(segment, false);
-                if (m_uriDecodeError) return kUriEncodeError;
-                if (decoded_seg.empty() && !segment.empty()) return kUriEncodeError;
+                if (!detail::validate_percent_uri(segment)) return kUriEncodeError;
             }
             if (amp == std::string_view::npos) {
                 break;
@@ -1098,7 +1005,6 @@ namespace galay::http
         copy.m_version = m_version;
         copy.m_parseState = m_parseState;
         copy.m_currentCommonHeaderIdx = m_currentCommonHeaderIdx;
-        copy.m_uriDecodeError = m_uriDecodeError;
         copy.m_hasContentLength = m_hasContentLength;
         copy.m_hasHost = m_hasHost;
         return copy;
@@ -1177,223 +1083,25 @@ namespace galay::http
         return kNoError;
     }
 
-    HttpErrorCode HttpRequestHeader::parse_char(char c)
-    {
-        switch (m_parseState) {
-        case RequestParseState::Method:
-            if (c == ' ') {
-                m_method = string_to_http_method(m_parseMethodStr);
-                m_parseState = RequestParseState::MethodSP;
-            } else if (c == '\r' || c == '\n') {
-                return kBadRequest;
-            } else {
-                m_parseMethodStr += c;
-            }
-            break;
-
-        case RequestParseState::MethodSP:
-            if (c == ' ') {
-                // skip extra spaces
-            } else if (c == '\r' || c == '\n') {
-                return kBadRequest;
-            } else {
-                m_parseUriStr += c;
-                if (m_maxUriSize != 0 && m_parseUriStr.size() > m_maxUriSize) {
-                    return kUriTooLong;
-                }
-                m_parseState = RequestParseState::Uri;
-            }
-            break;
-
-        case RequestParseState::Uri:
-            if (c == ' ') {
-                if (const auto error = set_request_target(m_parseUriStr); error != kNoError) return error;
-                m_parseState = RequestParseState::UriSP;
-            } else if (c == '\r' || c == '\n') {
-                return kBadRequest;
-            } else {
-                m_parseUriStr += c;
-                if (m_maxUriSize != 0 && m_parseUriStr.size() > m_maxUriSize) {
-                    return kUriTooLong;
-                }
-            }
-            break;
-
-        case RequestParseState::UriSP:
-            if (c == ' ') {
-                // skip extra spaces
-            } else if (c == '\r' || c == '\n') {
-                return kBadRequest;
-            } else {
-                m_parseVersionStr += c;
-                m_parseState = RequestParseState::Version;
-            }
-            break;
-
-        case RequestParseState::Version:
-            if (c == '\r') {
-                m_version = string_to_http_version(m_parseVersionStr);
-                if (m_version == HttpVersion::HttpVersion_Unknown) {
-                    return kVersionNotSupport;
-                }
-                // 只支持 HTTP/1.0 和 HTTP/1.1
-                if (m_version != HttpVersion::HttpVersion_1_0 && m_version != HttpVersion::HttpVersion_1_1) {
-                    return kVersionNotSupport;
-                }
-                m_parseState = RequestParseState::VersionCR;
-            } else if (c == '\n') {
-                return kBadRequest;
-            } else {
-                m_parseVersionStr += c;
-            }
-            break;
-
-        case RequestParseState::VersionCR:
-            if (c == '\n') {
-                m_parseState = RequestParseState::VersionLF;
-            } else {
-                return kBadRequest;
-            }
-            break;
-
-        case RequestParseState::VersionLF:
-            if (c == '\r') {
-                m_parseState = RequestParseState::HeaderEndCR;
-            } else if (!is_http_tchar(c)) {
-                return kBadRequest;
-            } else {
-                m_parseHeaderKey += normalize_header_key_char(c, m_headerPairs.mode());
-                m_parseState = RequestParseState::HeaderKey;
-            }
-            break;
-
-        case RequestParseState::HeaderKey:
-            if (c == ':') {
-                if (m_parseHeaderKey.empty() || m_parseHeaderKey.size() > 256) {
-                    return kBadRequest;
-                }
-                // Server 端：尝试匹配常见 header
-                if (m_headerPairs.mode() == HeaderPair::Mode::ServerSide) {
-                    m_currentCommonHeaderIdx = match_common_header(m_parseHeaderKey);
-                }
-                m_parseState = RequestParseState::HeaderColon;
-            } else if (!is_http_tchar(c)) {
-                return kBadRequest;
-            } else {
-                if (m_parseHeaderKey.size() >= 256) {
-                    return kBadRequest;
-                }
-                // Server 端：边解析边转小写
-                if (m_headerPairs.mode() == HeaderPair::Mode::ServerSide) {
-                    m_parseHeaderKey += to_lower_ascii_char(c);
-                } else {
-                    m_parseHeaderKey += normalize_header_key_char(c, m_headerPairs.mode());
-                }
-            }
-            break;
-
-        case RequestParseState::HeaderColon:
-            if (c == ' ' || c == '\t') {
-                m_parseState = RequestParseState::HeaderSpace;
-            } else if (c == '\r') {
-                if (auto err = commit_parsed_header_pair(); err != kNoError) {
-                    return err;
-                }
-                m_parseState = RequestParseState::HeaderCR;
-            } else if (detail::is_invalid_field_byte(c)) {
-                return kBadRequest;
-            } else {
-                m_parseHeaderValue += c;
-                m_parseState = RequestParseState::HeaderValue;
-            }
-            break;
-
-        case RequestParseState::HeaderSpace:
-            if (c == ' ' || c == '\t') {
-                // skip extra OWS
-            } else if (c == '\r') {
-                if (auto err = commit_parsed_header_pair(); err != kNoError) {
-                    return err;
-                }
-                m_parseState = RequestParseState::HeaderCR;
-            } else if (detail::is_invalid_field_byte(c)) {
-                return kBadRequest;
-            } else {
-                m_parseHeaderValue += c;
-                m_parseState = RequestParseState::HeaderValue;
-            }
-            break;
-
-        case RequestParseState::HeaderValue:
-            if (c == '\r') {
-                while (!m_parseHeaderValue.empty() &&
-                       (m_parseHeaderValue.back() == ' ' || m_parseHeaderValue.back() == '\t')) {
-                    m_parseHeaderValue.pop_back();
-                }
-                if (auto err = commit_parsed_header_pair(); err != kNoError) {
-                    return err;
-                }
-                m_parseState = RequestParseState::HeaderCR;
-            } else if (detail::is_invalid_field_byte(c)) {
-                return kBadRequest;
-            } else {
-                m_parseHeaderValue += c;
-            }
-            break;
-
-        case RequestParseState::HeaderCR:
-            if (c == '\n') {
-                m_parseState = RequestParseState::HeaderLF;
-            } else {
-                return kBadRequest;
-            }
-            break;
-
-        case RequestParseState::HeaderLF:
-            if (c == '\r') {
-                m_parseState = RequestParseState::HeaderEndCR;
-            } else if (!is_http_tchar(c)) {
-                return kBadRequest;
-            } else {
-                m_parseHeaderKey += normalize_header_key_char(c, m_headerPairs.mode());
-                m_parseState = RequestParseState::HeaderKey;
-            }
-            break;
-
-        case RequestParseState::HeaderEndCR:
-            if (c == '\n') {
-                m_parseState = RequestParseState::Done;
-                return kIncomplete; // 解析完成
-            } else {
-                return kBadRequest;
-            }
-            break;
-
-        case RequestParseState::Done:
-            return kIncomplete;
-        }
-        return kNoError;
-    }
-
     std::pair<HttpErrorCode, ssize_t> HttpRequestHeader::from_string(std::string_view str)
     {
-        if (m_parseState == RequestParseState::Done) {
+        if (str.empty()) {
             return {kNoError, 0};
         }
-        ssize_t consumed = 0;
-        for (char c : str) {
-            HttpErrorCode err = parse_char(c);
-            ++consumed;
-            if (err == kIncomplete) {
-                return {kNoError, consumed}; // 解析完成
-            } else if (err != kNoError) {
-                return {err, -1}; // 解析错误
-            }
+        const iovec iov{const_cast<char*>(str.data()), str.size()};
+        auto [err, consumed] = from_io_vec(std::span<const iovec>(&iov, 1));
+        if (err == kIncomplete) {
+            return {kNoError, 0};
         }
-        return {kNoError, 0}; // 数据不完整
+        return {err, consumed};
     }
 
     std::pair<HttpErrorCode, ssize_t> HttpRequestHeader::from_io_vec(const std::vector<iovec>& iovecs)
+    {
+        return from_io_vec(std::span<const iovec>(iovecs.data(), iovecs.size()));
+    }
+
+    std::pair<HttpErrorCode, ssize_t> HttpRequestHeader::from_io_vec(std::span<const iovec> iovecs)
     {
         if (m_parseState == RequestParseState::Done) {
             return {kNoError, 0};
@@ -1560,7 +1268,7 @@ namespace galay::http
                         m_parseState = RequestParseState::HeaderEndCR;
                         break;
                     }
-                    if (!is_http_tchar(data[i])) {
+                    if (!detail::is_tchar(data[i])) {
                         return {kBadRequest, -1};
                     }
                     reserve_if_unset(m_parseHeaderKey, 32);
@@ -1571,7 +1279,7 @@ namespace galay::http
 
                 case RequestParseState::HeaderKey: {
                     const size_t start = i;
-                    while (i < len && is_http_tchar(data[i])) {
+                    while (i < len && detail::is_tchar(data[i])) {
                         ++i;
                     }
                     if (m_parseHeaderKey.size() + (i - start) > 256) {
@@ -1688,7 +1396,7 @@ namespace galay::http
                         m_parseState = RequestParseState::HeaderEndCR;
                         break;
                     }
-                    if (!is_http_tchar(data[i])) {
+                    if (!detail::is_tchar(data[i])) {
                         return {kBadRequest, -1};
                     }
                     reserve_if_unset(m_parseHeaderKey, 32);
@@ -1835,188 +1543,11 @@ namespace galay::http
         m_parseHeaderKey.clear();
         m_parseHeaderValue.clear();
         m_parsedBytes = 0;
-        m_uriDecodeError = false;
         m_currentCommonHeaderIdx = CommonHeaderIndex::NotCommon;
         m_headerCount = 0;
         m_hasContentLength = false;
         m_contentLengthValue = 0;
         m_hasHost = false;
-    }
-
-    void HttpRequestHeader::parse_args(std::string_view uri)
-    {
-        const size_t qpos = uri.find('?');
-        if (qpos == std::string_view::npos) {
-            return;
-        }
-
-        const std::string_view path_part = uri.substr(0, qpos);
-        this->m_uri.assign(path_part.data(), path_part.size());
-
-        const std::string_view query = uri.substr(qpos + 1);
-        size_t pos = 0;
-        while (pos < query.size()) {
-            const size_t amp = query.find('&', pos);
-            const size_t seg_end = (amp == std::string_view::npos) ? query.size() : amp;
-            const std::string_view segment = query.substr(pos, seg_end - pos);
-            if (const size_t eq = segment.find('='); eq != std::string_view::npos) {
-                (void)this->m_argList.emplace(segment.substr(0, eq), segment.substr(eq + 1));
-            }
-            if (amp == std::string_view::npos) {
-                break;
-            }
-            pos = amp + 1;
-        }
-    }
-
-    std::string HttpRequestHeader::convert_from_uri(std::string_view url, bool convert_plus_to_space)
-    {
-        std::string result;
-        m_uriDecodeError = false;
-        for (size_t i = 0; i < url.size(); i++)
-        {
-            if (url[i] == '\0') {
-                m_uriDecodeError = true;
-                return {};
-            }
-            if (url[i] == '%')
-            {
-                if (i + 1 >= url.size()) {
-                    m_uriDecodeError = true;
-                    return {};
-                }
-
-                if (url[i + 1] == 'u')
-                {
-                    auto val = 0;
-                    if (!from_hex_to_i(url, i + 2, 4, val) || val == 0) {
-                        m_uriDecodeError = true;
-                        return {};
-                    }
-                    char buff[4];
-                    size_t len = to_utf8(val, buff);
-                    if (len == 0) {
-                        m_uriDecodeError = true;
-                        return {};
-                    }
-                    result.append(buff, len);
-                    i += 5;
-                }
-                else
-                {
-                    auto val = 0;
-                    if (!from_hex_to_i(url, i + 1, 2, val) || val == 0) {
-                        m_uriDecodeError = true;
-                        return {};
-                    }
-                    result += static_cast<char>(val);
-                    i += 2;
-                }
-            }
-            else if (convert_plus_to_space && url[i] == '+')
-            {
-                result += ' ';
-            }
-            else
-            {
-                result += url[i];
-            }
-        }
-
-        return result;
-    }
-
-    std::string HttpRequestHeader::convert_to_uri(std::string&& url) const
-    {
-        std::string result;
-        result.reserve(url.size());
-        append_sanitized_client_target(result, url);
-        return result;
-    }
-
-    bool HttpRequestHeader::is_hex(const char c, int& v)
-    {
-        if (0x20 <= c && isdigit(c))
-        {
-            v = c - '0';
-            return true;
-        }
-        else if ('A' <= c && c <= 'F')
-        {
-            v = c - 'A' + 10;
-            return true;
-        }
-        else if ('a' <= c && c <= 'f')
-        {
-            v = c - 'a' + 10;
-            return true;
-        }
-        return false;
-    }
-
-    size_t HttpRequestHeader::to_utf8(const int code, char* buff)
-    {
-        if (code < 0x0080)
-        {
-            buff[0] = static_cast<char>(code & 0x7F);
-            return 1;
-        }
-        else if (code < 0x0800)
-        {
-            buff[0] = static_cast<char>(0xC0 | ((code >> 6) & 0x1F));
-            buff[1] = static_cast<char>(0x80 | (code & 0x3F));
-            return 2;
-        }
-        else if (code < 0xD800)
-        {
-            buff[0] = static_cast<char>(0xE0 | ((code >> 12) & 0xF));
-            buff[1] = static_cast<char>(0x80 | ((code >> 6) & 0x3F));
-            buff[2] = static_cast<char>(0x80 | (code & 0x3F));
-            return 3;
-        }
-        else if (code < 0xE000)
-        {
-            return 0;
-        }
-        else if (code < 0x10000)
-        {
-            buff[0] = static_cast<char>(0xE0 | ((code >> 12) & 0xF));
-            buff[1] = static_cast<char>(0x80 | ((code >> 6) & 0x3F));
-            buff[2] = static_cast<char>(0x80 | (code & 0x3F));
-            return 3;
-        }
-        else if (code < 0x110000)
-        {
-            buff[0] = static_cast<char>(0xF0 | ((code >> 18) & 0x7));
-            buff[1] = static_cast<char>(0x80 | ((code >> 12) & 0x3F));
-            buff[2] = static_cast<char>(0x80 | ((code >> 6) & 0x3F));
-            buff[3] = static_cast<char>(0x80 | (code & 0x3F));
-            return 4;
-        }
-        return 0;
-    }
-
-    bool HttpRequestHeader::from_hex_to_i(const std::string_view& s, size_t i, size_t cnt, int& val)
-    {
-        if (i >= s.size() || cnt > s.size() - i)
-        {
-            return false;
-        }
-
-        val = 0;
-        for (; cnt; i++, --cnt)
-        {
-            auto v = 0;
-            if (is_hex(s[i], v))
-            {
-                val = val * 16 + v;
-            }
-            else
-            {
-                return false;
-            }
-        }
-        return true;
     }
 
     HttpVersion& HttpResponseHeader::version()
@@ -2165,230 +1696,25 @@ namespace galay::http
         return result;
     }
 
-    HttpErrorCode HttpResponseHeader::parse_char(char c)
-    {
-        switch (m_parseState) {
-        case ResponseParseState::Version:
-            if (c == ' ') {
-                m_version = string_to_http_version(m_parseVersionStr);
-                if (m_version != HttpVersion::HttpVersion_1_0 && m_version != HttpVersion::HttpVersion_1_1) {
-                    return kVersionNotSupport;
-                }
-                m_parseState = ResponseParseState::VersionSP;
-            } else if (c == '\r' || c == '\n') {
-                return kBadRequest;
-            } else {
-                m_parseVersionStr += c;
-            }
-            break;
-
-        case ResponseParseState::VersionSP:
-            if (c == ' ') {
-                // skip extra spaces
-            } else if (c == '\r' || c == '\n') {
-                return kBadRequest;
-            } else {
-                m_parseCodeStr += c;
-                m_parseState = ResponseParseState::Code;
-            }
-            break;
-
-        case ResponseParseState::Code:
-            if (c == ' ') {
-                if (!parse_http_status_code(m_parseCodeStr, m_code)) {
-                    return kHttpCodeInvalid;
-                }
-                m_parseState = ResponseParseState::CodeSP;
-            } else if (c == '\r') {
-                // HTTP/1.1 200\r\n (no status text)
-                if (!parse_http_status_code(m_parseCodeStr, m_code)) {
-                    return kHttpCodeInvalid;
-                }
-                m_parseState = ResponseParseState::StatusCR;
-            } else if (c == '\n') {
-                return kBadRequest;
-            } else {
-                m_parseCodeStr += c;
-            }
-            break;
-
-        case ResponseParseState::CodeSP:
-            if (c == ' ') {
-                // skip extra spaces
-            } else if (c == '\r') {
-                m_parseState = ResponseParseState::StatusCR;
-            } else if (c == '\n') {
-                return kBadRequest;
-            } else {
-                m_parseState = ResponseParseState::Status;
-            }
-            break;
-
-        case ResponseParseState::Status:
-            if (c == '\r') {
-                m_parseState = ResponseParseState::StatusCR;
-            } else if (c == '\n') {
-                return kBadRequest;
-            }
-            // ignore status text
-            break;
-
-        case ResponseParseState::StatusCR:
-            if (c == '\n') {
-                m_parseState = ResponseParseState::StatusLF;
-            } else {
-                return kBadRequest;
-            }
-            break;
-
-        case ResponseParseState::StatusLF:
-            if (c == '\r') {
-                m_parseState = ResponseParseState::HeaderEndCR;
-            } else if (!is_http_tchar(c)) {
-                return kBadRequest;
-            } else {
-                // Server 端：边解析边转小写
-                if (m_headerPairs.mode() == HeaderPair::Mode::ServerSide) {
-                    m_parseHeaderKey += to_lower_ascii_char(c);
-                } else {
-                    m_parseHeaderKey += normalize_header_key_char(c, m_headerPairs.mode());
-                }
-                m_parseState = ResponseParseState::HeaderKey;
-            }
-            break;
-
-        case ResponseParseState::HeaderKey:
-            if (c == ':') {
-                if (m_parseHeaderKey.empty() || m_parseHeaderKey.size() > 256) {
-                    return kBadRequest;
-                }
-                // Server 端：尝试匹配常见 header
-                if (m_headerPairs.mode() == HeaderPair::Mode::ServerSide) {
-                    m_currentCommonHeaderIdx = match_common_header(m_parseHeaderKey);
-                }
-                m_parseState = ResponseParseState::HeaderColon;
-            } else if (!is_http_tchar(c)) {
-                return kBadRequest;
-            } else {
-                if (m_parseHeaderKey.size() >= 256) {
-                    return kBadRequest;
-                }
-                // Server 端：边解析边转小写
-                if (m_headerPairs.mode() == HeaderPair::Mode::ServerSide) {
-                    m_parseHeaderKey += to_lower_ascii_char(c);
-                } else {
-                    m_parseHeaderKey += normalize_header_key_char(c, m_headerPairs.mode());
-                }
-            }
-            break;
-
-        case ResponseParseState::HeaderColon:
-            if (c == ' ' || c == '\t') {
-                m_parseState = ResponseParseState::HeaderSpace;
-            } else if (c == '\r') {
-                if (const auto err = commit_parsed_header_pair(); err != kNoError) {
-                    return err;
-                }
-                m_parseState = ResponseParseState::HeaderCR;
-            } else if (detail::is_invalid_field_byte(c)) {
-                return kBadRequest;
-            } else {
-                m_parseHeaderValue += c;
-                m_parseState = ResponseParseState::HeaderValue;
-            }
-            break;
-
-        case ResponseParseState::HeaderSpace:
-            if (c == ' ' || c == '\t') {
-                // skip extra OWS
-            } else if (c == '\r') {
-                if (const auto err = commit_parsed_header_pair(); err != kNoError) {
-                    return err;
-                }
-                m_parseState = ResponseParseState::HeaderCR;
-            } else if (detail::is_invalid_field_byte(c)) {
-                return kBadRequest;
-            } else {
-                m_parseHeaderValue += c;
-                m_parseState = ResponseParseState::HeaderValue;
-            }
-            break;
-
-        case ResponseParseState::HeaderValue:
-            if (c == '\r') {
-                while (!m_parseHeaderValue.empty() &&
-                       (m_parseHeaderValue.back() == ' ' || m_parseHeaderValue.back() == '\t')) {
-                    m_parseHeaderValue.pop_back();
-                }
-                if (const auto err = commit_parsed_header_pair(); err != kNoError) {
-                    return err;
-                }
-                m_parseState = ResponseParseState::HeaderCR;
-            } else if (detail::is_invalid_field_byte(c)) {
-                return kBadRequest;
-            } else {
-                m_parseHeaderValue += c;
-            }
-            break;
-
-        case ResponseParseState::HeaderCR:
-            if (c == '\n') {
-                m_parseState = ResponseParseState::HeaderLF;
-            } else {
-                return kBadRequest;
-            }
-            break;
-
-        case ResponseParseState::HeaderLF:
-            if (c == '\r') {
-                m_parseState = ResponseParseState::HeaderEndCR;
-            } else if (!is_http_tchar(c)) {
-                return kBadRequest;
-            } else {
-                // Server 端：边解析边转小写
-                if (m_headerPairs.mode() == HeaderPair::Mode::ServerSide) {
-                    m_parseHeaderKey += to_lower_ascii_char(c);
-                } else {
-                    m_parseHeaderKey += normalize_header_key_char(c, m_headerPairs.mode());
-                }
-                m_parseState = ResponseParseState::HeaderKey;
-            }
-            break;
-
-        case ResponseParseState::HeaderEndCR:
-            if (c == '\n') {
-                m_parseState = ResponseParseState::Done;
-                return kIncomplete; // 解析完成
-            } else {
-                return kBadRequest;
-            }
-            break;
-
-        case ResponseParseState::Done:
-            return kIncomplete;
-        }
-        return kNoError;
-    }
-
     std::pair<HttpErrorCode, ssize_t> HttpResponseHeader::from_string(std::string_view str)
     {
-        if (m_parseState == ResponseParseState::Done) {
+        if (str.empty()) {
             return {kNoError, 0};
         }
-        ssize_t consumed = 0;
-        for (char c : str) {
-            HttpErrorCode err = parse_char(c);
-            ++consumed;
-            if (err == kIncomplete) {
-                return {kNoError, consumed}; // 解析完成
-            } else if (err != kNoError) {
-                return {err, -1}; // 解析错误
-            }
+        const iovec iov{const_cast<char*>(str.data()), str.size()};
+        auto [err, consumed] = from_io_vec(std::span<const iovec>(&iov, 1));
+        if (err == kIncomplete) {
+            return {kNoError, 0};
         }
-        return {kNoError, 0}; // 数据不完整
+        return {err, consumed};
     }
 
     std::pair<HttpErrorCode, ssize_t> HttpResponseHeader::from_io_vec(const std::vector<iovec>& iovecs)
+    {
+        return from_io_vec(std::span<const iovec>(iovecs.data(), iovecs.size()));
+    }
+
+    std::pair<HttpErrorCode, ssize_t> HttpResponseHeader::from_io_vec(std::span<const iovec> iovecs)
     {
         if (m_parseState == ResponseParseState::Done) {
             return {kNoError, 0};
@@ -2542,7 +1868,7 @@ namespace galay::http
                         m_parseState = ResponseParseState::HeaderEndCR;
                         break;
                     }
-                    if (!is_http_tchar(data[i])) {
+                    if (!detail::is_tchar(data[i])) {
                         return {kBadRequest, -1};
                     }
                     reserve_if_unset(m_parseHeaderKey, 32);
@@ -2558,7 +1884,7 @@ namespace galay::http
 
                 case ResponseParseState::HeaderKey: {
                     const size_t start = i;
-                    while (i < len && is_http_tchar(data[i])) {
+                    while (i < len && detail::is_tchar(data[i])) {
                         ++i;
                     }
                     if (m_parseHeaderKey.size() + (i - start) > 256) {
@@ -2675,7 +2001,7 @@ namespace galay::http
                         m_parseState = ResponseParseState::HeaderEndCR;
                         break;
                     }
-                    if (!is_http_tchar(data[i])) {
+                    if (!detail::is_tchar(data[i])) {
                         return {kBadRequest, -1};
                     }
                     reserve_if_unset(m_parseHeaderKey, 32);

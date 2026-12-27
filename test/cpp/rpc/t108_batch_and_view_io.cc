@@ -41,8 +41,7 @@ void test_batch_write_states_zero_copy_layout(test::TestResultWriter& result)
     static constexpr std::string_view kRawB = "raw-part-B";
     std::array<std::string_view, 2> raw_batch{{kRawA, kRawB}};
     AsyncTcpSocket dummy_sock(GHandle::invalid());
-    RpcWriterSetting dummy_setting{};
-    RpcWriter dummy_writer(dummy_setting, dummy_sock);
+    RpcWriter dummy_writer(dummy_sock);
     static_assert(std::is_same_v<
                   decltype(dummy_writer.send_raw(kRawA)),
                   SendRpcExactWriteAwaitable<AsyncTcpSocket::ExactWriteAwaitable>>);
@@ -176,7 +175,7 @@ void test_socket_rpc_and_stream_batch_roundtrip(test::TestResultWriter& result)
     const std::string big_stream_chunk(1024, 'S');
 
     auto client_fn = [fd = fds[0], &oversized_payload, &big_stream_chunk]() -> galay::kernel::Task<bool> {
-        RpcConn conn(::GHandle{.fd = fd}, RpcReaderSetting{}, RpcWriterSetting{}, 4096);
+        RpcConn conn(::GHandle{.fd = fd}, RpcReaderSetting{}, 4096);
         auto writer = conn.get_writer();
         auto reader = conn.get_reader();
 
@@ -247,7 +246,7 @@ void test_socket_rpc_and_stream_batch_roundtrip(test::TestResultWriter& result)
     };
 
     auto server_fn = [fd = fds[1]]() -> galay::kernel::Task<bool> {
-        RpcConn conn(::GHandle{.fd = fd}, RpcReaderSetting{}, RpcWriterSetting{}, 4096);
+        RpcConn conn(::GHandle{.fd = fd}, RpcReaderSetting{}, 4096);
         auto reader = conn.get_reader();
         auto writer = conn.get_writer();
 

@@ -4,9 +4,8 @@
 namespace galay::rpc::detail
 {
 
-template<RingBufferBackendStrategy Strategy>
-ExpectedRpcResponseReadState<Strategy>::ExpectedRpcResponseReadState(
-    RingBuffer<Strategy, std::dynamic_extent>& ring_buffer,
+inline ExpectedRpcResponseReadState::ExpectedRpcResponseReadState(
+    RpcRingBuffer& ring_buffer,
     const RpcReaderSetting& setting,
     uint32_t expected_request_id,
     RpcResponse& response)
@@ -17,8 +16,7 @@ ExpectedRpcResponseReadState<Strategy>::ExpectedRpcResponseReadState(
 {
 }
 
-template<RingBufferBackendStrategy Strategy>
-bool ExpectedRpcResponseReadState<Strategy>::parse_from_ring_buffer()
+inline bool ExpectedRpcResponseReadState::parse_from_ring_buffer()
 {
     auto& rb = this->ring_buffer();
     if (m_reading_oversized) {
@@ -111,9 +109,9 @@ bool ExpectedRpcResponseReadState<Strategy>::parse_from_ring_buffer()
 namespace galay::rpc
 {
 
-template<typename SocketType, RingBufferBackendStrategy Strategy>
-RecvRpcResponseChainAwaitable<SocketType, Strategy>::RecvRpcResponseChainAwaitable(
-    RingBuffer<Strategy, std::dynamic_extent>& ring_buffer,
+template<typename SocketType>
+RecvRpcResponseChainAwaitable<SocketType>::RecvRpcResponseChainAwaitable(
+    RpcRingBuffer& ring_buffer,
     const RpcReaderSetting& setting,
     uint32_t expected_request_id,
     RpcResponse& response)

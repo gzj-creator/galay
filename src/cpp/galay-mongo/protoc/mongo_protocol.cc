@@ -364,20 +364,4 @@ MongoProtocol::extract_message(const char* data, size_t len, size_t& consumed)
     return decode_message(data, consumed);
 }
 
-MongoDocument MongoProtocol::make_command(std::string db,
-                                         std::string command_name,
-                                         MongoValue command_value,
-                                         MongoDocument arguments)
-{
-    MongoDocument command;
-    command.append(std::move(command_name), std::move(command_value));
-
-    for (auto& field : arguments.fields()) {
-        command.append(std::move(field.first), std::move(field.second));
-    }
-
-    command.set("$db", std::move(db));
-    return command;
-}
-
 } // namespace galay::mongo::protocol

@@ -1,6 +1,6 @@
 /**
  * @file t9_http_server_security_lifecycle.cc
- * @brief 覆盖 v2 HTTP MCP 传输限制、Origin/Auth、keep-alive 关闭、16分片无协程Tracker/SessionStore与 stop 生命周期。
+ * @brief 覆盖 v2 HTTP MCP 传输限制、Origin/Auth、keep-alive 关闭、16分片无协程HttpConnectionTracker与 stop 生命周期。
  */
 
 #include <galay/cpp/galay-mcp/v2/server/http_server.h>
@@ -267,8 +267,9 @@ int main()
         ::close(fd);
         stop_srv();
 
-        if (!require(ipv6_origin_resp.find("HTTP/1.1 200 OK\r\n") != std::string::npos,
-                     "valid http://[::1]:8080 Origin was rejected")) {
+        if (!require(ipv6_origin_resp.find("HTTP/1.1 200 OK\r\n") != std::string::npos &&
+                         extract_header(ipv6_origin_resp, "Mcp-Session-Id").empty(),
+                     "valid http://[::1]:8080 Origin was rejected or emitted legacy Mcp-Session-Id")) {
             return 1;
         }
         if (!require(notif_resp.find("HTTP/1.1 202 Accepted\r\n") != std::string::npos &&
@@ -293,12 +294,12 @@ int main()
 
         galay::kernel::detail::set_frame_allocation_failure_for_testing(true);
         const auto l1 = tracker.begin_request(unconnected_conn);
-        tracker.finish_request(l1, true, true);
+        tracker.finish_request(l1, true);
         const auto l2 = tracker.begin_request(unconnected_conn);
         galay::kernel::detail::set_frame_allocation_failure_for_testing(false);
 
-        if (!require(!l1.peer.is_valid() && !l1.initialized &&
-                         !l2.initialized && l2.keep_alive_requests == 1,
+        if (!require(!l1.peer.is_valid() && !l2.peer.is_valid() &&
+                         l1.keep_alive_requests == 1 && l2.keep_alive_requests == 1,
                      "HttpConnectionTracker leaked invalid peer state")) {
             return 1;
         }

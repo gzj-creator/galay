@@ -12,7 +12,6 @@
 
 #include "../protoc/rpc_error.h"
 
-#include <atomic>
 #include <chrono>
 #include <functional>
 #include <string>
@@ -49,23 +48,6 @@ public:
 
 private:
     RpcMetricCallback m_callback;
-};
-
-class RpcPendingGauge {
-public:
-    void increment() { m_value.fetch_add(1, std::memory_order_relaxed); }
-    void decrement() {
-        auto current = m_value.load(std::memory_order_relaxed);
-        while (current > 0 &&
-               !m_value.compare_exchange_weak(current, current - 1,
-                                              std::memory_order_relaxed,
-                                              std::memory_order_relaxed)) {
-        }
-    }
-    size_t value() const { return m_value.load(std::memory_order_relaxed); }
-
-private:
-    std::atomic<size_t> m_value{0};
 };
 
 } // namespace galay::rpc

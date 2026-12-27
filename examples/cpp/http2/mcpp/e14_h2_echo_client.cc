@@ -14,7 +14,7 @@ using namespace galay::http2;
 using namespace galay::kernel;
 
 Task<void> run_client(const std::string& host, uint16_t port) {
-    H2Client<> client(H2ClientBuilder()
+    H2Client client(H2ClientBuilder()
         .verify_peer(false)
         .build());
 
@@ -38,14 +38,18 @@ Task<void> run_client(const std::string& host, uint16_t port) {
     std::cout << "ALPN: " << (alpn.empty() ? "(empty)" : alpn) << "\n";
     if (alpn != "h2") {
         std::cerr << "ALPN is not h2\n";
-        (void)co_await client.close();
+        if (const auto closed = co_await client.close(); !closed || !*closed) {
+            std::cerr << "Close failed\n";
+        }
         co_return;
     }
 
     auto stream = client.post("/echo", "Hello from import H2 client!", "text/plain");
     if (!stream) {
         std::cerr << "Request failed: stream create error\n";
-        (void)co_await client.close();
+        if (const auto closed = co_await client.close(); !closed || !*closed) {
+            std::cerr << "Close failed\n";
+        }
         co_return;
     }
 
@@ -74,14 +78,18 @@ Task<void> run_client(const std::string& host, uint16_t port) {
 
     if (!finished) {
         std::cerr << "No response\n";
-        (void)co_await client.close();
+        if (const auto closed = co_await client.close(); !closed || !*closed) {
+            std::cerr << "Close failed\n";
+        }
         co_return;
     }
 
     const auto& response = stream->response();
     std::cout << "Status: " << response.status << "\n";
     std::cout << "Body: " << response.body << "\n";
-    (void)co_await client.close();
+    if (const auto closed = co_await client.close(); !closed || !*closed) {
+        std::cerr << "Close failed\n";
+    }
     co_return;
 }
 
@@ -96,24 +104,22 @@ int main(int argc, char* argv[]) {
         port = static_cast<uint16_t>(std::atoi(argv[2]));
     }
 
-    try {
-        Runtime runtime = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
-        runtime.start();
-        auto join = runtime.spawn_io(run_client(host, port));
-        if (!join) {
-            runtime.stop();
-            return 1;
-        }
-        auto result = join->join();
-        if (!result) {
-            runtime.stop();
-            return 1;
-        }
-        runtime.stop();
-    } catch (const std::exception& e) {
-        std::cerr << "Client error: " << e.what() << "\n";
+    Runtime runtime = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
+    if (const auto started = runtime.start(); !started) {
+        std::cerr << "Client error: " << started.error().message() << "\n";
         return 1;
     }
+    auto join = runtime.spawn_io(run_client(host, port));
+    if (!join) {
+        runtime.stop();
+        return 1;
+    }
+    auto result = join->join();
+    if (!result) {
+        runtime.stop();
+        return 1;
+    }
+    runtime.stop();
 
     return 0;
 }

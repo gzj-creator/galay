@@ -337,10 +337,6 @@
 #if defined(_MSC_VER) && __has_include(<intrin.h>)
 #include <intrin.h>
 #endif
-// <libaio.h> 的 io_* 帮助函数是 static inline：在 purview 内展开同样触发 "exporting declaration ... with internal linkage"。
-#if __has_include(<libaio.h>)
-#include <libaio.h>
-#endif
 // liburing 通过 Linux 头文件暴露通用的 BLOCK_SIZE 宏；清理该宏以免与 vendored concurrentqueue 的同名类成员冲突。
 #if __has_include(<liburing.h>)
 #include <liburing.h>
@@ -381,14 +377,8 @@
 #if __has_include(<optional>)
 #include <optional>
 #endif
-#if __has_include(<pthread.h>)
-#include <pthread.h>
-#endif
 #if __has_include(<random>)
 #include <random>
-#endif
-#if __has_include(<sched.h>)
-#include <sched.h>
 #endif
 #if __has_include(<semaphore>)
 #include <semaphore>

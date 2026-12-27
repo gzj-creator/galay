@@ -17,7 +17,7 @@ int main()
     endpoint.zone = "local";
 
     RpcEndpointCache cache;
-    FakeEtcdServiceRegistry registry("/galay/rpc/examples");
+    FakeEtcdServiceRegistry registry;
     auto watched = registry.watch("ExampleEcho", [&](const RpcEndpointEvent& event) {
         cache.apply(event);
     });

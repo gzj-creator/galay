@@ -27,7 +27,7 @@ consteval bool is_move_only_cloneable()
 static_assert(is_move_only_cloneable<PostgresField>());
 static_assert(is_move_only_cloneable<PostgresRow>());
 static_assert(is_move_only_cloneable<PostgresResultSet>());
-static_assert(is_move_only_cloneable<PostgresPrepareAwaitable<>::PrepareResult>());
+static_assert(is_move_only_cloneable<PostgresPrepareAwaitable::PrepareResult>());
 static_assert(is_move_only_cloneable<PostgresClient::PrepareResult>());
 static_assert(is_move_only_cloneable<PostgresEncodedBatch>());
 static_assert(is_move_only_cloneable<PostgresCommandBuilder>());

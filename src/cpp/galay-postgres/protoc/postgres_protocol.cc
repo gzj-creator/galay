@@ -112,33 +112,6 @@ bool encode_bind_into_impl(std::string& out,
     return true;
 }
 
-struct ArenaCheckpoint
-{
-    size_t cells_size = 0;
-    size_t blocks_size = 0;
-    size_t last_block_size = 0;
-
-    static ArenaCheckpoint capture(const detail::PostgresResultArena& arena) noexcept
-    {
-        return ArenaCheckpoint{
-            arena.cells.size(),
-            arena.blocks.size(),
-            arena.blocks.empty() ? 0 : arena.blocks.back().size()
-        };
-    }
-
-    void rollback(detail::PostgresResultArena& arena) const noexcept
-    {
-        arena.cells.resize(cells_size);
-        while (arena.blocks.size() > blocks_size) {
-            arena.blocks.pop_back();
-        }
-        if (!arena.blocks.empty() && blocks_size > 0) {
-            arena.blocks.back().resize(last_block_size);
-        }
-    }
-};
-
 } // namespace
 
 uint16_t read_int16(const char* data) noexcept
@@ -534,7 +507,7 @@ PostgresParser::parse_data_row_into_result(const char* data,
     }
 
     auto& arena = result.ensure_arena();
-    const ArenaCheckpoint ckpt = ArenaCheckpoint::capture(arena);
+    const auto ckpt = galay::utils::ResultArenaCheckpoint::capture(arena);
     const uint32_t row_offset = static_cast<uint32_t>(arena.cells.size());
 
     size_t position = 2;

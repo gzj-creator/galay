@@ -47,7 +47,7 @@ Task<void> fallback_active_handler(Http2ConnContext& ctx)
     co_return;
 }
 
-Http2Stream::ptr send_head(H2cClient<>& client, uint16_t port, const std::string& path)
+Http2Stream::ptr send_head(H2cClient& client, uint16_t port, const std::string& path)
 {
     auto* conn = client.get_conn();
     if (conn == nullptr || conn->stream_manager() == nullptr) {
@@ -55,6 +55,9 @@ Http2Stream::ptr send_head(H2cClient<>& client, uint16_t port, const std::string
     }
 
     auto stream = conn->stream_manager()->allocate_stream();
+    if (!stream) {
+        return nullptr;
+    }
     const std::string authority = "127.0.0.1:" + std::to_string(port);
     stream->send_headers({
         {":method", "HEAD"},
@@ -106,7 +109,7 @@ bool is_small_head_ok_response(const Http2Stream::ptr& stream)
 
 Task<void> run_client(uint16_t port)
 {
-    H2cClient<> client(H2cClientBuilder().build());
+    H2cClient client(H2cClientBuilder().build());
 
     auto connect_result = co_await client.connect("127.0.0.1", port);
     if (!connect_result) {

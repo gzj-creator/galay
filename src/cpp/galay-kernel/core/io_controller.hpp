@@ -751,54 +751,6 @@ struct IOController {
     }
 #endif
 
-    /**
-     * @brief 将 moved-from 对象重置到安全空状态
-     * @return 无返回值
-     * @note 供移动构造/赋值后清理源对象使用
-     */
-    void reset_moved_from() noexcept {
-#if defined(USE_EPOLL) || defined(USE_KQUEUE)
-        release_registration_owner_slot();
-#endif
-        m_handle = GHandle::invalid();
-        m_type = IOEventType::INVALID;
-        m_awaitable[READ] = nullptr;
-        m_awaitable[WRITE] = nullptr;
-        m_sequence_owner[READ] = nullptr;
-        m_sequence_owner[WRITE] = nullptr;
-        m_sequence_interest_mask = 0;
-        m_sequence_armed_mask = 0;
-        m_inline_udp_receives = 0;
-#ifdef USE_KQUEUE
-        m_simple_armed_mask = 0;
-        m_vnode_watch = nullptr;
-#endif
-        m_owner_scheduler.store(nullptr, std::memory_order_release);
-#ifdef USE_EPOLL
-        m_persistent_events = 0;
-        m_registered_events = 0;
-#endif
-#ifdef USE_IOURING
-        clear_sqe_state();
-        m_sqe_handle_pool[READ].reset();
-        m_sqe_handle_pool[WRITE].reset();
-        m_sqe_state[READ] = nullptr;
-        m_sqe_state[WRITE] = nullptr;
-        m_ready_accepts.clear();
-        m_ready_recvs.clear();
-        m_ready_recvfrom.clear();
-        m_accept_multishot_handle = nullptr;
-        m_buffer_recv_handle = nullptr;
-        m_recvfrom_multishot_handle = nullptr;
-        m_uring_multishot_scheduler = nullptr;
-        m_accept_multishot_armed = false;
-        m_recvfrom_multishot_armed = false;
-        m_recv_result_assigned = false;
-        m_recvfrom_result_assigned = false;
-        m_recv_buffer_exhausted = false;
-#endif
-    }
-
 #ifdef USE_IOURING
     /**
      * @brief 在所属 IO 调度线程上惰性初始化指定槽位的 SQE 句柄池与状态
@@ -1125,7 +1077,7 @@ struct IOController {
     void* m_awaitable[IOController::SIZE] = {nullptr, nullptr};  ///< READ/WRITE 槽位上的 awaitable 指针
     SequenceAwaitableBase* m_sequence_owner[IOController::SIZE] = {nullptr, nullptr};  ///< READ/WRITE 槽位所属的 sequence awaitable
     std::atomic<Scheduler*> m_owner_scheduler{nullptr};  ///< 启用跟踪时记录负责 I/O 注册的调度器
-    const bool m_track_owner_scheduler;
+    bool m_track_owner_scheduler = false;
 #if defined(USE_EPOLL) || defined(USE_KQUEUE)
     IOController** m_registration_owner_slot = nullptr;  ///< reactor 稳定入口的 owner 槽；移动时原位重绑
 #endif
@@ -1190,30 +1142,6 @@ private:
             state->owner.store(nullptr, std::memory_order_release);
             state->generation.fetch_add(1, std::memory_order_acq_rel);
         }
-    }
-
-    void rebind_sqe_state() noexcept {
-        for (auto* state : m_sqe_state) {
-            if (state == nullptr) {
-                continue;
-            }
-            state->owner.store(this, std::memory_order_release);
-        }
-    }
-#endif
-
-#if defined(USE_EPOLL) || defined(USE_KQUEUE)
-private:
-    void adopt_registration_owner_slot(IOController& other) noexcept {
-        m_registration_owner_slot = other.m_registration_owner_slot;
-        if (m_registration_owner_slot != nullptr) {
-            if (*m_registration_owner_slot == &other) {
-                *m_registration_owner_slot = this;
-            } else {
-                m_registration_owner_slot = nullptr;
-            }
-        }
-        other.m_registration_owner_slot = nullptr;
     }
 #endif
 };

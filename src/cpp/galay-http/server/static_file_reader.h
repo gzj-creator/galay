@@ -157,6 +157,15 @@ public:
     static galay::kernel::Task<StaticFileMetadataResult> inspect(const std::string& filePath);
 
     /**
+     * Stat a pre-canonicalized path on the blocking executor without calling realpath
+     * unless the path has become a symlink.
+     * @param canonicalFilePath 预规范化文件路径
+     * @return 协程任务，完成后返回 StaticFileMetadataResult 结果
+     */
+    static galay::kernel::Task<StaticFileMetadataResult> inspect_canonical(
+        const std::string& canonicalFilePath);
+
+    /**
      * Open a descriptor for zero-copy sendfile without blocking the scheduler.
      * @param filePath 文件路径
      * @return 协程任务，完成后返回 StaticFileDescriptorResult 结果

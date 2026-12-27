@@ -42,15 +42,21 @@ Task<void> handle_stream(Http2Stream::ptr stream) {
 
 
     std::string body = req.body.empty() ? "Echo: (empty)" : ("Echo: " + req.coalesced_body());
-    co_await stream->reply_header(
+    auto header_sent = co_await stream->reply_header(
         Http2Headers()
             .status(200)
             .content_type("text/plain")
             .server("Galay-H2-Echo/1.0")
             .content_length(body.size()),
         body.empty());
+    if (!header_sent) {
+        co_return;
+    }
     if (!body.empty()) {
-        co_await stream->reply_data(body, true);
+        auto body_sent = co_await stream->reply_data(body, true);
+        if (!body_sent) {
+            co_return;
+        }
     }
     co_return;
 }
@@ -74,29 +80,27 @@ int main(int argc, char* argv[]) {
     std::cout << "Press Ctrl+C to stop\n";
     std::cout << "========================================\n";
 
-    try {
-        H2Server server(H2ServerBuilder<>()
-            .host("0.0.0.0")
-            .port(static_cast<uint16_t>(port))
-            .cert_path(cert_path)
-            .key_path(key_path)
-            .io_scheduler_count(4)
-            .max_concurrent_streams(100)
-            .build_config());
+    H2Server server(H2ServerBuilder<>()
+        .host("0.0.0.0")
+        .port(static_cast<uint16_t>(port))
+        .cert_path(cert_path)
+        .key_path(key_path)
+        .io_scheduler_count(4)
+        .max_concurrent_streams(100)
+        .build_config());
 
-        server.start(handle_stream);
-
-        while (g_running) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        }
-
-        std::cout << "\nTotal requests: " << g_requests << "\n";
-        server.stop();
-        std::cout << "Server stopped.\n";
-    } catch (const std::exception& e) {
-        std::cerr << "Error: " << e.what() << "\n";
+    if (const auto started = server.start(handle_stream); !started) {
+        std::cerr << "Server startup failed: " << started.error().message << "\n";
         return 1;
     }
+
+    while (g_running) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+
+    std::cout << "\nTotal requests: " << g_requests << "\n";
+    server.stop();
+    std::cout << "Server stopped.\n";
 
     return 0;
 }

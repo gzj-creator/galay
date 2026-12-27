@@ -294,31 +294,37 @@ bool valid_parameter(std::string_view name) {
     return std::all_of(name.begin(), name.end(), [](char ch) { return letter(ch) || digit(ch) || ch == '_'; });
 }
 
-std::vector<std::string_view> segments(std::string_view path) {
-    std::vector<std::string_view> result;
-    for (std::size_t begin = 1; begin < path.size();) {
-        const auto end = path.find('/', begin);
-        result.push_back(path.substr(begin, end == std::string_view::npos ? path.size() - begin : end - begin));
-        if (end == std::string_view::npos) break;
+bool next_path_segment(std::string_view path, std::size_t& begin, std::string_view& segment) noexcept {
+    if (begin >= path.size()) return false;
+    const auto end = path.find('/', begin);
+    if (end == std::string_view::npos) {
+        segment = path.substr(begin);
+        begin = path.size();
+    } else {
+        segment = path.substr(begin, end - begin);
         begin = end + 1;
     }
-    return result;
+    return true;
 }
 
-bool ambiguous_paths(std::string_view left, std::string_view right) {
-    const auto a = segments(left);
-    const auto b = segments(right);
-    if (a.size() != b.size()) return false;
-    bool a_specific = false;
-    bool b_specific = false;
-    for (std::size_t i = 0; i < a.size(); ++i) {
-        const bool a_param = a[i].starts_with(':');
-        const bool b_param = b[i].starts_with(':');
-        if (!a_param && !b_param && a[i] != b[i]) return false;
-        a_specific |= !a_param && b_param;
-        b_specific |= a_param && !b_param;
+bool ambiguous_paths(std::string_view left, std::string_view right) noexcept {
+    std::size_t left_pos = 1;
+    std::size_t right_pos = 1;
+    bool left_specific = false;
+    bool right_specific = false;
+    while (true) {
+        std::string_view a;
+        std::string_view b;
+        const bool has_a = next_path_segment(left, left_pos, a);
+        const bool has_b = next_path_segment(right, right_pos, b);
+        if (has_a != has_b) return false;
+        if (!has_a) return left_specific && right_specific;
+        const bool a_param = a.starts_with(':');
+        const bool b_param = b.starts_with(':');
+        if (!a_param && !b_param && a != b) return false;
+        left_specific |= !a_param && b_param;
+        right_specific |= a_param && !b_param;
     }
-    return a_specific && b_specific;
 }
 
 Schema error_schema() {
@@ -471,7 +477,9 @@ ApiResult<PathInfo> inspect_path(std::string_view path) {
         result.openapi_path = result.shape = "/";
         return result;
     }
-    for (const auto segment : segments(path)) {
+    std::size_t segment_pos = 1;
+    std::string_view segment;
+    while (next_path_segment(path, segment_pos, segment)) {
         if (segment.empty()) return std::unexpected(failure(ApiErrorCode::kInvalidPath, "path contains an empty segment"));
         result.openapi_path.push_back('/');
         result.shape.push_back('/');
@@ -504,7 +512,9 @@ ApiResult<PathInfo> inspect_path(std::string_view path) {
     return result;
 }
 
-ApiResult<void> validate_endpoint(const EndpointSpec& endpoint, std::span<const EndpointSpec> existing) {
+namespace {
+
+ApiResult<PathInfo> validate_single_endpoint(const EndpointSpec& endpoint) {
     if (method_name(endpoint.method).empty()) {
         return std::unexpected(failure(ApiErrorCode::kInvalidMetadata, "unsupported HTTP/1 REST method"));
     }
@@ -513,11 +523,11 @@ ApiResult<void> validate_endpoint(const EndpointSpec& endpoint, std::span<const 
     const auto& operation = endpoint.operation;
     if (operation.id.empty()) return std::unexpected(failure(ApiErrorCode::kInvalidMetadata, "operationId must not be empty"));
     for (const auto* value : {&operation.id, &operation.summary, &operation.description, &operation.success_description}) {
-        if (auto checked = text_metadata(*value); !checked) return checked;
+        if (auto checked = text_metadata(*value); !checked) return std::unexpected(std::move(checked.error()));
     }
     for (const auto& tag : operation.tags) {
         if (tag.empty()) return std::unexpected(failure(ApiErrorCode::kInvalidMetadata, "operation tag must not be empty"));
-        if (auto checked = text_metadata(tag); !checked) return checked;
+        if (auto checked = text_metadata(tag); !checked) return std::unexpected(std::move(checked.error()));
     }
     if (operation.success_status < 200 || operation.success_status > 299) {
         return std::unexpected(failure(ApiErrorCode::kInvalidMetadata, "success status must be a 2xx response"));
@@ -532,7 +542,7 @@ ApiResult<void> validate_endpoint(const EndpointSpec& endpoint, std::span<const 
         }
         const auto [position, inserted] = error_statuses.insert(response.status);
         if (!inserted) return std::unexpected(failure(ApiErrorCode::kInvalidMetadata, "duplicate business error status: " + std::to_string(*position)));
-        if (auto checked = text_metadata(response.description); !checked) return checked;
+        if (auto checked = text_metadata(response.description); !checked) return std::unexpected(std::move(checked.error()));
     }
     std::set<std::pair<ParameterSource, std::string>> sources;
     std::set<std::string> fields;
@@ -554,7 +564,7 @@ ApiResult<void> validate_endpoint(const EndpointSpec& endpoint, std::span<const 
             return std::unexpected(failure(ApiErrorCode::kInvalidBinding, "parameter source names must not contain control characters"));
         }
         for (const auto* value : {&parameter.name, &parameter.field_name, &parameter.description}) {
-            if (auto checked = text_metadata(*value); !checked) return checked;
+            if (auto checked = text_metadata(*value); !checked) return std::unexpected(std::move(checked.error()));
         }
         const std::string source_key = parameter.source == ParameterSource::header
             ? ascii_lower(parameter.name)
@@ -567,7 +577,7 @@ ApiResult<void> validate_endpoint(const EndpointSpec& endpoint, std::span<const 
             parameter.schema.type != "integer" && parameter.schema.type != "number") {
             return std::unexpected(failure(ApiErrorCode::kInvalidBinding, "path and query parameters must have scalar schemas"));
         }
-        if (auto checked = check_schema(parameter.schema); !checked) return checked;
+        if (auto checked = check_schema(parameter.schema); !checked) return std::unexpected(std::move(checked.error()));
         if (parameter.source == ParameterSource::path) {
             if (!parameter.required || parameter.schema.nullable ||
                 std::find(path->parameters.begin(), path->parameters.end(), parameter.name) == path->parameters.end()) {
@@ -590,7 +600,7 @@ ApiResult<void> validate_endpoint(const EndpointSpec& endpoint, std::span<const 
         if (endpoint.request_body->type != "object" || endpoint.request_body->nullable) {
             return std::unexpected(failure(ApiErrorCode::kInvalidBinding, "request body must describe a non-nullable DTO object"));
         }
-        if (auto checked = check_schema(*endpoint.request_body); !checked) return checked;
+        if (auto checked = check_schema(*endpoint.request_body); !checked) return std::unexpected(std::move(checked.error()));
         for (const auto& field : fields) {
             if (endpoint.request_body->properties.contains(field)) {
                 return std::unexpected(failure(ApiErrorCode::kInvalidBinding, "DTO field is bound both as a parameter and body property: " + field));
@@ -598,22 +608,40 @@ ApiResult<void> validate_endpoint(const EndpointSpec& endpoint, std::span<const 
         }
     }
     if (endpoint.response_body) {
-        if (auto checked = check_schema(*endpoint.response_body); !checked) return checked;
+        if (auto checked = check_schema(*endpoint.response_body); !checked) return std::unexpected(std::move(checked.error()));
     }
+    return path;
+}
+
+ApiResult<void> check_endpoint_conflict(const EndpointSpec& endpoint,
+                                        const PathInfo& path,
+                                        const EndpointSpec& other,
+                                        const PathInfo& other_path) {
+    if (other_path.shape == path.shape && other.path != endpoint.path) {
+        return std::unexpected(failure(ApiErrorCode::kRouteConflict, "same-shaped routes must use identical parameter names across all methods"));
+    }
+    if (other.path == endpoint.path && other.method == endpoint.method) {
+        return std::unexpected(failure(ApiErrorCode::kRouteConflict, "HTTP method and path are already registered"));
+    }
+    if (!path.parameters.empty() && !other_path.parameters.empty() && ambiguous_paths(other.path, endpoint.path)) {
+        return std::unexpected(failure(ApiErrorCode::kRouteConflict, "overlapping routes have incomparable literal segments"));
+    }
+    if (other.operation.id == endpoint.operation.id) {
+        return std::unexpected(failure(ApiErrorCode::kDuplicateOperation, "operationId is already registered: " + endpoint.operation.id));
+    }
+    return {};
+}
+
+} // namespace
+
+ApiResult<void> validate_endpoint(const EndpointSpec& endpoint, std::span<const EndpointSpec> existing) {
+    auto path = validate_single_endpoint(endpoint);
+    if (!path) return std::unexpected(std::move(path.error()));
     for (const auto& other : existing) {
         auto other_path = inspect_path(other.path);
         if (!other_path) return std::unexpected(std::move(other_path.error()));
-        if (other_path->shape == path->shape && other.path != endpoint.path) {
-            return std::unexpected(failure(ApiErrorCode::kRouteConflict, "same-shaped routes must use identical parameter names across all methods"));
-        }
-        if (other.path == endpoint.path && other.method == endpoint.method) {
-            return std::unexpected(failure(ApiErrorCode::kRouteConflict, "HTTP method and path are already registered"));
-        }
-        if (ambiguous_paths(other.path, endpoint.path)) {
-            return std::unexpected(failure(ApiErrorCode::kRouteConflict, "overlapping routes have incomparable literal segments"));
-        }
-        if (other.operation.id == operation.id) {
-            return std::unexpected(failure(ApiErrorCode::kDuplicateOperation, "operationId is already registered: " + operation.id));
+        if (auto checked = check_endpoint_conflict(endpoint, *path, other, *other_path); !checked) {
+            return checked;
         }
     }
     return {};
@@ -627,15 +655,20 @@ ApiResult<std::string> render_openapi(const ApiInfo& info, std::span<const Endpo
         if (auto checked = text_metadata(*value); !checked) return std::unexpected(std::move(checked.error()));
     }
     std::map<std::string, std::map<std::string, const EndpointSpec*>> paths;
+    std::vector<PathInfo> inspected_paths;
+    inspected_paths.reserve(endpoints.size());
     for (std::size_t i = 0; i < endpoints.size(); ++i) {
         const auto& endpoint = endpoints[i];
-        if (auto checked = validate_endpoint(endpoint, endpoints.first(i)); !checked) {
-            return std::unexpected(std::move(checked.error()));
-        }
-        auto path = inspect_path(endpoint.path);
+        auto path = validate_single_endpoint(endpoint);
         if (!path) return std::unexpected(std::move(path.error()));
+        for (std::size_t j = 0; j < i; ++j) {
+            if (auto checked = check_endpoint_conflict(endpoint, *path, endpoints[j], inspected_paths[j]); !checked) {
+                return std::unexpected(std::move(checked.error()));
+            }
+        }
         const auto [position, inserted] = paths[path->openapi_path].emplace(std::string(method_name(endpoint.method)), &endpoint);
         if (!inserted) return std::unexpected(failure(ApiErrorCode::kRouteConflict, "duplicate document operation: " + position->first));
+        inspected_paths.push_back(std::move(*path));
     }
     std::string output;
     Writer writer{[&](std::string_view fragment) -> json::result<void> {

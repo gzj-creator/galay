@@ -17,8 +17,8 @@
 #include <array>
 #include <bitset>
 #include <cstddef>
-#include <functional>
 #include <memory>
+#include <span>
 #include <string_view>
 #include <sys/uio.h>
 #include <vector>
@@ -274,11 +274,29 @@ namespace galay::http {
         bool has_common_header(CommonHeaderIndex idx) const;
 
         /**
-         * @brief 遍历所有头部字段
-         * @param callback 回调函数，参数为 (key, value)
+         * @brief 遍历所有头部字段（零 std::function 堆分配）
+         * @param callback 回调函数，参数为 (std::string_view key, std::string_view value)
          * @return 无返回值
          */
-        void for_each_header(std::function<void(std::string_view, std::string_view)> callback) const;
+        template<typename Fn>
+        void for_each_header(Fn&& callback) const
+        {
+            if (m_mode == Mode::ServerSide && m_commonHeaderMask != 0) {
+                for (size_t i = 0; i < kCommonHeaderCount; ++i) {
+                    if (const std::string* val = find_common_const(i); val != nullptr) {
+                        callback(common_header_name(static_cast<CommonHeaderIndex>(i)),
+                                 std::string_view(*val));
+                    }
+                }
+            }
+            for (size_t i = 0; i < m_inlineHeaderCount; ++i) {
+                callback(std::string_view(m_inlineHeaders[i].first),
+                         std::string_view(m_inlineHeaders[i].second));
+            }
+            for (const auto& [k, v] : m_overflowHeaders) {
+                callback(std::string_view(k), std::string_view(v));
+            }
+        }
 
     private:
         using Entry = std::pair<std::string, std::string>;
@@ -287,12 +305,50 @@ namespace galay::http {
         static constexpr size_t kInlineUncommonCapacity = 5;
         static constexpr uint8_t kNoCommonSlot = 0xFF;
 
+        static constexpr std::string_view common_header_name(CommonHeaderIndex idx) noexcept
+        {
+            constexpr std::array<std::string_view, kCommonHeaderCount> names = {
+                "host",
+                "content-length",
+                "content-type",
+                "user-agent",
+                "accept",
+                "accept-encoding",
+                "connection",
+                "cache-control",
+                "cookie",
+                "authorization",
+                "if-modified-since",
+                "if-none-match",
+                "referer",
+                "accept-language",
+                "range",
+            };
+            return names[static_cast<size_t>(idx)];
+        }
+
         HeaderPair(const HeaderPair& other) = delete;
         HeaderPair& operator=(const HeaderPair& other) = delete;
 
         std::string& ensure_common_slot(size_t common_idx);
         std::string* find_common_mutable(size_t common_idx) noexcept;
-        const std::string* find_common_const(size_t common_idx) const noexcept;
+        const std::string* find_common_const(size_t common_idx) const noexcept
+        {
+            if (common_idx >= kCommonHeaderCount) {
+                return nullptr;
+            }
+            const uint8_t slot = m_commonSlots[common_idx];
+            if (slot == kNoCommonSlot) {
+                return nullptr;
+            }
+            if (slot < kInlineCommonCapacity) {
+                return &m_inlineCommonValues[slot];
+            }
+            const size_t overflow_idx = static_cast<size_t>(slot) - kInlineCommonCapacity;
+            return overflow_idx < m_overflowCommonValues.size()
+                ? &m_overflowCommonValues[overflow_idx]
+                : nullptr;
+        }
         void erase_common_slot(size_t common_idx) noexcept;
 
         Entry* find_uncommon_mutable(std::string_view key) noexcept;
@@ -435,6 +491,7 @@ namespace galay::http {
          * @return 同 from_string
          */
         std::pair<HttpErrorCode, ssize_t> from_io_vec(const std::vector<iovec>& iovecs);
+        std::pair<HttpErrorCode, ssize_t> from_io_vec(std::span<const iovec> iovecs);
 
         /**
          * @brief 设置请求解析限制
@@ -465,58 +522,10 @@ namespace galay::http {
         HttpRequestHeader& operator=(const HttpRequestHeader&) = delete;
 
         /**
-         * @brief 解析单个字符
-         * @param c 输入字符
-         * @return kNoError 继续解析，其他值表示错误或完成
-         */
-        HttpErrorCode parse_char(char c);
-        /**
          * @brief 提交当前解析中的头部键值对并校验限制
          * @return HttpErrorCode 操作结果
          */
         HttpErrorCode commit_parsed_header_pair();
-        /**
-         * @brief 解析 URI 中的查询参数
-         * @param uri 资源 URI
-         * @return 无返回值
-         */
-        void parse_args(std::string_view uri);
-        /**
-         * @brief URL 解码
-         * @param url 目标 URL
-         * @param convert_plus_to_space 是否把加号解码为空格
-         * @return 处理后的 std::string 结果
-         */
-        std::string convert_from_uri(std::string_view url, bool convert_plus_to_space);
-        /**
-         * @brief URL 编码
-         * @param url 目标 URL
-         * @return 处理后的 std::string 结果
-         */
-        std::string convert_to_uri(std::string&& url) const;
-        /**
-         * @brief 判断是否为十六进制字符
-         * @param c 字符
-         * @param v 值
-         * @return 字符为十六进制数字时返回 true，并通过 v 输出数值；否则返回 false
-         */
-        bool is_hex(char c, int &v);
-        /**
-         * @brief 将 Unicode 码点转为 UTF-8
-         * @param code 非负 Unicode 码点
-         * @param buff 至少可容纳 4 字节的输出缓冲区，不追加字符串终止符
-         * @return 写入的 UTF-8 字节数（1 至 4）；代理项或不小于 0x110000 的码点返回 0
-         */
-        size_t to_utf8(int code, char *buff);
-        /**
-         * @brief 从十六进制字符串解析整数
-         * @param s 输入字符串
-         * @param i 开始索引
-         * @param cnt 字符数量
-         * @param val 值
-         * @return 操作成功时返回 true，否则返回 false
-         */
-        bool from_hex_to_i(const std::string_view &s, size_t i, size_t cnt, int &val);
     private:
         std::string m_uri;                                    ///< 请求 URI
         std::string m_rawTarget;                              ///< 原始已校验请求目标（供反向代理无损转发）
@@ -537,7 +546,6 @@ namespace galay::http {
         HttpVersion m_version = HttpVersion::HttpVersion_1_1; ///< HTTP 版本
         RequestParseState m_parseState = RequestParseState::Method; ///< 解析状态
         CommonHeaderIndex m_currentCommonHeaderIdx = CommonHeaderIndex::NotCommon; ///< 当前解析的常见头部索引
-        bool m_uriDecodeError = false;                        ///< URI 百分号解码是否失败
         bool m_hasContentLength = false;                      ///< 是否已经见过 Content-Length
         bool m_hasHost = false;                               ///< 是否已经见过 Host 头
     };
@@ -649,6 +657,7 @@ namespace galay::http {
          * @return 同 from_string
          */
         std::pair<HttpErrorCode, ssize_t> from_io_vec(const std::vector<iovec>& iovecs);
+        std::pair<HttpErrorCode, ssize_t> from_io_vec(std::span<const iovec> iovecs);
 
         /**
          * @brief 从另一个响应头拷贝内容
@@ -670,12 +679,6 @@ namespace galay::http {
         HttpResponseHeader(const HttpResponseHeader&) = delete;
         HttpResponseHeader& operator=(const HttpResponseHeader&) = delete;
 
-        /**
-         * @brief 解析单个字符
-         * @param c 输入字符
-         * @return kNoError 继续解析，其他值表示错误或完成
-         */
-        HttpErrorCode parse_char(char c);
         /**
          * @brief 提交当前解析中的头部键值对
          * @return HttpErrorCode 操作结果

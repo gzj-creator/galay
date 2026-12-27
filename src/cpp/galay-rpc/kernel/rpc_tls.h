@@ -21,10 +21,9 @@
 
 #if defined(GALAY_SSL_FEATURE_ENABLED)
 #include "../common/rpc_log.h"
-#include "../details/kqueue_listener.h"
+#include "../details/rpc_server_core.h"
 #include "../protoc/rpc_error.h"
 #include "../protoc/rpc_message.h"
-#include "../utils/runtime_compat.h"
 #include "rpc_call.h"
 #include "rpc_interceptor.h"
 #include "rpc_server.h"
@@ -33,18 +32,14 @@
 #include "../../galay-kernel/async/async_dns.h"
 #include "../../galay-kernel/async/async_mutex.h"
 #include "../../galay-kernel/async/async_tcp.h"
-#include "../../galay-kernel/common/sleep.hpp"
 #include "../../galay-kernel/core/runtime.h"
-#include <cerrno>
 #include "../../galay-ssl/async/ssl_socket.h"
 #include "../../galay-ssl/ssl/ssl_context.h"
 
-#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
 #include <type_traits>
-#include <netinet/in.h>
 #include <sys/socket.h>
 #endif
 
@@ -805,44 +800,31 @@ private:
 
 class RpcTlsServer {
 public:
-    static constexpr size_t kMaxRegisteredServices = RpcServer::kMaxRegisteredServices;
+    static constexpr size_t kMaxRegisteredServices =
+        detail::RpcServiceRegistry::kMaxRegisteredServices;
 
     RpcTlsServer(RpcServerConfig config, RpcTlsConfig tls_config)
         : m_config(std::move(config))
         , m_tls_config(std::move(tls_config))
-        , m_runtime(RuntimeBuilder()
-                        .io_scheduler_count(resolve_io_scheduler_count(m_config.io_scheduler_count))
-                        .parallel_scheduler_count(m_config.parallel_scheduler_count)
-                        .apply_affinity(m_config.affinity)
-                        .build()) {}
+        , m_core(m_config.io_scheduler_count,
+                 m_config.parallel_scheduler_count,
+                 m_config.affinity) {}
 
     RpcTlsServer(const RpcTlsServer&) = delete;
     RpcTlsServer& operator=(const RpcTlsServer&) = delete;
     ~RpcTlsServer() { stop(); }
 
     std::expected<void, RpcError> register_service(RpcService& service) {
-        if (m_running.load(std::memory_order_acquire)) {
-            return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest,
-                                            "Cannot register RPC service after server start"));
-        }
-        if (service.name().empty()) {
-            return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest, "RPC service name is empty"));
-        }
-        RpcService** slot = find_service_slot(service.name());
-        if (slot == nullptr) {
-            return std::unexpected(RpcError(RpcErrorCode::kResourceExhausted,
-                                            "RPC service registry capacity exceeded"));
-        }
-        if (*slot != nullptr) {
-            return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest, "Duplicate RPC service name"));
-        }
-        *slot = &service;
-        return {};
+        return m_services.register_service(service, is_running());
     }
 
     std::expected<void, RpcError> start() {
-        if (m_running.load(std::memory_order_acquire)) {
+        if (is_running()) {
             return {};
+        }
+        if (m_core.has_active_tasks()) {
+            return std::unexpected(
+                RpcError(RpcErrorCode::kUnavailable, "RPC server shutdown is in progress"));
         }
         auto ctx_res = tls_detail::make_tls_context(galay::ssl::SslMethod::TLS_Server, m_tls_config);
         if (!ctx_res) {
@@ -850,368 +832,38 @@ public:
         }
         m_ssl_ctx.emplace(std::move(*ctx_res));
 
-        if (auto rt_res = m_runtime.start(); !rt_res) {
-            return std::unexpected(RpcError(RpcErrorCode::kInternalError, rt_res.error().message()));
-        }
-        auto fail_start = [&](RpcError err) -> std::expected<void, RpcError> {
-            m_runtime.stop();
-            return std::unexpected(std::move(err));
-        };
-
-        auto resolved_host = galay::kernel::resolve_host_sync(
-            m_config.host, m_config.port, IPType::AUTO);
-        if (!resolved_host.has_value()) {
-            return fail_start(RpcError::from(resolved_host.error(), RpcErrorCode::kInvalidRequest));
-        }
-        const IPType bind_ip_type = resolved_host->is_ipv6() ? IPType::IPV6 : IPType::IPV4;
-
-        auto create_listener = [&](bool reuse_port) -> std::expected<AsyncTcpSocket, RpcError> {
-            auto listener_res = AsyncTcpSocket::create(bind_ip_type);
-            if (!listener_res) {
-                return std::unexpected(RpcError::from(listener_res.error()));
-            }
-            auto sock = std::move(*listener_res);
-            if (auto r = sock.option().handle_reuse_addr(); !r) {
-                return std::unexpected(RpcError::from(r.error()));
-            }
-            if (reuse_port) {
-                if (auto r = sock.option().handle_reuse_port(); !r) {
-                    return std::unexpected(RpcError::from(r.error()));
-                }
-            }
-            if (auto r = sock.option().handle_non_block(); !r) {
-                return std::unexpected(RpcError::from(r.error()));
-            }
-            if (auto r = sock.bind(*resolved_host); !r) {
-                return std::unexpected(RpcError::from(r.error()));
-            }
-            if (auto r = sock.listen(m_config.backlog); !r) {
-                return std::unexpected(RpcError::from(r.error()));
-            }
-            return sock;
-        };
-
-        auto query_bound_port = [&](int fd) -> uint16_t {
-            sockaddr_storage bound_addr{};
-            socklen_t addr_len = sizeof(bound_addr);
-            if (::getsockname(fd, reinterpret_cast<sockaddr*>(&bound_addr), &addr_len) == 0) {
-                if (bound_addr.ss_family == AF_INET) {
-                    return rpc_ntohs(reinterpret_cast<const sockaddr_in*>(&bound_addr)->sin_port);
-                }
-                if (bound_addr.ss_family == AF_INET6) {
-                    return rpc_ntohs(reinterpret_cast<const sockaddr_in6*>(&bound_addr)->sin6_port);
-                }
-            }
-            return m_config.port;
-        };
-
-#if defined(__linux__)
-        const size_t io_count = m_runtime.get_io_scheduler_count();
-        if (m_config.port != 0 && io_count > 1) {
-            std::vector<AsyncTcpSocket> listeners;
-            listeners.reserve(io_count);
-            bool reuseport_ok = true;
-            for (size_t i = 0; i < io_count; ++i) {
-                auto sock = create_listener(true);
-                if (!sock.has_value()) {
-                    reuseport_ok = false;
-                    break;
-                }
-                listeners.push_back(std::move(*sock));
-            }
-            if (reuseport_ok) {
-                m_bound_port = query_bound_port(listeners.front().handle().fd);
-                {
-                    FdSpinGuard lock(m_fd_lock);
-                    m_listener_fds.clear();
-                    m_listener_fds.reserve(io_count);
-                    for (const auto& l : listeners) {
-                        m_listener_fds.push_back(l.handle().fd);
-                    }
-                    m_client_fds.clear();
-                    m_running.store(true, std::memory_order_release);
-                }
-                for (size_t i = 0; i < io_count; ++i) {
-                    auto* scheduler = m_runtime.get_io_scheduler(i);
-                    m_active_tasks.fetch_add(1, std::memory_order_acq_rel);
-                    if (scheduler == nullptr ||
-                        !schedule_task(scheduler, accept_loop(std::move(listeners[i]), scheduler, true))) {
-                        release_active_task();
-                        request_stop();
-                        drain_active_tasks();
-                        return fail_start(
-                            RpcError(RpcErrorCode::kInternalError, "Failed to schedule TLS accept loop"));
-                    }
-                }
-                return {};
-            }
-        }
-#endif
-
-        auto listener_res = create_listener(false);
-        if (!listener_res.has_value()) {
-            return fail_start(listener_res.error());
-        }
-        auto listener = std::move(*listener_res);
-#ifdef USE_KQUEUE
-        auto prepared = m_listener_stop.prepare_accept(m_runtime, listener, m_active_tasks);
-        if (!prepared) {
-            return fail_start(std::move(prepared.error()));
-        }
-        auto* scheduler = *prepared;
-#endif
-        m_bound_port = query_bound_port(listener.handle().fd);
-
-        {
-            FdSpinGuard lock(m_fd_lock);
-#ifndef USE_KQUEUE
-            m_listener_fds.clear();
-            m_listener_fds.push_back(listener.handle().fd);
-#endif
-            m_client_fds.clear();
-            m_running.store(true, std::memory_order_release);
-        }
-
-#ifndef USE_KQUEUE
-        auto* scheduler = m_runtime.get_next_io_scheduler();
-        m_active_tasks.fetch_add(1, std::memory_order_acq_rel);
-#endif
-        if (scheduler == nullptr ||
-            !schedule_task(scheduler, accept_loop(std::move(listener), nullptr, true))) {
-            release_active_task();
-            request_stop();
-            return fail_start(RpcError(RpcErrorCode::kInternalError, "Failed to schedule TLS accept loop"));
-        }
-        return {};
+        return m_core.start(
+            m_config.host,
+            m_config.port,
+            m_config.backlog,
+            "tls-server",
+            [this](GHandle handle, Scheduler* scheduler, bool pre_counted) {
+                return handle_tls_connection(handle, scheduler, pre_counted);
+            });
     }
 
     bool request_stop() noexcept {
-        bool should_stop = false;
-        {
-            FdSpinGuard lock(m_fd_lock);
-            should_stop = m_running.exchange(false, std::memory_order_acq_rel);
-            if (should_stop) {
-                shutdown_tracked_fds_locked();
-            }
-        }
-        if (should_stop) {
-            m_active_tasks.notify_all();
-        }
-        return should_stop;
+        return m_core.request_stop();
     }
 
     void stop() {
-        (void)request_stop(); // 状态切换后继续根据执行线程决定是否同步排空
-        if (is_on_server_runtime_thread()) {
-            return;
-        }
-        if (!m_running.load(std::memory_order_acquire)) {
-            drain_active_tasks();
-            m_runtime.stop();
-        }
+        m_core.stop("tls-server", m_config.port);
     }
 
-    [[nodiscard]] bool is_running() const noexcept { return m_running.load(std::memory_order_acquire); }
-    [[nodiscard]] uint16_t bound_port() const noexcept { return m_bound_port; }
-    Runtime& runtime() noexcept { return m_runtime; }
+    [[nodiscard]] bool is_running() const noexcept { return m_core.is_running(); }
+    [[nodiscard]] uint16_t bound_port() const noexcept { return m_core.bound_port(); }
+    Runtime& runtime() noexcept { return m_core.runtime(); }
+    [[nodiscard]] std::optional<RpcError> last_error() const noexcept { return m_core.last_error(); }
 
 private:
-    static constexpr uint64_t kFnvOffset = 1469598103934665603ull;
-    static constexpr uint64_t kFnvPrime = 1099511628211ull;
-    static constexpr size_t kInvalidSlot = std::numeric_limits<size_t>::max();
-
-    struct FdSpinGuard {
-        std::atomic_flag& flag;
-        explicit FdSpinGuard(std::atomic_flag& f) noexcept : flag(f) {
-            while (flag.test_and_set(std::memory_order_acquire)) {
-                tls_detail::spin_pause();
-            }
-        }
-        ~FdSpinGuard() { flag.clear(std::memory_order_release); }
-        FdSpinGuard(const FdSpinGuard&) = delete;
-        FdSpinGuard& operator=(const FdSpinGuard&) = delete;
-    };
-
-    class ClientFdGuard {
-    public:
-        ClientFdGuard(RpcTlsServer& server, int fd) : m_server(&server) {
-            FdSpinGuard lock(server.m_fd_lock);
-            if (!server.m_running.load(std::memory_order_acquire)) {
-                return;
-            }
-            for (size_t i = 0; i < server.m_client_fds.size(); ++i) {
-                if (server.m_client_fds[i] < 0) {
-                    server.m_client_fds[i] = fd;
-                    m_slot = i;
-                    return;
-                }
-            }
-            m_slot = server.m_client_fds.size();
-            server.m_client_fds.push_back(fd);
-        }
-        ClientFdGuard(const ClientFdGuard&) = delete;
-        ClientFdGuard& operator=(const ClientFdGuard&) = delete;
-        ~ClientFdGuard() { release(); }
-
-        [[nodiscard]] bool active() const noexcept { return m_slot != kInvalidSlot; }
-
-        void release() noexcept {
-            const size_t slot = std::exchange(m_slot, kInvalidSlot);
-            if (slot != kInvalidSlot && m_server != nullptr) {
-                FdSpinGuard lock(m_server->m_fd_lock);
-                if (slot < m_server->m_client_fds.size()) {
-                    m_server->m_client_fds[slot] = -1;
-                }
-            }
-        }
-
-    private:
-        RpcTlsServer* m_server = nullptr;
-        size_t m_slot = kInvalidSlot;
-    };
-
-    RpcService** find_service_slot(std::string_view name) noexcept {
-        uint64_t h = kFnvOffset;
-        for (unsigned char ch : name) {
-            h ^= static_cast<uint64_t>(ch);
-            h *= kFnvPrime;
-        }
-        const size_t initial = static_cast<size_t>(h % kMaxRegisteredServices);
-        for (size_t probe = 0; probe < m_services.size(); ++probe) {
-            RpcService*& slot = m_services[(initial + probe) % m_services.size()];
-            if (slot == nullptr || slot->name() == name) {
-                return &slot;
-            }
-        }
-        return nullptr;
+    std::expected<RpcMethodHandler*, RpcErrorCode> resolve_method(const RpcRequest& req) const noexcept {
+        return m_services.resolve_method_handler(req);
     }
 
-    std::expected<RpcMethodHandler*, RpcErrorCode> resolve_method(const RpcRequest& req) {
-        RpcService** slot = find_service_slot(req.service_name());
-        if (slot == nullptr || *slot == nullptr) {
-            return std::unexpected(RpcErrorCode::kServiceNotFound);
-        }
-        auto* handler = (*slot)->find_method(req.method_name(), req.call_mode());
-        return handler != nullptr ? std::expected<RpcMethodHandler*, RpcErrorCode>(handler)
-                                  : std::unexpected(RpcErrorCode::kMethodNotFound);
-    }
-
-    void shutdown_tracked_fds_locked() noexcept {
-#ifdef USE_KQUEUE
-        m_listener_stop.request_close();
-#else
-        for (int fd : m_listener_fds) {
-            tls_detail::shutdown_raw_fd(fd, "server-listener");
-        }
-        m_listener_fds.clear();
-#endif
-        for (int& fd : m_client_fds) {
-            tls_detail::shutdown_raw_fd(std::exchange(fd, -1), "server-client");
-        }
-    }
-
-    struct ActiveTaskGuard {
-        std::atomic<size_t>& counter;
-        ActiveTaskGuard(std::atomic<size_t>& c, bool pre_counted) noexcept
-            : counter(c)
-        {
-            if (!pre_counted) {
-                counter.fetch_add(1, std::memory_order_acq_rel);
-            }
-        }
-        ~ActiveTaskGuard() {
-            if (counter.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                counter.notify_all();
-            }
-        }
-    };
-
-    bool is_on_server_runtime_thread() noexcept {
-        if (galay::kernel::detail::current_runtime() == &m_runtime) {
-            return true;
-        }
-        auto* cur = galay::kernel::detail::current_scheduler();
-        if (cur == nullptr) {
-            return false;
-        }
-        const size_t io_count = m_runtime.get_io_scheduler_count();
-        for (size_t i = 0; i < io_count; ++i) {
-            if (m_runtime.get_io_scheduler(i) == cur) {
-                return true;
-            }
-        }
-        const size_t parallel_count = m_runtime.get_parallel_scheduler_count();
-        for (size_t i = 0; i < parallel_count; ++i) {
-            if (m_runtime.get_parallel_scheduler(i) == cur) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    void release_active_task() noexcept {
-        if (m_active_tasks.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-            m_active_tasks.notify_all();
-        }
-    }
-
-    void drain_active_tasks() noexcept {
-        size_t active = m_active_tasks.load(std::memory_order_acquire);
-        while (active > 0) {
-            m_active_tasks.wait(active, std::memory_order_acquire);
-            active = m_active_tasks.load(std::memory_order_acquire);
-        }
-    }
-
-    Task<void> accept_loop(AsyncTcpSocket listener,
-                           Scheduler* pinned_scheduler,
-                           bool pre_counted = false) {
-        ActiveTaskGuard task_guard{m_active_tasks, pre_counted};
-        while (m_running.load(std::memory_order_acquire)) {
-            Host client_host;
-            auto acc = co_await listener.accept(&client_host);
-            if (!acc) {
-                if (!m_running.load(std::memory_order_acquire)) {
-                    break;
-                }
-                const uint32_t sys_err = static_cast<uint32_t>(acc.error().code() >> 32);
-                if (sys_err == EBADF || sys_err == EINVAL || sys_err == ENOTSOCK) {
-                    break;
-                }
-                if (sys_err == EMFILE || sys_err == ENFILE || sys_err == ENOMEM || sys_err == ENOBUFS) {
-                    co_await galay::kernel::sleep(std::chrono::milliseconds(10));
-                }
-                continue;
-            }
-            if (!m_running.load(std::memory_order_acquire)) {
-                AsyncTcpSocket rejected(*acc);
-                co_await tls_detail::close_tcp_socket_logged(rejected, "accept-after-stop");
-                break;
-            }
-            auto* scheduler = pinned_scheduler != nullptr
-                ? pinned_scheduler
-                : m_runtime.get_next_io_scheduler();
-            m_active_tasks.fetch_add(1, std::memory_order_acq_rel);
-            if (scheduler == nullptr || !schedule_task(scheduler, handle_tls_connection(*acc, true))) {
-                release_active_task();
-                AsyncTcpSocket fallback(*acc);
-                co_await tls_detail::close_tcp_socket_logged(fallback, "accept-schedule-fail");
-            }
-        }
-#ifdef USE_KQUEUE
-        if (listener.handle() != GHandle::invalid()) {
-            if (auto closed = co_await CloseAwaitable(listener.controller()); !closed) {
-                RPC_LOG_WARN("[tls] [listener] [close-fail]", "error={}", closed.error().message());
-            }
-        }
-#else
-        co_await tls_detail::close_tcp_socket_logged(listener, "accept-loop-exit");
-#endif
-        co_return;
-    }
-
-    Task<void> handle_tls_connection(GHandle accepted_handle, bool pre_counted = false) {
-        ActiveTaskGuard task_guard{m_active_tasks, pre_counted};
+    Task<void> handle_tls_connection(GHandle accepted_handle,
+                                     Scheduler* /*scheduler*/ = nullptr,
+                                     bool pre_counted = false) {
+        detail::RpcServerCore::ActiveTaskGuard task_guard{m_core.active_tasks(), pre_counted};
         galay::ssl::SslSocket sock(&*m_ssl_ctx, accepted_handle);
         if (!sock.is_valid()) {
             AsyncTcpSocket fallback(accepted_handle);
@@ -1229,71 +881,72 @@ private:
             }
         }
 
+        detail::RpcServerCore::TrackedFd fd_guard(m_core.find_running_fd_lane(), sock.handle().fd);
+        if (!fd_guard.active()) {
+            co_await tls_detail::close_ssl_socket_logged(sock, "server-stopped", false);
+            co_return;
+        }
+
         bool handshaked = false;
-        {
-            ClientFdGuard fd_guard(*this, sock.handle().fd);
-            if (fd_guard.active()) {
-                if (auto hs = co_await sock.handshake(); hs.has_value()) {
-                    handshaked = true;
-                    std::vector<char> body_buf;
-                    std::vector<char> write_buf;
-                    while (m_running.load(std::memory_order_acquire)) {
-                        auto frame_res = tls_detail::unwrap_task(co_await tls_detail::read_rpc_frame(sock, body_buf));
-                        if (!frame_res.has_value()) {
-                            break;
-                        }
-                        const RpcHeader& header = *frame_res;
-                        if (header.m_type == static_cast<uint8_t>(RpcMessageType::HEARTBEAT)) {
-                            if (!tls_detail::unwrap_task(
-                                    co_await tls_detail::write_heartbeat_frame(sock, header.m_request_id))) {
-                                break;
-                            }
-                            continue;
-                        }
-
-                        RpcRequest request;
-                        request.request_id(header.m_request_id);
-                        request.call_mode(rpc_decode_call_mode(header.m_flags));
-                        request.end_of_stream(rpc_is_end_stream(header.m_flags));
-                        if (!request.deserialize_body(body_buf.data(), body_buf.size(),
-                                                      (header.m_reserved & RPC_RESERVED_METADATA) != 0)) {
-                            break;
-                        }
-
-                        RpcResponse response;
-                        response.reset(request.request_id(), request.call_mode(), true, RpcErrorCode::kOk);
-
-                        std::optional<RpcError> rejected;
-                        if (m_config.interceptor) {
-                            if (auto decision = m_config.interceptor(request); !decision) {
-                                rejected.emplace(std::move(decision.error()));
-                            }
-                        }
-                        if (rejected.has_value()) {
-                            response.error_code(rejected->code());
-                            response.payload(rejected->message().data(), rejected->message().size());
-                        } else if (auto handler = resolve_method(request); !handler) {
-                            response.error_code(handler.error());
-                        } else {
-                            RpcContext ctx(request, response);
-                            co_await (**handler)(ctx);
-                        }
-
-                        if (!tls_detail::unwrap_task(co_await tls_detail::write_rpc_message(sock, response, write_buf))) {
-                            break;
-                        }
+        if (auto hs = co_await sock.handshake(); hs.has_value()) {
+            handshaked = true;
+            std::vector<char> body_buf;
+            std::vector<char> write_buf;
+            while (is_running()) {
+                auto frame_res = tls_detail::unwrap_task(co_await tls_detail::read_rpc_frame(sock, body_buf));
+                if (!frame_res.has_value()) {
+                    break;
+                }
+                const RpcHeader& header = *frame_res;
+                if (header.m_type == static_cast<uint8_t>(RpcMessageType::HEARTBEAT)) {
+                    if (!tls_detail::unwrap_task(
+                            co_await tls_detail::write_heartbeat_frame(sock, header.m_request_id))) {
+                        break;
                     }
-                    if (handshaked && m_running.load(std::memory_order_acquire)) {
-                        if (auto sd_res = co_await sock.shutdown(); !sd_res) {
-                            RPC_LOG_DEBUG("[tls] [shutdown] [skip]",
-                                          "stage=server-conn-exit reason={}",
-                                          sd_res.error().message());
-                        }
+                    continue;
+                }
+
+                RpcRequest request;
+                request.request_id(header.m_request_id);
+                request.call_mode(rpc_decode_call_mode(header.m_flags));
+                request.end_of_stream(rpc_is_end_stream(header.m_flags));
+                if (!request.deserialize_body(body_buf.data(), body_buf.size(),
+                                              (header.m_reserved & RPC_RESERVED_METADATA) != 0)) {
+                    break;
+                }
+
+                RpcResponse response;
+                response.reset(request.request_id(), request.call_mode(), true, RpcErrorCode::kOk);
+
+                std::optional<RpcError> rejected;
+                if (m_config.interceptor) {
+                    if (auto decision = m_config.interceptor(request); !decision) {
+                        rejected.emplace(std::move(decision.error()));
                     }
                 }
-                fd_guard.release();
+                if (rejected.has_value()) {
+                    response.error_code(rejected->code());
+                    response.payload(rejected->message().data(), rejected->message().size());
+                } else if (auto handler = resolve_method(request); !handler) {
+                    response.error_code(handler.error());
+                } else {
+                    RpcContext ctx(request, response);
+                    co_await (**handler)(ctx);
+                }
+
+                if (!tls_detail::unwrap_task(co_await tls_detail::write_rpc_message(sock, response, write_buf))) {
+                    break;
+                }
+            }
+            if (handshaked && is_running()) {
+                if (auto sd_res = co_await sock.shutdown(); !sd_res) {
+                    RPC_LOG_DEBUG("[tls] [shutdown] [skip]",
+                                  "stage=server-conn-exit reason={}",
+                                  sd_res.error().message());
+                }
             }
         }
+        fd_guard.release();
 
         if (auto cl_res = co_await sock.close(); !cl_res) {
             RPC_LOG_DEBUG("[tls] [close] [fail]",
@@ -1305,19 +958,9 @@ private:
 
     RpcServerConfig m_config;
     RpcTlsConfig m_tls_config;
-    std::optional<galay::ssl::SslContext> m_ssl_ctx; // 先于 m_runtime 声明，确保 m_runtime 先销毁挂起协程
-    std::array<RpcService*, kMaxRegisteredServices> m_services{};
-    std::atomic_flag m_fd_lock = ATOMIC_FLAG_INIT;
-#ifdef USE_KQUEUE
-    detail::KqueueListenerStop m_listener_stop;
-#else
-    std::vector<int> m_listener_fds;
-#endif
-    std::vector<int> m_client_fds;
-    std::atomic<bool> m_running{false};
-    std::atomic<size_t> m_active_tasks{0};
-    uint16_t m_bound_port = 0;
-    Runtime m_runtime; // 最后声明，确保析构时最先停止并销毁所有挂起协程
+    detail::RpcServiceRegistry m_services;
+    std::optional<galay::ssl::SslContext> m_ssl_ctx; // 先于 m_core 声明，确保 m_core.runtime() 先排空销毁挂起协程
+    detail::RpcServerCore m_core;
 };
 
 #endif // GALAY_SSL_FEATURE_ENABLED

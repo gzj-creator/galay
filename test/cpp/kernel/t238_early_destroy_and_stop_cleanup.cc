@@ -756,6 +756,54 @@ bool verify_p1_kernel_regressions()
             co_return false;
         }
 
+        // R1-09: Arm TCP multishot accept + stream recv on owner scheduler, drop sockets via RAII
+        // without calling co_await close() or SO_REUSEADDR, and verify immediate port release.
+        uint16_t tcp_bound_port = 0;
+        {
+            galay::async::AsyncTcpSocket tcp_listener;
+            (void)tcp_listener.option().handle_non_block();
+            if (!tcp_listener.bind(Host(IPType::IPV4, "127.0.0.1", 0)) ||
+                !tcp_listener.listen(16)) {
+                co_return false;
+            }
+            sockaddr_in addr{};
+            socklen_t len = sizeof(addr);
+            if (::getsockname(tcp_listener.handle().fd, reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
+                co_return false;
+            }
+            tcp_bound_port = ntohs(addr.sin_port);
+
+            Host peer_host;
+            auto timed_accept = co_await tcp_listener.accept(&peer_host).timeout(5ms);
+            if (timed_accept.has_value()) {
+                co_return false;
+            }
+
+            int stream_sv[2]{-1, -1};
+            if (test_socket_pair(stream_sv) != 0) {
+                co_return false;
+            }
+            {
+                galay::async::AsyncTcpSocket armed_stream(GHandle{stream_sv[0]});
+                char sbuf[16]{};
+                (void)co_await armed_stream.recv(sbuf, sizeof(sbuf)).timeout(5ms);
+                // RAII drop of armed_stream on owner scheduler without explicit close()
+            }
+            ::close(stream_sv[1]);
+            // RAII drop of tcp_listener on owner scheduler without explicit close()
+        }
+
+        co_await sleep(5ms);
+        galay::async::AsyncTcpSocket tcp_rebind;
+        (void)tcp_rebind.option().handle_non_block();
+        const bool tcp_rebound =
+            tcp_rebind.bind(Host(IPType::IPV4, "127.0.0.1", tcp_bound_port)).has_value();
+        (void)co_await tcp_rebind.close();
+        if (!tcp_rebound) {
+            std::cerr << "[T238][R1-09] TCP port still pinned after owner-scheduler AsyncTcpSocket RAII drop\n";
+            co_return false;
+        }
+
         // Non-socket fd without O_NONBLOCK (e.g. blocking pipe with 256 KiB write > pipe buffer)
         // must fail fast instead of blocking the reactor thread in try_immediate_send(::write)
         {

@@ -15,10 +15,10 @@
 #include "../kernel/ws_reader.h"
 #include "../kernel/ws_writer.h"
 #include "../server/ws_upgrade.h"
+#include "../utils/ws_helper.h"
 #include "ws_url.h"
 #include "../../galay-http/protoc/http_response.h"
 #include "../../galay-http/builder/http_builder.h"
-#include "../../galay-utils/buffer/bytes.hpp"
 #include "../kernel/ws_ring_buffer.h"
 #include "../../galay-kernel/async/async_tcp.h"
 #include "../../galay-kernel/core/awaitable.h"
@@ -43,12 +43,6 @@
 namespace galay::websocket
 {
 
-using namespace galay::async;
-using namespace galay::kernel;
-using ::galay::utils::Bytes;
-using ::galay::utils::RingBuffer;
-using namespace galay::http;
-
 template<typename SocketType,
          RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 class WsSessionImpl;
@@ -59,17 +53,18 @@ class WsSessionUpgraderImpl;
 
 namespace detail {
 template<typename SocketType,
-         RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector,
-         bool IsSsl = is_ssl_socket_v<SocketType>>
-class WsSessionUpgradeOperation;
-template<typename SocketType,
          RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 struct WsSessionTcpUpgradeFlow;
 #ifdef GALAY_SSL_FEATURE_ENABLED
 template<typename SocketType,
          RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 struct WsSessionSslUpgradeState;
+template<typename SocketType,
+         RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
+struct WsSessionSslUpgradeMachine;
 #endif
+template<typename SocketType, RingBufferBackendStrategy Strategy>
+auto build_upgrade_operation(WsSessionUpgraderImpl<SocketType, Strategy>* upgrader);
 }
 
 /**
@@ -97,13 +92,13 @@ public:
      * @return 可以 co_await 的 operation 对象
      */
     auto operator()() {
-        return detail::WsSessionUpgradeOperation<SocketType, Strategy>(this);
+        return detail::build_upgrade_operation(this);
     }
 
-    friend class detail::WsSessionUpgradeOperation<SocketType, Strategy, false>;
     friend struct detail::WsSessionTcpUpgradeFlow<SocketType, Strategy>;
+    friend auto detail::build_upgrade_operation<SocketType, Strategy>(
+        WsSessionUpgraderImpl<SocketType, Strategy>*);
 #ifdef GALAY_SSL_FEATURE_ENABLED
-    friend class detail::WsSessionUpgradeOperation<SocketType, Strategy, true>;
     friend struct detail::WsSessionSslUpgradeState<SocketType, Strategy>;
 #endif
 
@@ -112,49 +107,6 @@ private:
 };
 
 namespace detail {
-
-inline std::string_view trim_ws_header_ascii(std::string_view value) noexcept {
-    size_t begin = 0;
-    size_t end = value.size();
-    while (begin < end && std::isspace(static_cast<unsigned char>(value[begin]))) {
-        ++begin;
-    }
-    while (end > begin && std::isspace(static_cast<unsigned char>(value[end - 1]))) {
-        --end;
-    }
-    return value.substr(begin, end - begin);
-}
-
-inline bool equals_ws_ascii_ci(std::string_view lhs, std::string_view rhs) noexcept {
-    if (lhs.size() != rhs.size()) {
-        return false;
-    }
-    for (size_t i = 0; i < lhs.size(); ++i) {
-        if (std::tolower(static_cast<unsigned char>(lhs[i])) !=
-            std::tolower(static_cast<unsigned char>(rhs[i]))) {
-            return false;
-        }
-    }
-    return true;
-}
-
-inline bool ws_header_contains_token_ci(std::string_view raw,
-                                        std::string_view expected_token) noexcept {
-    size_t pos = 0;
-    while (pos < raw.size()) {
-        const size_t comma = raw.find(',', pos);
-        const size_t end = (comma == std::string_view::npos) ? raw.size() : comma;
-        const std::string_view token = trim_ws_header_ascii(raw.substr(pos, end - pos));
-        if (!token.empty() && equals_ws_ascii_ci(token, expected_token)) {
-            return true;
-        }
-        if (comma == std::string_view::npos) {
-            break;
-        }
-        pos = comma + 1;
-    }
-    return false;
-}
 
 inline std::string format_ws_host_header(const WsUrl& url) {
     std::string host_part = url.host;
@@ -171,7 +123,7 @@ inline std::string format_ws_host_header(const WsUrl& url) {
 
 inline std::string build_ws_upgrade_request_string(const WsUrl& url, std::string& out_ws_key) {
     out_ws_key = generate_web_socket_key();
-    auto request = Http1_1RequestBuilder::get(url.path)
+    auto request = galay::http::Http1_1RequestBuilder::get(url.path)
         .header("Host", format_ws_host_header(url))
         .header("Upgrade", "websocket")
         .header("Connection", "Upgrade")
@@ -182,187 +134,52 @@ inline std::string build_ws_upgrade_request_string(const WsUrl& url, std::string
 }
 
 inline std::optional<WsError> validate_ws_upgrade_response_headers(
-    HttpResponse& response,
-    const std::string& ws_key) {
-    if (response.header().version() != HttpVersion::HttpVersion_1_1) {
+    galay::http::HttpResponse& response,
+    std::string_view ws_key) {
+    if (response.header().version() != galay::http::HttpVersion::HttpVersion_1_1) {
         return WsError(kWsUpgradeFailed, "Invalid HTTP version in upgrade response");
     }
-    if (response.header().code() != HttpStatusCode::SwitchingProtocol_101) {
+    if (response.header().code() != galay::http::HttpStatusCode::SwitchingProtocol_101) {
         return WsError(
             kWsUpgradeFailed,
             "Upgrade failed with status " +
                 std::to_string(static_cast<int>(response.header().code())));
     }
-    auto& headers = response.header().header_pairs();
-    if (!headers.has_key("Upgrade") ||
-        !ws_header_contains_token_ci(headers.get_value("Upgrade"), "websocket")) {
+    const auto& headers = response.header().header_pairs();
+    const auto* upgrade = headers.get_value_ptr("Upgrade");
+    if (upgrade == nullptr || !ws_header_contains_token_ci(*upgrade, "websocket")) {
         return WsError(kWsUpgradeFailed, "Missing or invalid Upgrade header");
     }
-    if (!headers.has_key("Connection") ||
-        !ws_header_contains_token_ci(headers.get_value("Connection"), "upgrade")) {
+    const auto* connection = headers.get_value_ptr("Connection");
+    if (connection == nullptr || !ws_header_contains_token_ci(*connection, "upgrade")) {
         return WsError(kWsUpgradeFailed, "Missing or invalid Connection header");
     }
-    if (!headers.has_key("Sec-WebSocket-Accept")) {
+    const auto* raw_accept_key = headers.get_value_ptr("Sec-WebSocket-Accept");
+    if (raw_accept_key == nullptr) {
         return WsError(kWsUpgradeFailed, "Missing Sec-WebSocket-Accept header");
     }
-    const std::string raw_accept_key = headers.get_value("Sec-WebSocket-Accept");
-    if (trim_ws_header_ascii(raw_accept_key) != WsUpgrade::generate_accept_key(ws_key)) {
+    if (trim_ws_header_ascii(*raw_accept_key) != WsUpgrade::generate_accept_key(ws_key)) {
         return WsError(kWsUpgradeFailed, "Invalid Sec-WebSocket-Accept value");
     }
-    if (headers.has_key("Sec-WebSocket-Extensions") &&
-        !trim_ws_header_ascii(headers.get_value("Sec-WebSocket-Extensions")).empty()) {
+    if (const auto* ext = headers.get_value_ptr("Sec-WebSocket-Extensions");
+        ext != nullptr && !trim_ws_header_ascii(*ext).empty()) {
         return WsError(kWsUpgradeFailed, "Unsolicited Sec-WebSocket-Extensions header");
     }
-    if (headers.has_key("Sec-WebSocket-Protocol") &&
-        !trim_ws_header_ascii(headers.get_value("Sec-WebSocket-Protocol")).empty()) {
+    if (const auto* proto = headers.get_value_ptr("Sec-WebSocket-Protocol");
+        proto != nullptr && !trim_ws_header_ascii(*proto).empty()) {
         return WsError(kWsUpgradeFailed, "Unsolicited Sec-WebSocket-Protocol header");
     }
     return std::nullopt;
 }
-
-template<typename Derived, typename InnerOperation>
-class WsSessionUpgradeAwaitableBase
-    : public SequenceAwaitableBase
-    , public galay::kernel::TimeoutMethods<Derived>
-{
-public:
-    using ResultType = std::expected<bool, WsError>;
-    using result_type = ResultType;
-
-    explicit WsSessionUpgradeAwaitableBase(IOController* controller, bool already_upgraded)
-        : SequenceAwaitableBase(controller)
-        , m_result(true)
-        , m_ready(already_upgraded) {}
-
-    ~WsSessionUpgradeAwaitableBase() {
-        cleanup_inner_if_armed();
-    }
-
-    WsSessionUpgradeAwaitableBase(const WsSessionUpgradeAwaitableBase&) = delete;
-    WsSessionUpgradeAwaitableBase& operator=(const WsSessionUpgradeAwaitableBase&) = delete;
-
-    WsSessionUpgradeAwaitableBase(WsSessionUpgradeAwaitableBase&& other) noexcept
-        : SequenceAwaitableBase(std::move(other))
-        , galay::kernel::TimeoutMethods<Derived>(std::move(other))
-        , m_result(std::move(other.m_result))
-        , m_inner_operation(std::move(other.m_inner_operation))
-        , m_ready(other.m_ready)
-        , m_inner_armed(std::exchange(other.m_inner_armed, false))
-        , m_inner_completed(std::exchange(other.m_inner_completed, false)) {}
-
-    WsSessionUpgradeAwaitableBase& operator=(WsSessionUpgradeAwaitableBase&& other) noexcept {
-        if (this != &other) {
-            cleanup_inner_if_armed();
-            m_inner_operation.reset();
-            SequenceAwaitableBase::operator=(std::move(other));
-            galay::kernel::TimeoutMethods<Derived>::operator=(std::move(other));
-            m_result = std::move(other.m_result);
-            m_inner_operation = std::move(other.m_inner_operation);
-            m_ready = other.m_ready;
-            m_inner_armed = std::exchange(other.m_inner_armed, false);
-            m_inner_completed = std::exchange(other.m_inner_completed, false);
-        }
-        return *this;
-    }
-
-    bool await_ready() noexcept {
-        return m_ready || (m_inner_operation != nullptr && m_inner_operation->await_ready());
-    }
-
-    template<typename Promise>
-    decltype(auto) await_suspend(std::coroutine_handle<Promise> handle) {
-        if (m_inner_operation == nullptr) {
-            cancel_bound_timeout_timer();
-            return false;
-        }
-        forward_bound_timeout_timer(*m_inner_operation);
-        m_inner_armed = true;
-        return m_inner_operation->await_suspend(handle);
-    }
-
-    void bind_timeout_timer(TimeoutTimer* timer) noexcept {
-        SequenceAwaitableBase::bind_timeout_timer(timer);
-    }
-
-    ResultType await_resume() {
-        if (!m_result.has_value()) {
-            cleanup_inner_if_armed();
-            const auto& io_error = m_result.error();
-            if (IOError::contains(io_error.code(), kTimeout)) {
-                return std::unexpected(WsError(kWsTimeout, "Upgrade timeout"));
-            }
-            if (IOError::contains(io_error.code(), kDisconnectError)) {
-                return std::unexpected(WsError(kWsConnectionClosed, io_error.message()));
-            }
-            return std::unexpected(WsError(kWsConnectionError, io_error.message()));
-        }
-
-        if (m_ready) {
-            return true;
-        }
-        m_inner_completed = true;
-        return m_inner_operation->await_resume();
-    }
-
-    IOTask* front() override {
-        return m_inner_operation ? m_inner_operation->front() : nullptr;
-    }
-
-    const IOTask* front() const override {
-        return m_inner_operation ? m_inner_operation->front() : nullptr;
-    }
-
-    void pop_front() override {
-        if (m_inner_operation) {
-            m_inner_operation->pop_front();
-        }
-    }
-
-    bool empty() const override {
-        return m_inner_operation == nullptr || m_inner_operation->empty();
-    }
-
-#ifdef USE_IOURING
-    SequenceProgress prepare_for_submit() override {
-        return m_inner_operation ? m_inner_operation->prepare_for_submit() : SequenceProgress::kCompleted;
-    }
-
-    SequenceProgress on_active_event(struct io_uring_cqe* cqe, GHandle handle) override {
-        return m_inner_operation ? m_inner_operation->on_active_event(cqe, handle) : SequenceProgress::kCompleted;
-    }
-#else
-    SequenceProgress prepare_for_submit(GHandle handle) override {
-        return m_inner_operation ? m_inner_operation->prepare_for_submit(handle) : SequenceProgress::kCompleted;
-    }
-
-    SequenceProgress on_active_event(GHandle handle) override {
-        return m_inner_operation ? m_inner_operation->on_active_event(handle) : SequenceProgress::kCompleted;
-    }
-#endif
-
-    std::expected<bool, galay::kernel::IOError> m_result;
-
-protected:
-    void cleanup_inner_if_armed() {
-        if (m_inner_operation != nullptr && m_inner_armed && !m_inner_completed) {
-            m_inner_operation->on_completed();
-            m_inner_completed = true;
-        }
-    }
-
-    std::unique_ptr<InnerOperation> m_inner_operation;
-    bool m_ready = false;
-    bool m_inner_armed = false;
-    bool m_inner_completed = false;
-};
 
 struct WsSessionUpgradeFlowBase {
     using ResultType = std::expected<bool, WsError>;
 
     template<typename SessionT>
     explicit WsSessionUpgradeFlowBase(SessionT& session)
-        : m_send_buffer(build_ws_upgrade_request_string(session.m_url, m_ws_key))
-        , m_recv_buffer(std::max<size_t>(session.m_ring_buffer.capacity(), 1)) {}
+        : m_send_buffer(session.m_upgraded
+                            ? std::string{}
+                            : build_ws_upgrade_request_string(session.m_url, m_ws_key)) {}
 
     WsSessionUpgradeFlowBase(const WsSessionUpgradeFlowBase&) = delete;
     WsSessionUpgradeFlowBase& operator=(const WsSessionUpgradeFlowBase&) = delete;
@@ -371,22 +188,21 @@ struct WsSessionUpgradeFlowBase {
 
     std::string m_ws_key;
     std::string m_send_buffer;
-    HttpResponse m_upgrade_response;
-    std::vector<char> m_recv_buffer;
+    galay::http::HttpResponse m_upgrade_response;
 };
 
 template<typename SessionT>
 inline bool parse_session_upgrade_buffer(SessionT& session,
-                                         HttpResponse& response,
-                                         const std::string& ws_key,
+                                         galay::http::HttpResponse& response,
+                                         std::string_view ws_key,
                                          std::optional<WsError>& out_error) {
-    auto iovecs = borrow_read_iovecs(session.m_ring_buffer);
+    auto iovecs = galay::kernel::borrow_read_iovecs(session.m_ring_buffer);
     if (iovecs.empty()) {
         return false;
     }
 
     std::vector<iovec> parse_iovecs;
-    if (IoVecWindow::build_window(iovecs, parse_iovecs) == 0) {
+    if (galay::kernel::IoVecWindow::build_window(iovecs, parse_iovecs) == 0) {
         return false;
     }
 
@@ -395,7 +211,7 @@ inline bool parse_session_upgrade_buffer(SessionT& session,
         session.m_ring_buffer.consume(consumed);
     }
 
-    if (error_code == kIncomplete || error_code == kHeaderInComplete) {
+    if (error_code == galay::http::kIncomplete || error_code == galay::http::kHeaderInComplete) {
         if (session.m_ring_buffer.full()) {
             out_error = WsError(kWsProtocolError, "Upgrade response too large");
             return true;
@@ -403,7 +219,7 @@ inline bool parse_session_upgrade_buffer(SessionT& session,
         return false;
     }
 
-    if (error_code != kNoError) {
+    if (error_code != galay::http::kNoError) {
         out_error = WsError(kWsProtocolError, "Failed to parse upgrade response");
         return true;
     }
@@ -431,44 +247,45 @@ struct WsSessionTcpUpgradeFlow : WsSessionUpgradeFlowBase {
 
     explicit WsSessionTcpUpgradeFlow(WsSessionUpgraderImpl<SocketType, Strategy>* upgrader)
         : WsSessionUpgradeFlowBase(*upgrader->m_session)
-        , m_session(upgrader->m_session) {}
+        , m_session(upgrader->m_session)
+        , m_finished(m_session->m_upgraded) {}
 
     WsSessionTcpUpgradeFlow(const WsSessionTcpUpgradeFlow&) = delete;
     WsSessionTcpUpgradeFlow& operator=(const WsSessionTcpUpgradeFlow&) = delete;
     WsSessionTcpUpgradeFlow(WsSessionTcpUpgradeFlow&&) noexcept = default;
     WsSessionTcpUpgradeFlow& operator=(WsSessionTcpUpgradeFlow&&) noexcept = default;
 
-    MachineAction<ResultType> advance() {
+    galay::kernel::MachineAction<ResultType> advance() {
         if (m_finished) {
-            return MachineAction<ResultType>::complete(take_result());
+            return galay::kernel::MachineAction<ResultType>::complete(take_result());
         }
 
         if (m_send_offset < m_send_buffer.size()) {
             m_send_iovecs[0].iov_base = m_send_buffer.data() + m_send_offset;
             m_send_iovecs[0].iov_len = m_send_buffer.size() - m_send_offset;
-            return MachineAction<ResultType>::wait_writev(m_send_iovecs.data(), 1);
+            return galay::kernel::MachineAction<ResultType>::wait_writev(m_send_iovecs.data(), 1);
         }
 
         if (parse_session_upgrade_buffer(*m_session, m_upgrade_response, m_ws_key, m_error)) {
             m_finished = true;
-            return MachineAction<ResultType>::complete(take_result());
+            return galay::kernel::MachineAction<ResultType>::complete(take_result());
         }
 
-        m_write_iovecs = borrow_write_iovecs(m_session->m_ring_buffer);
+        m_write_iovecs = galay::kernel::borrow_write_iovecs(m_session->m_ring_buffer);
         if (m_write_iovecs.empty()) {
             m_error = WsError(kWsProtocolError, "Upgrade response too large");
             m_finished = true;
-            return MachineAction<ResultType>::complete(take_result());
+            return galay::kernel::MachineAction<ResultType>::complete(take_result());
         }
 
-        return MachineAction<ResultType>::wait_readv(
+        return galay::kernel::MachineAction<ResultType>::wait_readv(
             m_write_iovecs.data(), m_write_iovecs.size());
     }
 
-    void on_write(std::expected<size_t, IOError> result) {
+    void on_write(std::expected<size_t, galay::kernel::IOError> result) {
         if (!result) {
             const auto& error = result.error();
-            const auto code = IOError::contains(error.code(), kTimeout)
+            const auto code = galay::kernel::IOError::contains(error.code(), galay::kernel::kTimeout)
                 ? kWsTimeout
                 : kWsSendError;
             m_error = WsError(code, error.message());
@@ -490,13 +307,13 @@ struct WsSessionTcpUpgradeFlow : WsSessionUpgradeFlowBase {
         m_send_offset += sent_bytes;
     }
 
-    void on_read(std::expected<size_t, IOError> result) {
+    void on_read(std::expected<size_t, galay::kernel::IOError> result) {
         if (!result) {
             const auto& error = result.error();
             WsErrorCode code = kWsConnectionError;
-            if (IOError::contains(error.code(), kTimeout)) {
+            if (galay::kernel::IOError::contains(error.code(), galay::kernel::kTimeout)) {
                 code = kWsTimeout;
-            } else if (IOError::contains(error.code(), kDisconnectError)) {
+            } else if (galay::kernel::IOError::contains(error.code(), galay::kernel::kDisconnectError)) {
                 code = kWsConnectionClosed;
             }
             m_error = WsError(code, error.message());
@@ -525,56 +342,9 @@ private:
     WsSessionImpl<SocketType, Strategy>* m_session;
     size_t m_send_offset = 0;
     std::array<struct iovec, 1> m_send_iovecs{};
-    BorrowedIovecs<2> m_write_iovecs;
+    galay::kernel::BorrowedIovecs<2> m_write_iovecs;
     std::optional<WsError> m_error;
     bool m_finished = false;
-};
-
-template<typename SocketType, RingBufferBackendStrategy Strategy>
-class WsSessionUpgradeOperation<SocketType, Strategy, false>
-    : public WsSessionUpgradeAwaitableBase<
-          WsSessionUpgradeOperation<SocketType, Strategy, false>,
-          galay::kernel::StateMachineAwaitable<
-              WsSessionTcpUpgradeFlow<SocketType, Strategy>>>
-{
-    using FlowType = WsSessionTcpUpgradeFlow<SocketType, Strategy>;
-    using InnerOp = galay::kernel::StateMachineAwaitable<FlowType>;
-    using Base = WsSessionUpgradeAwaitableBase<WsSessionUpgradeOperation<SocketType, Strategy, false>, InnerOp>;
-
-public:
-    using typename Base::ResultType;
-
-    explicit WsSessionUpgradeOperation(WsSessionUpgraderImpl<SocketType, Strategy>* upgrader)
-        : Base(upgrader->m_session->m_socket.controller(), upgrader->m_session->m_upgraded)
-    {
-        if (this->m_ready) {
-            return;
-        }
-
-        this->m_inner_operation = std::make_unique<InnerOp>(
-            AwaitableBuilder<ResultType>::from_state_machine(
-                upgrader->m_session->m_socket.controller(),
-                FlowType(upgrader))
-                .build());
-    }
-
-    ~WsSessionUpgradeOperation() {
-        this->cleanup_inner_if_armed();
-        this->m_inner_operation.reset();
-    }
-
-    WsSessionUpgradeOperation(const WsSessionUpgradeOperation&) = delete;
-    WsSessionUpgradeOperation& operator=(const WsSessionUpgradeOperation&) = delete;
-    WsSessionUpgradeOperation(WsSessionUpgradeOperation&&) noexcept = default;
-
-    WsSessionUpgradeOperation& operator=(WsSessionUpgradeOperation&& other) noexcept {
-        if (this != &other) {
-            this->cleanup_inner_if_armed();
-            this->m_inner_operation.reset();
-            Base::operator=(std::move(other));
-        }
-        return *this;
-    }
 };
 
 #ifdef GALAY_SSL_FEATURE_ENABLED
@@ -588,6 +358,11 @@ struct WsSessionSslUpgradeState : WsSessionUpgradeFlowBase {
             m_result = true;
         }
     }
+
+    WsSessionSslUpgradeState(const WsSessionSslUpgradeState&) = delete;
+    WsSessionSslUpgradeState& operator=(const WsSessionSslUpgradeState&) = delete;
+    WsSessionSslUpgradeState(WsSessionSslUpgradeState&&) noexcept = default;
+    WsSessionSslUpgradeState& operator=(WsSessionSslUpgradeState&&) noexcept = default;
 
     bool is_finished() const { return m_result.has_value() || m_error.has_value(); }
 
@@ -615,21 +390,22 @@ struct WsSessionSslUpgradeState : WsSessionUpgradeFlowBase {
     }
 
     bool prepare_recv_window(char*& buffer, size_t& length) {
-        if (m_session->m_ring_buffer.full()) {
+        m_write_iovecs = galay::kernel::borrow_write_iovecs(m_session->m_ring_buffer);
+        if (m_write_iovecs.empty() ||
+            !galay::kernel::IoVecWindow::bind_first_non_empty(m_write_iovecs, buffer, length)) {
             buffer = nullptr;
             length = 0;
             return false;
         }
-        buffer = m_recv_buffer.data();
-        length = std::min(m_recv_buffer.size(), m_session->m_ring_buffer.writable());
         return length > 0;
     }
 
     void on_bytes_received(size_t recv_bytes) {
-        auto& session = *m_session;
-        if (session.m_ring_buffer.try_write_batch(m_recv_buffer.data(), recv_bytes) != recv_bytes) {
+        if (recv_bytes > m_session->m_ring_buffer.writable()) {
             set_protocol_error("Upgrade response too large");
+            return;
         }
+        m_session->m_ring_buffer.produce(recv_bytes);
     }
 
     bool try_parse_upgrade_response() {
@@ -650,37 +426,41 @@ struct WsSessionSslUpgradeState : WsSessionUpgradeFlowBase {
 
     WsSessionImpl<SocketType, Strategy>* m_session;
     size_t m_send_offset = 0;
+    galay::kernel::BorrowedIovecs<2> m_write_iovecs;
     std::optional<ResultType> m_result;
     std::optional<WsError> m_error;
 };
 
-template<typename SocketType,
-         RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
+template<typename SocketType, RingBufferBackendStrategy Strategy>
 struct WsSessionSslUpgradeMachine {
     using result_type = std::expected<bool, WsError>;
 
-    explicit WsSessionSslUpgradeMachine(
-        std::shared_ptr<WsSessionSslUpgradeState<SocketType, Strategy>> state)
-        : m_state(std::move(state)) {}
+    explicit WsSessionSslUpgradeMachine(WsSessionUpgraderImpl<SocketType, Strategy>* upgrader)
+        : m_state(upgrader) {}
+
+    WsSessionSslUpgradeMachine(const WsSessionSslUpgradeMachine&) = delete;
+    WsSessionSslUpgradeMachine& operator=(const WsSessionSslUpgradeMachine&) = delete;
+    WsSessionSslUpgradeMachine(WsSessionSslUpgradeMachine&&) noexcept = default;
+    WsSessionSslUpgradeMachine& operator=(WsSessionSslUpgradeMachine&&) noexcept = default;
 
     galay::ssl::SslMachineAction<result_type> advance() {
-        if (m_state->is_finished()) {
-            return galay::ssl::SslMachineAction<result_type>::complete(m_state->take_result());
+        if (m_state.is_finished()) {
+            return galay::ssl::SslMachineAction<result_type>::complete(m_state.take_result());
         }
-        if (m_state->has_pending_send()) {
+        if (m_state.has_pending_send()) {
             return galay::ssl::SslMachineAction<result_type>::send(
-                m_state->send_data(), m_state->remaining_send_bytes());
+                m_state.send_data(), m_state.remaining_send_bytes());
         }
-        if (m_state->try_parse_upgrade_response()) {
-            return galay::ssl::SslMachineAction<result_type>::complete(m_state->take_result());
+        if (m_state.try_parse_upgrade_response()) {
+            return galay::ssl::SslMachineAction<result_type>::complete(m_state.take_result());
         }
         char* recv_buffer = nullptr;
         size_t recv_length = 0;
-        if (!m_state->prepare_recv_window(recv_buffer, recv_length)) {
-            if (!m_state->is_finished()) {
-                m_state->set_protocol_error("Upgrade response too large");
+        if (!m_state.prepare_recv_window(recv_buffer, recv_length)) {
+            if (!m_state.is_finished()) {
+                m_state.set_protocol_error("Upgrade response too large");
             }
-            return galay::ssl::SslMachineAction<result_type>::complete(m_state->take_result());
+            return galay::ssl::SslMachineAction<result_type>::complete(m_state.take_result());
         }
         return galay::ssl::SslMachineAction<result_type>::recv(recv_buffer, recv_length);
     }
@@ -689,58 +469,50 @@ struct WsSessionSslUpgradeMachine {
 
     void on_recv(std::expected<size_t, galay::ssl::SslError> result) {
         if (!result) {
-            m_state->set_ssl_error(result.error());
+            m_state.set_ssl_error(result.error());
             return;
         }
         if (result.value() == 0) {
-            m_state->set_protocol_error("Connection closed");
+            m_state.set_protocol_error("Connection closed");
             return;
         }
-        m_state->on_bytes_received(result.value());
+        m_state.on_bytes_received(result.value());
     }
 
     void on_send(std::expected<size_t, galay::ssl::SslError> result) {
         if (!result) {
-            m_state->set_ssl_error(result.error());
+            m_state.set_ssl_error(result.error());
             return;
         }
-        m_state->on_bytes_sent(result.value());
+        m_state.on_bytes_sent(result.value());
     }
 
     void on_shutdown(std::expected<void, galay::ssl::SslError>) {}
 
-    std::shared_ptr<WsSessionSslUpgradeState<SocketType, Strategy>> m_state;
-};
-
-template<typename SocketType, RingBufferBackendStrategy Strategy>
-class WsSessionUpgradeOperation<SocketType, Strategy, true>
-    : public WsSessionUpgradeAwaitableBase<
-          WsSessionUpgradeOperation<SocketType, Strategy, true>,
-          galay::ssl::SslStateMachineAwaitable<WsSessionSslUpgradeMachine<SocketType, Strategy>>>
-{
-    using InnerOp = galay::ssl::SslStateMachineAwaitable<WsSessionSslUpgradeMachine<SocketType, Strategy>>;
-    using Base = WsSessionUpgradeAwaitableBase<WsSessionUpgradeOperation<SocketType, Strategy, true>, InnerOp>;
-
-public:
-    using typename Base::ResultType;
-
-    explicit WsSessionUpgradeOperation(WsSessionUpgraderImpl<SocketType, Strategy>* upgrader)
-        : Base(upgrader->m_session->m_socket.controller(), upgrader->m_session->m_upgraded)
-    {
-        if (this->m_ready) {
-            return;
-        }
-
-        auto state = std::make_shared<WsSessionSslUpgradeState<SocketType, Strategy>>(upgrader);
-        this->m_inner_operation = std::make_unique<InnerOp>(
-            galay::ssl::SslAwaitableBuilder<ResultType>::from_state_machine(
-                upgrader->m_session->m_socket.controller(),
-                &upgrader->m_session->m_socket,
-                WsSessionSslUpgradeMachine<SocketType, Strategy>(std::move(state)))
-                .build());
-    }
+    WsSessionSslUpgradeState<SocketType, Strategy> m_state;
 };
 #endif
+
+template<typename SocketType, RingBufferBackendStrategy Strategy>
+auto build_upgrade_operation(WsSessionUpgraderImpl<SocketType, Strategy>* upgrader) {
+    using ResultType = std::expected<bool, WsError>;
+    if constexpr (is_ssl_socket_v<SocketType>) {
+#ifdef GALAY_SSL_FEATURE_ENABLED
+        return galay::ssl::SslAwaitableBuilder<ResultType>::from_state_machine(
+                   upgrader->m_session->m_socket.controller(),
+                   &upgrader->m_session->m_socket,
+                   WsSessionSslUpgradeMachine<SocketType, Strategy>(upgrader))
+            .build();
+#else
+        static_assert(!sizeof(SocketType), "SSL support is disabled");
+#endif
+    } else {
+        return galay::kernel::AwaitableBuilder<ResultType>::from_state_machine(
+                   upgrader->m_session->m_socket.controller(),
+                   WsSessionTcpUpgradeFlow<SocketType, Strategy>(upgrader))
+            .build();
+    }
+}
 
 } // namespace detail
 
@@ -758,13 +530,43 @@ public:
                   const WsWriterSetting& writer_setting,
                   size_t ring_buffer_size = 8192,
                   const WsReaderSetting& reader_setting = WsReaderSetting())
-        : m_socket(socket)
+        : m_socket_owner(nullptr)
+        , m_socket(socket)
         , m_url(std::move(url))
         , m_ring_buffer(ring_buffer_size)
         , m_write_mutex()
-        , m_writer_setting(writer_setting)
-        , m_reader(m_ring_buffer, reader_setting, socket, false, true)  // is_server=false, use_mask=true (客户端)
-        , m_writer(writer_setting, socket, &m_write_mutex)
+        , m_write_poisoned(std::make_shared<std::atomic<bool>>(false))
+        , m_ssl_io_gate(make_initial_ssl_io_gate())
+        , m_reader(m_ring_buffer,
+                   reader_setting,
+                   socket,
+                   false,
+                   std::make_shared<detail::WsFragmentProgress>(),
+                   m_ssl_io_gate)  // is_server=false (客户端)
+        , m_writer(writer_setting, socket, &m_write_mutex, m_write_poisoned, m_ssl_io_gate)
+        , m_upgraded(false)
+    {
+    }
+
+    WsSessionImpl(std::shared_ptr<SocketType> socket_owner,
+                  WsUrl url,
+                  const WsWriterSetting& writer_setting,
+                  size_t ring_buffer_size = 8192,
+                  const WsReaderSetting& reader_setting = WsReaderSetting())
+        : m_socket_owner(std::move(socket_owner))
+        , m_socket(*m_socket_owner)
+        , m_url(std::move(url))
+        , m_ring_buffer(ring_buffer_size)
+        , m_write_mutex()
+        , m_write_poisoned(std::make_shared<std::atomic<bool>>(false))
+        , m_ssl_io_gate(make_initial_ssl_io_gate())
+        , m_reader(m_ring_buffer,
+                   reader_setting,
+                   m_socket,
+                   false,
+                   std::make_shared<detail::WsFragmentProgress>(),
+                   m_ssl_io_gate)  // is_server=false (客户端)
+        , m_writer(writer_setting, m_socket, &m_write_mutex, m_write_poisoned, m_ssl_io_gate)
         , m_upgraded(false)
     {
     }
@@ -891,9 +693,8 @@ public:
         WsOpcode& opcode,
         const WsHeartbeatConfig& heartbeat)
     {
-        WsWriterImpl<SocketType> control_writer(m_writer_setting, m_socket, &m_write_mutex);
         auto res = co_await WsConnImpl<SocketType, Strategy>::read_ws_message_with_heartbeat(
-            m_reader, control_writer, message, opcode, heartbeat);
+            m_reader, m_writer, message, opcode, heartbeat);
         if (!res) {
             co_return std::unexpected(WsError(kWsConnectionError, "WebSocket heartbeat task failed"));
         }
@@ -912,31 +713,41 @@ public:
     }
 
     friend struct detail::WsSessionUpgradeFlowBase;
-    friend class detail::WsSessionUpgradeOperation<SocketType, Strategy, false>;
     friend struct detail::WsSessionTcpUpgradeFlow<SocketType, Strategy>;
+    friend auto detail::build_upgrade_operation<SocketType, Strategy>(
+        WsSessionUpgraderImpl<SocketType, Strategy>*);
     friend bool detail::parse_session_upgrade_buffer<WsSessionImpl<SocketType, Strategy>>(
         WsSessionImpl<SocketType, Strategy>&,
-        HttpResponse&,
-        const std::string&,
+        galay::http::HttpResponse&,
+        std::string_view,
         std::optional<WsError>&);
 #ifdef GALAY_SSL_FEATURE_ENABLED
-    friend class detail::WsSessionUpgradeOperation<SocketType, Strategy, true>;
     friend struct detail::WsSessionSslUpgradeState<SocketType, Strategy>;
 #endif
     friend class WsSessionUpgraderImpl<SocketType, Strategy>;
 
 private:
+    static std::shared_ptr<detail::WsSslIoGate> make_initial_ssl_io_gate() {
+        if constexpr (is_ssl_socket_v<SocketType>) {
+            return std::make_shared<detail::WsSslIoGate>();
+        } else {
+            return nullptr;
+        }
+    }
+
+    std::shared_ptr<SocketType> m_socket_owner;
     SocketType& m_socket;
     WsUrl m_url;
     RingBufferType m_ring_buffer;
     galay::kernel::AsyncMutex m_write_mutex;
-    WsWriterSetting m_writer_setting;
+    std::shared_ptr<std::atomic<bool>> m_write_poisoned;
+    std::shared_ptr<detail::WsSslIoGate> m_ssl_io_gate;
     WsReaderImpl<SocketType, Strategy> m_reader;
     WsWriterImpl<SocketType> m_writer;
     bool m_upgraded;
 };
 
-using WsSession = WsSessionImpl<AsyncTcpSocket>;
+using WsSession = WsSessionImpl<galay::async::AsyncTcpSocket>;
 
 } // namespace galay::websocket
 

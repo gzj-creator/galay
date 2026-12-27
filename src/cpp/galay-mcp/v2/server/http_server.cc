@@ -963,7 +963,7 @@ galay::kernel::Task<void> McpHttpServer::send_response(
     detail::log_task_status(
         co_await detail::send_http_json(
             conn, result.status, m_serverName, m_serverVersion,
-            result.body, keep_alive, {}, close_after_send,
+            result.body, keep_alive, close_after_send,
             &m_connections, lease),
         "send_http_json");
 }

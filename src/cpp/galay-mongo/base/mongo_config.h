@@ -46,23 +46,11 @@ enum class MongoReadPreference
 };
 
 /**
- * @brief MongoDB 重试策略配置
- * @details 仅描述调用者意图；实际重试边界由 retry policy 层决定。
- */
-struct MongoRetryConfig
-{
-    uint32_t max_attempts = 1;     ///< 最大尝试次数，1 表示不重试
-    bool retry_reads = false;      ///< 是否允许安全读重试
-    bool retry_writes = false;     ///< 是否允许可证明安全的写重试
-};
-
-/**
  * @brief MongoDB 连接池配置
  */
 struct MongoPoolConfig
 {
-    size_t min_size = 0;                                      ///< 每个服务器的最小连接数
-    size_t max_size = 1;                                      ///< 每个服务器的最大连接数
+    size_t max_size = 0;                                      ///< 每个服务器的最大连接数（0 表示未显式设置）
     std::chrono::milliseconds wait_queue_timeout{5000};       ///< checkout 等待超时
     std::chrono::milliseconds max_idle_time{60000};           ///< 空闲连接最大保留时间
 };
@@ -74,7 +62,6 @@ struct MongoTopologyConfig
 {
     std::string replica_set_name;                             ///< 期望的 replica set 名称，空表示不校验
     std::chrono::milliseconds server_selection_timeout{30000}; ///< server selection 超时
-    std::chrono::milliseconds local_threshold{15};             ///< nearest 延迟窗口
     MongoReadPreference read_preference = MongoReadPreference::kPrimary; ///< 默认 primary
 };
 
@@ -104,7 +91,6 @@ struct MongoConfig
     std::vector<MongoEndpoint> seeds;                   ///< replica set seed list；为空时使用 host/port 兼容路径
     MongoTopologyConfig topology;                       ///< 拓扑与 server selection 配置
     MongoPoolConfig pool;                               ///< 连接池配置
-    MongoRetryConfig retry;                             ///< 重试策略配置
     size_t recv_buffer_size = kDefaultRecvBufferSize;   ///< 同步连接接收缓冲区大小（字节）
     uint32_t connect_timeout_ms = kDefaultConnectTimeoutMs; ///< TCP 连接超时（毫秒）
     uint16_t port = kDefaultPort;                       ///< 服务器端口

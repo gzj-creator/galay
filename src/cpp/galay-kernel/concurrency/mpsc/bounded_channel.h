@@ -1148,20 +1148,6 @@ private:
         }
     }
 
-    static void decrement_waiter_count(
-        std::atomic<size_t>& activeCount) noexcept
-    {
-        size_t current = activeCount.load(std::memory_order_seq_cst);
-        while (current != 0) {
-            if (activeCount.compare_exchange_weak(current,
-                                                  current - 1,
-                                                  std::memory_order_seq_cst,
-                                                  std::memory_order_seq_cst)) {
-                return;
-            }
-        }
-    }
-
     static constexpr uint8_t kPumpRunning = 0x01;
     static constexpr uint8_t kRecvWork = 0x02;
     static constexpr uint8_t kSendWork = 0x04;
@@ -1942,7 +1928,7 @@ private:
             const auto progress =
                 try_complete_recv_waiter(waiter, wakeHead, wakeTail);
             // 重排队先增加新入口，再释放旧入口，避免计数出现零窗口。
-            decrement_waiter_count(m_recvWaiterCount);
+            m_recvWaiterCount.fetch_sub(1, std::memory_order_acq_rel);
             if (progress == bounded_detail::WaiterProgress::kWaiting) {
                 return;
             }
@@ -1956,7 +1942,7 @@ private:
             const auto progress =
                 try_complete_send_waiter(waiter, wakeHead, wakeTail);
             // 重排队先增加新入口，再释放旧入口，避免计数出现零窗口。
-            decrement_waiter_count(m_sendWaiterCount);
+            m_sendWaiterCount.fetch_sub(1, std::memory_order_acq_rel);
             if (progress == bounded_detail::WaiterProgress::kWaiting) {
                 return;
             }

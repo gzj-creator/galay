@@ -12,6 +12,7 @@
 
 #include "../common/defn.hpp"
 #include <string>
+#include <string_view>
 #include <vector>
 #include <unordered_map>
 #include <memory>
@@ -67,16 +68,17 @@ public:
      * @param word 待添加的单词
      * @return 无返回值
      */
-    void add(const std::string& word) {
+    void add(std::string_view word) {
         if (word.empty()) return;
         if (!m_root) m_root = std::make_unique<TrieNode>();
 
         TrieNode* node = m_root.get();
         for (char c : word) {
-            if (node->children.find(c) == node->children.end()) {
-                node->children[c] = std::make_unique<TrieNode>();
+            auto& child = node->children[c];
+            if (!child) {
+                child = std::make_unique<TrieNode>();
             }
-            node = node->children[c].get();
+            node = child.get();
         }
 
         if (!node->m_isEnd) {
@@ -91,8 +93,8 @@ public:
      * @param word 目标单词
      * @return 存在返回 true
      */
-    bool contains(const std::string& word) const {
-        TrieNode* node = find_node(word);
+    bool contains(std::string_view word) const {
+        const TrieNode* node = find_node(word);
         return node != nullptr && node->m_isEnd;
     }
 
@@ -101,7 +103,7 @@ public:
      * @param prefix 前缀字符串
      * @return 存在返回 true
      */
-    bool starts_with(const std::string& prefix) const {
+    bool starts_with(std::string_view prefix) const {
         return prefix.empty() || find_node(prefix) != nullptr;
     }
 
@@ -110,8 +112,8 @@ public:
      * @param word 目标单词
      * @return 出现次数，不存在返回 0
      */
-    int query(const std::string& word) const {
-        TrieNode* node = find_node(word);
+    int query(std::string_view word) const {
+        const TrieNode* node = find_node(word);
         if (node && node->m_isEnd) {
             return node->m_count;
         }
@@ -123,14 +125,19 @@ public:
      * @param word 目标单词
      * @return 移除成功返回 true
      */
-    bool remove(const std::string& word) {
-        if (word.empty() || !contains(word)) {
+    bool remove(std::string_view word) {
+        if (word.empty() || !m_root) {
             return false;
         }
 
-        remove_helper(m_root.get(), word, 0);
-        --m_size;
-        return true;
+        bool removed = false;
+        if (remove_helper(m_root.get(), word, 0, removed)) {
+            m_root.reset();
+        }
+        if (removed) {
+            --m_size;
+        }
+        return removed;
     }
 
     /**
@@ -138,12 +145,13 @@ public:
      * @param prefix 前缀字符串
      * @return 匹配的单词列表
      */
-    std::vector<std::string> get_words_with_prefix(const std::string& prefix) const {
+    std::vector<std::string> get_words_with_prefix(std::string_view prefix) const {
         std::vector<std::string> result;
-        TrieNode* node = find_node(prefix);
+        const TrieNode* node = find_node(prefix);
 
         if (node) {
-            collect_words(node, prefix, result);
+            std::string current(prefix);
+            collect_words(node, current, result);
         }
 
         return result;
@@ -191,7 +199,7 @@ private:
         return copy;
     }
 
-    TrieNode* find_node(const std::string& prefix) const {
+    TrieNode* find_node(std::string_view prefix) const {
         TrieNode* node = m_root.get();
         if (!node) return nullptr;
         for (char c : prefix) {
@@ -204,35 +212,36 @@ private:
         return node;
     }
 
-    void collect_words(TrieNode* node, const std::string& prefix, std::vector<std::string>& result) const {
+    void collect_words(const TrieNode* node, std::string& current, std::vector<std::string>& result) const {
         if (node->m_isEnd) {
-            result.push_back(prefix);
+            result.push_back(current);
         }
 
         for (const auto& [c, child] : node->children) {
-            collect_words(child.get(), prefix + c, result);
+            current.push_back(c);
+            collect_words(child.get(), current, result);
+            current.pop_back();
         }
     }
 
-    bool remove_helper(TrieNode* node, const std::string& word, size_t depth) {
-        if (depth == word.length()) {
-            if (node->m_isEnd) {
-                node->m_isEnd = false;
-                node->m_count = 0;
-                return node->children.empty();
+    bool remove_helper(TrieNode* node, std::string_view word, size_t depth, bool& removed) {
+        if (depth == word.size()) {
+            if (!node->m_isEnd) {
+                return false;
             }
-            return false;
+            node->m_isEnd = false;
+            node->m_count = 0;
+            removed = true;
+            return node->children.empty();
         }
 
-        char c = word[depth];
+        const char c = word[depth];
         auto it = node->children.find(c);
         if (it == node->children.end()) {
             return false;
         }
 
-        bool shouldDelete = remove_helper(it->second.get(), word, depth + 1);
-
-        if (shouldDelete) {
+        if (remove_helper(it->second.get(), word, depth + 1, removed)) {
             node->children.erase(it);
             return !node->m_isEnd && node->children.empty();
         }

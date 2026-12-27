@@ -351,6 +351,7 @@ class JsonOpAwaitableBase
 protected:
     explicit JsonOpAwaitableBase(AsyncEtcdClient& client);
 
+    [[nodiscard]] bool fail_if_disconnected();
     void start_post(std::string api_path,
                     std::string body,
                     std::optional<std::chrono::milliseconds> force_timeout = std::nullopt);
@@ -376,8 +377,8 @@ class PutAwaitable : private JsonOpAwaitableBase
 {
 public:
     PutAwaitable(AsyncEtcdClient& client,
-                 std::string key,
-                 std::string value,
+                 std::string_view key,
+                 std::string_view value,
                  std::optional<int64_t> lease_id);
 
     PutAwaitable(const PutAwaitable&) = delete;
@@ -401,7 +402,7 @@ class GetAwaitable : private JsonOpAwaitableBase
 {
 public:
     GetAwaitable(AsyncEtcdClient& client,
-                 std::string key,
+                 std::string_view key,
                  bool prefix,
                  std::optional<int64_t> limit);
 
@@ -426,7 +427,7 @@ class DeleteAwaitable : private JsonOpAwaitableBase
 {
 public:
     DeleteAwaitable(AsyncEtcdClient& client,
-                    std::string key,
+                    std::string_view key,
                     bool prefix);
 
     DeleteAwaitable(const DeleteAwaitable&) = delete;

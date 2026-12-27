@@ -22,7 +22,7 @@ namespace galay::websocket {
 }
 
 namespace galay::http2 {
-    template<typename SocketType, ::galay::utils::RingBufferBackendStrategy Strategy>
+    template<typename SocketType>
     class Http2ConnImpl;  // 前向声明
 }
 
@@ -156,7 +156,7 @@ public:
     friend class galay::websocket::WsConnImpl;
 
     // 允许Http2ConnImpl访问私有成员（用于h2c升级）
-    template<typename S, ::galay::utils::RingBufferBackendStrategy Strategy>
+    template<typename S>
     friend class galay::http2::Http2ConnImpl;
 
 private:

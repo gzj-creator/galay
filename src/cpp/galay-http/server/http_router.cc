@@ -18,6 +18,7 @@
 #include <vector>
 #include <chrono>
 #include <filesystem>
+#include <limits>
 #include <system_error>
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -36,9 +37,13 @@ struct PooledProxyClient {
     std::chrono::steady_clock::time_point idle_since{};
 };
 
+struct RouterProxyPoolBucket {
+    std::weak_ptr<const std::atomic<bool>> owner_stopping;
+    std::unordered_map<std::string, std::vector<PooledProxyClient>> pools_by_upstream;
+};
+
 constexpr size_t kProxyRawRelayBufferSize = 16 * 1024;
-thread_local std::unordered_map<uint64_t, std::unordered_map<std::string, std::vector<PooledProxyClient>>>
-    g_proxyClientPoolsByRouter;
+thread_local std::unordered_map<uint64_t, RouterProxyPoolBucket> g_proxyClientPoolsByRouter;
 
 uint64_t allocate_proxy_pool_owner_id() noexcept {
     static std::atomic<uint64_t> s_next_owner_id{1};
@@ -130,9 +135,30 @@ Task<void> close_pooled_proxy_entries(std::vector<PooledProxyClient>& entries,
     }
 }
 
+Task<void> sweep_expired_router_proxy_pools_on_current_thread() {
+    std::vector<PooledProxyClient> expired_entries;
+    for (auto it = g_proxyClientPoolsByRouter.begin(); it != g_proxyClientPoolsByRouter.end();) {
+        const auto stopping_ptr = it->second.owner_stopping.lock();
+        if (!stopping_ptr || stopping_ptr->load(std::memory_order_acquire)) {
+            for (auto& [_, pool] : it->second.pools_by_upstream) {
+                for (auto& entry : pool) {
+                    expired_entries.push_back(std::move(entry));
+                }
+            }
+            it = g_proxyClientPoolsByRouter.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (!expired_entries.empty()) {
+        co_await close_pooled_proxy_entries(expired_entries, "evict-expired-router");
+    }
+}
+
 Task<PooledProxyClient> acquire_pooled_proxy_client(uint64_t owner_id,
                                                     const std::string& pool_key,
                                                     std::chrono::milliseconds idle_ttl) {
+    co_await sweep_expired_router_proxy_pools_on_current_thread();
     for (;;) {
         std::vector<PooledProxyClient> expired;
         PooledProxyClient candidate;
@@ -142,8 +168,8 @@ Task<PooledProxyClient> acquire_pooled_proxy_client(uint64_t owner_id,
             if (router_it == g_proxyClientPoolsByRouter.end()) {
                 co_return PooledProxyClient{};
             }
-            auto pool_it = router_it->second.find(pool_key);
-            if (pool_it == router_it->second.end()) {
+            auto pool_it = router_it->second.pools_by_upstream.find(pool_key);
+            if (pool_it == router_it->second.pools_by_upstream.end()) {
                 co_return PooledProxyClient{};
             }
             auto& pool = pool_it->second;
@@ -152,6 +178,9 @@ Task<PooledProxyClient> acquire_pooled_proxy_client(uint64_t owner_id,
                 candidate = std::move(pool.back());
                 pool.pop_back();
                 has_candidate = true;
+            }
+            if (pool.empty()) {
+                router_it->second.pools_by_upstream.erase(pool_it);
             }
         }
         if (!expired.empty()) {
@@ -170,14 +199,14 @@ Task<PooledProxyClient> acquire_pooled_proxy_client(uint64_t owner_id,
 
 Task<void> drain_router_proxy_pool_on_current_thread(uint64_t owner_id) {
     auto node = g_proxyClientPoolsByRouter.extract(owner_id);
-    if (node.empty()) {
-        co_return;
-    }
-    for (auto& [_, pool] : node.mapped()) {
-        for (auto& entry : pool) {
-            co_await close_pooled_proxy_entry(entry, "router-shutdown");
+    if (!node.empty()) {
+        for (auto& [_, pool] : node.mapped().pools_by_upstream) {
+            for (auto& entry : pool) {
+                co_await close_pooled_proxy_entry(entry, "router-shutdown");
+            }
         }
     }
+    co_await sweep_expired_router_proxy_pools_on_current_thread();
 }
 
 Task<void> close_downstream_on_failure(HttpConn& conn, const char* context) {
@@ -188,32 +217,6 @@ Task<void> close_downstream_on_failure(HttpConn& conn, const char* context) {
                       context,
                       close_res.error().message());
     }
-}
-
-std::string to_lower_ascii(std::string value) {
-    std::transform(value.begin(), value.end(), value.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    return value;
-}
-
-std::string to_upper_ascii(std::string value) {
-    std::transform(value.begin(), value.end(), value.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
-    return value;
-}
-
-std::string to_canonical_header_key(std::string value) {
-    bool word_start = true;
-    for (char& ch : value) {
-        unsigned char c = static_cast<unsigned char>(ch);
-        if (word_start) {
-            ch = static_cast<char>(std::toupper(c));
-        } else {
-            ch = static_cast<char>(std::tolower(c));
-        }
-        word_start = (ch == '-');
-    }
-    return value;
 }
 
 void remove_header_pair_loose(HeaderPair& headers, std::string_view key) {
@@ -227,41 +230,93 @@ std::string get_header_value_loose(const HeaderPair& headers, std::string_view k
     return headers.get_value(key);
 }
 
-std::vector<std::string> split_connection_tokens(const std::string& value) {
-    std::vector<std::string> tokens;
-    std::set<std::string> seen;
-    std::string current;
-
-    auto flush_token = [&]() {
-        size_t begin = 0;
-        while (begin < current.size() && detail::is_ows(current[begin])) {
-            ++begin;
-        }
-
-        size_t end = current.size();
-        while (end > begin && detail::is_ows(current[end - 1])) {
-            --end;
-        }
-
-        if (end > begin) {
-            std::string token = to_lower_ascii(current.substr(begin, end - begin));
-            if (seen.insert(token).second) {
-                tokens.push_back(std::move(token));
-            }
-        }
-        current.clear();
-    };
-
-    for (char ch : value) {
-        if (ch == ',') {
-            flush_token();
-        } else {
-            current.push_back(ch);
+bool ascii_iequals_token(std::string_view lhs, std::string_view rhs) noexcept {
+    if (lhs.size() != rhs.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < lhs.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(lhs[i])) !=
+            std::tolower(static_cast<unsigned char>(rhs[i]))) {
+            return false;
         }
     }
-    flush_token();
+    return true;
+}
 
-    return tokens;
+bool ascii_icontains(std::string_view haystack, std::string_view needle) noexcept {
+    if (needle.empty()) {
+        return true;
+    }
+    if (haystack.size() < needle.size()) {
+        return false;
+    }
+    const size_t limit = haystack.size() - needle.size();
+    for (size_t i = 0; i <= limit; ++i) {
+        if (ascii_iequals_token(haystack.substr(i, needle.size()), needle)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool is_standard_hop_by_hop_header(std::string_view token) noexcept {
+    return ascii_iequals_token(token, "connection") ||
+           ascii_iequals_token(token, "proxy-connection") ||
+           ascii_iequals_token(token, "keep-alive") ||
+           ascii_iequals_token(token, "te") ||
+           ascii_iequals_token(token, "trailer") ||
+           ascii_iequals_token(token, "transfer-encoding") ||
+           ascii_iequals_token(token, "upgrade");
+}
+
+template <typename Fn>
+void for_each_connection_token(std::string_view value, Fn&& fn) {
+    size_t pos = 0;
+    while (pos < value.size()) {
+        const size_t comma = value.find(',', pos);
+        size_t begin = pos;
+        size_t end = (comma == std::string_view::npos) ? value.size() : comma;
+        while (begin < end && detail::is_ows(value[begin])) {
+            ++begin;
+        }
+        while (end > begin && detail::is_ows(value[end - 1])) {
+            --end;
+        }
+        if (end > begin) {
+            fn(value.substr(begin, end - begin));
+        }
+        if (comma == std::string_view::npos) {
+            break;
+        }
+        pos = comma + 1;
+    }
+}
+
+void strip_hop_by_hop_headers(HeaderPair& headers) {
+    if (const std::string* conn_ptr = headers.get_value_ptr("Connection");
+        conn_ptr != nullptr && !conn_ptr->empty()) {
+        bool has_custom_token = false;
+        for_each_connection_token(*conn_ptr, [&](std::string_view token) {
+            if (!is_standard_hop_by_hop_header(token)) {
+                has_custom_token = true;
+            }
+        });
+        if (has_custom_token) {
+            const std::string conn_copy = *conn_ptr;
+            for_each_connection_token(conn_copy, [&](std::string_view token) {
+                if (!is_standard_hop_by_hop_header(token)) {
+                    remove_header_pair_loose(headers, token);
+                }
+            });
+        }
+    }
+    remove_header_pair_loose(headers, "Connection");
+    remove_header_pair_loose(headers, "Proxy-Connection");
+    remove_header_pair_loose(headers, "Keep-Alive");
+    remove_header_pair_loose(headers, "TE");
+    remove_header_pair_loose(headers, "Trailer");
+    remove_header_pair_loose(headers, "Transfer-Encoding");
+    remove_header_pair_loose(headers, "Upgrade");
 }
 
 std::string normalize_route_prefix(std::string routePrefix) {
@@ -415,31 +470,113 @@ std::string rewrite_proxy_target(const std::string& routePrefix, const HttpReque
 
     return rewrite_proxy_uri(routePrefix, decoded_uri);
 }
-bool is_likely_streaming_request(const std::string& uri, const HeaderPair& headers)
-{
-    const std::string accept = to_lower_ascii(get_header_value_loose(headers, "Accept"));
-    if (accept.find("text/event-stream") != std::string::npos) {
-        return true;
+bool ascii_iequals(std::string_view lhs, std::string_view rhs) noexcept {
+    if (lhs.size() != rhs.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < lhs.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(lhs[i])) !=
+            std::tolower(static_cast<unsigned char>(rhs[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool has_exact_stream_uri_hint(std::string_view uri) noexcept {
+    const size_t qpos = uri.find('?');
+    const std::string_view path = (qpos == std::string_view::npos) ? uri : uri.substr(0, qpos);
+    const std::string_view query =
+        (qpos == std::string_view::npos) ? std::string_view{} : uri.substr(qpos + 1);
+
+    size_t pos = 0;
+    while (pos < path.size()) {
+        while (pos < path.size() && path[pos] == '/') {
+            ++pos;
+        }
+        if (pos >= path.size()) {
+            break;
+        }
+        const size_t seg_end = path.find('/', pos);
+        const std::string_view segment =
+            (seg_end == std::string_view::npos) ? path.substr(pos) : path.substr(pos, seg_end - pos);
+        if (ascii_iequals(segment, "stream")) {
+            return true;
+        }
+        if (seg_end == std::string_view::npos) {
+            break;
+        }
+        pos = seg_end + 1;
     }
 
-    const std::string content_type = to_lower_ascii(get_header_value_loose(headers, "Content-Type"));
-    if (content_type.find("text/event-stream") != std::string::npos) {
-        return true;
-    }
-
-    const std::string proxy_stream = to_lower_ascii(get_header_value_loose(headers, "X-Proxy-Stream"));
-    if (proxy_stream == "1" || proxy_stream == "true" || proxy_stream == "yes") {
-        return true;
-    }
-
-    const std::string lower_uri = to_lower_ascii(uri);
-    if (lower_uri.find("/stream") != std::string::npos ||
-        lower_uri.find("stream=true") != std::string::npos ||
-        lower_uri.find("stream=1") != std::string::npos) {
-        return true;
+    size_t q_offset = 0;
+    while (q_offset < query.size()) {
+        const size_t amp = query.find('&', q_offset);
+        const std::string_view param =
+            (amp == std::string_view::npos) ? query.substr(q_offset)
+                                            : query.substr(q_offset, amp - q_offset);
+        if (ascii_iequals(param, "stream=true") || ascii_iequals(param, "stream=1")) {
+            return true;
+        }
+        if (amp == std::string_view::npos) {
+            break;
+        }
+        q_offset = amp + 1;
     }
 
     return false;
+}
+
+std::filesystem::path normalize_canonical_dir_path(std::filesystem::path dir) {
+    dir = dir.lexically_normal();
+    if (dir.filename().empty() && dir != dir.root_path()) {
+        dir = dir.parent_path();
+    }
+    return dir;
+}
+
+bool is_canonical_path_within_root(const std::filesystem::path& canonical_root,
+                                   const std::filesystem::path& candidate) {
+    const std::filesystem::path normalized = candidate.lexically_normal();
+    auto [root_it, cand_it] = std::mismatch(
+        canonical_root.begin(), canonical_root.end(),
+        normalized.begin(), normalized.end());
+    (void)cand_it;
+    return root_it == canonical_root.end();
+}
+
+int clamp_timeout_ms_or_zero(std::chrono::milliseconds timeout) noexcept {
+    if (timeout <= std::chrono::milliseconds::zero()) {
+        return 0;
+    }
+    const auto count = timeout.count();
+    if (count > static_cast<decltype(count)>(std::numeric_limits<int>::max())) {
+        return std::numeric_limits<int>::max();
+    }
+    return static_cast<int>(count);
+}
+
+bool is_likely_streaming_request(std::string_view uri, const HeaderPair& headers) noexcept
+{
+    if (const std::string* accept = headers.get_value_ptr("Accept");
+        accept != nullptr && ascii_icontains(*accept, "text/event-stream")) {
+        return true;
+    }
+
+    if (const std::string* content_type = headers.get_value_ptr("Content-Type");
+        content_type != nullptr && ascii_icontains(*content_type, "text/event-stream")) {
+        return true;
+    }
+
+    if (const std::string* proxy_stream = headers.get_value_ptr("X-Proxy-Stream");
+        proxy_stream != nullptr &&
+        (ascii_iequals(*proxy_stream, "1") ||
+         ascii_iequals(*proxy_stream, "true") ||
+         ascii_iequals(*proxy_stream, "yes"))) {
+        return true;
+    }
+
+    return has_exact_stream_uri_hint(uri);
 }
 
 Task<void> send_proxy_error(HttpConn& conn, HttpStatusCode code, const std::string& message) {
@@ -515,8 +652,9 @@ Task<void> relay_raw_upstream_to_downstream(AsyncTcpSocket& upstream,
         size_t offset = 0;
         while (offset < bytes) {
             const char* data = buffer.data() + offset;
-            auto send_result = co_await downstream.send(data, bytes - offset)
-                .timeout(downstream_write_timeout);
+            auto send_result = downstream_write_timeout > std::chrono::milliseconds(0)
+                ? co_await downstream.send(data, bytes - offset).timeout(downstream_write_timeout)
+                : co_await downstream.send(data, bytes - offset);
             if (!send_result) {
                 err_msg = send_result.error().message();
                 co_return;
@@ -542,21 +680,67 @@ std::chrono::milliseconds response_write_timeout_from_conn(const HttpConn& conn)
 
 struct HttpRouter::ProxyRuntimeState {
     uint64_t owner_id = allocate_proxy_pool_owner_id();
-    mutable std::atomic_flag policy_lock = ATOMIC_FLAG_INIT;
-    HttpProxyPolicy policy{};
+    std::atomic<uint64_t> policy_seq{0};
+    std::atomic<size_t> max_idle_connections_per_upstream{32};
+    std::atomic<std::chrono::milliseconds::rep> idle_ttl_ms{DEFAULT_HTTP_KEEPALIVE_TIME_MS};
+    std::atomic<std::chrono::milliseconds::rep> connect_timeout_ms{DEFAULT_HTTP_RECV_TIME_MS};
+    std::atomic<std::chrono::milliseconds::rep> upstream_write_timeout_ms{DEFAULT_HTTP_SEND_TIME_MS};
+    std::atomic<std::chrono::milliseconds::rep> upstream_read_timeout_ms{DEFAULT_HTTP_RECV_TIME_MS};
+    std::atomic<std::chrono::milliseconds::rep> downstream_write_timeout_ms{DEFAULT_HTTP_SEND_TIME_MS};
+    std::atomic<bool> retry_stale_pooled_connection{true};
     std::atomic<bool> stopping{false};
 
     void store_policy(const HttpProxyPolicy& next) noexcept {
-        while (policy_lock.test_and_set(std::memory_order_acquire)) {}
-        policy = next;
-        policy_lock.clear(std::memory_order_release);
+        uint64_t seq = policy_seq.load(std::memory_order_relaxed);
+        while ((seq & 1u) != 0u ||
+               !policy_seq.compare_exchange_weak(
+                   seq,
+                   seq + 1u,
+                   std::memory_order_acq_rel,
+                   std::memory_order_relaxed)) {}
+        std::atomic_thread_fence(std::memory_order_release);
+        max_idle_connections_per_upstream.store(
+            next.max_idle_connections_per_upstream, std::memory_order_relaxed);
+        idle_ttl_ms.store(next.idle_ttl.count(), std::memory_order_relaxed);
+        connect_timeout_ms.store(next.connect_timeout.count(), std::memory_order_relaxed);
+        upstream_write_timeout_ms.store(
+            next.upstream_write_timeout.count(), std::memory_order_relaxed);
+        upstream_read_timeout_ms.store(
+            next.upstream_read_timeout.count(), std::memory_order_relaxed);
+        downstream_write_timeout_ms.store(
+            next.downstream_write_timeout.count(), std::memory_order_relaxed);
+        retry_stale_pooled_connection.store(
+            next.retry_stale_pooled_connection, std::memory_order_relaxed);
+        policy_seq.store(seq + 2u, std::memory_order_release);
     }
 
     HttpProxyPolicy load_policy() const noexcept {
-        while (policy_lock.test_and_set(std::memory_order_acquire)) {}
-        const HttpProxyPolicy snapshot = policy;
-        policy_lock.clear(std::memory_order_release);
-        return snapshot;
+        while (true) {
+            const uint64_t seq1 = policy_seq.load(std::memory_order_acquire);
+            if ((seq1 & 1u) != 0u) {
+                continue;
+            }
+            HttpProxyPolicy snapshot;
+            snapshot.max_idle_connections_per_upstream =
+                max_idle_connections_per_upstream.load(std::memory_order_relaxed);
+            snapshot.idle_ttl =
+                std::chrono::milliseconds(idle_ttl_ms.load(std::memory_order_relaxed));
+            snapshot.connect_timeout =
+                std::chrono::milliseconds(connect_timeout_ms.load(std::memory_order_relaxed));
+            snapshot.upstream_write_timeout =
+                std::chrono::milliseconds(upstream_write_timeout_ms.load(std::memory_order_relaxed));
+            snapshot.upstream_read_timeout =
+                std::chrono::milliseconds(upstream_read_timeout_ms.load(std::memory_order_relaxed));
+            snapshot.downstream_write_timeout =
+                std::chrono::milliseconds(downstream_write_timeout_ms.load(std::memory_order_relaxed));
+            snapshot.retry_stale_pooled_connection =
+                retry_stale_pooled_connection.load(std::memory_order_relaxed);
+            std::atomic_thread_fence(std::memory_order_acquire);
+            const uint64_t seq2 = policy_seq.load(std::memory_order_relaxed);
+            if (seq1 == seq2) {
+                return snapshot;
+            }
+        }
     }
 
     ~ProxyRuntimeState() {
@@ -736,29 +920,6 @@ bool HttpRouter::has_connection_handlers() const
     return false;
 }
 
-bool HttpRouter::has_unmanaged_connection_handlers() const
-{
-    for (const auto& routes : m_exactRoutes) {
-        for (const auto& [path, entry] : routes) {
-            if (entry.handler && !entry.managed_conn_handler) return true;
-        }
-    }
-    const auto contains = [](auto&& self, const RouteTrieNode* node) -> bool {
-        if (!node) return false;
-        if (node->handlers.handler && !node->handlers.managed_conn_handler) return true;
-        if (self(self, node->param_child.get())) return true;
-        if (self(self, node->wildcard_child.get())) return true;
-        if (self(self, node->greedy_child.get())) return true;
-        for (const auto& [segment, child] : node->children) {
-            if (self(self, child.get())) return true;
-        }
-        return false;
-    };
-    for (const auto& root : m_fuzzyRoutes) {
-        if (contains(contains, root.get())) return true;
-    }
-    return false;
-}
 bool HttpRouter::del_handler(HttpMethod method, const std::string& path)
 {
     const size_t idx = method_index(method);
@@ -855,6 +1016,14 @@ void HttpRouter::clear()
     if (m_fallbackProxyHandlerState) {
         m_fallbackProxyHandlerState->reset();
     }
+    const HttpProxyPolicy saved_policy = m_proxyRuntimeState
+        ? m_proxyRuntimeState->load_policy()
+        : m_defaultPolicy.proxy;
+    if (m_proxyRuntimeState) {
+        m_proxyRuntimeState->stopping.store(true, std::memory_order_release);
+    }
+    m_proxyRuntimeState = std::make_shared<ProxyRuntimeState>();
+    m_proxyRuntimeState->store_policy(saved_policy);
     m_routeCount = 0;
 }
 
@@ -937,58 +1106,6 @@ bool HttpRouter::insert_route(RouteTrieNode* root, const std::vector<std::string
     node->handlers = std::move(handlers);
     node->paramNames = std::move(paramNames);
     return is_new;
-}
-
-HttpRouteEntry* HttpRouter::search_route(RouteTrieNode* root, const std::vector<std::string>& segments,
-                                          RouteParams& params)
-{
-    params.clear();
-    std::array<std::string_view, kMaxStackRouteParams> paramValues{};
-
-    auto dfs = [&](auto&& self, RouteTrieNode* node, size_t depth, size_t paramDepth) -> HttpRouteEntry* {
-        if (depth == segments.size()) {
-            if (node->isEnd) {
-                for (size_t i = 0; i < node->paramNames.size() && i < paramDepth; ++i) {
-                    (void)params.emplace(node->paramNames[i], paramValues[i]);
-                }
-                return &node->handlers;
-            }
-            if (node->greedy_child != nullptr && node->greedy_child->isEnd) {
-                for (size_t i = 0; i < node->greedy_child->paramNames.size() && i < paramDepth; ++i) {
-                    (void)params.emplace(node->greedy_child->paramNames[i], paramValues[i]);
-                }
-                return &node->greedy_child->handlers;
-            }
-            return nullptr;
-        }
-
-        const std::string_view segment = segments[depth];
-        if (auto exactIt = node->children.find(segment); exactIt != node->children.end()) {
-            if (auto* result = self(self, exactIt->second.get(), depth + 1, paramDepth)) {
-                return result;
-            }
-        }
-        if (node->param_child != nullptr && paramDepth < kMaxStackRouteParams) {
-            paramValues[paramDepth] = segment;
-            if (auto* result = self(self, node->param_child.get(), depth + 1, paramDepth + 1)) {
-                return result;
-            }
-        }
-        if (node->wildcard_child != nullptr) {
-            if (auto* result = self(self, node->wildcard_child.get(), depth + 1, paramDepth)) {
-                return result;
-            }
-        }
-        if (node->greedy_child != nullptr && node->greedy_child->isEnd) {
-            for (size_t i = 0; i < node->greedy_child->paramNames.size() && i < paramDepth; ++i) {
-                (void)params.emplace(node->greedy_child->paramNames[i], paramValues[i]);
-            }
-            return &node->greedy_child->handlers;
-        }
-        return nullptr;
-    };
-
-    return dfs(dfs, root, 0, 0);
 }
 
 namespace {
@@ -1211,15 +1328,13 @@ void HttpRouter::mount(const std::string& routePrefix, const std::string& dirPat
     namespace fs = std::filesystem;
 
     // 验证目录是否存在
-    if (!fs::exists(dirPath) || !fs::is_directory(dirPath)) {
+    std::error_code ec;
+    if (!fs::is_directory(dirPath, ec) || ec) {
         HTTP_LOG_ERROR("[mount] [fail]", "dir={}", dirPath);
         return;
     }
 
     const std::string normalizedPrefix = normalize_route_prefix(routePrefix);
-
-    // 保存挂载信息
-    m_mountedDirs[normalizedPrefix] = dirPath;
 
     // 创建动态文件处理器。文件未命中时，优先走 fallback proxy（如已配置）
     auto fallback_state = m_fallbackProxyHandlerState;
@@ -1236,7 +1351,13 @@ void HttpRouter::mount(const std::string& routePrefix, const std::string& dirPat
         auto writer = conn.get_writer();
         while (true) {
             auto send_result = co_await writer.send_response(response);
-            if (!send_result || send_result.value()) break;
+            if (!send_result) {
+                co_await close_downstream_on_failure(conn, "mount-fallback-404-send-fail");
+                break;
+            }
+            if (send_result.value()) {
+                break;
+            }
         }
         co_return;
     };
@@ -1262,15 +1383,23 @@ void HttpRouter::mount_hardly(const std::string& routePrefix, const std::string&
     namespace fs = std::filesystem;
 
     // 验证目录是否存在
-    if (!fs::exists(dirPath) || !fs::is_directory(dirPath)) {
+    std::error_code ec;
+    if (!fs::is_directory(dirPath, ec) || ec) {
         HTTP_LOG_ERROR("[mount-hard] [fail]", "dir={}", dirPath);
         return;
     }
 
+    fs::path canonicalRoot = fs::canonical(dirPath, ec);
+    if (ec) {
+        HTTP_LOG_ERROR("[mount-hard] [canonical-fail]", "dir={} error={}", dirPath, ec.message());
+        return;
+    }
+    canonicalRoot = normalize_canonical_dir_path(std::move(canonicalRoot));
+
     const std::string normalizedPrefix = normalize_route_prefix(routePrefix);
 
     // 递归遍历目录并注册所有文件
-    register_files_recursively(normalizedPrefix, dirPath, config, "");
+    register_files_recursively(normalizedPrefix, dirPath, canonicalRoot.string(), config);
 
     HTTP_LOG_INFO("[mount-hard]", "dir={} route={}", dirPath, normalizedPrefix);
 }
@@ -1284,7 +1413,8 @@ void HttpRouter::try_files(const std::string& routePrefix,
 {
     namespace fs = std::filesystem;
 
-    if (!fs::exists(dirPath) || !fs::is_directory(dirPath)) {
+    std::error_code ec;
+    if (!fs::is_directory(dirPath, ec) || ec) {
         HTTP_LOG_ERROR("[try-files] [mount-fail]", "dir={}", dirPath);
         return;
     }
@@ -1412,7 +1542,13 @@ HttpRouteHandler HttpRouter::create_static_file_handler(const std::string& route
             auto writer = conn.get_writer();
             while (true) {
                 auto send_result = co_await writer.send_response(response);
-                if (!send_result || send_result.value()) break;
+                if (!send_result) {
+                    co_await close_downstream_on_failure(conn, "static-403-send-fail");
+                    break;
+                }
+                if (send_result.value()) {
+                    break;
+                }
             }
         };
 
@@ -1512,7 +1648,13 @@ HttpRouteHandler HttpRouter::create_static_file_handler(const std::string& route
             auto writer = conn.get_writer();
             while (true) {
                 auto send_result = co_await writer.send_response(response);
-                if (!send_result || send_result.value()) break;
+                if (!send_result) {
+                    co_await close_downstream_on_failure(conn, "static-404-send-fail");
+                    break;
+                }
+                if (send_result.value()) {
+                    break;
+                }
             }
             co_return;
         }
@@ -1560,25 +1702,21 @@ HttpRouteHandler HttpRouter::create_static_file_handler(const std::string& route
 
 void HttpRouter::register_files_recursively(const std::string& routePrefix,
                                           const std::string& dirPath,
-                                          const StaticFileSetting& config,
-                                          const std::string& currentPath)
+                                          const std::string& canonicalRoot,
+                                          const StaticFileSetting& config)
 {
     namespace fs = std::filesystem;
 
-    fs::path fullPath = fs::path(dirPath) / currentPath;
+    const fs::path canonical_root_path = normalize_canonical_dir_path(fs::path(canonicalRoot));
+    std::set<fs::path> active_ancestors;
+    active_ancestors.insert(canonical_root_path);
 
-    std::error_code iterator_error;
-    fs::directory_iterator dir_it(fullPath, iterator_error);
-    fs::directory_iterator end_it;
-    if (iterator_error) {
-        HTTP_LOG_ERROR("[dir] [read-fail]",
-                       "dir={} error={}",
-                       fullPath.string(),
-                       iterator_error.message());
-        return;
-    }
+    auto walk = [&](auto&& self, const std::string& currentPath) -> void {
+        const fs::path fullPath = currentPath.empty() ? fs::path(dirPath) : (fs::path(dirPath) / currentPath);
 
-    for (; dir_it != end_it; dir_it.increment(iterator_error)) {
+        std::error_code iterator_error;
+        fs::directory_iterator dir_it(fullPath, iterator_error);
+        fs::directory_iterator end_it;
         if (iterator_error) {
             HTTP_LOG_ERROR("[dir] [read-fail]",
                            "dir={} error={}",
@@ -1587,60 +1725,124 @@ void HttpRouter::register_files_recursively(const std::string& routePrefix,
             return;
         }
 
-        const auto& entry = *dir_it;
-        std::string entryName = entry.path().filename().string();
-        std::string relativePath = currentPath.empty() ? entryName : currentPath + "/" + entryName;
+        for (; dir_it != end_it; dir_it.increment(iterator_error)) {
+            if (iterator_error) {
+                HTTP_LOG_ERROR("[dir] [read-fail]",
+                               "dir={} error={}",
+                               fullPath.string(),
+                               iterator_error.message());
+                return;
+            }
 
-        std::error_code entry_error;
-        if (entry.is_directory(entry_error)) {
-            if (entry_error) {
-                HTTP_LOG_ERROR("[dir] [entry-fail]",
-                               "path={} error={}",
-                               entry.path().string(),
-                               entry_error.message());
+            const auto& entry = *dir_it;
+            const std::string entryName = entry.path().filename().string();
+            const std::string relativePath = currentPath.empty() ? entryName : currentPath + "/" + entryName;
+
+            std::error_code entry_error;
+            if (entry.is_directory(entry_error)) {
+                if (entry_error) {
+                    HTTP_LOG_ERROR("[dir] [entry-fail]",
+                                   "path={} error={}",
+                                   entry.path().string(),
+                                   entry_error.message());
+                    continue;
+                }
+                std::error_code canon_error;
+                fs::path canonicalSubdir = fs::canonical(entry.path(), canon_error);
+                if (canon_error) {
+                    HTTP_LOG_WARN("[mount-hard] [dir-canonical-fail]",
+                                  "path={} error={}",
+                                  entry.path().string(),
+                                  canon_error.message());
+                    continue;
+                }
+                canonicalSubdir = normalize_canonical_dir_path(std::move(canonicalSubdir));
+                if (!is_canonical_path_within_root(canonical_root_path, canonicalSubdir)) {
+                    HTTP_LOG_WARN("[mount-hard] [symlink-escape]",
+                                  "path={} target={}",
+                                  entry.path().string(),
+                                  canonicalSubdir.string());
+                    continue;
+                }
+                auto [anc_it, inserted] = active_ancestors.insert(canonicalSubdir);
+                if (!inserted) {
+                    HTTP_LOG_WARN("[mount-hard] [symlink-cycle]",
+                                  "path={} target={}",
+                                  entry.path().string(),
+                                  canonicalSubdir.string());
+                    continue;
+                }
+                self(self, relativePath);
+                active_ancestors.erase(anc_it);
                 continue;
             }
-            // 递归处理子目录
-            register_files_recursively(routePrefix, dirPath, config, relativePath);
-            continue;
-        }
 
-        if (entry.is_regular_file(entry_error)) {
-            if (entry_error) {
+            if (entry.is_regular_file(entry_error)) {
+                if (entry_error) {
+                    HTTP_LOG_ERROR("[file] [entry-fail]",
+                                   "path={} error={}",
+                                   entry.path().string(),
+                                   entry_error.message());
+                    continue;
+                }
+                std::error_code canon_error;
+                fs::path canonicalFile = fs::canonical(entry.path(), canon_error);
+                if (canon_error) {
+                    HTTP_LOG_WARN("[mount-hard] [file-canonical-fail]",
+                                  "path={} error={}",
+                                  entry.path().string(),
+                                  canon_error.message());
+                    continue;
+                }
+                if (!is_canonical_path_within_root(canonical_root_path, canonicalFile)) {
+                    HTTP_LOG_WARN("[mount-hard] [symlink-escape]",
+                                  "path={} target={}",
+                                  entry.path().string(),
+                                  canonicalFile.string());
+                    continue;
+                }
+
+                std::string routePath = routePrefix;
+                if (routePath.back() != '/') {
+                    routePath += '/';
+                }
+                routePath += relativePath;
+
+                std::error_code symlink_error;
+                const bool is_symlink_entry = entry.is_symlink(symlink_error);
+                const std::string canonicalFileStr = canonicalFile.string();
+                const std::string lookupPath =
+                    is_symlink_entry ? entry.path().string() : canonicalFileStr;
+                const std::string extension = canonicalFile.extension().string();
+                const std::string ext = extension.empty() ? "" : extension.substr(1);
+                const std::string mimeType = MimeType::convert_to_mime_type(ext);
+                auto handler = create_single_file_handler(
+                    lookupPath, canonicalFileStr, canonical_root_path.string(), mimeType, config);
+                add_managed_handler<HttpMethod::GET, HttpMethod::HEAD>(routePath, handler);
+            } else if (entry_error) {
                 HTTP_LOG_ERROR("[file] [entry-fail]",
                                "path={} error={}",
                                entry.path().string(),
                                entry_error.message());
-                continue;
             }
-            // 为文件创建路由
-            std::string routePath = routePrefix;
-            if (routePath.back() != '/') {
-                routePath += '/';
-            }
-            routePath += relativePath;
-
-            // 创建文件处理器
-            std::string filePath = entry.path().string();
-            auto handler = create_single_file_handler(filePath, config);
-
-            // 注册路由
-            add_managed_handler<HttpMethod::GET, HttpMethod::HEAD>(routePath, handler);
-        } else if (entry_error) {
-            HTTP_LOG_ERROR("[file] [entry-fail]",
-                           "path={} error={}",
-                           entry.path().string(),
-                           entry_error.message());
         }
-    }
+    };
+
+    walk(walk, "");
 }
 
-HttpRouteHandler HttpRouter::create_single_file_handler(const std::string& filePath,
+HttpRouteHandler HttpRouter::create_single_file_handler(const std::string& lookupPath,
+                                                     const std::string& precomputedCanonicalFile,
+                                                     const std::string& canonicalRoot,
+                                                     const std::string& precomputedMimeType,
                                                      const StaticFileSetting& config)
 {
-    // 捕获文件路径和配置
-    return [filePath, config](HttpConn& conn, HttpRequest req) -> Task<void> {
-        auto inspected = co_await StaticFileReader::inspect(filePath);
+    const std::filesystem::path canonicalRootPath =
+        normalize_canonical_dir_path(std::filesystem::path(canonicalRoot));
+
+    return [lookupPath, precomputedCanonicalFile, canonicalRootPath, precomputedMimeType, config](
+               HttpConn& conn, HttpRequest req) -> Task<void> {
+        auto inspected = co_await StaticFileReader::inspect_canonical(lookupPath);
         if (!inspected.has_value() || !inspected.value().has_value()) {
             auto response = Http1_1ResponseBuilder()
                 .status(HttpStatusCode::NotFound_404)
@@ -1649,26 +1851,52 @@ HttpRouteHandler HttpRouter::create_single_file_handler(const std::string& fileP
             auto writer = conn.get_writer();
             while (true) {
                 auto send_result = co_await writer.send_response(response);
-                if (!send_result || send_result.value()) break;
+                if (!send_result) {
+                    co_await close_downstream_on_failure(conn, "single-static-404-send-fail");
+                    break;
+                }
+                if (send_result.value()) {
+                    break;
+                }
             }
             co_return;
         }
 
         StaticFileMetadata metadata = std::move(inspected.value().value());
-        const size_t fileSize = metadata.file_size;
+        std::string resolvedMime;
+        const std::string* mimePtr = &precomputedMimeType;
+        if (metadata.canonical_path != precomputedCanonicalFile) {
+            std::filesystem::path canonicalFile(metadata.canonical_path);
+            if (!is_canonical_path_within_root(canonicalRootPath, canonicalFile)) {
+                HTTP_LOG_WARN("[path] [traversal]", "file={}", lookupPath);
+                auto response = Http1_1ResponseBuilder()
+                    .status(HttpStatusCode::Forbidden_403)
+                    .body("403 Forbidden")
+                    .build_move();
+                auto writer = conn.get_writer();
+                while (true) {
+                    auto send_result = co_await writer.send_response(response);
+                    if (!send_result) {
+                        co_await close_downstream_on_failure(conn, "single-static-403-send-fail");
+                        break;
+                    }
+                    if (send_result.value()) {
+                        break;
+                    }
+                }
+                co_return;
+            }
+            const std::string extension = canonicalFile.extension().string();
+            const std::string ext = extension.empty() ? "" : extension.substr(1);
+            resolvedMime = MimeType::convert_to_mime_type(ext);
+            mimePtr = &resolvedMime;
+        }
 
-        // 设置 Content-Type
-        std::filesystem::path path(metadata.canonical_path);
-        std::string extension = path.extension().string();
-        std::string ext = extension.empty() ? "" : extension.substr(1);
-        std::string mimeType = MimeType::convert_to_mime_type(ext);
-
-        // 使用配置的传输方式发送文件
         co_await send_file_content(conn,
                                  req,
                                  metadata.canonical_path,
-                                 fileSize,
-                                 mimeType,
+                                 metadata.file_size,
+                                 *mimePtr,
                                  config,
                                  metadata.last_modified,
                                  metadata.inode,
@@ -1690,19 +1918,12 @@ HttpRouteHandler HttpRouter::create_proxy_handler(const std::string& routePrefix
         const uint64_t pool_owner_id = proxy_state ? proxy_state->owner_id : 0;
         const bool idempotent_method = is_idempotent_proxy_method(req.header().method());
         HttpReaderSetting upstream_reader_setting;
-        if (proxy_policy.upstream_read_timeout > std::chrono::milliseconds(0)) {
-            upstream_reader_setting.set_recv_timeout(
-                static_cast<int>(proxy_policy.upstream_read_timeout.count()));
-        }
+        upstream_reader_setting.set_recv_timeout(
+            clamp_timeout_ms_or_zero(proxy_policy.upstream_read_timeout));
         HttpWriterSetting upstream_writer_setting;
-        if (proxy_policy.upstream_write_timeout > std::chrono::milliseconds(0)) {
-            upstream_writer_setting.set_send_timeout(
-                static_cast<int>(proxy_policy.upstream_write_timeout.count()));
-        }
-        const std::chrono::milliseconds downstream_write_timeout =
-            proxy_policy.downstream_write_timeout > std::chrono::milliseconds(0)
-                ? proxy_policy.downstream_write_timeout
-                : response_write_timeout_from_conn(conn);
+        upstream_writer_setting.set_send_timeout(
+            clamp_timeout_ms_or_zero(proxy_policy.upstream_write_timeout));
+        const std::chrono::milliseconds downstream_write_timeout = proxy_policy.downstream_write_timeout;
         const bool downstream_keep_alive =
             req.header().is_keep_alive() && !req.header().is_connection_close();
         const std::string request_uri = req.header().uri();
@@ -1717,8 +1938,6 @@ HttpRouteHandler HttpRouter::create_proxy_handler(const std::string& routePrefix
 
         auto& headers = req.header().header_pairs();
         const std::string original_host = get_header_value_loose(headers, "Host");
-        const std::string connection = get_header_value_loose(headers, "Connection");
-        std::vector<std::string> hop_by_hop_tokens = split_connection_tokens(connection);
 
         ProxyMode effective_mode = mode;
         if (mode == ProxyMode::Http && is_likely_streaming_request(upstream_uri, headers)) {
@@ -1730,16 +1949,7 @@ HttpRouteHandler HttpRouter::create_proxy_handler(const std::string& routePrefix
                           upstreamPort);
         }
 
-        remove_header_pair_loose(headers, "Connection");
-        remove_header_pair_loose(headers, "Proxy-Connection");
-        remove_header_pair_loose(headers, "Keep-Alive");
-        remove_header_pair_loose(headers, "TE");
-        remove_header_pair_loose(headers, "Trailer");
-        remove_header_pair_loose(headers, "Transfer-Encoding");
-        remove_header_pair_loose(headers, "Upgrade");
-        for (const auto& token : hop_by_hop_tokens) {
-            remove_header_pair_loose(headers, token);
-        }
+        strip_hop_by_hop_headers(headers);
 
         apply_forward_headers(conn, headers, original_host);
         remove_header_pair_loose(headers, "Host");
@@ -1984,25 +2194,11 @@ HttpRouteHandler HttpRouter::create_proxy_handler(const std::string& routePrefix
 
         // Strip RFC 9110 §7.6.1 hop-by-hop headers from upstream response before forwarding downstream
         auto& resp_headers = upstream_response.header().header_pairs();
-        const std::string upstream_conn_hdr = get_header_value_loose(resp_headers, "Connection");
-        const std::vector<std::string> resp_hop_tokens = split_connection_tokens(upstream_conn_hdr);
-        remove_header_pair_loose(resp_headers, "Connection");
-        remove_header_pair_loose(resp_headers, "Proxy-Connection");
-        remove_header_pair_loose(resp_headers, "Keep-Alive");
-        remove_header_pair_loose(resp_headers, "TE");
-        remove_header_pair_loose(resp_headers, "Trailer");
-        remove_header_pair_loose(resp_headers, "Transfer-Encoding");
-        remove_header_pair_loose(resp_headers, "Upgrade");
-        for (const auto& token : resp_hop_tokens) {
-            remove_header_pair_loose(resp_headers, token);
-        }
+        strip_hop_by_hop_headers(resp_headers);
         (void)resp_headers.set_header_pair("Connection", downstream_keep_alive ? "keep-alive" : "close");
 
         HttpWriterSetting downstream_writer_setting = conn.default_writer_setting();
-        if (downstream_write_timeout > std::chrono::milliseconds(0)) {
-            downstream_writer_setting.set_send_timeout(
-                static_cast<int>(downstream_write_timeout.count()));
-        }
+        downstream_writer_setting.set_send_timeout(clamp_timeout_ms_or_zero(downstream_write_timeout));
         auto downstream_writer = conn.get_writer(downstream_writer_setting);
         bool downstream_ok = false;
         while (true) {
@@ -2021,10 +2217,12 @@ HttpRouteHandler HttpRouter::create_proxy_handler(const std::string& routePrefix
             }
         }
 
+        co_await sweep_expired_router_proxy_pools_on_current_thread();
         const bool pool_stopping =
             proxy_state && proxy_state->stopping.load(std::memory_order_acquire);
         const bool keep_upstream =
             downstream_ok &&
+            proxy_state != nullptr &&
             !pool_stopping &&
             pool_owner_id != 0 &&
             proxy_policy.max_idle_connections_per_upstream > 0 &&
@@ -2036,9 +2234,12 @@ HttpRouteHandler HttpRouter::create_proxy_handler(const std::string& routePrefix
             std::vector<PooledProxyClient> expired;
             PooledProxyClient overflow;
             {
-                auto& idle = g_proxyClientPoolsByRouter[pool_owner_id][pool_key];
+                auto& bucket = g_proxyClientPoolsByRouter[pool_owner_id];
+                bucket.owner_stopping = std::shared_ptr<const std::atomic<bool>>(
+                    proxy_state, &proxy_state->stopping);
+                auto& idle = bucket.pools_by_upstream[pool_key];
                 expired = take_expired_pooled_proxy_clients(idle, proxy_policy.idle_ttl);
-                if (!(proxy_state && proxy_state->stopping.load(std::memory_order_acquire)) &&
+                if (!proxy_state->stopping.load(std::memory_order_acquire) &&
                     idle.size() < proxy_policy.max_idle_connections_per_upstream) {
                     idle.push_back(PooledProxyClient{
                         std::move(client),
@@ -2110,7 +2311,13 @@ Task<void> HttpRouter::send_file_content(HttpConn& conn,
             .build_move();
         while (true) {
             auto send_result = co_await writer.send_response(response);
-            if (!send_result || send_result.value()) break;
+            if (!send_result) {
+                co_await close_downstream_on_failure(conn, "static-412-send-fail");
+                break;
+            }
+            if (send_result.value()) {
+                break;
+            }
         }
         co_return;
     }
@@ -2126,7 +2333,13 @@ Task<void> HttpRouter::send_file_content(HttpConn& conn,
             .build_move();
         while (true) {
             auto send_result = co_await writer.send_response(response);
-            if (!send_result || send_result.value()) break;
+            if (!send_result) {
+                co_await close_downstream_on_failure(conn, "static-304-send-fail");
+                break;
+            }
+            if (send_result.value()) {
+                break;
+            }
         }
         co_return;
     }
@@ -2165,13 +2378,25 @@ Task<void> HttpRouter::send_file_content(HttpConn& conn,
                 HttpResponseHeader header = response.header().clone();
                 while (true) {
                     auto send_result = co_await writer.send_header(std::move(header));
-                    if (!send_result || send_result.value()) break;
+                    if (!send_result) {
+                        co_await close_downstream_on_failure(conn, "static-416-head-send-fail");
+                        break;
+                    }
+                    if (send_result.value()) {
+                        break;
+                    }
                 }
                 co_return;
             }
             while (true) {
                 auto send_result = co_await writer.send_response(response);
-                if (!send_result || send_result.value()) break;
+                if (!send_result) {
+                    co_await close_downstream_on_failure(conn, "static-416-send-fail");
+                    break;
+                }
+                if (send_result.value()) {
+                    break;
+                }
             }
             co_return;
         }
@@ -2219,6 +2444,7 @@ Task<void> HttpRouter::send_file_content(HttpConn& conn,
                 HTTP_LOG_ERROR("[send] [head-fail]",
                                "error={}",
                                result.error().message());
+                co_await close_downstream_on_failure(conn, "static-head-send-fail");
                 break;
             }
             if (result.value()) {
@@ -2339,7 +2565,7 @@ Task<void> HttpRouter::send_file_content(HttpConn& conn,
             }
 
             // 分块读取并发送
-            const size_t chunkSize = config.get_chunk_size();
+            const size_t chunkSize = std::max<size_t>(1, config.get_chunk_size());
             size_t offset = 0;
             bool hasError = false;
 
@@ -2369,7 +2595,7 @@ Task<void> HttpRouter::send_file_content(HttpConn& conn,
                 }
 
                 std::string chunk = std::move(chunk_result.value());
-                if (chunk.size() != toRead) {
+                if (chunk.empty() || chunk.size() != toRead) {
                     HTTP_LOG_ERROR("[file] [short-read] [chunk]",
                                    "path={} expected={} actual={}",
                                    filePath,
@@ -2407,6 +2633,15 @@ Task<void> HttpRouter::send_file_content(HttpConn& conn,
         }
 
         case FileTransferMode::SENDFILE: {
+            if (static_cast<uint64_t>(fileSize) >
+                static_cast<uint64_t>(std::numeric_limits<off_t>::max())) {
+                HTTP_LOG_ERROR("[sendfile] [offset-overflow]",
+                               "file={} size={}",
+                               filePath,
+                               fileSize);
+                co_await send_static_open_error(EOVERFLOW, "static-sendfile-offset-overflow");
+                co_return;
+            }
             auto opened = co_await StaticFileReader::open_for_sendfile(filePath);
             if (!opened.has_value()) {
                 HTTP_LOG_ERROR("[file] [open-await-fail] [sendfile]",
@@ -2445,13 +2680,14 @@ Task<void> HttpRouter::send_file_content(HttpConn& conn,
             // 使用 sendfile 零拷贝发送文件内容
             off_t offset = 0;
             size_t remaining = fileSize;
-            size_t sendfileChunkSize = config.get_send_file_chunk_size();
+            const size_t sendfileChunkSize = std::max<size_t>(1, config.get_send_file_chunk_size());
             const auto response_write_timeout = response_write_timeout_from_conn(conn);
 
             while (remaining > 0) {
-                size_t toSend = std::min(remaining, sendfileChunkSize);
-                auto result = co_await conn.socket().sendfile(fd.get(), offset, toSend)
-                    .timeout(response_write_timeout);
+                const size_t toSend = std::min(remaining, sendfileChunkSize);
+                auto result = response_write_timeout > std::chrono::milliseconds(0)
+                    ? co_await conn.socket().sendfile(fd.get(), offset, toSend).timeout(response_write_timeout)
+                    : co_await conn.socket().sendfile(fd.get(), offset, toSend);
 
                 if (!result) {
                     HTTP_LOG_ERROR("[sendfile] [fail]",
@@ -2460,13 +2696,13 @@ Task<void> HttpRouter::send_file_content(HttpConn& conn,
                     break;
                 }
 
-                size_t sent = result.value();
-                if (sent == 0) {
+                const size_t sent = result.value();
+                if (sent == 0 || sent > remaining) {
                     HTTP_LOG_WARN("[sendfile] [zero]", "file={}", filePath);
                     break;
                 }
 
-                offset += sent;
+                offset += static_cast<off_t>(sent);
                 remaining -= sent;
             }
             if (remaining > 0) {
@@ -2523,6 +2759,21 @@ Task<void> HttpRouter::send_single_range(HttpConn& conn,
             co_await close_downstream_on_failure(conn, context);
         }
     };
+
+    constexpr uint64_t kMaxOffT = static_cast<uint64_t>(std::numeric_limits<off_t>::max());
+    constexpr uint64_t kMaxSizeT = static_cast<uint64_t>(std::numeric_limits<size_t>::max());
+    if (range.start > kMaxOffT || range.length > kMaxOffT ||
+        range.length > kMaxOffT - range.start ||
+        range.start > kMaxSizeT || range.length > kMaxSizeT ||
+        range.length > kMaxSizeT - range.start) {
+        HTTP_LOG_ERROR("[range] [offset-overflow]",
+                       "file={} start={} length={}",
+                       filePath,
+                       range.start,
+                       range.length);
+        co_await send_range_open_error(EOVERFLOW, "range-offset-overflow");
+        co_return;
+    }
 
     std::optional<FileDescriptor> sendfile_fd;
     std::optional<StaticFileSession> read_session;
@@ -2604,15 +2855,16 @@ Task<void> HttpRouter::send_single_range(HttpConn& conn,
 
     if (mode == FileTransferMode::SENDFILE) {
         // 使用 sendfile 零拷贝发送范围内容
-        off_t offset = range.start;
-        size_t remaining = range.length;
-        size_t sendfileChunkSize = config.get_send_file_chunk_size();
+        off_t offset = static_cast<off_t>(range.start);
+        size_t remaining = static_cast<size_t>(range.length);
+        const size_t sendfileChunkSize = std::max<size_t>(1, config.get_send_file_chunk_size());
         const auto response_write_timeout = response_write_timeout_from_conn(conn);
 
         while (remaining > 0) {
-            size_t toSend = std::min(remaining, sendfileChunkSize);
-            auto result = co_await conn.socket().sendfile(sendfile_fd->get(), offset, toSend)
-                .timeout(response_write_timeout);
+            const size_t toSend = std::min(remaining, sendfileChunkSize);
+            auto result = response_write_timeout > std::chrono::milliseconds(0)
+                ? co_await conn.socket().sendfile(sendfile_fd->get(), offset, toSend).timeout(response_write_timeout)
+                : co_await conn.socket().sendfile(sendfile_fd->get(), offset, toSend);
 
             if (!result) {
                 HTTP_LOG_ERROR("[sendfile] [fail]",
@@ -2621,13 +2873,13 @@ Task<void> HttpRouter::send_single_range(HttpConn& conn,
                 break;
             }
 
-            size_t sent = result.value();
-            if (sent == 0) {
+            const size_t sent = result.value();
+            if (sent == 0 || sent > remaining) {
                 HTTP_LOG_WARN("[sendfile] [zero]", "file={}", filePath);
                 break;
             }
 
-            offset += sent;
+            offset += static_cast<off_t>(sent);
             remaining -= sent;
         }
         if (remaining > 0) {
@@ -2635,9 +2887,9 @@ Task<void> HttpRouter::send_single_range(HttpConn& conn,
         }
     } else {
         // 使用统一 reader 读取范围内容，避免在 IO scheduler 上执行同步文件操作。
-        const size_t chunkSize = config.get_chunk_size();
-        size_t offset = range.start;
-        size_t remaining = range.length;
+        const size_t chunkSize = std::max<size_t>(1, config.get_chunk_size());
+        size_t offset = static_cast<size_t>(range.start);
+        size_t remaining = static_cast<size_t>(range.length);
 
         while (remaining > 0) {
             const size_t toRead = std::min(remaining, chunkSize);
@@ -2702,6 +2954,28 @@ Task<void> HttpRouter::send_multiple_ranges(HttpConn& conn,
 {
     auto writer = conn.get_writer();
     const bool is_head = (req.header().method() == HttpMethod::HEAD);
+    constexpr uint64_t kMaxOffT = static_cast<uint64_t>(std::numeric_limits<off_t>::max());
+    constexpr uint64_t kMaxSizeT = static_cast<uint64_t>(std::numeric_limits<size_t>::max());
+    for (const auto& range : rangeResult.ranges) {
+        if (range.start > kMaxOffT || range.length > kMaxOffT ||
+            range.length > kMaxOffT - range.start ||
+            range.start > kMaxSizeT || range.length > kMaxSizeT ||
+            range.length > kMaxSizeT - range.start) {
+            HTTP_LOG_ERROR("[range-multi] [offset-overflow]",
+                           "file={} start={} length={}",
+                           filePath,
+                           range.start,
+                           range.length);
+            auto error_response = Http1_1ResponseBuilder()
+                .status(HttpStatusCode::InternalServerError_500)
+                .body("500 Internal Server Error")
+                .build_move();
+            if (!co_await writer.send(error_response.to_string())) {
+                co_await close_downstream_on_failure(conn, "range-multi-offset-overflow-send");
+            }
+            co_return;
+        }
+    }
 
     std::optional<StaticFileSession> session;
     if (!is_head) {
@@ -2834,9 +3108,9 @@ Task<void> HttpRouter::send_multiple_ranges(HttpConn& conn,
         }
 
         // 读取并发送范围内容
-        const size_t chunkSize = config.get_chunk_size();
-        size_t offset = range.start;
-        size_t remaining = range.length;
+        const size_t chunkSize = std::max<size_t>(1, config.get_chunk_size());
+        size_t offset = static_cast<size_t>(range.start);
+        size_t remaining = static_cast<size_t>(range.length);
 
         while (remaining > 0) {
             const size_t toRead = std::min(remaining, chunkSize);

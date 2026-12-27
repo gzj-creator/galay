@@ -4,6 +4,7 @@
  */
 
 #include <galay/cpp/galay-kernel/core/timeout.hpp>
+#include <galay/cpp/galay-kernel/common/sleep.hpp>
 #include <cassert>
 #include <chrono>
 #include <iostream>
@@ -19,13 +20,24 @@ int main()
 {
     static_assert(noexcept(std::declval<detail::TimeoutTimerPoolAllocator<TimeoutTimer>&>()
                                .deallocate(nullptr, 1)));
+    static_assert(noexcept(std::declval<detail::SleepTimerPoolAllocator<SleepTimer>&>()
+                               .deallocate(nullptr, 1)));
 
     auto first = TimeoutTimer::create(1ms);
     auto* first_address = first.get();
     first.reset();
 
+    auto sleep_first = SleepTimer::create(1ms, Waker{});
+    auto* sleep_first_address = sleep_first.get();
+    assert(static_cast<const void*>(sleep_first_address) !=
+           static_cast<const void*>(first_address));
+    sleep_first.reset();
+
     auto reused = TimeoutTimer::create(2ms);
     assert(reused.get() == first_address);
+
+    auto sleep_reused = SleepTimer::create(2ms, Waker{});
+    assert(sleep_reused.get() == sleep_first_address);
 
     std::vector<TimeoutTimer::ptr> timers;
     timers.reserve(1024);

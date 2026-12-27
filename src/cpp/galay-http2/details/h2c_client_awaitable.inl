@@ -4,9 +4,8 @@
 namespace galay::http2
 {
 
-template<RingBufferBackendStrategy Strategy>
-H2cUpgradeAwaitable<Strategy>::H2cUpgradeAwaitable(
-    H2cClient<Strategy>& client,
+inline H2cUpgradeAwaitable::H2cUpgradeAwaitable(
+    H2cClient& client,
     const std::string& path)
     : SequenceAwaitableBase(client.m_socket ? client.m_socket->controller() : nullptr)
     , m_client(&client)
@@ -20,25 +19,22 @@ H2cUpgradeAwaitable<Strategy>::H2cUpgradeAwaitable(
     m_inner_operation = std::make_unique<InnerOperation>(
         AwaitableBuilder<ResultType>::from_state_machine(
             client.m_socket->controller(),
-            H2cUpgradeMachine<Strategy>(client, path))
+            H2cUpgradeMachine(client, path))
             .build());
 }
 
-template<RingBufferBackendStrategy Strategy>
-H2cUpgradeAwaitable<Strategy>::~H2cUpgradeAwaitable()
+inline H2cUpgradeAwaitable::~H2cUpgradeAwaitable()
 {
     cleanup_inner_if_armed();
 }
 
-template<RingBufferBackendStrategy Strategy>
-bool H2cUpgradeAwaitable<Strategy>::await_ready() const noexcept
+inline bool H2cUpgradeAwaitable::await_ready() const noexcept
 {
     return m_ready || (m_inner_operation != nullptr && m_inner_operation->await_ready());
 }
 
-template<RingBufferBackendStrategy Strategy>
 template<typename Promise>
-decltype(auto) H2cUpgradeAwaitable<Strategy>::await_suspend(
+decltype(auto) H2cUpgradeAwaitable::await_suspend(
     std::coroutine_handle<Promise> handle)
 {
     if (m_inner_operation == nullptr) {
@@ -51,14 +47,12 @@ decltype(auto) H2cUpgradeAwaitable<Strategy>::await_suspend(
     return m_inner_operation->await_suspend(handle);
 }
 
-template<RingBufferBackendStrategy Strategy>
-void H2cUpgradeAwaitable<Strategy>::bind_timeout_timer(TimeoutTimer* timer) noexcept
+inline void H2cUpgradeAwaitable::bind_timeout_timer(TimeoutTimer* timer) noexcept
 {
     SequenceAwaitableBase::bind_timeout_timer(timer);
 }
 
-template<RingBufferBackendStrategy Strategy>
-void H2cUpgradeAwaitable<Strategy>::mark_timeout()
+inline void H2cUpgradeAwaitable::mark_timeout()
 {
     m_result = std::unexpected(IOError(kTimeout, 0));
     if (m_inner_operation != nullptr) {
@@ -66,44 +60,38 @@ void H2cUpgradeAwaitable<Strategy>::mark_timeout()
     }
 }
 
-template<RingBufferBackendStrategy Strategy>
-galay::kernel::SequenceAwaitableBase::IOTask*
-H2cUpgradeAwaitable<Strategy>::front()
+inline galay::kernel::SequenceAwaitableBase::IOTask*
+H2cUpgradeAwaitable::front()
 {
     return m_inner_operation ? m_inner_operation->front() : nullptr;
 }
 
-template<RingBufferBackendStrategy Strategy>
-const galay::kernel::SequenceAwaitableBase::IOTask*
-H2cUpgradeAwaitable<Strategy>::front() const
+inline const galay::kernel::SequenceAwaitableBase::IOTask*
+H2cUpgradeAwaitable::front() const
 {
     return m_inner_operation ? m_inner_operation->front() : nullptr;
 }
 
-template<RingBufferBackendStrategy Strategy>
-void H2cUpgradeAwaitable<Strategy>::pop_front()
+inline void H2cUpgradeAwaitable::pop_front()
 {
     if (m_inner_operation) {
         m_inner_operation->pop_front();
     }
 }
 
-template<RingBufferBackendStrategy Strategy>
-bool H2cUpgradeAwaitable<Strategy>::empty() const
+inline bool H2cUpgradeAwaitable::empty() const
 {
     return m_inner_operation == nullptr || m_inner_operation->empty();
 }
 
 #ifdef USE_IOURING
-template<RingBufferBackendStrategy Strategy>
-SequenceProgress H2cUpgradeAwaitable<Strategy>::prepare_for_submit()
+inline SequenceProgress H2cUpgradeAwaitable::prepare_for_submit()
 {
     return m_inner_operation ? m_inner_operation->prepare_for_submit()
                              : SequenceProgress::kCompleted;
 }
 
-template<RingBufferBackendStrategy Strategy>
-SequenceProgress H2cUpgradeAwaitable<Strategy>::on_active_event(
+inline SequenceProgress H2cUpgradeAwaitable::on_active_event(
     struct io_uring_cqe* cqe,
     GHandle handle)
 {
@@ -111,31 +99,27 @@ SequenceProgress H2cUpgradeAwaitable<Strategy>::on_active_event(
                              : SequenceProgress::kCompleted;
 }
 #else
-template<RingBufferBackendStrategy Strategy>
-SequenceProgress H2cUpgradeAwaitable<Strategy>::prepare_for_submit(GHandle handle)
+inline SequenceProgress H2cUpgradeAwaitable::prepare_for_submit(GHandle handle)
 {
     return m_inner_operation ? m_inner_operation->prepare_for_submit(handle)
                              : SequenceProgress::kCompleted;
 }
 
-template<RingBufferBackendStrategy Strategy>
-SequenceProgress H2cUpgradeAwaitable<Strategy>::on_active_event(GHandle handle)
+inline SequenceProgress H2cUpgradeAwaitable::on_active_event(GHandle handle)
 {
     return m_inner_operation ? m_inner_operation->on_active_event(handle)
                              : SequenceProgress::kCompleted;
 }
 #endif
 
-template<RingBufferBackendStrategy Strategy>
-typename H2cUpgradeAwaitable<Strategy>::ResultType
-H2cUpgradeAwaitable<Strategy>::resume_inner()
+inline H2cUpgradeAwaitable::ResultType
+H2cUpgradeAwaitable::resume_inner()
 {
     m_inner_completed = true;
     return m_inner_operation->await_resume();
 }
 
-template<RingBufferBackendStrategy Strategy>
-void H2cUpgradeAwaitable<Strategy>::cleanup_inner_if_armed()
+inline void H2cUpgradeAwaitable::cleanup_inner_if_armed()
 {
     if (m_inner_operation != nullptr && m_inner_armed && !m_inner_completed) {
         m_inner_operation->on_completed();
@@ -143,8 +127,7 @@ void H2cUpgradeAwaitable<Strategy>::cleanup_inner_if_armed()
     }
 }
 
-template<RingBufferBackendStrategy Strategy>
-void H2cUpgradeAwaitable<Strategy>::discard_transport(H2cClient<Strategy>& client)
+inline void H2cUpgradeAwaitable::discard_transport(H2cClient& client)
 {
     // AsyncTcpSocket 析构函数自动单次关闭 fd 并置 invalid，避免手工 ::close 触发 Double-Close
     client.m_conn.reset();
@@ -153,9 +136,8 @@ void H2cUpgradeAwaitable<Strategy>::discard_transport(H2cClient<Strategy>& clien
     client.m_upgraded = false;
 }
 
-template<RingBufferBackendStrategy Strategy>
-bool H2cUpgradeAwaitable<Strategy>::finalize_transport(
-    H2cClient<Strategy>& client,
+inline bool H2cUpgradeAwaitable::finalize_transport(
+    H2cClient& client,
     Scheduler* scheduler)
 {
     if (scheduler == nullptr) {
@@ -165,7 +147,7 @@ bool H2cUpgradeAwaitable<Strategy>::finalize_transport(
         return false;
     }
 
-    client.m_conn = std::make_unique<Http2ConnImpl<AsyncTcpSocket, Strategy>>(
+    client.m_conn = std::make_unique<Http2ConnImpl<AsyncTcpSocket>>(
         std::move(*client.m_socket), std::move(*client.m_ring_buffer));
     auto local_settings = Http2Conn::make_settings_frame_from_config(client.m_config, 0);
     if (client.m_conn->apply_local_settings(local_settings) != Http2ErrorCode::kNoError) {
@@ -197,7 +179,6 @@ bool H2cUpgradeAwaitable<Strategy>::finalize_transport(
             scheduler,
             [](Http2Stream::ptr) -> Task<void> { co_return; })) {
         client.m_upgrade_stream.reset();
-        client.m_upgrade_result = false;
         return false;
     }
 
@@ -205,12 +186,10 @@ bool H2cUpgradeAwaitable<Strategy>::finalize_transport(
     client.m_ring_buffer.reset();
     client.m_pending_peer_settings.reset();
     client.m_upgraded = true;
-    client.m_upgrade_result = true;
     return true;
 }
 
-template<RingBufferBackendStrategy Strategy>
-Http2Error H2cUpgradeAwaitable<Strategy>::translate_io_error(const IOError& error)
+inline Http2Error H2cUpgradeAwaitable::translate_io_error(const IOError& error)
 {
     if (IOError::contains(error.code(), kTimeout)) {
         return Http2Error(Http2ErrorCode::kConnectError, "upgrade timeout");
@@ -221,12 +200,10 @@ Http2Error H2cUpgradeAwaitable<Strategy>::translate_io_error(const IOError& erro
     return Http2Error(Http2ErrorCode::kInternalError, error.message());
 }
 
-template<RingBufferBackendStrategy Strategy>
-std::expected<bool, Http2Error> H2cUpgradeAwaitable<Strategy>::await_resume()
+inline std::expected<bool, Http2Error> H2cUpgradeAwaitable::await_resume()
 {
     const auto fail = [this](Http2Error error) -> ResultType {
         discard_transport(*m_client);
-        m_client->m_upgrade_result = std::unexpected(error);
         return std::unexpected(std::move(error));
     };
 
@@ -257,10 +234,9 @@ std::expected<bool, Http2Error> H2cUpgradeAwaitable<Strategy>::await_resume()
     return result;
 }
 
-template<RingBufferBackendStrategy Strategy>
-H2cUpgradeAwaitable<Strategy> H2cClient<Strategy>::upgrade(const std::string& path)
+inline H2cUpgradeAwaitable H2cClient::upgrade(const std::string& path)
 {
-    return H2cUpgradeAwaitable<Strategy>(*this, path);
+    return H2cUpgradeAwaitable(*this, path);
 }
 
 } // namespace galay::http2

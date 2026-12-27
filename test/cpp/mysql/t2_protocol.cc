@@ -619,7 +619,7 @@ void test_async_ping_reset_and_stmt_close()
     require(runtime.start().has_value(), "runtime start failed");
     auto* scheduler = runtime.get_io_scheduler(0);
     auto join = runtime.spawn_io([&]() -> galay::kernel::Task<bool> {
-        galay::mysql::AsyncMysqlClient<> client(scheduler);
+        galay::mysql::AsyncMysqlClient client(scheduler);
         client.socket() = galay::async::AsyncTcpSocket(::GHandle{.fd = fds[0]});
         client.set_server_capabilities(CLIENT_PROTOCOL_41);
         auto nonblock = client.socket().option().handle_non_block();
@@ -715,7 +715,7 @@ void test_async_with_transaction_commit_and_rollback()
     require(runtime.start().has_value(), "runtime start failed");
     auto* scheduler = runtime.get_io_scheduler(0);
     auto join = runtime.spawn_io([&]() -> galay::kernel::Task<bool> {
-        galay::mysql::AsyncMysqlClient<> client(scheduler);
+        galay::mysql::AsyncMysqlClient client(scheduler);
         client.socket() = galay::async::AsyncTcpSocket(::GHandle{.fd = fds[0]});
         client.set_server_capabilities(CLIENT_PROTOCOL_41);
         if (!client.socket().option().handle_non_block()) {
@@ -727,7 +727,7 @@ void test_async_with_transaction_commit_and_rollback()
 
         auto committed = co_await galay::mysql::with_transaction(
             client,
-            [](galay::mysql::AsyncMysqlClient<>& tx_client)
+            [](galay::mysql::AsyncMysqlClient& tx_client)
                 -> galay::kernel::Task<std::expected<int, galay::mysql::MysqlError>> {
                 auto q = co_await tx_client.query("INSERT INTO t VALUES (1)");
                 if (!q) co_return std::unexpected(std::move(q.error()));
@@ -737,7 +737,7 @@ void test_async_with_transaction_commit_and_rollback()
 
         auto rolled_back = co_await galay::mysql::with_transaction(
             client,
-            [](galay::mysql::AsyncMysqlClient<>&)
+            [](galay::mysql::AsyncMysqlClient&)
                 -> galay::kernel::Task<std::expected<void, galay::mysql::MysqlError>> {
                 co_return std::unexpected(galay::mysql::MysqlError(
                     galay::mysql::MysqlErrorType::kQuery, "forced tx error"));
@@ -991,7 +991,7 @@ void test_ssl_request_codec_and_async_tls_upgrade()
     auto join = runtime.spawn_io(
         [](galay::kernel::IOScheduler* sched, uint16_t target_port, std::string ca_file)
             -> galay::kernel::Task<bool> {
-            galay::mysql::AsyncMysqlClient<> client(sched);
+            galay::mysql::AsyncMysqlClient client(sched);
             auto cfg = galay::mysql::MysqlConfig::create("127.0.0.1", target_port, "root", "pw", "");
             cfg.ssl_mode = galay::mysql::MysqlSslMode::kVerifyIdentity;
             cfg.ssl_ca_path = std::move(ca_file);
@@ -1287,7 +1287,7 @@ void test_tls_large_result_and_plaintext_injection()
     auto join = runtime.spawn_io(
         [](galay::kernel::IOScheduler* sched, uint16_t target_port, std::string ca_file)
             -> galay::kernel::Task<bool> {
-            galay::mysql::AsyncMysqlClient<> injected_client(sched);
+            galay::mysql::AsyncMysqlClient injected_client(sched);
             auto cfg = galay::mysql::MysqlConfig::create("127.0.0.1", target_port, "root", "pw", "");
             cfg.ssl_mode = galay::mysql::MysqlSslMode::kVerifyIdentity;
             cfg.ssl_ca_path = ca_file;
@@ -1306,7 +1306,7 @@ void test_tls_large_result_and_plaintext_injection()
             }
 
             // IP-SAN 127.0.0.1 kVerifyIdentity (empty ssl_server_name) + >16 KB TLS result set
-            galay::mysql::AsyncMysqlClient<> large_client(sched);
+            galay::mysql::AsyncMysqlClient large_client(sched);
             auto conn = co_await large_client.connect(cfg);
             if (!conn || !conn->has_value() || !large_client.is_tls_active()) {
                 if (auto cl = co_await large_client.close(); !cl && !large_client.is_closed()) {
@@ -1445,7 +1445,7 @@ void test_transaction_guard_and_pool_eviction()
     require(runtime.start().has_value(), "runtime start failed");
     auto* scheduler = runtime.get_io_scheduler(0);
     auto join = runtime.spawn_io([&]() -> galay::kernel::Task<bool> {
-        galay::mysql::AsyncMysqlClient<> standalone(scheduler);
+        galay::mysql::AsyncMysqlClient standalone(scheduler);
         standalone.socket() = galay::async::AsyncTcpSocket(::GHandle{.fd = guard_fds[0]});
         standalone.set_server_capabilities(CLIENT_PROTOCOL_41 | CLIENT_TRANSACTIONS);
         if (!standalone.socket().option().handle_non_block()) {
@@ -1455,7 +1455,7 @@ void test_transaction_guard_and_pool_eviction()
             co_return false;
         }
         {
-            galay::mysql::MysqlTransactionGuard<> guard(standalone);
+            galay::mysql::MysqlTransactionGuard guard(standalone);
             auto began = co_await guard.begin();
             if (!began || !began->has_value() || !standalone.in_transaction()) {
                 if (auto cl = co_await standalone.close(); !cl && !standalone.is_closed()) {
@@ -1606,6 +1606,7 @@ void test_ssl_bio_session_and_tls_key_update_and_conflict()
     const uint16_t port = ntohs(addr.sin_port);
 
     std::atomic<bool> conflicts_checked{false};
+    std::atomic<bool> deferred_err_checked{false};
     bool server_ok = false;
     std::thread server_thread([&] {
         int cfd = ::accept(listen_fd, nullptr, nullptr);
@@ -1763,11 +1764,106 @@ void test_ssl_bio_session_and_tls_key_update_and_conflict()
             return;
         }
         const char ping_ok_raw[11] = {0x07, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00};
-        if (ssl_write_all(std::string_view(ping_ok_raw, sizeof(ping_ok_raw)))) {
-            server_ok = true;
+        if (!ssl_write_all(std::string_view(ping_ok_raw, sizeof(ping_ok_raw)))) {
+            ::close(cfd);
+            return;
         }
-        SSL_shutdown(ssl.get());
+
+        // R1-12 (1/2): Reply to COM_QUERY with [valid encrypted MySQL ERR_Packet || corrupt TLS record]
+        // in a single TCP send; client must preserve and return kServer ("Access denied after KU").
+        if (!ssl_read_exact(hdr, 4)) { ::close(cfd); return; }
+        std::string err_trigger_q(read_uint24(hdr), '\0');
+        if (!ssl_read_exact(err_trigger_q.data(), err_trigger_q.size())) { ::close(cfd); return; }
+
+        BIO* mem_wbio = BIO_new(BIO_s_mem());
+        if (mem_wbio == nullptr) { ::close(cfd); return; }
+        SSL_set0_wbio(ssl.get(), mem_wbio);
+
+        std::string err_payload;
+        err_payload.push_back(static_cast<char>(0xFF));
+        write_uint16(err_payload, 1045);
+        err_payload.push_back('#');
+        err_payload.append("28000");
+        err_payload.append("Access denied after KU");
+        const std::string err_pkt = wrap_pkt(err_payload, 1);
+        if (SSL_write(ssl.get(), err_pkt.data(), static_cast<int>(err_pkt.size())) !=
+            static_cast<int>(err_pkt.size())) {
+            ::close(cfd);
+            return;
+        }
+        char* cipher_ptr = nullptr;
+        const long cipher_len = BIO_get_mem_data(mem_wbio, &cipher_ptr);
+        if (cipher_len <= 0 || cipher_ptr == nullptr) {
+            ::close(cfd);
+            return;
+        }
+        std::string wire_burst(cipher_ptr, static_cast<size_t>(cipher_len));
+        wire_burst.append("\x17\x03\x03\x00\x05" "zzzzz", 10);
+        if (::send(cfd, wire_burst.data(), wire_burst.size(), 0) !=
+            static_cast<ssize_t>(wire_burst.size())) {
+            ::close(cfd);
+            return;
+        }
         ::close(cfd);
+
+        // R1-12 (2/2): Accept second TLS connection and reply with [partial ResultSet (col_cnt only) ||
+        // corrupt TLS record] while keeping cfd2 OPEN; client must immediately surface deferred kRecv
+        // without hanging on wait_readv.
+        int cfd2 = ::accept(listen_fd, nullptr, nullptr);
+        if (cfd2 < 0) return;
+        if (::send(cfd2, hs_pkt.data(), hs_pkt.size(), 0) != static_cast<ssize_t>(hs_pkt.size()) ||
+            ::recv(cfd2, ssl_req_wire, sizeof(ssl_req_wire), MSG_WAITALL) !=
+                static_cast<ssize_t>(sizeof(ssl_req_wire))) {
+            ::close(cfd2);
+            return;
+        }
+        SslPtr ssl2(SSL_new(server_ctx.get()), &SSL_free);
+        if (!ssl2 || SSL_set_fd(ssl2.get(), cfd2) != 1 || SSL_accept(ssl2.get()) != 1) {
+            ::close(cfd2);
+            return;
+        }
+        auto ssl2_read_exact = [&](char* buf, size_t n) -> bool {
+            size_t got = 0;
+            while (got < n) {
+                const int r = SSL_read(ssl2.get(), buf + got, static_cast<int>(n - got));
+                if (r <= 0) return false;
+                got += static_cast<size_t>(r);
+            }
+            return true;
+        };
+        if (!ssl2_read_exact(hdr, 4)) { ::close(cfd2); return; }
+        std::string auth_body2(read_uint24(hdr), '\0');
+        if (!ssl2_read_exact(auth_body2.data(), auth_body2.size()) ||
+            SSL_write(ssl2.get(), auth_ok_raw, sizeof(auth_ok_raw)) != static_cast<int>(sizeof(auth_ok_raw))) {
+            ::close(cfd2);
+            return;
+        }
+        if (!ssl2_read_exact(hdr, 4)) { ::close(cfd2); return; }
+        std::string partial_q(read_uint24(hdr), '\0');
+        if (!ssl2_read_exact(partial_q.data(), partial_q.size())) { ::close(cfd2); return; }
+
+        BIO* mem_wbio2 = BIO_new(BIO_s_mem());
+        if (mem_wbio2 == nullptr) { ::close(cfd2); return; }
+        SSL_set0_wbio(ssl2.get(), mem_wbio2);
+        if (SSL_write(ssl2.get(), col_cnt_pkt.data(), static_cast<int>(col_cnt_pkt.size())) !=
+            static_cast<int>(col_cnt_pkt.size())) {
+            ::close(cfd2);
+            return;
+        }
+        char* cipher_ptr2 = nullptr;
+        const long cipher_len2 = BIO_get_mem_data(mem_wbio2, &cipher_ptr2);
+        if (cipher_len2 > 0 && cipher_ptr2 != nullptr) {
+            std::string wire_burst2(cipher_ptr2, static_cast<size_t>(cipher_len2));
+            wire_burst2.append("\x17\x03\x03\x00\x05" "zzzzz", 10);
+            if (::send(cfd2, wire_burst2.data(), wire_burst2.size(), 0) ==
+                static_cast<ssize_t>(wire_burst2.size())) {
+                for (int spin = 0; spin < 400 && !deferred_err_checked.load(std::memory_order_acquire); ++spin) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+                server_ok = deferred_err_checked.load(std::memory_order_acquire);
+            }
+        }
+        ::close(cfd2);
     });
 
     galay::kernel::Runtime runtime = galay::kernel::RuntimeBuilder()
@@ -1777,7 +1873,7 @@ void test_ssl_bio_session_and_tls_key_update_and_conflict()
     require(runtime.start().has_value(), "mysql KeyUpdate runtime start failed");
     auto* scheduler = runtime.get_io_scheduler(0);
     auto join = runtime.spawn_io([&]() -> galay::kernel::Task<bool> {
-        galay::mysql::AsyncMysqlClient<> client(scheduler);
+        galay::mysql::AsyncMysqlClient client(scheduler);
         auto cfg = galay::mysql::MysqlConfig::create("127.0.0.1", port, "root", "pw", "");
         cfg.ssl_mode = galay::mysql::MysqlSslMode::kVerifyIdentity;
         cfg.ssl_ca_path = ca_path.string();
@@ -1795,7 +1891,7 @@ void test_ssl_bio_session_and_tls_key_update_and_conflict()
         large_sql.append(70000, 'Q');
         large_sql.push_back('\'');
 
-        auto spawn_held = [](galay::mysql::AsyncMysqlClient<>* c,
+        auto spawn_held = [](galay::mysql::AsyncMysqlClient* c,
                              std::string sql,
                              auto waiter) -> galay::kernel::Task<void> {
             waiter->notify(co_await c->query(sql));
@@ -1828,8 +1924,29 @@ void test_ssl_bio_session_and_tls_key_update_and_conflict()
 
         auto ping_res = co_await client.ping();
         const bool ping_ok = ping_res.has_value() && ping_res->has_value();
+
+        // R1-12 (1/2): Complete ERR_Packet followed in the same burst by corrupt TLS record -> must return kServer.
+        auto err_q = co_await client.query("SELECT trigger_err_then_corrupt_tls");
+        const bool preserved_server_err =
+            !err_q.has_value() &&
+            err_q.error().type() == galay::mysql::MysqlErrorType::kServer &&
+            err_q.error().message().find("Access denied after KU") != std::string::npos;
+
+        // R1-12 (2/2): Partial ResultSet (col_cnt only) followed in the same burst by corrupt TLS record
+        // while server socket stays open -> must immediately surface deferred kRecv without hanging on wait_readv.
+        auto conn2 = co_await client.connect(cfg);
+        bool surfaced_deferred_err = false;
+        if (conn2 && conn2->has_value() && client.is_tls_active()) {
+            auto partial_q = co_await client.query("SELECT partial_then_corrupt_tls");
+            surfaced_deferred_err =
+                !partial_q.has_value() &&
+                partial_q.error().type() == galay::mysql::MysqlErrorType::kRecv;
+        }
+        deferred_err_checked.store(true, std::memory_order_release);
+
         auto cl = co_await client.close();
         co_return q_conflict_ok && conn_conflict_ok && held_ok && ping_ok &&
+                  preserved_server_err && surfaced_deferred_err &&
                   (cl.has_value() || client.is_closed());
     }());
 
@@ -2058,7 +2175,7 @@ void test_pipeline_mid_error_protocol_bounds_wrap_and_reconnect()
     auto join = runtime.spawn_io([&]() -> galay::kernel::Task<bool> {
         galay::mysql::AsyncMysqlConfig async_cfg = galay::mysql::AsyncMysqlConfig::no_timeout();
         async_cfg.buffer_size = 4096;
-        galay::mysql::AsyncMysqlClient<> client(scheduler, async_cfg);
+        galay::mysql::AsyncMysqlClient client(scheduler, async_cfg);
         const auto cfg = galay::mysql::MysqlConfig::create("127.0.0.1", port, "root", "pw", "");
 
         auto conn1 = co_await client.connect(cfg);

@@ -77,6 +77,7 @@ struct MongoAsyncSession
     AsyncTcpSocket m_socket{GHandle::invalid()};
     MongoRingBuffer ring_buffer;
     std::string decode_scratch;
+    std::string encode_scratch;
     std::string ping_template_db;
     std::string ping_encoded_template;
     size_t pipeline_reserve_per_command = 96;
@@ -578,17 +579,10 @@ public:
      */
     const detail::MongoRingBuffer& ring_buffer() const;
 
-    /**
-     * @brief 分配下一个请求 ID（单调度器使用）
-     * @return 递增的请求 ID
-     */
-    int32_t next_request_id();
-
 private:
     friend struct AsyncMongoClientInternals;
 
     std::shared_ptr<detail::MongoAsyncSession>& ensure_session() const;
-    int32_t reserve_request_id_block(size_t count);
 
     IOScheduler* m_scheduler = nullptr;                                ///< 绑定的 I/O 调度器
     AsyncMongoConfig m_config = AsyncMongoConfig::no_timeout();         ///< 异步客户端配置

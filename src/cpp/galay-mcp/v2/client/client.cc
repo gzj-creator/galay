@@ -1,5 +1,4 @@
 #include "client.h"
-#include "../../common/mcp_base.h"
 #include "../../common/mcp_log.h"
 
 #include "../../../galay-http/builder/http_builder.h"
@@ -62,7 +61,7 @@ std::expected<std::string, McpError> extract_rpc_result(const ParsedResponse& pa
         if (!parsed.response.hasNullId && parsed.response.id != expected_id) {
             return std::unexpected(McpError::invalid_response("mismatched response id"));
         }
-        auto error = json::decode<galay::mcp::JsonRpcError>(parsed.response.error);
+        auto error = json::decode<JsonRpcError>(parsed.response.error);
         if (!error) return std::unexpected(McpError::invalid_response(error.error()));
         return std::unexpected(McpError::from_json_rpc_error(
             error->code,
@@ -469,6 +468,115 @@ kernel::Task<void> send_and_consume_sse_stream(
     co_return;
 }
 
+struct MetaOnlyRequestParams {
+    RequestMeta meta;
+};
+constexpr auto reflect_fields(std::type_identity<MetaOnlyRequestParams>) {
+    return std::make_tuple(json::make_field("_meta", &MetaOnlyRequestParams::meta));
+}
+
+struct ResourceRequestParams {
+    RequestMeta meta;
+    std::string uri;
+};
+constexpr auto reflect_fields(std::type_identity<ResourceRequestParams>) {
+    return std::make_tuple(
+        json::make_field("_meta", &ResourceRequestParams::meta),
+        json::make_field("uri", &ResourceRequestParams::uri));
+}
+
+struct NamedRequestParams {
+    RequestMeta meta;
+    std::string name;
+    json::Json arguments;
+};
+constexpr auto reflect_fields(std::type_identity<NamedRequestParams>) {
+    return std::make_tuple(
+        json::make_field("_meta", &NamedRequestParams::meta),
+        json::make_field("name", &NamedRequestParams::name),
+        json::make_field("arguments", &NamedRequestParams::arguments));
+}
+
+template <typename ParamsT>
+struct OutboundRpcEnvelope {
+    std::string jsonrpc{JSONRPC_VERSION};
+    RequestId id;
+    std::string method;
+    ParamsT params;
+};
+template <typename ParamsT>
+constexpr auto reflect_fields(std::type_identity<OutboundRpcEnvelope<ParamsT>>) {
+    return std::make_tuple(
+        json::make_field("jsonrpc", &OutboundRpcEnvelope<ParamsT>::jsonrpc),
+        json::make_field("id", &OutboundRpcEnvelope<ParamsT>::id),
+        json::make_field("method", &OutboundRpcEnvelope<ParamsT>::method),
+        json::make_field("params", &OutboundRpcEnvelope<ParamsT>::params));
+}
+
+template <typename ClientT, typename SessionT>
+kernel::Task<void> post_json_rpc_http(
+    ClientT& client,
+    std::unique_ptr<SessionT>& session_slot,
+    const std::string& path,
+    const std::string& body,
+    const std::map<std::string, std::string>& headers,
+    const RequestId& expected_id,
+    std::expected<std::string, McpError>& result)
+{
+    if (!session_slot) {
+        auto session = client.get_session();
+        if (!session) {
+            result = std::unexpected(McpError::connection_error(session.error().message()));
+            co_return;
+        }
+        session_slot = std::move(session.value());
+    }
+    auto response = session_slot->post(path, body, "application/json", headers);
+    while (true) {
+        auto received = co_await response;
+        if (!received) {
+            session_slot.reset();
+            if (auto old_socket = client.release_socket()) {
+                auto closed = co_await old_socket->close();
+                if (!closed &&
+                    closed.error().code() != kernel::kNotReady &&
+                    closed.error().code() != kernel::kClosed) {
+                    MCP_LOG_DEBUG("[v2_http_client]", "socket close failed error={}",
+                                  closed.error().message());
+                }
+            }
+            result = std::unexpected(McpError::connection_error(std::string(received.error().message())));
+            co_return;
+        }
+        if (!received.value()) continue;
+        auto value = std::move(received.value().value());
+        if (value.header().is_connection_close() || !value.header().is_keep_alive()) {
+            session_slot.reset();
+            if (auto old_socket = client.release_socket()) {
+                auto closed = co_await old_socket->close();
+                if (!closed &&
+                    closed.error().code() != kernel::kNotReady &&
+                    closed.error().code() != kernel::kClosed) {
+                    MCP_LOG_DEBUG("[v2_http_client]", "socket close failed error={}",
+                                  closed.error().message());
+                }
+            }
+        }
+        if (value.header().code() != http::HttpStatusCode::OK_200) {
+            auto rpc_error = parse_rpc_result(value.get_body_str(), expected_id);
+            if (!rpc_error) {
+                result = std::unexpected(rpc_error.error());
+            } else {
+                result = std::unexpected(McpError::connection_error(
+                    "HTTP error: " + std::to_string(static_cast<int>(value.header().code()))));
+            }
+            co_return;
+        }
+        result = parse_rpc_result(value.get_body_str(), expected_id);
+        co_return;
+    }
+}
+
 } // namespace
 
 McpStdioClient::McpStdioClient(std::istream& input,
@@ -566,7 +674,7 @@ std::expected<std::vector<Tool>, McpError> McpStdioClient::list_tools()
 std::expected<std::string, McpError> McpStdioClient::call_tool(std::string name, std::string arguments)
 {
     auto finished = json::serialize(
-        galay::mcp::PromptParams{name, arguments.empty() ? std::string("{}") : arguments});
+        PromptParams{name, arguments.empty() ? std::string("{}") : arguments});
     if (!finished) {
         return std::unexpected(McpError::invalid_message(
             "failed to encode JSON: " + finished.error()));
@@ -583,7 +691,7 @@ std::expected<std::vector<Resource>, McpError> McpStdioClient::list_resources()
 
 std::expected<std::string, McpError> McpStdioClient::read_resource(std::string uri)
 {
-    auto finished = json::serialize(galay::mcp::ResourceParams{uri});
+    auto finished = json::serialize(ResourceParams{uri});
     if (!finished) {
         return std::unexpected(McpError::invalid_message(
             "failed to encode JSON: " + finished.error()));
@@ -603,7 +711,7 @@ std::expected<std::vector<Prompt>, McpError> McpStdioClient::list_prompts()
 std::expected<std::string, McpError> McpStdioClient::get_prompt(std::string name, std::string arguments)
 {
     auto finished = json::serialize(
-        galay::mcp::PromptParams{name, arguments.empty() ? std::string("{}") : arguments});
+        PromptParams{name, arguments.empty() ? std::string("{}") : arguments});
     if (!finished) {
         return std::unexpected(McpError::invalid_message(
             "failed to encode JSON: " + finished.error()));
@@ -686,7 +794,7 @@ std::expected<McpHttpClient::ConnectAwaitable, McpError> McpHttpClient::connect(
 #ifdef GALAY_SSL_FEATURE_ENABLED
     m_httpsSession.reset();
 #endif
-    m_toolDefinitions.clear();
+    m_tool_annotations.clear();
     if (m_isSecure) {
 #ifdef GALAY_SSL_FEATURE_ENABLED
         return connect_https();
@@ -702,7 +810,7 @@ std::expected<McpHttpClient::CloseAwaitable, McpError> McpHttpClient::close()
     if (!on_owner()) return std::unexpected(McpError::invalid_params("HTTP client requires its owner scheduler"));
     if (m_requestActive) return std::unexpected(McpError::overload("HTTP request already active"));
     m_session.reset();
-    m_toolDefinitions.clear();
+    m_tool_annotations.clear();
     if (m_isSecure) {
 #ifdef GALAY_SSL_FEATURE_ENABLED
         m_httpsSession.reset();
@@ -731,7 +839,8 @@ std::int64_t McpHttpClient::next_id() noexcept
 }
 
 kernel::Task<void> McpHttpClient::request(std::string method,
-                                          std::string fields,
+                                          std::optional<std::string> target_name,
+                                          std::optional<std::string> raw_arguments,
                                           std::expected<std::string, McpError>& result)
 {
     if (!on_owner()) {
@@ -748,12 +857,48 @@ kernel::Task<void> McpHttpClient::request(std::string method,
 #ifndef GALAY_SSL_FEATURE_ENABLED
         result = std::unexpected(McpError::invalid_params("HTTPS requires GALAY_SSL_FEATURE_ENABLED"));
         co_return;
-#else
+#endif
+    }
+
+    if (target_name.has_value() && target_name->empty()) {
+        result = std::unexpected(McpError::invalid_params("empty name/uri"));
+        co_return;
+    }
+
+    bool needs_connect = false;
+    if (m_isSecure) {
+#ifdef GALAY_SSL_FEATURE_ENABLED
         auto socket = m_httpsClient ? m_httpsClient->socket()
             : std::expected<std::reference_wrapper<galay::ssl::SslSocket>, http::HttpError>(
                   std::unexpected(http::HttpError{http::kTcpConnectError, "Client not connected"}));
-        if (!socket || socket->get().handle() == GHandle::invalid() ||
-            !m_httpsClient->is_handshake_completed()) {
+        needs_connect = !socket || socket->get().handle() == GHandle::invalid() ||
+                        !m_httpsClient->is_handshake_completed();
+#endif
+    } else {
+        auto socket = m_client.socket();
+        needs_connect = !socket || socket->get().handle() == GHandle::invalid();
+    }
+
+    json::Json parsed_arguments;
+    if (raw_arguments.has_value()) {
+        const std::string_view args_sv =
+            raw_arguments->empty() ? std::string_view("{}") : std::string_view(*raw_arguments);
+        if (args_sv == "{}") {
+            parsed_arguments = json::empty_object();
+        } else {
+            auto parsed = needs_connect ? json::parse(args_sv) : json::parse_borrowed(args_sv);
+            if (!parsed) {
+                result = std::unexpected(McpError::invalid_message(
+                    "failed to encode JSON: " + parsed.error()));
+                co_return;
+            }
+            parsed_arguments = std::move(*parsed);
+        }
+    }
+
+    if (needs_connect) {
+        if (m_isSecure) {
+#ifdef GALAY_SSL_FEATURE_ENABLED
             m_httpsSession.reset();
             auto connected = co_await connect_https();
             if (!connected) {
@@ -764,11 +909,8 @@ kernel::Task<void> McpHttpClient::request(std::string method,
                 result = std::unexpected(McpError::connection_error(std::string(connected->error().message())));
                 co_return;
             }
-        }
 #endif
-    } else {
-        auto socket = m_client.socket();
-        if (!socket || socket->get().handle() == GHandle::invalid()) {
+        } else {
             m_session.reset();
             auto connected = co_await m_client.connect(m_url);
             if (!connected) {
@@ -781,17 +923,6 @@ kernel::Task<void> McpHttpClient::request(std::string method,
             }
         }
     }
-
-    const RequestId id = next_id();
-    auto params = make_request_params(meta(), fields);
-    if (!params) { result = std::unexpected(params.error()); co_return; }
-    JsonRpcRequest message{};
-    message.id = id;
-    message.method = method;
-    message.params = std::move(params.value());
-    auto encoded_body = message.encode();
-    if (!encoded_body) { result = std::unexpected(encoded_body.error()); co_return; }
-    const std::string body = std::move(*encoded_body);
 
     const http::HttpUrl& active_url = [&]() -> const http::HttpUrl& {
 #ifdef GALAY_SSL_FEATURE_ENABLED
@@ -813,145 +944,90 @@ kernel::Task<void> McpHttpClient::request(std::string method,
         headers.emplace("Authorization", auth);
     }
 
-    if (method == Methods::TOOLS_CALL || method == Methods::PROMPTS_GET || method == Methods::RESOURCES_READ) {
-        auto parsed_fields = json::parse_borrowed(fields);
-        if (!parsed_fields || !parsed_fields->is_object()) {
-            result = std::unexpected(McpError::invalid_params("request fields must be a JSON object"));
+    const RequestId id = next_id();
+    std::string body;
+    if (!target_name.has_value()) {
+        auto encoded_body = json::serialize(
+            OutboundRpcEnvelope<MetaOnlyRequestParams>{
+                JSONRPC_VERSION, id, method, MetaOnlyRequestParams{meta()}});
+        if (!encoded_body) {
+            result = std::unexpected(McpError::invalid_params(encoded_body.error()));
             co_return;
         }
-        const char* key = method == Methods::RESOURCES_READ ? "uri" : "name";
-        auto name_val = json::decode_member<std::string>(*parsed_fields, key);
-        if (!name_val || name_val->empty()) {
-            result = std::unexpected(McpError::invalid_params(name_val ? "empty name/uri" : name_val.error()));
-            co_return;
-        }
-        headers.emplace("Mcp-Name", encode_header_value(*name_val));
-        if (method == Methods::TOOLS_CALL) {
-            auto it = m_toolDefinitions.find(*name_val);
-            if (it != m_toolDefinitions.end() && !it->second.annotations.empty()) {
-                auto args_fields = json::decode<ArgumentsFields>(*parsed_fields);
-                if (!args_fields) {
-                    result = std::unexpected(McpError::invalid_params(args_fields.error()));
-                    co_return;
-                }
-                for (const auto& annotation : it->second.annotations) {
-                    auto value = argument_header_value(args_fields->arguments, annotation);
-                    if (!value) { result = std::unexpected(value.error()); co_return; }
-                    if (*value) headers.emplace("Mcp-Param-" + annotation.name, encode_header_value(**value));
+        body = std::move(*encoded_body);
+    } else {
+        headers.emplace("Mcp-Name", encode_header_value(*target_name));
+        if (!raw_arguments.has_value()) {
+            auto encoded_body = json::serialize(
+                OutboundRpcEnvelope<ResourceRequestParams>{
+                    JSONRPC_VERSION,
+                    id,
+                    method,
+                    ResourceRequestParams{meta(), std::move(*target_name)}});
+            if (!encoded_body) {
+                result = std::unexpected(McpError::invalid_message(
+                    "failed to encode JSON: " + encoded_body.error()));
+                co_return;
+            }
+            body = std::move(*encoded_body);
+        } else {
+            if (method == Methods::TOOLS_CALL) {
+                auto it = m_tool_annotations.find(*target_name);
+                if (it != m_tool_annotations.end() && !it->second.empty()) {
+                    if (!parsed_arguments.is_object()) {
+                        result = std::unexpected(McpError::invalid_params(
+                            "tool arguments must be a JSON object"));
+                        co_return;
+                    }
+                    for (const auto& annotation : it->second) {
+                        auto value = argument_header_value(parsed_arguments, annotation);
+                        if (!value) {
+                            result = std::unexpected(value.error());
+                            co_return;
+                        }
+                        if (*value) {
+                            headers.emplace("Mcp-Param-" + annotation.name,
+                                            encode_header_value(**value));
+                        }
+                    }
                 }
             }
+            auto encoded_body = json::serialize(
+                OutboundRpcEnvelope<NamedRequestParams>{
+                    JSONRPC_VERSION,
+                    id,
+                    method,
+                    NamedRequestParams{meta(), std::move(*target_name), std::move(parsed_arguments)}});
+            if (!encoded_body) {
+                result = std::unexpected(McpError::invalid_message(
+                    "failed to encode JSON: " + encoded_body.error()));
+                co_return;
+            }
+            body = std::move(*encoded_body);
         }
     }
 
 #ifdef GALAY_SSL_FEATURE_ENABLED
     if (m_isSecure) {
-        if (!m_httpsSession) {
-            auto session = m_httpsClient->get_session();
-            if (!session) { result = std::unexpected(McpError::connection_error(session.error().message())); co_return; }
-            m_httpsSession = std::move(session.value());
+        auto post_status = co_await post_json_rpc_http<http::HttpsClient, http::HttpsSession>(
+            *m_httpsClient, m_httpsSession, active_url.path, body, headers, id, result);
+        if (!post_status) {
+            result = std::unexpected(McpError::internal_error(std::string(post_status.error().message())));
         }
-        auto response = m_httpsSession->post(active_url.path, body, "application/json", headers);
-        while (true) {
-            auto received = co_await response;
-            if (!received) {
-                m_httpsSession.reset();
-                if (auto old_socket = m_httpsClient->release_socket()) {
-                    auto closed = co_await old_socket->close();
-                    if (!closed &&
-                        closed.error().code() != kernel::kNotReady &&
-                        closed.error().code() != kernel::kClosed) {
-                        MCP_LOG_DEBUG("[v2_http_client]", "https socket close failed error={}",
-                                      closed.error().message());
-                    }
-                }
-                result = std::unexpected(McpError::connection_error(std::string(received.error().message())));
-                co_return;
-            }
-            if (!received.value()) continue;
-            auto value = std::move(received.value().value());
-            if (value.header().is_connection_close() || !value.header().is_keep_alive()) {
-                m_httpsSession.reset();
-                if (auto old_socket = m_httpsClient->release_socket()) {
-                    auto closed = co_await old_socket->close();
-                    if (!closed &&
-                        closed.error().code() != kernel::kNotReady &&
-                        closed.error().code() != kernel::kClosed) {
-                        MCP_LOG_DEBUG("[v2_http_client]", "https socket close failed error={}",
-                                      closed.error().message());
-                    }
-                }
-            }
-            if (value.header().code() != http::HttpStatusCode::OK_200) {
-                auto rpc_error = parse_rpc_result(value.get_body_str(), id);
-                if (!rpc_error) {
-                    result = std::unexpected(rpc_error.error());
-                } else {
-                    result = std::unexpected(McpError::connection_error(
-                        "HTTP error: " + std::to_string(static_cast<int>(value.header().code()))));
-                }
-                co_return;
-            }
-            result = parse_rpc_result(value.get_body_str(), id);
-            co_return;
-        }
+        co_return;
     }
 #endif
-
-    if (!m_session) {
-        auto session = m_client.get_session();
-        if (!session) { result = std::unexpected(McpError::connection_error(session.error().message())); co_return; }
-        m_session = std::move(session.value());
-    }
-    auto response = m_session->post(active_url.path, body, "application/json", headers);
-    while (true) {
-        auto received = co_await response;
-        if (!received) {
-            m_session.reset();
-            if (auto old_socket = m_client.release_socket()) {
-                auto closed = co_await old_socket->close();
-                if (!closed &&
-                    closed.error().code() != kernel::kNotReady &&
-                    closed.error().code() != kernel::kClosed) {
-                    MCP_LOG_DEBUG("[v2_http_client]", "socket close failed error={}",
-                                  closed.error().message());
-                }
-            }
-            result = std::unexpected(McpError::connection_error(std::string(received.error().message())));
-            co_return;
-        }
-        if (!received.value()) continue;
-        auto value = std::move(received.value().value());
-        if (value.header().is_connection_close() || !value.header().is_keep_alive()) {
-            m_session.reset();
-            if (auto old_socket = m_client.release_socket()) {
-                auto closed = co_await old_socket->close();
-                if (!closed &&
-                    closed.error().code() != kernel::kNotReady &&
-                    closed.error().code() != kernel::kClosed) {
-                    MCP_LOG_DEBUG("[v2_http_client]", "socket close failed error={}",
-                                  closed.error().message());
-                }
-            }
-        }
-        if (value.header().code() != http::HttpStatusCode::OK_200) {
-            auto rpc_error = parse_rpc_result(value.get_body_str(), id);
-            if (!rpc_error) {
-                result = std::unexpected(rpc_error.error());
-            } else {
-                result = std::unexpected(McpError::connection_error(
-                    "HTTP error: " + std::to_string(static_cast<int>(value.header().code()))));
-            }
-            co_return;
-        }
-        result = parse_rpc_result(value.get_body_str(), id);
-        co_return;
+    auto post_status = co_await post_json_rpc_http<http::HttpClient, http::HttpSession>(
+        m_client, m_session, active_url.path, body, headers, id, result);
+    if (!post_status) {
+        result = std::unexpected(McpError::internal_error(std::string(post_status.error().message())));
     }
 }
 
 kernel::Task<void> McpHttpClient::discover(std::expected<DiscoverResult, McpError>& result)
 {
     std::expected<std::string, McpError> value;
-    auto req_status = co_await request(Methods::SERVER_DISCOVER, "{}", value);
+    auto req_status = co_await request(Methods::SERVER_DISCOVER, std::nullopt, std::nullopt, value);
     if (!req_status) {
         result = std::unexpected(McpError::internal_error(std::string(req_status.error().message())));
         co_return;
@@ -964,7 +1040,7 @@ kernel::Task<void> McpHttpClient::discover(std::expected<DiscoverResult, McpErro
 kernel::Task<void> McpHttpClient::list_tools(std::expected<std::vector<Tool>, McpError>& result)
 {
     std::expected<std::string, McpError> value;
-    auto req_status = co_await request(Methods::TOOLS_LIST, "{}", value);
+    auto req_status = co_await request(Methods::TOOLS_LIST, std::nullopt, std::nullopt, value);
     if (!req_status) {
         result = std::unexpected(McpError::internal_error(std::string(req_status.error().message())));
         co_return;
@@ -973,14 +1049,14 @@ kernel::Task<void> McpHttpClient::list_tools(std::expected<std::vector<Tool>, Mc
     auto parsed = parse_items<Tool>(value.value(), "tools");
     if (!parsed) { result = std::unexpected(parsed.error()); co_return; }
     std::vector<Tool> valid;
-    m_toolDefinitions.clear();
-    m_toolDefinitions.reserve(parsed->size());
+    m_tool_annotations.clear();
+    m_tool_annotations.reserve(parsed->size());
     for (auto& tool : parsed.value()) {
         auto annotations = tool_header_annotations(tool);
         if (!annotations) continue;
-        m_toolDefinitions.insert_or_assign(
-            tool.name,
-            CachedToolDefinition{tool, std::move(*annotations)});
+        if (!annotations->empty()) {
+            m_tool_annotations.insert_or_assign(tool.name, std::move(*annotations));
+        }
         valid.push_back(std::move(tool));
     }
     result = std::move(valid);
@@ -989,14 +1065,11 @@ kernel::Task<void> McpHttpClient::list_tools(std::expected<std::vector<Tool>, Mc
 kernel::Task<void> McpHttpClient::call_tool(std::string name, std::string arguments,
                                            std::expected<std::string, McpError>& result)
 {
-    auto finished = json::serialize(
-        galay::mcp::PromptParams{name, arguments.empty() ? std::string("{}") : arguments});
-    if (!finished) {
-        result = std::unexpected(McpError::invalid_message(
-            "failed to encode JSON: " + finished.error()));
-        co_return;
-    }
-    auto req_status = co_await request(Methods::TOOLS_CALL, std::move(*finished), result);
+    auto req_status = co_await request(
+        Methods::TOOLS_CALL,
+        std::move(name),
+        arguments.empty() ? std::string("{}") : std::move(arguments),
+        result);
     if (!req_status) {
         result = std::unexpected(McpError::internal_error(std::string(req_status.error().message())));
         co_return;
@@ -1006,7 +1079,7 @@ kernel::Task<void> McpHttpClient::call_tool(std::string name, std::string argume
 kernel::Task<void> McpHttpClient::list_resources(std::expected<std::vector<Resource>, McpError>& result)
 {
     std::expected<std::string, McpError> value;
-    auto req_status = co_await request(Methods::RESOURCES_LIST, "{}", value);
+    auto req_status = co_await request(Methods::RESOURCES_LIST, std::nullopt, std::nullopt, value);
     if (!req_status) {
         result = std::unexpected(McpError::internal_error(std::string(req_status.error().message())));
         co_return;
@@ -1018,14 +1091,9 @@ kernel::Task<void> McpHttpClient::list_resources(std::expected<std::vector<Resou
 kernel::Task<void> McpHttpClient::read_resource(std::string uri,
                                                std::expected<std::string, McpError>& result)
 {
-    auto finished = json::serialize(galay::mcp::ResourceParams{uri});
-    if (!finished) {
-        result = std::unexpected(McpError::invalid_message(
-            "failed to encode JSON: " + finished.error()));
-        co_return;
-    }
     std::expected<std::string, McpError> value;
-    auto req_status = co_await request(Methods::RESOURCES_READ, std::move(*finished), value);
+    auto req_status = co_await request(
+        Methods::RESOURCES_READ, std::move(uri), std::nullopt, value);
     if (!req_status) {
         result = std::unexpected(McpError::internal_error(std::string(req_status.error().message())));
         co_return;
@@ -1037,7 +1105,7 @@ kernel::Task<void> McpHttpClient::read_resource(std::string uri,
 kernel::Task<void> McpHttpClient::list_prompts(std::expected<std::vector<Prompt>, McpError>& result)
 {
     std::expected<std::string, McpError> value;
-    auto req_status = co_await request(Methods::PROMPTS_LIST, "{}", value);
+    auto req_status = co_await request(Methods::PROMPTS_LIST, std::nullopt, std::nullopt, value);
     if (!req_status) {
         result = std::unexpected(McpError::internal_error(std::string(req_status.error().message())));
         co_return;
@@ -1049,14 +1117,11 @@ kernel::Task<void> McpHttpClient::list_prompts(std::expected<std::vector<Prompt>
 kernel::Task<void> McpHttpClient::get_prompt(std::string name, std::string arguments,
                                             std::expected<std::string, McpError>& result)
 {
-    auto finished = json::serialize(
-        galay::mcp::PromptParams{name, arguments.empty() ? std::string("{}") : arguments});
-    if (!finished) {
-        result = std::unexpected(McpError::invalid_message(
-            "failed to encode JSON: " + finished.error()));
-        co_return;
-    }
-    auto req_status = co_await request(Methods::PROMPTS_GET, std::move(*finished), result);
+    auto req_status = co_await request(
+        Methods::PROMPTS_GET,
+        std::move(name),
+        arguments.empty() ? std::string("{}") : std::move(arguments),
+        result);
     if (!req_status) {
         result = std::unexpected(McpError::internal_error(std::string(req_status.error().message())));
         co_return;

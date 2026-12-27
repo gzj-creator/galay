@@ -99,7 +99,7 @@ bool valid_udp_destination(net::Ipv4Address source, net::Ipv4Address destination
 std::expected<void, DpdkError>
 encode_and_send_udp_packet(QueueContext& context, ArpResolver& arp,
                            uint16_t source_port, net::Ipv4Address destination,
-                           uint16_t destination_port, Mbuf&& packet) {
+                           uint16_t destination_port, Mbuf& packet) {
     constexpr size_t l2_length = net::EthernetView::kHeaderLength;
     constexpr size_t l3_length = net::Ipv4View::kMinHeaderLength;
     constexpr size_t l4_length = udp::UdpView::kHeaderLength;
@@ -158,7 +158,7 @@ send_udp(QueueContext& context, ArpResolver& arp, uint16_t source_port,
         std::memcpy(packet->data().data() + l2_length + l3_length + l4_length,
                     payload.data(), payload.size());
     }
-    return encode_and_send_udp_packet(context, arp, source_port, destination, destination_port, std::move(*packet));
+    return encode_and_send_udp_packet(context, arp, source_port, destination, destination_port, *packet);
 }
 
 std::expected<void, DpdkError>
@@ -181,8 +181,8 @@ send_udp(QueueContext& context, ArpResolver& arp, uint16_t source_port,
         auto prepended = payload_packet.prepend_span(headers_length);
         if (prepended) {
             auto sent = encode_and_send_udp_packet(
-                context, arp, source_port, destination, destination_port, std::move(payload_packet));
-            if (!sent) {
+                context, arp, source_port, destination, destination_port, payload_packet);
+            if (!sent && payload_packet) {
                 if (!payload_packet.adjust_head(headers_length)) {
                     payload_packet = Mbuf{};
                 }

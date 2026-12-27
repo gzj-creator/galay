@@ -317,11 +317,105 @@ void test_start_failure_stops_already_started_plugins()
     }
 }
 
+class SchedulerAffinityPlugin final : public plugin::AcceptPlugin<AsyncTcpSocket> {
+public:
+    SchedulerAffinityPlugin(std::atomic<Scheduler*>* last_plugin_scheduler,
+                            std::atomic<int>* call_count)
+        : m_last_plugin_scheduler(last_plugin_scheduler)
+        , m_call_count(call_count) {}
+
+    Task<bool> handle(Runtime&, AsyncTcpSocket&, const Host&) override {
+        m_last_plugin_scheduler->store(
+            galay::kernel::detail::current_scheduler(), std::memory_order_release);
+        const int idx = m_call_count->fetch_add(1, std::memory_order_acq_rel);
+        // Reject connection #3 (0-based idx == 3) to verify migrated plugin rejection closes cleanly
+        co_return idx != 3;
+    }
+
+private:
+    std::atomic<Scheduler*>* m_last_plugin_scheduler;
+    std::atomic<int>* m_call_count;
+};
+
+void test_multi_scheduler_accept_plugin_runs_on_target_scheduler()
+{
+    // R1-21: When io_scheduler_count > 1 (including macOS single-listener round-robin migration),
+    // AcceptPlugin::handle must execute on the SAME target IOScheduler as the connection handler.
+    std::atomic<Scheduler*> last_plugin_scheduler{nullptr};
+    std::atomic<Scheduler*> last_handler_scheduler{nullptr};
+    std::atomic<int> plugin_calls{0};
+    std::atomic<int> handler_calls{0};
+
+    const uint16_t port = pick_free_port();
+    HttpServer server(HttpServerBuilder<>()
+        .host("127.0.0.1")
+        .port(port)
+        .io_scheduler_count(2)
+        .parallel_scheduler_count(0)
+        .build_config());
+
+    if (!server.add_accept_plugin(
+            std::make_unique<SchedulerAffinityPlugin>(&last_plugin_scheduler, &plugin_calls))) {
+        fail("failed to register SchedulerAffinityPlugin");
+    }
+
+    server.start([&](HttpConn conn) -> Task<void> {
+        last_handler_scheduler.store(
+            galay::kernel::detail::current_scheduler(), std::memory_order_release);
+        handler_calls.fetch_add(1, std::memory_order_acq_rel);
+        HttpRequest req;
+        auto reader = conn.get_reader();
+        if (co_await reader.get_request(req)) {
+            auto resp = Http1_1ResponseBuilder::ok()
+                .header("Connection", "close")
+                .text("affinity-ok")
+                .build_move();
+            auto writer = conn.get_writer();
+            (void)co_await writer.send_response(resp);
+        }
+        (void)co_await conn.close();
+    });
+
+    for (int i = 0; i < 3; ++i) {
+        last_plugin_scheduler.store(nullptr, std::memory_order_release);
+        last_handler_scheduler.store(nullptr, std::memory_order_release);
+        const std::string resp = send_raw_http(port);
+        if (resp.find("affinity-ok") == std::string::npos) {
+            server.stop();
+            fail("R1-21 multi-scheduler connection did not return affinity-ok");
+        }
+        Scheduler* p_sched = last_plugin_scheduler.load(std::memory_order_acquire);
+        Scheduler* h_sched = last_handler_scheduler.load(std::memory_order_acquire);
+        if (p_sched == nullptr || p_sched != h_sched) {
+            server.stop();
+            fail("R1-21 AcceptPlugin must execute on the same IOScheduler as the connection handler");
+        }
+    }
+
+    // 4th connection (idx == 3) is rejected by SchedulerAffinityPlugin (which on macOS 2-scheduler
+    // round-robin runs on the migrated non-listener scheduler) and must close the socket cleanly.
+    const int rejected_fd = connect_with_retry(port);
+    char buf[64];
+    const ssize_t n = ::recv(rejected_fd, buf, sizeof(buf), 0);
+    ::close(rejected_fd);
+
+    server.stop();
+
+    if (n != 0) {
+        fail("R1-21 migrated rejecting AcceptPlugin must close client socket with EOF");
+    }
+    if (plugin_calls.load(std::memory_order_acquire) != 4 ||
+        handler_calls.load(std::memory_order_acquire) != 3) {
+        fail("R1-21 unexpected plugin/handler call counts on multi-scheduler server");
+    }
+}
+
 } // namespace
 
 int main()
 {
     test_start_failure_stops_already_started_plugins();
+    test_multi_scheduler_accept_plugin_runs_on_target_scheduler();
 
     TestState state;
 

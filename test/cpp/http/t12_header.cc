@@ -524,6 +524,59 @@ void test_multi_cookie_semicolon_join()
     TEST_PASS("Multi-Cookie semicolon joining");
 }
 
+void test_outbound_crlf_nul_rejection_and_from_string_parsed_bytes()
+{
+    std::cout << "\n=== Test: Outbound CR/LF/NUL rejection & from_string parsed_bytes ===" << std::endl;
+
+    HeaderPair headers(HeaderPair::Mode::ServerSide);
+    const std::string nul_val("ok\0injected", 11);
+    TEST_ASSERT(headers.add_header_pair("X-Bad\r\nKey", "v") == kBadRequest,
+                "CRLF in header key must be rejected");
+    TEST_ASSERT(headers.add_header_pair("X-Space Key", "v") == kBadRequest,
+                "Space in header key must be rejected");
+    TEST_ASSERT(headers.add_header_pair("X-Inject", "v1\r\nX-Split: pwn") == kBadRequest,
+                "CRLF in add_header_pair value must be rejected");
+    TEST_ASSERT(headers.set_header_pair("Location", "/ok\nSet-Cookie: evil=1") == kBadRequest,
+                "LF in set_header_pair value must be rejected");
+    TEST_ASSERT(headers.add_header_pair_if_not_exist("Host", "a.com\r\nb.com") == kBadRequest,
+                "CRLF in add_header_pair_if_not_exist value must be rejected");
+    TEST_ASSERT(headers.merge_wire_header_pair("X-Nul", nul_val) == kBadRequest,
+                "NUL in merge_wire_header_pair value must be rejected");
+    TEST_ASSERT(headers.add_normalized_header_pair("x-norm", "a\rb") == kBadRequest,
+                "CR in add_normalized_header_pair value must be rejected");
+
+    headers.set_common_header(CommonHeaderIndex::Host, "bad.com\r\nX-Evil: 1");
+    headers.set_common_header_view(CommonHeaderIndex::UserAgent, nul_val);
+    TEST_ASSERT(!headers.has_common_header(CommonHeaderIndex::Host),
+                "set_common_header must drop CRLF value");
+    TEST_ASSERT(!headers.has_common_header(CommonHeaderIndex::UserAgent),
+                "set_common_header_view must drop NUL value");
+
+    // R1-51 (3): from_string must update parsed_bytes() on both single-shot and incremental calls
+    const std::string req_part1 = "GET /items HTTP/1.1\r\nHost: ex";
+    const std::string req_part2 = "ample.com\r\nX-Tag: 1\r\n\r\nTRAILING";
+    HttpRequestHeader req_hdr;
+    auto [e1, c1] = req_hdr.from_string(req_part1);
+    TEST_ASSERT(e1 == kNoError && c1 == 0 && req_hdr.parsed_bytes() == req_part1.size(),
+                "Partial HttpRequestHeader::from_string must record parsed_bytes()");
+    auto [e2, c2] = req_hdr.from_string(req_part2);
+    const size_t expected_req_hdr_bytes = req_part1.size() + req_part2.size() - 8;
+    TEST_ASSERT(e2 == kNoError &&
+                    c2 == static_cast<ssize_t>(req_part2.size() - 8) &&
+                    req_hdr.parsed_bytes() == expected_req_hdr_bytes,
+                "Completed HttpRequestHeader::from_string must match total header byte length");
+
+    const std::string resp_raw = "HTTP/1.1 204 No Content\r\nServer: galay\r\n\r\n";
+    HttpResponseHeader resp_hdr;
+    auto [re, rc] = resp_hdr.from_string(resp_raw);
+    TEST_ASSERT(re == kNoError &&
+                    rc == static_cast<ssize_t>(resp_raw.size()) &&
+                    resp_hdr.parsed_bytes() == resp_raw.size(),
+                "HttpResponseHeader::from_string must update parsed_bytes()");
+
+    TEST_PASS("Outbound CR/LF/NUL rejection & from_string parsed_bytes");
+}
+
 // ============ 主函数 ============
 
 int main()
@@ -554,6 +607,7 @@ int main()
     test_large_value();
     test_special_characters();
     test_multi_cookie_semicolon_join();
+    test_outbound_crlf_nul_rejection_and_from_string_parsed_bytes();
 
     std::cout << "\n========================================" << std::endl;
     std::cout << "Test Results: " << g_passed << " passed, " << g_failed << " failed" << std::endl;

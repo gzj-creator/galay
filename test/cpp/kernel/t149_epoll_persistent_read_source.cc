@@ -104,7 +104,7 @@ int main() {
     const std::string remove = extract_section(
         reactor,
         "int EpollReactor::remove(IOController* controller, IOController::Index slot)",
-        "int EpollReactor::process_sequence");
+        "void EpollReactor::sync_events(IOController* controller)");
     passed = expect_token(remove,
                          "controller->m_persistent_events & direction",
                          "remove") && passed;

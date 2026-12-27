@@ -856,14 +856,6 @@ int EpollReactor::remove(IOController* controller, IOController::Index slot) {
     return apply_events(controller, (build_events(controller) & ~direction) | preserved);
 }
 
-int EpollReactor::process_sequence(IOEventType type, IOController* controller) {
-    const uint32_t events = sequence_interest_to_epoll_events(detail::sequence_interest_mask(type));
-    if (events == EPOLLET) {
-        return -1;
-    }
-    return apply_events(controller, events);
-}
-
 void EpollReactor::sync_events(IOController* controller) {
     if (controller != nullptr) {
         if ((static_cast<uint32_t>(controller->m_type) & SEQUENCE) != 0) {
@@ -1064,21 +1056,24 @@ void EpollReactor::process_event(struct epoll_event& ev) {
                     const ssize_t len =
                         read(controller->m_handle.fd, awaitable->m_buffer, awaitable->m_buffer_size);
                     if (len > 0) {
-                        auto parsed = io::parse_inotify_events(awaitable->m_buffer,
-                                                             static_cast<size_t>(len),
-                                                             awaitable->m_ready_events);
-                        if (!parsed) {
-                            if (!completed) {
+                        if (!completed) {
+                            auto parsed = io::parse_inotify_events(awaitable->m_buffer,
+                                                                 static_cast<size_t>(len),
+                                                                 awaitable->m_ready_events);
+                            if (!parsed) {
+                                if (IOError::contains(parsed.error().code(), kNotReady)) {
+                                    continue;
+                                }
                                 first_result = std::unexpected(parsed.error());
                                 completed = true;
+                                break;
                             }
-                            break;
-                        }
-                        if (!completed) {
                             first_result = std::move(parsed);
                             completed = true;
-                        } else if (awaitable->m_ready_events != nullptr) {
-                            awaitable->m_ready_events->push_back(std::move(parsed.value()));
+                        } else {
+                            (void)io::append_inotify_events(awaitable->m_buffer,
+                                                            static_cast<size_t>(len),
+                                                            awaitable->m_ready_events);
                         }
                         continue;
                     }

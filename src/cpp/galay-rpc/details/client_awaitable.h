@@ -18,14 +18,13 @@ namespace detail
 /**
  * @brief 期望特定 request_id 的 RPC 响应读取状态
  */
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 class ExpectedRpcResponseReadState
-    : public RpcRingBufferReadStateBase<RpcAwaitableResult, Strategy>
+    : public RpcRingBufferReadStateBase<RpcAwaitableResult>
 {
 public:
-    using Base = RpcRingBufferReadStateBase<RpcAwaitableResult, Strategy>;
+    using Base = RpcRingBufferReadStateBase<RpcAwaitableResult>;
 
-    ExpectedRpcResponseReadState(RingBuffer<Strategy, std::dynamic_extent>& ring_buffer,
+    ExpectedRpcResponseReadState(RpcRingBuffer& ring_buffer,
                                  const RpcReaderSetting& setting,
                                  uint32_t expected_request_id,
                                  RpcResponse& response);
@@ -47,18 +46,17 @@ private:
  * @brief 接收 RPC 响应的链式等待体
  * @note 等待体通过状态机挂起协程，不阻塞调用线程；错误使用 RpcAwaitableResult 显式返回。
  */
-template<typename SocketType,
-         RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
+template<typename SocketType>
 class RecvRpcResponseChainAwaitable
-    : public ForwardingAwaitable<RecvRpcResponseChainAwaitable<SocketType, Strategy>>
-    , public TimeoutSupport<RecvRpcResponseChainAwaitable<SocketType, Strategy>>
+    : public ForwardingAwaitable<RecvRpcResponseChainAwaitable<SocketType>>
+    , public TimeoutSupport<RecvRpcResponseChainAwaitable<SocketType>>
 {
 public:
-    friend class ForwardingAwaitable<RecvRpcResponseChainAwaitable<SocketType, Strategy>>;
+    friend class ForwardingAwaitable<RecvRpcResponseChainAwaitable<SocketType>>;
     using Result = detail::RpcAwaitableResult;
-    using ReadState = detail::ExpectedRpcResponseReadState<Strategy>;
+    using ReadState = detail::ExpectedRpcResponseReadState;
 
-    RecvRpcResponseChainAwaitable(RingBuffer<Strategy, std::dynamic_extent>& ring_buffer,
+    RecvRpcResponseChainAwaitable(RpcRingBuffer& ring_buffer,
                                   const RpcReaderSetting& setting,
                                   uint32_t expected_request_id,
                                   RpcResponse& response);

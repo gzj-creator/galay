@@ -322,7 +322,6 @@ namespace galay::http
         {"ogx", "application/ogg"},
         {"webm", "video/webm"},
         {"aac", "audio/aac"},
-        {"oga", "audio/ogg"},
         {"opus", "audio/opus"},
         {"webp", "image/webp"},
         {"bmp", "image/bmp"},
@@ -338,31 +337,17 @@ namespace galay::http
         {"xspf", "application/xspf+xml"},
         {"au", "audio/basic"},
         {"snd", "audio/basic"},
-        {"mid", "audio/midi"},
-        {"midi", "audio/midi"},
         {"kar", "audio/midi"},
-        {"mpga", "audio/mpeg"},
-        {"mp2", "audio/mpeg"},
-        {"mp2a", "audio/mpeg"},
-        {"mp3", "audio/mpeg"},
         {"m2a", "audio/mpeg"},
         {"m3a", "audio/mpeg"},
-        {"oga", "audio/ogg"},
         {"ogg", "audio/ogg"},
         {"spx", "audio/ogg"},
-        {"opus", "audio/opus"},
         {"ra", "audio/x-realaudio"},
         {"ram", "audio/x-pn-realaudio"},
-        {"wav", "audio/x-wav"},
-        {"weba", "audio/webm"},
-        {"aac", "audio/aac"},
         {"flac", "audio/flac"},
         {"mka", "audio/x-matroska"},
         {"mkv", "video/x-matroska"},
-        {"ogv", "video/ogg"},
         {"qt", "video/quicktime"},
-        {"mov", "video/quicktime"},
-        {"webm", "video/webm"},
         {"rm", "application/vnd.rn-realmedia"},
         {"rpm", "application/x-rpm"},
         {"rar", "application/x-rar-compressed"},
@@ -381,22 +366,16 @@ namespace galay::http
         {"jar", "application/java-archive"},
         {"war", "application/java-archive"},
         {"ear", "application/java-archive"},
-        {"jad", "text/vnd.sun.j2me.app-descriptor"},
         {"jardiff", "application/x-java-archive-diff"},
         {"jnlp", "application/x-java-jnlp-file"},
         {"ser", "application/java-serialized-object"},
-        {"class", "application/java-vm"},
-        {"js", "application/javascript"},
         {"mjs", "application/javascript"},
-        {"json", "application/json"},
-        {"map", "application/json"},
         {"jsonld", "application/ld+json"},
         {"webmanifest", "application/manifest+json"},
         {"xhtml", "application/xhtml+xml"},
         {"xht", "application/xhtml+xml"},
         {"xslt", "application/xslt+xml"},
         {"xsl", "application/xslt+xml"},
-        {"xspf", "application/xspf+xml"},
         {"xul", "application/vnd.mozilla.xul+xml"},
         {"yaml", "text/yaml"},
         {"yml", "text/yaml"},
@@ -405,8 +384,35 @@ namespace galay::http
 
     std::string MimeType::convert_to_mime_type(const std::string &type)
     {
-        auto it = mimeTypeMap.find(type);
-        if( it == mimeTypeMap.end() ) {
+        std::string_view sv(type);
+        const bool had_dot = !sv.empty() && sv.front() == '.';
+        if (had_dot) {
+            sv.remove_prefix(1);
+        }
+        bool has_upper = false;
+        for (const char ch : sv) {
+            if (ch >= 'A' && ch <= 'Z') {
+                has_upper = true;
+                break;
+            }
+        }
+        if (!had_dot && !has_upper) {
+            auto it = mimeTypeMap.find(type);
+            if (it == mimeTypeMap.end()) {
+                return "application/octet-stream";
+            }
+            return it->second;
+        }
+        std::string normalized;
+        normalized.resize(sv.size());
+        for (size_t i = 0; i < sv.size(); ++i) {
+            const char ch = sv[i];
+            normalized[i] = (ch >= 'A' && ch <= 'Z')
+                ? static_cast<char>(ch + ('a' - 'A'))
+                : ch;
+        }
+        auto it = mimeTypeMap.find(normalized);
+        if (it == mimeTypeMap.end()) {
             return "application/octet-stream";
         }
         return it->second;

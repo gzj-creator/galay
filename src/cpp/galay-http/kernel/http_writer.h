@@ -20,6 +20,7 @@
 #include "../protoc/http_error.h"
 #include "../protoc/http_chunk.h"
 #include "../../galay-kernel/core/awaitable.h"
+#include "../../galay-kernel/core/configured_io_timeout.hpp"
 #include "../../galay-kernel/async/async_tcp.h"
 #include <algorithm>
 #include <array>
@@ -132,6 +133,7 @@ struct HttpTcpWriteMachine {
             const auto* iov_data = m_writer->get_iovecs_data();
             const size_t iov_count = m_writer->get_iovecs_count();
             if (iov_data == nullptr || iov_count == 0) {
+                m_writer->reset_pending_write_state();
                 fail_with_message("No remaining iovec to write");
                 return MachineAction<result_type>::complete(std::move(*m_result));
             }
@@ -228,15 +230,23 @@ struct HttpSslSendMachine {
                 std::span<const struct iovec>(iov_data, iov_count),
                 std::span<char>(m_coalesce));
             if (sel.invalid_segment) {
+                m_writer->reset_pending_write_state();
                 m_result = std::unexpected(HttpError(kSendError, "Invalid SSL writev segment"));
                 return galay::ssl::SslMachineAction<result_type>::complete(std::move(*m_result));
             }
             if (sel.chunk.empty()) {
+                m_writer->reset_pending_write_state();
                 m_result = true;
                 return galay::ssl::SslMachineAction<result_type>::complete(true);
             }
             return galay::ssl::SslMachineAction<result_type>::send(
                 sel.chunk.data(), sel.chunk.size());
+        }
+
+        if (m_writer->get_remaining_bytes() > m_writer->buffer_size()) {
+            m_writer->reset_pending_write_state();
+            m_result = std::unexpected(HttpError(kSendError, "Writer buffer state inconsistent"));
+            return galay::ssl::SslMachineAction<result_type>::complete(std::move(*m_result));
         }
 
         m_using_writev_cursor = false;
@@ -251,13 +261,17 @@ struct HttpSslSendMachine {
 
     void on_send(std::expected<size_t, galay::ssl::SslError> result) {
         if (!result) {
-            m_writer->update_remaining(m_writer->get_remaining_bytes());
-            m_result = std::unexpected(HttpError(result.error()));
+            m_writer->reset_pending_write_state();
+            if (result.error().code() == galay::ssl::SslErrorCode::kTimeout) {
+                m_result = std::unexpected(HttpError(kSendTimeOut, result.error().message()));
+            } else {
+                m_result = std::unexpected(HttpError(result.error()));
+            }
             return;
         }
 
         if (result.value() == 0) {
-            m_writer->update_remaining(m_writer->get_remaining_bytes());
+            m_writer->reset_pending_write_state();
             m_result = std::unexpected(HttpError(kSendError, "SSL send returned zero bytes"));
             return;
         }
@@ -310,6 +324,77 @@ auto build_send_awaitable(SocketType& socket, HttpWriterImpl<SocketType>& writer
     }
 }
 
+template <typename InnerAwaitableT>
+class HttpConfiguredTimeoutAwaitable
+    : public galay::kernel::ForwardingAwaitable<HttpConfiguredTimeoutAwaitable<InnerAwaitableT>>
+    , public galay::kernel::TimeoutSupport<HttpConfiguredTimeoutAwaitable<InnerAwaitableT>>
+{
+public:
+    static constexpr bool kSupportsPostSuspendTimeoutBind = true;
+    friend class galay::kernel::ForwardingAwaitable<HttpConfiguredTimeoutAwaitable<InnerAwaitableT>>;
+    using Result = decltype(std::declval<InnerAwaitableT&>().await_resume());
+
+    HttpConfiguredTimeoutAwaitable(InnerAwaitableT&& inner,
+                                   std::chrono::milliseconds configured_timeout) noexcept(
+        std::is_nothrow_move_constructible_v<InnerAwaitableT>)
+        : m_inner(std::move(inner))
+        , m_cfg_timeout(configured_timeout > std::chrono::milliseconds::zero()
+                            ? configured_timeout
+                            : std::chrono::milliseconds(-1))
+    {
+    }
+
+    HttpConfiguredTimeoutAwaitable(HttpConfiguredTimeoutAwaitable&&) noexcept = default;
+    HttpConfiguredTimeoutAwaitable& operator=(HttpConfiguredTimeoutAwaitable&&) noexcept = default;
+    HttpConfiguredTimeoutAwaitable(const HttpConfiguredTimeoutAwaitable&) = delete;
+    HttpConfiguredTimeoutAwaitable& operator=(const HttpConfiguredTimeoutAwaitable&) = delete;
+
+    [[nodiscard]] auto timeout(std::chrono::milliseconds t) &&
+    {
+        m_cfg_timeout.disable();
+        return galay::kernel::WithTimeout<HttpConfiguredTimeoutAwaitable<InnerAwaitableT>>{
+            std::move(*this), t};
+    }
+
+    [[nodiscard]] auto timeout(std::chrono::milliseconds t) &
+    {
+        m_cfg_timeout.disable();
+        return galay::kernel::WithTimeout<HttpConfiguredTimeoutAwaitable<InnerAwaitableT>>{
+            std::move(*this), t};
+    }
+
+    template <typename Promise>
+    bool await_suspend(std::coroutine_handle<Promise> handle)
+    {
+        return m_cfg_timeout.suspend_with_optional_timeout(m_inner, handle);
+    }
+
+    Result await_resume()
+    {
+        m_cfg_timeout.finish_before_resume(m_inner);
+        return m_inner.await_resume();
+    }
+
+    void bind_timeout_timer(galay::kernel::TimeoutTimer* timer) noexcept
+    {
+        m_inner.bind_timeout_timer(timer);
+    }
+
+    void bind_inline_timeout_timer(galay::kernel::InlineIoTimeoutTimer* timer) noexcept
+    {
+        m_inner.bind_inline_timeout_timer(timer);
+    }
+
+    void cancel_bound_timeout_timer() noexcept
+    {
+        m_inner.cancel_bound_timeout_timer();
+    }
+
+private:
+    InnerAwaitableT m_inner;
+    galay::kernel::detail::ConfiguredTimeoutBinder m_cfg_timeout{};
+};
+
 } // namespace detail
 
 /**
@@ -347,29 +432,28 @@ public:
      * @note 启动新发送时会复制响应体到 writer，不转移 response 的响应体
      */
     auto send_response(HttpResponse& response) {
-        if (m_remaining_bytes == 0) {
-            log_response_status(response.header().code());
-            const int status_int = static_cast<int>(response.header().code());
-            const bool is_1xx_or_204 = (status_int >= 100 && status_int < 200) || status_int == 204;
-            const bool suppress_body = is_1xx_or_204 || status_int == 205 || status_int == 304;
-            const std::string& body = response.body_str();
-            if (is_1xx_or_204) {
-                (void)response.header().header_pairs().remove_header_pair("Content-Length");
-                (void)response.header().header_pairs().remove_header_pair("Transfer-Encoding");
-            } else if (status_int == 205) {
-                (void)response.header().header_pairs().remove_header_pair("Transfer-Encoding");
-                (void)response.header().header_pairs().set_header_pair("Content-Length", "0");
-            } else if (!suppress_body && !response.header().is_chunked()) {
-                ensure_content_length(response.header().header_pairs(), body.size());
-            }
+        reset_pending_write_state();
+        log_response_status(response.header().code());
+        const int status_int = static_cast<int>(response.header().code());
+        const bool is_1xx_or_204 = (status_int >= 100 && status_int < 200) || status_int == 204;
+        const bool suppress_body = is_1xx_or_204 || status_int == 205 || status_int == 304;
+        const std::string& body = response.body_str();
+        if (is_1xx_or_204) {
+            (void)response.header().header_pairs().remove_header_pair("Content-Length");
+            (void)response.header().header_pairs().remove_header_pair("Transfer-Encoding");
+        } else if (status_int == 205) {
+            (void)response.header().header_pairs().remove_header_pair("Transfer-Encoding");
+            (void)response.header().header_pairs().set_header_pair("Content-Length", "0");
+        } else if (!suppress_body && !response.header().is_chunked()) {
+            ensure_content_length(response.header().header_pairs(), body.size());
+        }
 
-            const std::string_view effective_body =
-                suppress_body ? std::string_view{} : std::string_view(body);
-            if constexpr (is_tcp_socket_v<SocketType>) {
-                prepare_tcp_message_copy(response.header(), effective_body);
-            } else {
-                prepare_ssl_message(response.header(), effective_body);
-            }
+        const std::string_view effective_body =
+            suppress_body ? std::string_view{} : std::string_view(body);
+        if constexpr (is_tcp_socket_v<SocketType>) {
+            prepare_tcp_message_copy(response.header(), effective_body);
+        } else {
+            prepare_ssl_message(response.header(), effective_body);
         }
 
         if constexpr (is_tcp_socket_v<SocketType>) {
@@ -387,29 +471,28 @@ public:
      * @note 启动新发送时，待发送数据会在返回异步操作前保存到 writer，不持有 response 引用
      */
     auto send_response(HttpResponse&& response) {
-        if (m_remaining_bytes == 0) {
-            log_response_status(response.header().code());
-            const int status_int = static_cast<int>(response.header().code());
-            const bool is_1xx_or_204 = (status_int >= 100 && status_int < 200) || status_int == 204;
-            const bool suppress_body = is_1xx_or_204 || status_int == 205 || status_int == 304;
-            const size_t body_size = response.body_str().size();
-            if (is_1xx_or_204) {
-                (void)response.header().header_pairs().remove_header_pair("Content-Length");
-                (void)response.header().header_pairs().remove_header_pair("Transfer-Encoding");
-            } else if (status_int == 205) {
-                (void)response.header().header_pairs().remove_header_pair("Transfer-Encoding");
-                (void)response.header().header_pairs().set_header_pair("Content-Length", "0");
-            } else if (!suppress_body && !response.header().is_chunked()) {
-                ensure_content_length(response.header().header_pairs(), body_size);
-            }
+        reset_pending_write_state();
+        log_response_status(response.header().code());
+        const int status_int = static_cast<int>(response.header().code());
+        const bool is_1xx_or_204 = (status_int >= 100 && status_int < 200) || status_int == 204;
+        const bool suppress_body = is_1xx_or_204 || status_int == 205 || status_int == 304;
+        const size_t body_size = response.body_str().size();
+        if (is_1xx_or_204) {
+            (void)response.header().header_pairs().remove_header_pair("Content-Length");
+            (void)response.header().header_pairs().remove_header_pair("Transfer-Encoding");
+        } else if (status_int == 205) {
+            (void)response.header().header_pairs().remove_header_pair("Transfer-Encoding");
+            (void)response.header().header_pairs().set_header_pair("Content-Length", "0");
+        } else if (!suppress_body && !response.header().is_chunked()) {
+            ensure_content_length(response.header().header_pairs(), body_size);
+        }
 
-            if constexpr (is_tcp_socket_v<SocketType>) {
-                prepare_tcp_message_move(response.header(),
-                                         suppress_body ? std::string{} : response.get_body_str());
-            } else {
-                prepare_ssl_message(response.header(),
-                                    suppress_body ? std::string_view{} : std::string_view(response.body_str()));
-            }
+        if constexpr (is_tcp_socket_v<SocketType>) {
+            prepare_tcp_message_move(response.header(),
+                                     suppress_body ? std::string{} : response.get_body_str());
+        } else {
+            prepare_ssl_message(response.header(),
+                                suppress_body ? std::string_view{} : std::string_view(response.body_str()));
         }
 
         if constexpr (is_tcp_socket_v<SocketType>) {
@@ -424,9 +507,8 @@ public:
      * @param responses 待发送响应切片；调用方需保证切片在 co_await 完成前有效
      */
     auto send_responses(std::span<HttpResponse> responses) {
-        if (m_remaining_bytes == 0) {
-            prepare_batch_responses(responses);
-        }
+        reset_pending_write_state();
+        prepare_batch_responses(responses);
         return with_configured_timeout(make_writev_awaitable());
     }
 
@@ -437,17 +519,16 @@ public:
      *         std::expected<bool, HttpError>，成功值为 true，失败时 error() 为 HttpError
      */
     auto send_request(HttpRequest& request) {
-        if (m_remaining_bytes == 0) {
-            const std::string& body = request.body_str();
-            if (!request.header().is_chunked()) {
-                ensure_content_length(request.header().header_pairs(), body.size());
-            }
+        reset_pending_write_state();
+        const std::string& body = request.body_str();
+        if (!request.header().is_chunked()) {
+            ensure_content_length(request.header().header_pairs(), body.size());
+        }
 
-            if constexpr (is_tcp_socket_v<SocketType>) {
-                prepare_tcp_message_copy(request.header(), body);
-            } else {
-                prepare_ssl_message(request.header(), body);
-            }
+        if constexpr (is_tcp_socket_v<SocketType>) {
+            prepare_tcp_message_copy(request.header(), body);
+        } else {
+            prepare_ssl_message(request.header(), body);
         }
 
         if constexpr (is_tcp_socket_v<SocketType>) {
@@ -465,17 +546,16 @@ public:
      * @note 启动新发送时，待发送数据会在返回异步操作前保存到 writer，不持有 request 引用
      */
     auto send_request(HttpRequest&& request) {
-        if (m_remaining_bytes == 0) {
-            const size_t body_size = request.body_str().size();
-            if (!request.header().is_chunked()) {
-                ensure_content_length(request.header().header_pairs(), body_size);
-            }
+        reset_pending_write_state();
+        const size_t body_size = request.body_str().size();
+        if (!request.header().is_chunked()) {
+            ensure_content_length(request.header().header_pairs(), body_size);
+        }
 
-            if constexpr (is_tcp_socket_v<SocketType>) {
-                prepare_tcp_message_move(request.header(), request.get_body_str());
-            } else {
-                prepare_ssl_message(request.header(), request.body_str());
-            }
+        if constexpr (is_tcp_socket_v<SocketType>) {
+            prepare_tcp_message_move(request.header(), request.get_body_str());
+        } else {
+            prepare_ssl_message(request.header(), request.body_str());
         }
 
         if constexpr (is_tcp_socket_v<SocketType>) {
@@ -493,15 +573,10 @@ public:
      * @note 启动新发送时，待发送数据会在返回异步操作前保存到 writer，不持有 header 引用
      */
     auto send_header(HttpResponseHeader& header) {
-        if (m_remaining_bytes == 0) {
-            log_response_status(header.code());
-            clear_external_buffer();
-            m_body_buffer.clear();
-            m_writev_cursor.clear();
-            m_buffer.clear();
-            header.append_to(m_buffer);
-            m_remaining_bytes = m_buffer.size();
-        }
+        reset_pending_write_state();
+        log_response_status(header.code());
+        header.append_to(m_buffer);
+        m_remaining_bytes = m_buffer.size();
 
         return with_configured_timeout(make_send_awaitable());
     }
@@ -524,14 +599,9 @@ public:
      * @note 启动新发送时，待发送数据会在返回异步操作前保存到 writer，不持有 header 引用
      */
     auto send_header(HttpRequestHeader& header) {
-        if (m_remaining_bytes == 0) {
-            clear_external_buffer();
-            m_body_buffer.clear();
-            m_writev_cursor.clear();
-            m_buffer.clear();
-            header.append_to(m_buffer);
-            m_remaining_bytes = m_buffer.size();
-        }
+        reset_pending_write_state();
+        header.append_to(m_buffer);
+        m_remaining_bytes = m_buffer.size();
 
         return with_configured_timeout(make_send_awaitable());
     }
@@ -550,13 +620,9 @@ public:
      * @brief 异步发送原始数据（拷贝持有）
      */
     auto send(const std::string& data) {
-        if (m_remaining_bytes == 0) {
-            clear_external_buffer();
-            m_body_buffer.clear();
-            m_writev_cursor.clear();
-            m_buffer = data;
-            m_remaining_bytes = m_buffer.size();
-        }
+        reset_pending_write_state();
+        m_buffer = data;
+        m_remaining_bytes = m_buffer.size();
 
         return with_configured_timeout(make_send_awaitable());
     }
@@ -568,13 +634,9 @@ public:
      *         std::expected<bool, HttpError>，成功值为 true，失败时 error() 为 HttpError
      */
     auto send(std::string&& data) {
-        if (m_remaining_bytes == 0) {
-            clear_external_buffer();
-            m_body_buffer.clear();
-            m_writev_cursor.clear();
-            m_buffer = std::move(data);
-            m_remaining_bytes = m_buffer.size();
-        }
+        reset_pending_write_state();
+        m_buffer = std::move(data);
+        m_remaining_bytes = m_buffer.size();
 
         return with_configured_timeout(make_send_awaitable());
     }
@@ -587,13 +649,11 @@ public:
      *         std::expected<bool, HttpError>，成功值为 true，失败时 error() 为 HttpError
      */
     auto send(const char* buffer, size_t length) {
-        if (m_remaining_bytes == 0) {
-            clear_external_buffer();
-            m_body_buffer.clear();
-            m_writev_cursor.clear();
+        reset_pending_write_state();
+        if (buffer != nullptr && length > 0) {
             m_buffer.assign(buffer, length);
-            m_remaining_bytes = m_buffer.size();
         }
+        m_remaining_bytes = m_buffer.size();
 
         return with_configured_timeout(make_send_awaitable());
     }
@@ -604,14 +664,10 @@ public:
      */
     template<std::same_as<std::string_view> View>
     auto send(View data) {
-        if (m_remaining_bytes == 0) {
-            m_buffer.clear();
-            m_body_buffer.clear();
-            m_writev_cursor.clear();
-            m_external_buffer = data.data();
-            m_external_buffer_size = data.size();
-            m_remaining_bytes = data.size();
-        }
+        reset_pending_write_state();
+        m_external_buffer = data.data();
+        m_external_buffer_size = data.size();
+        m_remaining_bytes = data.size();
 
         return with_configured_timeout(make_send_awaitable());
     }
@@ -621,19 +677,14 @@ public:
      * @note 调用方必须保证 buffers 及各段底层存储在 co_await 完成前保持有效
      */
     auto send(std::span<const std::string_view> buffers) {
-        if (m_remaining_bytes == 0) {
-            clear_external_buffer();
-            m_buffer.clear();
-            m_body_buffer.clear();
-            m_writev_cursor.clear();
-            m_writev_cursor.reserve(buffers.size());
-            for (const auto sv : buffers) {
-                if (!sv.empty()) {
-                    m_writev_cursor.append({const_cast<char*>(sv.data()), sv.size()});
-                }
+        reset_pending_write_state();
+        m_writev_cursor.reserve(buffers.size());
+        for (const auto sv : buffers) {
+            if (!sv.empty()) {
+                m_writev_cursor.append({const_cast<char*>(sv.data()), sv.size()});
             }
-            m_remaining_bytes = m_writev_cursor.remaining_bytes();
         }
+        m_remaining_bytes = m_writev_cursor.remaining_bytes();
         return with_configured_timeout(make_writev_awaitable());
     }
 
@@ -641,13 +692,9 @@ public:
      * @brief 异步发送 chunked 编码数据块（拷贝持有）
      */
     auto send_chunk(const std::string& data, bool is_last = false) {
-        if (m_remaining_bytes == 0) {
-            clear_external_buffer();
-            m_body_buffer.clear();
-            m_writev_cursor.clear();
-            m_buffer = Chunk::to_chunk(data, is_last);
-            m_remaining_bytes = m_buffer.size();
-        }
+        reset_pending_write_state();
+        m_buffer = Chunk::to_chunk(data, is_last);
+        m_remaining_bytes = m_buffer.size();
 
         return with_configured_timeout(make_send_awaitable());
     }
@@ -656,26 +703,21 @@ public:
      * @brief 异步发送 chunked 编码数据块（移动持有）
      */
     auto send_chunk(std::string&& data, bool is_last = false) {
-        if (m_remaining_bytes == 0) {
-            clear_external_buffer();
-            m_buffer.clear();
-            m_body_buffer.clear();
-            m_writev_cursor.clear();
-            if (is_last) {
-                m_buffer.assign("0\r\n\r\n", 5);
+        reset_pending_write_state();
+        if (is_last) {
+            m_buffer.assign("0\r\n\r\n", 5);
+            m_writev_cursor.append({const_cast<char*>(m_buffer.data()), m_buffer.size()});
+        } else if (!data.empty()) {
+            const size_t threshold = m_setting.get_writev_coalesce_threshold();
+            if (threshold > 0 && data.size() + 24 <= threshold) {
+                append_encoded_chunk(m_buffer, data);
                 m_writev_cursor.append({const_cast<char*>(m_buffer.data()), m_buffer.size()});
-            } else if (!data.empty()) {
-                const size_t threshold = m_setting.get_writev_coalesce_threshold();
-                if (threshold > 0 && data.size() + 24 <= threshold) {
-                    append_encoded_chunk(m_buffer, data);
-                    m_writev_cursor.append({const_cast<char*>(m_buffer.data()), m_buffer.size()});
-                } else {
-                    m_body_buffer = std::move(data);
-                    prepare_single_chunk_writev(m_body_buffer);
-                }
+            } else {
+                m_body_buffer = std::move(data);
+                prepare_single_chunk_writev(m_body_buffer);
             }
-            m_remaining_bytes = m_writev_cursor.remaining_bytes();
         }
+        m_remaining_bytes = m_writev_cursor.remaining_bytes();
         return with_configured_timeout(make_writev_awaitable());
     }
 
@@ -685,19 +727,14 @@ public:
      */
     template<std::same_as<std::string_view> View>
     auto send_chunk(View data, bool is_last = false) {
-        if (m_remaining_bytes == 0) {
-            clear_external_buffer();
-            m_buffer.clear();
-            m_body_buffer.clear();
-            m_writev_cursor.clear();
-            if (is_last) {
-                m_buffer.assign("0\r\n\r\n", 5);
-                m_writev_cursor.append({const_cast<char*>(m_buffer.data()), m_buffer.size()});
-            } else if (!data.empty()) {
-                prepare_single_chunk_writev(data);
-            }
-            m_remaining_bytes = m_writev_cursor.remaining_bytes();
+        reset_pending_write_state();
+        if (is_last) {
+            m_buffer.assign("0\r\n\r\n", 5);
+            m_writev_cursor.append({const_cast<char*>(m_buffer.data()), m_buffer.size()});
+        } else if (!data.empty()) {
+            prepare_single_chunk_writev(data);
         }
+        m_remaining_bytes = m_writev_cursor.remaining_bytes();
         return with_configured_timeout(make_writev_awaitable());
     }
 
@@ -708,9 +745,8 @@ public:
      * @note 调用方必须保证 chunks 及各段底层存储在 co_await 完成前保持有效
      */
     auto send_chunks(std::span<const std::string_view> chunks, bool finish = false) {
-        if (m_remaining_bytes == 0) {
-            prepare_batch_chunks(chunks, finish);
-        }
+        reset_pending_write_state();
+        prepare_batch_chunks(chunks, finish);
         return with_configured_timeout(make_writev_awaitable());
     }
 
@@ -785,7 +821,8 @@ public:
 private:
     template<typename Awaitable>
     auto with_configured_timeout(Awaitable&& awaitable) {
-        return std::forward<Awaitable>(awaitable).timeout(
+        return detail::HttpConfiguredTimeoutAwaitable<std::remove_cvref_t<Awaitable>>(
+            std::forward<Awaitable>(awaitable),
             std::chrono::milliseconds(m_setting.get_send_timeout()));
     }
 

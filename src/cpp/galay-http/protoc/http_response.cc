@@ -17,7 +17,6 @@ namespace galay::http
         copy.m_body = m_body;
         copy.m_contentLength = m_contentLength;
         copy.m_bodyParsed = m_bodyParsed;
-        copy.m_headerLength = m_headerLength;
         copy.m_chunkParser = m_chunkParser.clone();
         copy.m_headerParsed = m_headerParsed;
         copy.m_body_suppressed = m_body_suppressed;
@@ -304,7 +303,6 @@ namespace galay::http
         m_body.clear();
         m_contentLength = 0;
         m_bodyParsed = 0;
-        m_headerLength = 0;
         m_headerParsed = false;
         m_body_suppressed = false;
         m_is_chunked = false;

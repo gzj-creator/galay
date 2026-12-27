@@ -248,6 +248,17 @@ public:
     }
 
     /**
+     * @brief 判断熔断器当前是否已过 Open 冷却期（非 Open 状态直接返回 true）
+     */
+    [[nodiscard]] bool is_reset_timeout_elapsed() const noexcept {
+        if (state() != CircuitState::Open) {
+            return true;
+        }
+        const int64_t last_failure = m_lastFailureTimeNs.load(std::memory_order_acquire);
+        return timeout_elapsed(now_ns(), last_failure, m_resetTimeoutNs);
+    }
+
+    /**
      * @brief 获取半开状态下当前在途探测请求数
      */
     size_t half_open_in_flight() const noexcept {

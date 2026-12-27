@@ -13,9 +13,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace {
+
+static_assert(std::is_base_of_v<galay::kernel::detail::TaskCompletionStateBase,
+                                galay::kernel::TaskCompletionState<int>>);
+static_assert(std::is_base_of_v<galay::kernel::detail::TaskCompletionStateBase,
+                                galay::kernel::TaskCompletionState<void>>);
 
 void require(bool condition, const char* message)
 {

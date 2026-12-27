@@ -75,7 +75,7 @@ Task<void> fallback_active_handler(Http2ConnContext& ctx)
     co_return;
 }
 
-Http2Stream::ptr send_request(H2cClient<>& client,
+Http2Stream::ptr send_request(H2cClient& client,
                              uint16_t port,
                              const std::string& method,
                              const std::string& path,
@@ -87,6 +87,9 @@ Http2Stream::ptr send_request(H2cClient<>& client,
     }
 
     auto stream = conn->stream_manager()->allocate_stream();
+    if (!stream) {
+        return nullptr;
+    }
     const std::string authority = "127.0.0.1:" + std::to_string(port);
     std::vector<Http2HeaderField> headers{
         {":method", method},
@@ -103,7 +106,7 @@ Http2Stream::ptr send_request(H2cClient<>& client,
 
 Task<void> run_integration_client(uint16_t port)
 {
-    H2cClient<> client(H2cClientBuilder().build());
+    H2cClient client(H2cClientBuilder().build());
     auto connect_result = co_await client.connect("127.0.0.1", port);
     if (!connect_result) {
         std::cerr << "[T89] connect failed: " << connect_result.error().message() << "\n";
@@ -147,6 +150,51 @@ Task<void> run_integration_client(uint16_t port)
         response_header(medium, "content-length") != std::to_string(16 * 1024)) {
         std::cerr << "[T89] GET 16KB file failed status=" << medium->response().status
                   << " size=" << medium->response().body.size() << "\n";
+        g_done = true;
+        co_return;
+    }
+
+    // R1-28: Static files exceeding initial 65,535 B send window (both uncached >64KB and concurrent >conn window)
+    auto large1 = client.get("/files/large.bin");
+    auto large2 = client.get("/files/large_cached.bin");
+    if (!large1 || !large2) {
+        std::cerr << "[T89] failed to allocate streams for >65KB static files\n";
+        g_done = true;
+        co_return;
+    }
+    auto large1_done = co_await large1->wait_response_complete();
+    auto large2_done = co_await large2->wait_response_complete();
+    const std::string expected_large(200 * 1024, 'L');
+    const std::string expected_large_cached(96 * 1024, 'C');
+    if (!large1_done || large1->response().status != 200 ||
+        large1->response().body != expected_large ||
+        response_header(large1, "content-length") != std::to_string(expected_large.size())) {
+        std::cerr << "[T89] R1-28 GET 200KB uncached file failed status=" << large1->response().status
+                  << " size=" << large1->response().body.size() << "\n";
+        g_done = true;
+        co_return;
+    }
+    if (!large2_done || large2->response().status != 200 ||
+        large2->response().body != expected_large_cached ||
+        response_header(large2, "content-length") != std::to_string(expected_large_cached.size())) {
+        std::cerr << "[T89] R1-28 GET 96KB cached file failed status=" << large2->response().status
+                  << " size=" << large2->response().body.size() << "\n";
+        g_done = true;
+        co_return;
+    }
+
+    // Second hit on 96KB cached file (> 65,535 B initial stream window, body != nullptr in cache!)
+    auto large2_hit = client.get("/files/large_cached.bin");
+    if (!large2_hit) {
+        std::cerr << "[T89] R1-28 second GET 96KB cached file stream alloc failed\n";
+        g_done = true;
+        co_return;
+    }
+    auto large2_hit_done = co_await large2_hit->wait_response_complete();
+    if (!large2_hit_done || large2_hit->response().status != 200 ||
+        large2_hit->response().body != expected_large_cached) {
+        std::cerr << "[T89] R1-28 second GET 96KB cached file failed status=" << large2_hit->response().status
+                  << " size=" << large2_hit->response().body.size() << "\n";
         g_done = true;
         co_return;
     }
@@ -255,7 +303,7 @@ std::atomic<bool> g_fast_route_ok{false};
 
 Task<void> run_fast_router_query_client(uint16_t port)
 {
-    H2cClient<> client(H2cClientBuilder().build());
+    H2cClient client(H2cClientBuilder().build());
     auto connect_result = co_await client.connect("127.0.0.1", port);
     if (!connect_result) {
         std::cerr << "[T89] fast router connect failed: " << connect_result.error().message() << "\n";
@@ -537,6 +585,8 @@ int main()
     }
 
     H2cServerConfig static_config;
+    static_assert(std::is_base_of_v<Http2ServerConfigBase, H2cServerConfig>);
+    assert(static_config.port == 8080);
     static_config.static_file_mounts.push_back(
         make_h2_static_file_mount("/files", H2StaticFileConfig{.root = root}));
     Http2RuntimeConfig runtime_a;
@@ -557,6 +607,8 @@ int main()
 
 #ifdef GALAY_SSL_FEATURE_ENABLED
     H2ServerConfig tls_static_config;
+    static_assert(std::is_base_of_v<Http2ServerConfigBase, H2ServerConfig>);
+    assert(tls_static_config.port == 9443);
     tls_static_config.static_file_mounts.push_back(
         make_h2_static_file_mount("/files", H2StaticFileConfig{.root = root}));
     Http2RuntimeConfig tls_runtime_a;
@@ -578,6 +630,8 @@ int main()
 
     std::ofstream(root / "small.txt") << std::string(1024, 'a');
     std::ofstream(root / "medium.bin") << std::string(16 * 1024, 'm');
+    std::ofstream(root / "large.bin") << std::string(200 * 1024, 'L');
+    std::ofstream(root / "large_cached.bin") << std::string(96 * 1024, 'C');
 
     const uint16_t port = static_cast<uint16_t>(23000 + (::getpid() % 10000));
     H2cServer server(H2cServerBuilder<>()
@@ -585,7 +639,10 @@ int main()
         .port(port)
         .io_scheduler_count(1)
         .parallel_scheduler_count(0)
-        .static_files("/files", H2StaticFileConfig{.root = root})
+        .static_files("/files", H2StaticFileConfig{
+            .root = root,
+            .small_file_threshold = 128 * 1024,
+        })
         .active_conn_handler(fallback_active_handler)
         .build_config());
     if (const auto started = server.start(); !started) {

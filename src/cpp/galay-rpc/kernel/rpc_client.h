@@ -55,11 +55,10 @@ namespace galay::rpc
 {
 
 using namespace galay::kernel;
-using ::galay::utils::RingBufferBackendStrategy;
 using ::galay::utils::RingBuffer;
 
 // 前向声明
-template<typename SocketType, RingBufferBackendStrategy Strategy>
+template<typename SocketType>
 class RpcClientImpl;
 
 /// @brief RPC调用结果类型
@@ -108,8 +107,8 @@ public:
     /// @return 当前对象引用
     RpcClientBuilder& metrics_callback(RpcMetricCallback callback) { m_config.channel_options.metrics_callback = std::move(callback); return *this; }
     /// @brief 构建RpcClient实例
-    /// @return 按当前配置创建的 RpcClientImpl<AsyncTcpSocket, RingBufferBackendStrategy::Vector> 对象
-    RpcClientImpl<AsyncTcpSocket, RingBufferBackendStrategy::Vector> build() const;
+    /// @return 按当前配置创建的 RpcClientImpl<AsyncTcpSocket> 对象
+    RpcClientImpl<AsyncTcpSocket> build() const;
     /// @brief 仅导出配置
     /// @return 当前构建器的配置快照
     RpcClientConfig build_config() const                       { return m_config; }
@@ -125,10 +124,10 @@ private:
  *          支持超时控制，使用协程进行异步IO操作。
  * @tparam SocketType 底层Socket类型，默认为TcpSocket
  */
-template<typename SocketType, RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
+template<typename SocketType>
 class RpcClientImpl {
 public:
-    using ChannelType = RpcChannelImpl<SocketType, Strategy>;
+    using ChannelType = RpcChannelImpl<SocketType>;
 
     /**
      * @brief 构造函数
@@ -333,6 +332,27 @@ public:
     }
 
     /**
+     * @brief 发送调用侧已预编码的请求帧（<= 256 B 零堆分配，单连接稳态免外层包装协程）
+     */
+    RpcCallAwaitableImpl<SocketType> call_preencoded(detail::RpcSmallWireFrame frame,
+                                                     RpcCallOptions options = {}) {
+        if (m_stream_created.load(std::memory_order_acquire)) {
+            return make_client_error_call(RpcError(
+                RpcErrorCode::kInvalidRequest,
+                "Cannot perform unary RPC call on RpcClient after stream creation"));
+        }
+        if (m_reconnect_policy.max_attempts <= 1 && m_connected.load(std::memory_order_acquire)) {
+            auto channel = load_channel();
+            if (channel && !channel->is_closed()) {
+                auto* raw_channel = channel.get();
+                return raw_channel->call_preencoded(
+                    std::move(frame), std::move(options), std::move(channel));
+            }
+        }
+        return call_preencoded_with_reconnect(std::move(frame), std::move(options));
+    }
+
+    /**
      * @brief 发送一次HEARTBEAT并等待pong
      * @return 协程任务，完成后返回 RpcHeartbeatResult 结果
      */
@@ -360,10 +380,10 @@ public:
      *
      * @param service 服务名称
      * @param method 方法名称
-     * @return 成功时返回 RpcStreamImpl<SocketType, Strategy>，失败时返回 RpcError 错误
+     * @return 成功时返回 RpcStreamImpl<SocketType>，失败时返回 RpcError 错误
      * @note 仅创建会话对象，不会自动执行 STREAM_INIT。
      */
-    std::expected<RpcStreamImpl<SocketType, Strategy>, RpcError> create_stream(const std::string& service,
+    std::expected<RpcStreamImpl<SocketType>, RpcError> create_stream(const std::string& service,
                                                                                const std::string& method) {
         const uint32_t stream_id = m_stream_id.fetch_add(1, std::memory_order_relaxed);
         return create_stream(stream_id, service, method);
@@ -375,10 +395,10 @@ public:
      * @param stream_id 流标识符
      * @param service 服务名称
      * @param method 方法名称
-     * @return 成功时返回 RpcStreamImpl<SocketType, Strategy>，失败时返回 RpcError 错误
+     * @return 成功时返回 RpcStreamImpl<SocketType>，失败时返回 RpcError 错误
      * @note 仅创建会话对象，不会自动执行 STREAM_INIT。
      */
-    std::expected<RpcStreamImpl<SocketType, Strategy>, RpcError> create_stream(uint32_t stream_id,
+    std::expected<RpcStreamImpl<SocketType>, RpcError> create_stream(uint32_t stream_id,
                                                                                const std::string& service = {},
                                                                                const std::string& method = {}) {
         auto channel = load_channel();
@@ -397,7 +417,7 @@ public:
                 "Cannot create stream on RpcClient after unary channel loops have started"));
         }
         m_stream_created.store(true, std::memory_order_release);
-        return RpcStreamImpl<SocketType, Strategy>(
+        return RpcStreamImpl<SocketType>(
             channel->socket(),
             channel->ring_buffer(),
             stream_id,
@@ -434,7 +454,7 @@ public:
      * @brief 获取读取器
      * @return 绑定当前连接的读取器
      */
-    RpcReaderImpl<SocketType, Strategy> get_reader() {
+    RpcReaderImpl<SocketType> get_reader() {
         return load_channel()->get_reader();
     }
 
@@ -454,9 +474,9 @@ public:
 
     /**
      * @brief 获取RingBuffer
-     * @return RingBuffer<Strategy, std::dynamic_extent>& 引用
+     * @return RpcRingBuffer& 引用
      */
-    RingBuffer<Strategy, std::dynamic_extent>& ring_buffer() { return load_channel()->ring_buffer(); }
+    RpcRingBuffer& ring_buffer() { return load_channel()->ring_buffer(); }
 
     /**
      * @brief 获取读取配置
@@ -596,6 +616,41 @@ private:
                                                                   end_of_stream,
                                                                   std::move(payload),
                                                                   std::move(options));
+        if (!call_result.has_value()) {
+            co_return RpcCallResult(std::unexpected(
+                RpcError(RpcErrorCode::kInternalError, "Failed to schedule RPC call")));
+        }
+        mark_disconnected_if_connection_error(call_result.value(), channel);
+        co_return std::move(call_result.value());
+    }
+
+    RpcCallAwaitableImpl<SocketType> call_preencoded_with_reconnect(
+        detail::RpcSmallWireFrame frame,
+        RpcCallOptions options) {
+        if (m_stream_created.load(std::memory_order_acquire)) {
+            co_return RpcCallResult(std::unexpected(RpcError(
+                RpcErrorCode::kInvalidRequest,
+                "Cannot perform unary RPC call on RpcClient after stream creation")));
+        }
+        if (auto reconnect_result = co_await ensure_connected_for_next_call(); !reconnect_result.has_value()) {
+            co_return RpcCallResult(std::unexpected(
+                RpcError(RpcErrorCode::kUnavailable, "Failed to schedule RPC reconnect")));
+        } else if (!reconnect_result.value().has_value()) {
+            co_return RpcCallResult(std::unexpected(
+                RpcError::from(reconnect_result.value().error(), RpcErrorCode::kUnavailable)));
+        }
+        if (m_stream_created.load(std::memory_order_acquire)) {
+            co_return RpcCallResult(std::unexpected(RpcError(
+                RpcErrorCode::kInvalidRequest,
+                "Cannot perform unary RPC call on RpcClient after stream creation")));
+        }
+        auto channel = load_channel();
+        if (!channel) {
+            co_return RpcCallResult(std::unexpected(
+                RpcError(RpcErrorCode::kConnectionClosed, "RPC channel is not connected")));
+        }
+        auto call_result = co_await channel->call_preencoded(
+            std::move(frame), std::move(options));
         if (!call_result.has_value()) {
             co_return RpcCallResult(std::unexpected(
                 RpcError(RpcErrorCode::kInternalError, "Failed to schedule RPC call")));

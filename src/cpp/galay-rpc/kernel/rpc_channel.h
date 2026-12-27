@@ -43,7 +43,6 @@
 namespace galay::rpc
 {
 
-using ::galay::utils::RingBufferBackendStrategy;
 using ::galay::utils::RingBuffer;
 
 using RpcCallResult = std::expected<std::optional<RpcResponse>, RpcError>;
@@ -691,6 +690,123 @@ private:
     Scheduler* m_scheduler = nullptr;
 };
 
+/**
+ * @brief 紧凑预编码请求帧（<= 256 B 栈内联零堆分配，> 256 B 单次紧凑缓冲）
+ */
+struct RpcSmallWireFrame {
+    static constexpr size_t kInlineCapacity = 256;
+    std::array<char, kInlineCapacity> inline_buf{};
+    std::vector<char> heap_buf;
+    size_t length = 0;
+    uint32_t service_offset = 0;
+    uint16_t service_len = 0;
+    uint16_t method_len = 0;
+
+    RpcSmallWireFrame() = default;
+    RpcSmallWireFrame(RpcSmallWireFrame&& other) noexcept
+        : heap_buf(std::move(other.heap_buf))
+        , length(std::exchange(other.length, 0))
+        , service_offset(std::exchange(other.service_offset, 0))
+        , service_len(std::exchange(other.service_len, 0))
+        , method_len(std::exchange(other.method_len, 0))
+    {
+        if (heap_buf.empty() && length > 0) {
+            std::memcpy(inline_buf.data(), other.inline_buf.data(), length);
+        }
+    }
+    RpcSmallWireFrame& operator=(RpcSmallWireFrame&& other) noexcept {
+        if (this != &other) {
+            heap_buf = std::move(other.heap_buf);
+            length = std::exchange(other.length, 0);
+            service_offset = std::exchange(other.service_offset, 0);
+            service_len = std::exchange(other.service_len, 0);
+            method_len = std::exchange(other.method_len, 0);
+            if (heap_buf.empty() && length > 0) {
+                std::memcpy(inline_buf.data(), other.inline_buf.data(), length);
+            }
+        }
+        return *this;
+    }
+    RpcSmallWireFrame(const RpcSmallWireFrame&) = delete;
+    RpcSmallWireFrame& operator=(const RpcSmallWireFrame&) = delete;
+
+    RpcSmallWireFrame clone() const {
+        RpcSmallWireFrame copy;
+        copy.length = length;
+        copy.service_offset = service_offset;
+        copy.service_len = service_len;
+        copy.method_len = method_len;
+        if (!heap_buf.empty()) {
+            copy.heap_buf = heap_buf;
+        } else if (length > 0) {
+            std::memcpy(copy.inline_buf.data(), inline_buf.data(), length);
+        }
+        return copy;
+    }
+
+    std::expected<void, RpcError> encode(uint32_t request_id,
+                                         RpcCallMode call_mode,
+                                         bool end_of_stream,
+                                         std::string_view service,
+                                         std::string_view method,
+                                         const RpcMetadata& metadata,
+                                         const char* payload,
+                                         size_t payload_len) {
+        auto prefix_res = detail::calc_request_prefix_size(service, method, metadata, payload_len);
+        if (!prefix_res.has_value()) {
+            return std::unexpected(prefix_res.error());
+        }
+        const size_t prefix_size = *prefix_res;
+        const size_t total = prefix_size + payload_len;
+        char* dst = nullptr;
+        if (total <= kInlineCapacity) {
+            heap_buf.clear();
+            dst = inline_buf.data();
+        } else {
+            heap_buf.resize(total);
+            dst = heap_buf.data();
+        }
+        length = total;
+        service_offset = static_cast<uint32_t>(RPC_HEADER_SIZE + metadata.encoded_wire_size() + 2);
+        service_len = static_cast<uint16_t>(service.size());
+        method_len = static_cast<uint16_t>(method.size());
+        detail::write_request_prefix_unchecked(
+            dst, request_id, call_mode, end_of_stream, service, method, metadata, payload_len);
+        if (payload_len > 0 && payload != nullptr) {
+            std::memcpy(dst + prefix_size, payload, payload_len);
+        }
+        return {};
+    }
+
+    void patch_request_id(uint32_t request_id) noexcept {
+        const uint32_t net_id = rpc_htonl(request_id);
+        std::memcpy(mutable_data() + 8, &net_id, sizeof(net_id));
+    }
+
+    std::string_view service_view() const noexcept {
+        if (service_len == 0 || static_cast<size_t>(service_offset) + service_len > length) {
+            return {};
+        }
+        return std::string_view(data() + service_offset, service_len);
+    }
+
+    std::string_view method_view() const noexcept {
+        const size_t offset = static_cast<size_t>(service_offset) + service_len + 2;
+        if (method_len == 0 || offset + method_len > length) {
+            return {};
+        }
+        return std::string_view(data() + offset, method_len);
+    }
+
+    char* mutable_data() noexcept {
+        return heap_buf.empty() ? inline_buf.data() : heap_buf.data();
+    }
+    const char* data() const noexcept {
+        return heap_buf.empty() ? inline_buf.data() : heap_buf.data();
+    }
+    size_t size() const noexcept { return length; }
+};
+
 }  // namespace detail
 
 /**
@@ -701,7 +817,7 @@ private:
  *          分发给pending waiter。Task路径不使用阻塞锁、条件变量或sleep。
  * @tparam SocketType 底层socket类型
  */
-template<typename SocketType, RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
+template<typename SocketType>
 class RpcChannelImpl {
 public:
     explicit RpcChannelImpl(const RpcReaderSetting& reader_setting = {},
@@ -748,7 +864,7 @@ public:
         }
         const IPType sock_ip_type = resolved_host->is_ipv6() ? IPType::IPV6 : IPType::IPV4;
         m_socket = std::make_unique<SocketType>(sock_ip_type);
-        m_ring_buffer = std::make_unique<RingBuffer<Strategy, std::dynamic_extent>>(m_ring_buffer_size);
+        m_ring_buffer = std::make_unique<RpcRingBuffer>(m_ring_buffer_size);
         auto nonblock_result = m_socket->option().handle_non_block();
         if (!nonblock_result) {
             m_socket.reset();
@@ -850,6 +966,28 @@ public:
             std::move(metric_service),
             std::move(metric_method),
             std::move(options));
+    }
+
+    /**
+     * @brief 发起调用侧已预编码的请求帧（零二次序列化/拷贝）
+     */
+    Task<RpcCallResult> call_preencoded(detail::RpcSmallWireFrame frame,
+                                        RpcCallOptions options = {},
+                                        std::shared_ptr<void> owner_keepalive = nullptr) {
+        std::string metric_service;
+        std::string metric_method;
+        if (m_metrics.enabled()) {
+            const auto sv = frame.service_view();
+            const auto mv = frame.method_view();
+            metric_service.assign(sv.data(), sv.size());
+            metric_method.assign(mv.data(), mv.size());
+        }
+        return execute_encoded_call(
+            std::move(frame),
+            std::move(metric_service),
+            std::move(metric_method),
+            std::move(options),
+            std::move(owner_keepalive));
     }
 
     /**
@@ -1081,22 +1219,22 @@ public:
 
     /// @brief 获取读取器
     /// @return 绑定当前连接的读取器
-    RpcReaderImpl<SocketType, Strategy> get_reader() {
-        return RpcReaderImpl<SocketType, Strategy>(*m_ring_buffer, m_reader_setting, *m_socket);
+    RpcReaderImpl<SocketType> get_reader() {
+        return RpcReaderImpl<SocketType>(*m_ring_buffer, m_reader_setting, *m_socket);
     }
 
     /// @brief 获取写入器
     /// @return 绑定当前连接的写入器
     RpcWriterImpl<SocketType> get_writer() {
-        return RpcWriterImpl<SocketType>(m_writer_setting, *m_socket);
+        return RpcWriterImpl<SocketType>(*m_socket);
     }
 
     /// @brief 获取底层socket
     /// @return SocketType& 引用
     SocketType& socket() { return *m_socket; }
     /// @brief 获取RingBuffer
-    /// @return RingBuffer<Strategy, std::dynamic_extent>& 引用
-    RingBuffer<Strategy, std::dynamic_extent>& ring_buffer() { return *m_ring_buffer; }
+    /// @return RpcRingBuffer& 引用
+    RpcRingBuffer& ring_buffer() { return *m_ring_buffer; }
     /// @brief 获取读取配置
     /// @return const RpcReaderSetting& 只读引用
     const RpcReaderSetting& reader_setting() const { return m_reader_setting; }
@@ -1126,78 +1264,7 @@ private:
         kShutdown = 3,
     };
 
-    struct SmallWireFrame {
-        static constexpr size_t kInlineCapacity = 256;
-        std::array<char, kInlineCapacity> inline_buf{};
-        std::vector<char> heap_buf;
-        size_t length = 0;
-
-        SmallWireFrame() = default;
-        SmallWireFrame(SmallWireFrame&& other) noexcept
-            : heap_buf(std::move(other.heap_buf))
-            , length(std::exchange(other.length, 0))
-        {
-            if (heap_buf.empty() && length > 0) {
-                std::memcpy(inline_buf.data(), other.inline_buf.data(), length);
-            }
-        }
-        SmallWireFrame& operator=(SmallWireFrame&& other) noexcept {
-            if (this != &other) {
-                heap_buf = std::move(other.heap_buf);
-                length = std::exchange(other.length, 0);
-                if (heap_buf.empty() && length > 0) {
-                    std::memcpy(inline_buf.data(), other.inline_buf.data(), length);
-                }
-            }
-            return *this;
-        }
-        SmallWireFrame(const SmallWireFrame&) = delete;
-        SmallWireFrame& operator=(const SmallWireFrame&) = delete;
-
-        std::expected<void, RpcError> encode(uint32_t request_id,
-                                             RpcCallMode call_mode,
-                                             bool end_of_stream,
-                                             std::string_view service,
-                                             std::string_view method,
-                                             const RpcMetadata& metadata,
-                                             const char* payload,
-                                             size_t payload_len) {
-            auto prefix_res = detail::calc_request_prefix_size(service, method, metadata, payload_len);
-            if (!prefix_res.has_value()) {
-                return std::unexpected(prefix_res.error());
-            }
-            const size_t prefix_size = *prefix_res;
-            const size_t total = prefix_size + payload_len;
-            char* dst = nullptr;
-            if (total <= kInlineCapacity) {
-                heap_buf.clear();
-                dst = inline_buf.data();
-            } else {
-                heap_buf.resize(total);
-                dst = heap_buf.data();
-            }
-            length = total;
-            detail::write_request_prefix_unchecked(
-                dst, request_id, call_mode, end_of_stream, service, method, metadata, payload_len);
-            if (payload_len > 0 && payload != nullptr) {
-                std::memcpy(dst + prefix_size, payload, payload_len);
-            }
-            return {};
-        }
-
-        void patch_request_id(uint32_t request_id) noexcept {
-            const uint32_t net_id = rpc_htonl(request_id);
-            std::memcpy(mutable_data() + 8, &net_id, sizeof(net_id));
-        }
-
-        char* mutable_data() noexcept {
-            return heap_buf.empty() ? inline_buf.data() : heap_buf.data();
-        }
-        const char* data() const noexcept {
-            return heap_buf.empty() ? inline_buf.data() : heap_buf.data();
-        }
-        size_t size() const noexcept { return length; }
-    };
+    using SmallWireFrame = detail::RpcSmallWireFrame;
 
     struct PendingNode {
         union {
@@ -2846,7 +2913,7 @@ private:
     std::atomic<size_t> m_outbound_inflight{0};                ///< 已入队未由writer取出的条目数
     std::atomic<bool> m_cleanup_wakeup_queued{false};          ///< 是否已排队清理唤醒标记
     std::unique_ptr<SocketType> m_socket;       ///< 底层socket
-    std::unique_ptr<RingBuffer<Strategy, std::dynamic_extent>> m_ring_buffer;  ///< 读取ring buffer
+    std::unique_ptr<RpcRingBuffer> m_ring_buffer;  ///< 读取ring buffer
     RpcReaderSetting m_reader_setting;         ///< 读取配置
     RpcWriterSetting m_writer_setting;         ///< 写入配置
     RpcChannelState m_state;                   ///< pending分发表

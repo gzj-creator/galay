@@ -21,7 +21,6 @@ void clear_open_ssl_error_queue_if_needed()
 
 SslEngine::SslEngine(SslContext* ctx)
     : m_ssl(nullptr)
-    , m_ctx(ctx)
     , m_handshakeState(SslHandshakeState::NotStarted)
 {
     if (ctx && ctx->is_valid()) {
@@ -44,7 +43,6 @@ SslEngine::~SslEngine()
 
 SslEngine::SslEngine(SslEngine&& other) noexcept
     : m_ssl(other.m_ssl)
-    , m_ctx(other.m_ctx)
     , m_rbio(other.m_rbio)
     , m_wbio(other.m_wbio)
     , m_handshakeState(other.m_handshakeState)
@@ -53,7 +51,6 @@ SslEngine::SslEngine(SslEngine&& other) noexcept
     , m_write_corrupted(other.m_write_corrupted)
 {
     other.m_ssl = nullptr;
-    other.m_ctx = nullptr;
     other.m_handshakeState = SslHandshakeState::NotStarted;
     other.m_rbio = nullptr;
     other.m_wbio = nullptr;
@@ -69,7 +66,6 @@ SslEngine& SslEngine::operator=(SslEngine&& other) noexcept
             SSL_free(m_ssl);
         }
         m_ssl = other.m_ssl;
-        m_ctx = other.m_ctx;
         m_handshakeState = other.m_handshakeState;
         m_rbio = other.m_rbio;
         m_wbio = other.m_wbio;
@@ -77,7 +73,6 @@ SslEngine& SslEngine::operator=(SslEngine&& other) noexcept
         m_input_eof = other.m_input_eof;
         m_write_corrupted = other.m_write_corrupted;
         other.m_ssl = nullptr;
-        other.m_ctx = nullptr;
         other.m_handshakeState = SslHandshakeState::NotStarted;
         other.m_rbio = nullptr;
         other.m_wbio = nullptr;
@@ -409,6 +404,24 @@ SslIOResult SslEngine::write(const char* buffer, size_t length, size_t& bytesWri
     }
 
     return ssl_error_to_result(SSL_get_error(m_ssl, ret));
+}
+
+std::expected<void, SslError> SslEngine::flush_post_handshake_control(SslErrorCode failure_code)
+{
+    if (!m_ssl || m_write_corrupted || SSL_get_key_update_type(m_ssl) == SSL_KEY_UPDATE_NONE) {
+        return {};
+    }
+    size_t written = 0;
+    ERR_clear_error();
+    if (SSL_write_ex(m_ssl, "", 0, &written) == 1) {
+        return {};
+    }
+    const int err = SSL_get_error(m_ssl, 0);
+    if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+        ERR_clear_error();
+        return {};
+    }
+    return std::unexpected(SslError::from_open_ssl(failure_code));
 }
 
 SslIOResult SslEngine::shutdown()

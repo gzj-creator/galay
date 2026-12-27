@@ -69,7 +69,6 @@ public:
     std::expected<PacketHeader, ParseError> parse_header(const char* data, size_t len);
     std::expected<HandshakeV10, ParseError> parse_handshake(const char* data, size_t len);
     std::expected<AuthSwitchRequest, ParseError> parse_auth_switch_request(const char* data, size_t len);
-    ResponseType identify_response(uint8_t first_byte, size_t payload_len);
 
     std::expected<OkPacket, ParseError> parse_ok(const char* data, size_t len, uint32_t capabilities);
     std::expected<ErrPacket, ParseError> parse_err(const char* data, size_t len, uint32_t capabilities);
@@ -116,7 +115,6 @@ public:
         size_t payload_len;      ///< payload长度（支持多包重组后超过 16MB 的逻辑包）
         uint8_t sequence_id;     ///< 序列号
     };
-    std::expected<PacketView, ParseError> extract_packet(const char* data, size_t len, size_t& consumed);
 };
 
 // ======================== 编码器 ========================

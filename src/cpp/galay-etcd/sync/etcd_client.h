@@ -340,14 +340,11 @@ private:
     EtcdBoolResult connect_tcp_socket();
     EtcdVoidResult authenticate_sync(bool count_as_refresh);
     EtcdVoidResult apply_socket_timeout(std::optional<std::chrono::milliseconds> timeout);
+    template <typename BuildFn>
     std::expected<std::string, EtcdError> execute_serialized_request(
         std::string_view api_path,
         std::optional<std::chrono::milliseconds> force_timeout,
-        const std::function<EtcdVoidResult(std::string&, std::string_view)>& build_fn);
-    std::expected<std::string, EtcdError> post_json_internal(
-        const std::string& api_path,
-        std::string body,
-        std::optional<std::chrono::milliseconds> force_timeout = std::nullopt);
+        BuildFn&& build_fn);
 
 private:
     EtcdConfig m_config;                                                ///< 客户端配置

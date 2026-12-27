@@ -16,7 +16,7 @@ using namespace galay::postgres;
 static_assert(!std::is_copy_constructible_v<PostgresConnectionPool>);
 static_assert(!std::is_copy_assignable_v<PostgresConnectionPool>);
 
-static_assert(requires(PostgresConnectionPool& pool, AsyncPostgresClient<>* client) {
+static_assert(requires(PostgresConnectionPool& pool, AsyncPostgresClient* client) {
     { pool.acquire() } -> std::same_as<PostgresConnectionPool::AcquireAwaitable>;
     { pool.lease() } -> std::same_as<PostgresConnectionPool::LeaseAwaitable>;
     { pool.release(client) } -> std::same_as<void>;
@@ -40,7 +40,7 @@ Task<int> run_pool(IOScheduler* scheduler, PostgresConfig config)
     pool_config.max_connections = 2;
     PostgresConnectionPool pool(scheduler, std::move(pool_config));
 
-    AsyncPostgresClient<>* first_client = nullptr;
+    AsyncPostgresClient* first_client = nullptr;
     {
         auto leased = co_await pool.lease();
         if (!leased || !leased->has_value()) {

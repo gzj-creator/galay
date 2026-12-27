@@ -35,14 +35,13 @@ inline std::chrono::milliseconds compute_configured_op_timeout(
     return std::chrono::milliseconds(-1);
 }
 
-template<RingBufferBackendStrategy Strategy>
 class PostgresConnectAwaitable
-    : public galay::kernel::TimeoutSupport<PostgresConnectAwaitable<Strategy>>
+    : public galay::kernel::TimeoutMethods<PostgresConnectAwaitable>
 {
 public:
     using Result = std::expected<std::optional<bool>, PostgresError>;
 
-    PostgresConnectAwaitable(AsyncPostgresClient<Strategy>& client, PostgresConfig config);
+    PostgresConnectAwaitable(AsyncPostgresClient& client, PostgresConfig config);
     PostgresConnectAwaitable(PostgresConnectAwaitable&& other) noexcept;
     PostgresConnectAwaitable& operator=(PostgresConnectAwaitable&& other) noexcept;
     PostgresConnectAwaitable(const PostgresConnectAwaitable&) = delete;
@@ -55,14 +54,14 @@ public:
     {
         m_explicit_timeout = t;
         m_cfg_timeout.disable();
-        return galay::kernel::WithTimeout<PostgresConnectAwaitable<Strategy>>{std::move(*this), t};
+        return galay::kernel::WithTimeout<PostgresConnectAwaitable>{std::move(*this), t};
     }
 
     [[nodiscard]] auto timeout(std::chrono::milliseconds t) &
     {
         m_explicit_timeout = t;
         m_cfg_timeout.disable();
-        return galay::kernel::WithTimeout<PostgresConnectAwaitable<Strategy>>{std::move(*this), t};
+        return galay::kernel::WithTimeout<PostgresConnectAwaitable>{std::move(*this), t};
     }
 
     bool await_ready();
@@ -76,8 +75,7 @@ public:
     bool owns_io_registration() noexcept;
     galay::kernel::IOController* io_registration_controller() noexcept;
     uint8_t owned_io_slot_mask() noexcept;
-    void bind_timeout_timer(galay::kernel::TimeoutTimer* timer) noexcept;
-    void bind_inline_timeout_timer(galay::kernel::InlineIoTimeoutTimer* timer) noexcept;
+    void bind_timeout_timer(const galay::kernel::TimeoutTimer::ptr& timer) noexcept;
     void cancel_bound_timeout_timer() noexcept;
 
 private:
@@ -109,9 +107,9 @@ private:
 
     struct SharedState
     {
-        SharedState(AsyncPostgresClient<Strategy>& client, PostgresConfig config);
+        SharedState(AsyncPostgresClient& client, PostgresConfig config);
 
-        AsyncPostgresClient<Strategy>* client = nullptr;
+        AsyncPostgresClient* client = nullptr;
         PostgresConfig config;
         galay::kernel::Host host;
         protocol::ScramSha256 scram;
@@ -125,7 +123,6 @@ private:
         AuthStage auth_stage = AuthStage::SendStartup;
         char ssl_reply_byte = 0;
         bool host_resolved = false;
-        bool tls_handshake_want_read = false;
         bool authentication_ok = false;
         bool server_signature_verified = false;
     };
@@ -162,56 +159,40 @@ private:
     using InnerAwaitable = galay::kernel::StateMachineAwaitable<Machine>;
 
     struct PreResolvedTag {};
-    PostgresConnectAwaitable(AsyncPostgresClient<Strategy>& client,
+    PostgresConnectAwaitable(AsyncPostgresClient& client,
                              PostgresConfig config,
                              const galay::kernel::Host& pre_resolved,
                              PreResolvedTag);
 
-    struct SlowDnsBridge
-    {
-        static constexpr uint8_t kPending = 0;
-        static constexpr uint8_t kCompleted = 1;
-        static constexpr uint8_t kCancelled = 2;
-
-        std::atomic<uint8_t> state{kPending};
-        galay::kernel::detail::DeferredWaker waker{};
-        std::unique_ptr<AsyncPostgresClient<Strategy>> connected_client;
-        std::optional<Result> result;
-    };
-
-    static galay::kernel::Task<void> run_slow_dns_connect(
-        std::shared_ptr<SlowDnsBridge> bridge,
-        galay::kernel::IOScheduler* client_scheduler,
-        AsyncPostgresConfig client_async_config,
-        PostgresConfig config,
-        std::chrono::milliseconds timeout_ms);
+    using SlowDnsBridge =
+        galay::kernel::detail::SlowDnsConnectBridge<AsyncPostgresClient, Result>;
 
     void cancel_slow_bridge() noexcept;
 
     std::optional<InnerAwaitable> m_inner;
     std::optional<SharedState> m_pending_state;
     std::shared_ptr<SlowDnsBridge> m_slow_bridge;
-    AsyncPostgresClient<Strategy>* m_slow_target_client = nullptr;
+    AsyncPostgresClient* m_slow_target_client = nullptr;
+    galay::kernel::TimeoutTimer::ptr m_bound_timeout_timer{};
     std::optional<std::chrono::milliseconds> m_explicit_timeout;
     galay::kernel::detail::ConfiguredTimeoutBinder m_cfg_timeout{};
     bool m_timed_out = false;
 };
 
-template<RingBufferBackendStrategy Strategy>
 class PostgresQueryAwaitable
-    : public galay::kernel::ForwardingAwaitable<PostgresQueryAwaitable<Strategy>>
-    , public galay::kernel::TimeoutSupport<PostgresQueryAwaitable<Strategy>>
+    : public galay::kernel::ForwardingAwaitable<PostgresQueryAwaitable>
+    , public galay::kernel::TimeoutSupport<PostgresQueryAwaitable>
 {
 public:
     static constexpr bool kSupportsPostSuspendTimeoutBind = true;
-    friend class galay::kernel::ForwardingAwaitable<PostgresQueryAwaitable<Strategy>>;
+    friend class galay::kernel::ForwardingAwaitable<PostgresQueryAwaitable>;
     using Result = std::expected<std::optional<PostgresResultSet>, PostgresError>;
 
-    PostgresQueryAwaitable(AsyncPostgresClient<Strategy>& client,
+    PostgresQueryAwaitable(AsyncPostgresClient& client,
                            std::string_view sql,
                            PostgresRowViewCallback row_view_callback = {},
                            bool is_commit = false);
-    static PostgresQueryAwaitable for_commit(AsyncPostgresClient<Strategy>& client)
+    static PostgresQueryAwaitable for_commit(AsyncPostgresClient& client)
     {
         return PostgresQueryAwaitable(client, "COMMIT", {}, true);
     }
@@ -226,13 +207,13 @@ public:
     [[nodiscard]] auto timeout(std::chrono::milliseconds t) &&
     {
         m_cfg_timeout.disable();
-        return galay::kernel::WithTimeout<PostgresQueryAwaitable<Strategy>>{std::move(*this), t};
+        return galay::kernel::WithTimeout<PostgresQueryAwaitable>{std::move(*this), t};
     }
 
     [[nodiscard]] auto timeout(std::chrono::milliseconds t) &
     {
         m_cfg_timeout.disable();
-        return galay::kernel::WithTimeout<PostgresQueryAwaitable<Strategy>>{std::move(*this), t};
+        return galay::kernel::WithTimeout<PostgresQueryAwaitable>{std::move(*this), t};
     }
 
     template <typename Promise>
@@ -267,12 +248,12 @@ private:
 
     struct SharedState
     {
-        SharedState(AsyncPostgresClient<Strategy>& client,
+        SharedState(AsyncPostgresClient& client,
                     std::string_view sql,
                     PostgresRowViewCallback row_view_callback = {},
                     bool is_commit_cmd = false);
 
-        AsyncPostgresClient<Strategy>* client = nullptr;
+        AsyncPostgresClient* client = nullptr;
         std::string encoded_cmd;
         PostgresResultSet result_set;
         PostgresRowViewCallback row_view_callback;
@@ -322,14 +303,13 @@ private:
     galay::kernel::detail::ConfiguredTimeoutBinder m_cfg_timeout{};
 };
 
-template<RingBufferBackendStrategy Strategy>
 class PostgresPrepareAwaitable
-    : public galay::kernel::ForwardingAwaitable<PostgresPrepareAwaitable<Strategy>>
-    , public galay::kernel::TimeoutSupport<PostgresPrepareAwaitable<Strategy>>
+    : public galay::kernel::ForwardingAwaitable<PostgresPrepareAwaitable>
+    , public galay::kernel::TimeoutSupport<PostgresPrepareAwaitable>
 {
 public:
     static constexpr bool kSupportsPostSuspendTimeoutBind = true;
-    friend class galay::kernel::ForwardingAwaitable<PostgresPrepareAwaitable<Strategy>>;
+    friend class galay::kernel::ForwardingAwaitable<PostgresPrepareAwaitable>;
     struct PrepareResult
     {
         PrepareResult() = default;
@@ -348,7 +328,7 @@ public:
 
     using Result = std::expected<std::optional<PrepareResult>, PostgresError>;
 
-    PostgresPrepareAwaitable(AsyncPostgresClient<Strategy>& client,
+    PostgresPrepareAwaitable(AsyncPostgresClient& client,
                              std::string_view name,
                              std::string_view sql,
                              std::span<const uint32_t> parameter_types);
@@ -362,13 +342,13 @@ public:
     [[nodiscard]] auto timeout(std::chrono::milliseconds t) &&
     {
         m_cfg_timeout.disable();
-        return galay::kernel::WithTimeout<PostgresPrepareAwaitable<Strategy>>{std::move(*this), t};
+        return galay::kernel::WithTimeout<PostgresPrepareAwaitable>{std::move(*this), t};
     }
 
     [[nodiscard]] auto timeout(std::chrono::milliseconds t) &
     {
         m_cfg_timeout.disable();
-        return galay::kernel::WithTimeout<PostgresPrepareAwaitable<Strategy>>{std::move(*this), t};
+        return galay::kernel::WithTimeout<PostgresPrepareAwaitable>{std::move(*this), t};
     }
 
     template <typename Promise>
@@ -403,12 +383,12 @@ private:
 
     struct SharedState
     {
-        SharedState(AsyncPostgresClient<Strategy>& client,
+        SharedState(AsyncPostgresClient& client,
                     std::string_view name,
                     std::string_view sql,
                     std::span<const uint32_t> parameter_types);
 
-        AsyncPostgresClient<Strategy>* client = nullptr;
+        AsyncPostgresClient* client = nullptr;
         std::string encoded_cmd;
         PrepareResult prepare_result;
         std::optional<PostgresError> pending_error;
@@ -454,17 +434,16 @@ private:
     galay::kernel::detail::ConfiguredTimeoutBinder m_cfg_timeout{};
 };
 
-template<RingBufferBackendStrategy Strategy>
 class PostgresExecuteAwaitable
-    : public galay::kernel::ForwardingAwaitable<PostgresExecuteAwaitable<Strategy>>
-    , public galay::kernel::TimeoutSupport<PostgresExecuteAwaitable<Strategy>>
+    : public galay::kernel::ForwardingAwaitable<PostgresExecuteAwaitable>
+    , public galay::kernel::TimeoutSupport<PostgresExecuteAwaitable>
 {
 public:
     static constexpr bool kSupportsPostSuspendTimeoutBind = true;
-    friend class galay::kernel::ForwardingAwaitable<PostgresExecuteAwaitable<Strategy>>;
+    friend class galay::kernel::ForwardingAwaitable<PostgresExecuteAwaitable>;
     using Result = std::expected<std::optional<PostgresResultSet>, PostgresError>;
 
-    PostgresExecuteAwaitable(AsyncPostgresClient<Strategy>& client,
+    PostgresExecuteAwaitable(AsyncPostgresClient& client,
                              std::string_view name,
                              std::span<const std::optional<std::string_view>> params,
                              PostgresRowViewCallback row_view_callback = {});
@@ -478,13 +457,13 @@ public:
     [[nodiscard]] auto timeout(std::chrono::milliseconds t) &&
     {
         m_cfg_timeout.disable();
-        return galay::kernel::WithTimeout<PostgresExecuteAwaitable<Strategy>>{std::move(*this), t};
+        return galay::kernel::WithTimeout<PostgresExecuteAwaitable>{std::move(*this), t};
     }
 
     [[nodiscard]] auto timeout(std::chrono::milliseconds t) &
     {
         m_cfg_timeout.disable();
-        return galay::kernel::WithTimeout<PostgresExecuteAwaitable<Strategy>>{std::move(*this), t};
+        return galay::kernel::WithTimeout<PostgresExecuteAwaitable>{std::move(*this), t};
     }
 
     template <typename Promise>
@@ -519,12 +498,12 @@ private:
 
     struct SharedState
     {
-        SharedState(AsyncPostgresClient<Strategy>& client,
+        SharedState(AsyncPostgresClient& client,
                     std::string_view name,
                     std::span<const std::optional<std::string_view>> params,
                     PostgresRowViewCallback row_view_callback = {});
 
-        AsyncPostgresClient<Strategy>* client = nullptr;
+        AsyncPostgresClient* client = nullptr;
         std::string statement_name;
         std::string encoded_cmd;
         PostgresResultSet result_set;
@@ -573,19 +552,18 @@ private:
     galay::kernel::detail::ConfiguredTimeoutBinder m_cfg_timeout{};
 };
 
-template<RingBufferBackendStrategy Strategy>
 class PostgresPipelineAwaitable
-    : public galay::kernel::ForwardingAwaitable<PostgresPipelineAwaitable<Strategy>>
-    , public galay::kernel::TimeoutSupport<PostgresPipelineAwaitable<Strategy>>
+    : public galay::kernel::ForwardingAwaitable<PostgresPipelineAwaitable>
+    , public galay::kernel::TimeoutSupport<PostgresPipelineAwaitable>
 {
 public:
     static constexpr bool kSupportsPostSuspendTimeoutBind = true;
-    friend class galay::kernel::ForwardingAwaitable<PostgresPipelineAwaitable<Strategy>>;
+    friend class galay::kernel::ForwardingAwaitable<PostgresPipelineAwaitable>;
     using Result = std::expected<std::optional<std::vector<PostgresResultSet>>, PostgresError>;
 
-    PostgresPipelineAwaitable(AsyncPostgresClient<Strategy>& client,
+    PostgresPipelineAwaitable(AsyncPostgresClient& client,
                               std::span<const protocol::PostgresCommandView> commands);
-    PostgresPipelineAwaitable(AsyncPostgresClient<Strategy>& client,
+    PostgresPipelineAwaitable(AsyncPostgresClient& client,
                               protocol::PostgresEncodedBatch batch,
                               bool empty_batch_allowed = false);
     PostgresPipelineAwaitable(PostgresPipelineAwaitable&&) noexcept = default;
@@ -598,13 +576,13 @@ public:
     [[nodiscard]] auto timeout(std::chrono::milliseconds t) &&
     {
         m_cfg_timeout.disable();
-        return galay::kernel::WithTimeout<PostgresPipelineAwaitable<Strategy>>{std::move(*this), t};
+        return galay::kernel::WithTimeout<PostgresPipelineAwaitable>{std::move(*this), t};
     }
 
     [[nodiscard]] auto timeout(std::chrono::milliseconds t) &
     {
         m_cfg_timeout.disable();
-        return galay::kernel::WithTimeout<PostgresPipelineAwaitable<Strategy>>{std::move(*this), t};
+        return galay::kernel::WithTimeout<PostgresPipelineAwaitable>{std::move(*this), t};
     }
 
     template <typename Promise>
@@ -639,13 +617,13 @@ private:
 
     struct SharedState
     {
-        SharedState(AsyncPostgresClient<Strategy>& client,
+        SharedState(AsyncPostgresClient& client,
                     std::span<const protocol::PostgresCommandView> commands);
-        SharedState(AsyncPostgresClient<Strategy>& client,
+        SharedState(AsyncPostgresClient& client,
                     protocol::PostgresEncodedBatch batch,
                     bool empty_batch_allowed);
 
-        AsyncPostgresClient<Strategy>* client = nullptr;
+        AsyncPostgresClient* client = nullptr;
         std::string encoded_commands;
         std::vector<PostgresResultSet> results;
         PostgresResultSet current_result;
@@ -696,26 +674,30 @@ private:
     galay::kernel::detail::ConfiguredTimeoutBinder m_cfg_timeout{};
 };
 
-template<RingBufferBackendStrategy Strategy>
 template<typename Promise>
-bool PostgresConnectAwaitable<Strategy>::await_suspend(std::coroutine_handle<Promise> handle)
+bool PostgresConnectAwaitable::await_suspend(std::coroutine_handle<Promise> handle)
 {
     if (m_timed_out) {
+        m_bound_timeout_timer.reset();
         return false;
     }
     if (m_inner.has_value()) {
+        m_bound_timeout_timer.reset();
         return m_cfg_timeout.suspend_with_optional_timeout(*m_inner, handle);
     }
     if (!m_pending_state.has_value()) {
+        m_bound_timeout_timer.reset();
         return false;
     }
     if (m_pending_state->result.has_value()) {
+        m_bound_timeout_timer.reset();
         return false;
     }
 
     galay::kernel::Waker waker(handle);
     auto* sched = waker.get_scheduler();
     if (sched == nullptr || sched->type() != galay::kernel::kIOScheduler) {
+        m_bound_timeout_timer.reset();
         m_pending_state->result = std::unexpected(
             PostgresError(PostgresErrorType::kInternal,
                           galay::kernel::IOError(
@@ -725,6 +707,7 @@ bool PostgresConnectAwaitable<Strategy>::await_suspend(std::coroutine_handle<Pro
     }
 
     if (m_pending_state->client->has_in_flight_io()) {
+        m_bound_timeout_timer.reset();
         m_pending_state->result = std::unexpected(
             PostgresError(PostgresErrorType::kInternal,
                           galay::kernel::IOError(galay::kernel::kNotReady, 0).message()));
@@ -733,13 +716,16 @@ bool PostgresConnectAwaitable<Strategy>::await_suspend(std::coroutine_handle<Pro
     }
 
     auto bridge = std::make_shared<SlowDnsBridge>();
-    bridge->waker.set_waker(std::move(waker));
+    bridge->timeout_timer = std::move(m_bound_timeout_timer);
+    if (bridge->timeout_timer == nullptr) {
+        bridge->waker.set_waker(std::move(waker));
+    }
     m_slow_bridge = bridge;
 
     const auto timeout_ms = m_explicit_timeout.has_value()
         ? *m_explicit_timeout
         : (m_cfg_timeout.enabled() ? m_cfg_timeout.default_timeout : std::chrono::milliseconds(-1));
-    AsyncPostgresClient<Strategy>* client_ptr = m_pending_state->client;
+    AsyncPostgresClient* client_ptr = m_pending_state->client;
     m_slow_target_client = client_ptr;
     auto* io_sched = static_cast<galay::kernel::IOScheduler*>(sched);
     galay::kernel::IOScheduler* client_sched =
@@ -748,13 +734,32 @@ bool PostgresConnectAwaitable<Strategy>::await_suspend(std::coroutine_handle<Pro
     PostgresConfig cfg_copy = std::move(m_pending_state->config);
     m_pending_state.reset();
 
+    auto make_dns_err = [](const galay::kernel::IOError& io_err) {
+        const PostgresErrorType err_type =
+            galay::kernel::IOError::contains(io_err.code(), galay::kernel::kTimeout)
+                ? PostgresErrorType::kTimeout
+                : PostgresErrorType::kConnection;
+        return PostgresError(err_type, "PostgreSQL DNS resolve failed: " + io_err.message());
+    };
+    auto make_fast_connect = [](AsyncPostgresClient& tmp,
+                                PostgresConfig cfg,
+                                const galay::kernel::Host& resolved_host) {
+        return PostgresConnectAwaitable(
+            tmp, std::move(cfg), resolved_host, PreResolvedTag{});
+    };
+
     if (!galay::kernel::schedule_task(
             io_sched,
-            run_slow_dns_connect(bridge,
-                                 client_sched,
-                                 std::move(client_async_cfg),
-                                 std::move(cfg_copy),
-                                 timeout_ms))) {
+            galay::kernel::detail::run_slow_dns_connect<AsyncPostgresClient, Result>(
+                bridge,
+                client_sched,
+                std::move(client_async_cfg),
+                std::move(cfg_copy),
+                timeout_ms,
+                make_dns_err,
+                make_fast_connect))) {
+        bridge->timeout_timer.reset();
+        bridge->waker.clear_waker();
         m_slow_bridge.reset();
         m_slow_target_client = nullptr;
         m_pending_state.emplace(*client_ptr, PostgresConfig{});
@@ -763,7 +768,7 @@ bool PostgresConnectAwaitable<Strategy>::await_suspend(std::coroutine_handle<Pro
         m_pending_state->phase = Phase::Invalid;
         return false;
     }
-    return bridge->waker.arm();
+    return bridge->arm_suspend();
 }
 
 } // namespace galay::postgres::details

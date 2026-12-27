@@ -395,12 +395,30 @@ galay::kernel::Task<bool> reclaim_send_client_coro(DpdkStreamHub& hub,
         co_return false;
     }
 
-    // 阶段 C：CloseAwaitable::await_resume 在 DPDK 线程消费 kClose 前提前恢复 -> 原子回收 close_slot 且不丢关闭命令。
+    // 阶段 C：CloseAwaitable::await_resume 在 DPDK 线程消费 kClose 前提前恢复 -> 原子回收 close_slot 且不丢关闭命令；
+    // R1-16：close_slot 尚在占用且连接尚未进入 closed 时，第二个并发 CloseAwaitable 必须返回 EBUSY 而非静默成功！
+    phase.store(3, std::memory_order_release);
+    while (phase.load(std::memory_order_acquire) < 4) {
+        std::this_thread::yield();
+    }
     auto reclaimed_close = stream.close();
     if (reclaimed_close.await_ready() || !reclaimed_close.await_suspend(dummy.handle)) {
+        phase.store(5, std::memory_order_release);
+        co_return false;
+    }
+    auto contended_close = stream.close();
+    const auto expected_ebusy = galay::kernel::IOError(galay::kernel::kNotReady, EBUSY).code();
+    if (contended_close.await_ready() || contended_close.await_suspend(dummy.handle)) {
+        phase.store(5, std::memory_order_release);
+        co_return false;
+    }
+    auto contended_res = contended_close.await_resume();
+    if (contended_res.has_value() || contended_res.error().code() != expected_ebusy) {
+        phase.store(5, std::memory_order_release);
         co_return false;
     }
     auto cl_res = reclaimed_close.await_resume();
+    phase.store(5, std::memory_order_release);
     co_return cl_res.has_value();
 }
 
@@ -586,7 +604,17 @@ int main() {
 
         std::thread dpdk_driver([&]() {
             while (!stop_dpdk.load(std::memory_order_acquire)) {
-                if (phase.load(std::memory_order_acquire) == 1) {
+                const int p = phase.load(std::memory_order_acquire);
+                if (p == 3) {
+                    phase.store(4, std::memory_order_release);
+                    std::this_thread::yield();
+                    continue;
+                }
+                if (p == 4) {
+                    std::this_thread::yield();
+                    continue;
+                }
+                if (p == 1) {
                     client_hub.drive_commands(*client_stack);
                     phase.store(2, std::memory_order_release);
                 } else {

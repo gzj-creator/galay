@@ -76,7 +76,6 @@ private:
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 to_destroy.swap(pool);
-                poolSize.store(0, std::memory_order_relaxed);
             }
             for (T* obj : to_destroy) {
                 destroyer(obj);
@@ -89,7 +88,6 @@ private:
                 std::lock_guard<std::mutex> lock(mutex);
                 if (maxSize == 0 || pool.size() < maxSize) {
                     pool.push_back(obj);
-                    poolSize.store(pool.size(), std::memory_order_relaxed);
                 } else {
                     should_destroy = true;
                 }
@@ -105,7 +103,6 @@ private:
         Creator creator;
         Destroyer destroyer;
         std::atomic<size_t> totalCreated{0};
-        std::atomic<size_t> poolSize{0};
     };
 
 public:
@@ -147,7 +144,6 @@ public:
             m_state->pool.push_back(m_state->creator());
             m_state->totalCreated.fetch_add(1, std::memory_order_relaxed);
         }
-        m_state->poolSize.store(m_state->pool.size(), std::memory_order_relaxed);
     }
 
     ~ObjectPool() {
@@ -165,7 +161,6 @@ public:
             if (!m_state->pool.empty()) {
                 obj = m_state->pool.back();
                 m_state->pool.pop_back();
-                m_state->poolSize.store(m_state->pool.size(), std::memory_order_relaxed);
             }
         }
 
@@ -189,7 +184,6 @@ public:
             if (!m_state->pool.empty()) {
                 obj = m_state->pool.back();
                 m_state->pool.pop_back();
-                m_state->poolSize.store(m_state->pool.size(), std::memory_order_relaxed);
             }
         }
 
@@ -247,7 +241,6 @@ public:
                 to_destroy.push_back(m_state->pool.back());
                 m_state->pool.pop_back();
             }
-            m_state->poolSize.store(m_state->pool.size(), std::memory_order_relaxed);
         }
         for (T* obj : to_destroy) {
             m_state->destroyer(obj);

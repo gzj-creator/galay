@@ -40,7 +40,7 @@ consteval bool is_move_only_cloneable()
            HasClone<T>;
 }
 
-using DefaultPrepareResult = MysqlPrepareAwaitable<>::PrepareResult;
+using DefaultPrepareResult = MysqlPrepareAwaitable::PrepareResult;
 
 static_assert(is_move_only_cloneable<MysqlEncodedBatch>());
 static_assert(is_move_only_cloneable<MysqlField>());

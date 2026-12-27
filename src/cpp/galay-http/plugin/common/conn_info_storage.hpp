@@ -83,7 +83,6 @@ public:
         bool operator==(const HostKey& other) const noexcept = default;
     };
 
-private:
     struct HostKeyHash {
         std::size_t operator()(const HostKey& key) const noexcept {
             std::size_t hash = 1469598103934665603ull;

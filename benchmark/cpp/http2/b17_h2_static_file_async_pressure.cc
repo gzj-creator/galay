@@ -117,9 +117,10 @@ Task<void> run_client(uint16_t port,
                      BenchState* state)
 {
     const auto window = static_cast<uint32_t>(std::max<size_t>(1024 * 1024, file_size * 2));
-    H2cClient<> client(H2cClientBuilder()
+    H2cClient client(H2cClientBuilder()
         .initial_window_size(window)
         .flow_control_target_window(window)
+        .max_body_size(std::max<size_t>(16 * 1024 * 1024, file_size))
         .build());
     auto connect_result = co_await client.connect("127.0.0.1", port);
     if (!connect_result) {

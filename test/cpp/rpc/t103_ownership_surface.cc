@@ -100,8 +100,6 @@ static_assert(std::is_copy_constructible_v<RpcClientRuntimeConfig>);
 static_assert(std::is_copy_assignable_v<RpcClientRuntimeConfig>);
 static_assert(std::is_copy_constructible_v<RpcDiscoveryConfig>);
 static_assert(std::is_copy_assignable_v<RpcDiscoveryConfig>);
-static_assert(std::is_copy_constructible_v<RpcBenchmarkConfig>);
-static_assert(std::is_copy_assignable_v<RpcBenchmarkConfig>);
 static_assert(std::is_copy_constructible_v<RpcConfig>);
 static_assert(std::is_copy_assignable_v<RpcConfig>);
 static_assert(std::is_copy_constructible_v<RpcEndpoint>);

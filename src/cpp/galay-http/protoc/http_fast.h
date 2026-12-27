@@ -19,6 +19,7 @@
 #include "http_error.h"
 #include "http_header.h"
 #include "http_response.h"
+#include "parse_utils.h"
 #include "route_params.h"
 #include "../server/http_policy.h"
 
@@ -178,184 +179,34 @@ inline std::optional<size_t> parse_decimal_size_strict(std::string_view value) n
     return parsed;
 }
 
-inline bool hex_digit_value(char ch, int& out) noexcept
-{
-    if (ch >= '0' && ch <= '9') {
-        out = ch - '0';
-        return true;
-    }
-    if (ch >= 'A' && ch <= 'F') {
-        out = ch - 'A' + 10;
-        return true;
-    }
-    if (ch >= 'a' && ch <= 'f') {
-        out = ch - 'a' + 10;
-        return true;
-    }
-    return false;
-}
-
-inline bool decode_hex_chars(std::string_view s, size_t offset, size_t count, int& out) noexcept
-{
-    if (offset >= s.size() || count > s.size() - offset) {
-        return false;
-    }
-    int acc = 0;
-    for (size_t i = 0; i < count; ++i) {
-        int digit = 0;
-        if (!hex_digit_value(s[offset + i], digit)) {
-            return false;
-        }
-        acc = (acc << 4) | digit;
-    }
-    out = acc;
-    return true;
-}
-
-inline size_t encode_utf8(int code, char* out) noexcept
-{
-    if (code < 0) {
-        return 0;
-    }
-    if (code < 0x80) {
-        out[0] = static_cast<char>(code);
-        return 1;
-    }
-    if (code < 0x800) {
-        out[0] = static_cast<char>(0xC0 | ((code >> 6) & 0x1F));
-        out[1] = static_cast<char>(0x80 | (code & 0x3F));
-        return 2;
-    }
-    if (code < 0xD800) {
-        out[0] = static_cast<char>(0xE0 | ((code >> 12) & 0x0F));
-        out[1] = static_cast<char>(0x80 | ((code >> 6) & 0x3F));
-        out[2] = static_cast<char>(0x80 | (code & 0x3F));
-        return 3;
-    }
-    if (code < 0xE000) {
-        return 0;
-    }
-    if (code < 0x10000) {
-        out[0] = static_cast<char>(0xE0 | ((code >> 12) & 0x0F));
-        out[1] = static_cast<char>(0x80 | ((code >> 6) & 0x3F));
-        out[2] = static_cast<char>(0x80 | (code & 0x3F));
-        return 3;
-    }
-    if (code < 0x110000) {
-        out[0] = static_cast<char>(0xF0 | ((code >> 18) & 0x07));
-        out[1] = static_cast<char>(0x80 | ((code >> 12) & 0x3F));
-        out[2] = static_cast<char>(0x80 | ((code >> 6) & 0x3F));
-        out[3] = static_cast<char>(0x80 | (code & 0x3F));
-        return 4;
-    }
-    return 0;
-}
-
-inline constexpr bool is_http_tchar(unsigned char c) noexcept
-{
-    if ((c >= '0' && c <= '9') ||
-        (c >= 'A' && c <= 'Z') ||
-        (c >= 'a' && c <= 'z')) {
-        return true;
-    }
-    switch (c) {
-        case '!': case '#': case '$': case '%': case '&': case '\'':
-        case '*': case '+': case '-': case '.': case '^': case '_':
-        case '`': case '|': case '~':
-            return true;
-        default:
-            return false;
-    }
-}
-
 inline bool is_valid_http_header_name(std::string_view name) noexcept
 {
     if (name.empty() || name.size() > 256) {
         return false;
     }
     for (const char ch : name) {
-        if (!is_http_tchar(static_cast<unsigned char>(ch))) {
+        if (!detail::is_tchar(static_cast<unsigned char>(ch))) {
             return false;
         }
     }
     return true;
 }
 
-inline bool validate_percent_uri(std::string_view input) noexcept
+inline bool has_invalid_header_value(std::string_view value) noexcept
 {
-    for (size_t i = 0; i < input.size(); ++i) {
-        if (input[i] == '\0') {
-            return false;
-        }
-        if (input[i] != '%') {
-            continue;
-        }
-        if (i + 1 >= input.size()) {
-            return false;
-        }
-        if (input[i + 1] == 'u') {
-            int code = 0;
-            if (!decode_hex_chars(input, i + 2, 4, code) || code == 0) {
-                return false;
-            }
-            char utf8[4];
-            if (encode_utf8(code, utf8) == 0) {
-                return false;
-            }
-            i += 5;
-        } else {
-            int byte_val = 0;
-            if (!decode_hex_chars(input, i + 1, 2, byte_val) || byte_val == 0) {
-                return false;
-            }
-            i += 2;
+    for (const char ch : value) {
+        if (detail::is_invalid_field_byte(static_cast<unsigned char>(ch))) {
+            return true;
         }
     }
-    return true;
-}
-
-inline bool append_decoded_percent_uri(std::string_view input, std::string& out)
-{
-    for (size_t i = 0; i < input.size(); ++i) {
-        if (input[i] == '\0') {
-            return false;
-        }
-        if (input[i] != '%') {
-            out.push_back(input[i]);
-            continue;
-        }
-        if (i + 1 >= input.size()) {
-            return false;
-        }
-        if (input[i + 1] == 'u') {
-            int code = 0;
-            if (!decode_hex_chars(input, i + 2, 4, code) || code == 0) {
-                return false;
-            }
-            char utf8[4];
-            const size_t n = encode_utf8(code, utf8);
-            if (n == 0) {
-                return false;
-            }
-            out.append(utf8, n);
-            i += 5;
-        } else {
-            int byte_val = 0;
-            if (!decode_hex_chars(input, i + 1, 2, byte_val) || byte_val == 0) {
-                return false;
-            }
-            out.push_back(static_cast<char>(byte_val));
-            i += 2;
-        }
-    }
-    return true;
+    return false;
 }
 
 inline bool decode_percent_uri(std::string_view input, std::string& out)
 {
     out.clear();
     out.reserve(input.size());
-    return append_decoded_percent_uri(input, out);
+    return detail::append_decoded_uri(input, out);
 }
 
 inline void append_uint_decimal(std::string& out, size_t value)
@@ -365,71 +216,6 @@ inline void append_uint_decimal(std::string& out, size_t value)
     if (ec == std::errc{}) {
         out.append(buf, static_cast<size_t>(ptr - buf));
     }
-}
-
-inline void format_rfc9110_date_29(std::time_t unix_sec, char out[29]) noexcept
-{
-    static constexpr const char kWeekdays[7][4] = {
-        "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
-    static constexpr const char kMonths[12][4] = {
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
-        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
-
-    int64_t sec = static_cast<int64_t>(unix_sec);
-    int64_t days = sec / 86400;
-    int64_t rem = sec % 86400;
-    if (rem < 0) {
-        rem += 86400;
-        --days;
-    }
-    int64_t wday = (days + 4) % 7;
-    if (wday < 0) {
-        wday += 7;
-    }
-
-    const int64_t z = days + 719468;
-    const int64_t era = (z >= 0 ? z : z - 146096) / 146097;
-    const unsigned doe = static_cast<unsigned>(z - era * 146097);
-    const unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    const int64_t y = static_cast<int64_t>(yoe) + era * 400;
-    const unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    const unsigned mp = (5 * doy + 2) / 153;
-    const unsigned day = doy - (153 * mp + 2) / 5 + 1;
-    const unsigned month = mp < 10 ? mp + 3 : mp - 9;
-    int64_t year = y + (month <= 2 ? 1 : 0);
-    if (year < 0) {
-        year = 0;
-    } else if (year > 9999) {
-        year = 9999;
-    }
-
-    const unsigned hour = static_cast<unsigned>(rem / 3600);
-    rem %= 3600;
-    const unsigned minute = static_cast<unsigned>(rem / 60);
-    const unsigned second = static_cast<unsigned>(rem % 60);
-
-    std::memcpy(out, kWeekdays[wday], 3);
-    out[3] = ',';
-    out[4] = ' ';
-    out[5] = static_cast<char>('0' + (day / 10));
-    out[6] = static_cast<char>('0' + (day % 10));
-    out[7] = ' ';
-    std::memcpy(out + 8, kMonths[month - 1], 3);
-    out[11] = ' ';
-    out[12] = static_cast<char>('0' + ((year / 1000) % 10));
-    out[13] = static_cast<char>('0' + ((year / 100) % 10));
-    out[14] = static_cast<char>('0' + ((year / 10) % 10));
-    out[15] = static_cast<char>('0' + (year % 10));
-    out[16] = ' ';
-    out[17] = static_cast<char>('0' + (hour / 10));
-    out[18] = static_cast<char>('0' + (hour % 10));
-    out[19] = ':';
-    out[20] = static_cast<char>('0' + (minute / 10));
-    out[21] = static_cast<char>('0' + (minute % 10));
-    out[22] = ':';
-    out[23] = static_cast<char>('0' + (second / 10));
-    out[24] = static_cast<char>('0' + (second % 10));
-    std::memcpy(out + 25, " GMT", 4);
 }
 
 inline std::string_view cached_http_date_header_line() noexcept
@@ -457,19 +243,9 @@ inline std::string_view cached_http_date_header_line() noexcept
 #endif
     if (now_sec != cache.sec) {
         cache.sec = now_sec;
-        format_rfc9110_date_29(now_sec, cache.line + 6);
+        (void)detail::format_rfc9110_date_29(now_sec, cache.line + 6);
     }
     return std::string_view(cache.line, sizeof(cache.line));
-}
-
-inline bool is_valid_chunk_trailer_field(std::string_view line) noexcept
-{
-    const size_t colon = line.find(':');
-    if (colon == std::string_view::npos || !is_valid_http_header_name(line.substr(0, colon))) {
-        return false;
-    }
-    const std::string_view val = line.substr(colon + 1);
-    return std::none_of(val.begin(), val.end(), detail::is_invalid_field_byte);
 }
 
 inline HttpErrorCode decode_chunked_body_contiguous_incremental(const char* data,
@@ -565,7 +341,7 @@ inline HttpErrorCode decode_chunked_body_contiguous_incremental(const char* data
                     return kInvalidChunkFormat;
                 }
                 if (++trailer_lines > kMaxTrailerLines ||
-                    !is_valid_chunk_trailer_field(std::string_view(data + tpos, tcr - tpos))) {
+                    !detail::is_valid_chunk_trailer_line(std::string_view(data + tpos, tcr - tpos))) {
                     return kInvalidChunkFormat;
                 }
                 tpos = tcr + 2;
@@ -735,7 +511,7 @@ private:
                 return comp;
             }
             const size_t start = m_decoded_storage.size();
-            if (!fast_detail::append_decoded_percent_uri(comp, m_decoded_storage)) {
+            if (!detail::append_decoded_uri(comp, m_decoded_storage)) {
                 m_decoded_storage.resize(start);
                 return comp;
             }
@@ -1255,7 +1031,7 @@ inline std::pair<HttpErrorCode, size_t> parse_http1_request_fast(
     }
     if (!raw_query.empty() &&
         std::memchr(raw_query.data(), '%', raw_query.size()) != nullptr &&
-        !fast_detail::validate_percent_uri(raw_query)) {
+        !detail::validate_percent_uri(raw_query)) {
         return {kUriEncodeError, 0};
     }
     out.m_raw_query = raw_query;
@@ -1685,7 +1461,6 @@ inline std::pair<HttpErrorCode, size_t> parse_http1_response_fast(
     out.m_header.m_code = static_cast<HttpStatusCode>(status_int);
     out.m_header.m_parseState = ResponseParseState::Done;
     out.m_header.m_parsedBytes = header_length;
-    out.m_headerLength = header_length;
     out.m_headerParsed = true;
     out.m_body_suppressed = body_suppressed;
     out.m_is_chunked = is_chunked && !body_suppressed;
@@ -1800,11 +1575,13 @@ public:
     HttpResponseWriter(std::string& out, bool keep_alive, bool head_only = false) noexcept
         : m_out(&out)
         , m_keep_alive(keep_alive)
+        , m_can_keep_alive(keep_alive)
         , m_head_only(head_only) {}
 
     HttpResponseWriter(std::string& body_out, bool head_only, HttpBodyCaptureTag) noexcept
         : m_out(&body_out)
         , m_keep_alive(true)
+        , m_can_keep_alive(true)
         , m_head_only(head_only)
         , m_capture_body_only(true) {}
 
@@ -1822,12 +1599,42 @@ public:
 
     HttpResponseWriter& content_type(std::string_view value) noexcept
     {
-        m_content_type = value;
+        if (!fast_detail::has_invalid_header_value(value)) {
+            m_content_type = value;
+        }
         return *this;
     }
 
     HttpResponseWriter& header(std::string_view key, std::string_view value)
     {
+        if (!fast_detail::is_valid_http_header_name(key) ||
+            fast_detail::has_invalid_header_value(value)) {
+            return *this;
+        }
+        if (fast_detail::match_common_header_icase(key) == CommonHeaderIndex::Connection) {
+            const bool has_close = fast_detail::contains_token_icase(value, "close");
+            const bool has_upgrade = fast_detail::contains_token_icase(value, "upgrade");
+            const bool has_ka = fast_detail::contains_token_icase(value, "keep-alive");
+            if (has_close) {
+                m_keep_alive = false;
+            } else if (has_ka && !has_upgrade && m_can_keep_alive) {
+                m_keep_alive = true;
+            }
+            for (size_t i = 0; i < m_extra_header_count; ++i) {
+                if (fast_detail::match_common_header_icase(m_extra_headers[i].first) ==
+                    CommonHeaderIndex::Connection) {
+                    m_extra_headers[i] = {key, value};
+                    return *this;
+                }
+            }
+            for (auto& entry : m_overflow_headers) {
+                if (fast_detail::match_common_header_icase(entry.first) ==
+                    CommonHeaderIndex::Connection) {
+                    entry = {key, value};
+                    return *this;
+                }
+            }
+        }
         if (m_extra_header_count < m_extra_headers.size()) {
             m_extra_headers[m_extra_header_count++] = {key, value};
         } else {
@@ -1866,7 +1673,7 @@ public:
     void write_body(HttpStatusCode code, std::string_view ct, std::string_view payload)
     {
         m_status = code;
-        m_content_type = ct;
+        content_type(ct);
         body(payload);
     }
 
@@ -1947,7 +1754,11 @@ public:
             if (fast_detail::equals_lower_literal(k, "date")) {
                 saw_date_header = true;
             }
-            if (fast_detail::match_common_header_icase(k) == CommonHeaderIndex::ContentLength) {
+            const CommonHeaderIndex common_idx = fast_detail::match_common_header_icase(k);
+            if (common_idx == CommonHeaderIndex::Connection && !m_keep_alive && status_int != 101) {
+                continue;
+            }
+            if (common_idx == CommonHeaderIndex::ContentLength) {
                 if (is_1xx_or_204 || status_int == 205) {
                     continue;
                 }
@@ -1962,7 +1773,11 @@ public:
             if (fast_detail::equals_lower_literal(k, "date")) {
                 saw_date_header = true;
             }
-            if (fast_detail::match_common_header_icase(k) == CommonHeaderIndex::ContentLength) {
+            const CommonHeaderIndex common_idx = fast_detail::match_common_header_icase(k);
+            if (common_idx == CommonHeaderIndex::Connection && !m_keep_alive && status_int != 101) {
+                continue;
+            }
+            if (common_idx == CommonHeaderIndex::ContentLength) {
                 if (is_1xx_or_204 || status_int == 205) {
                     continue;
                 }
@@ -2051,6 +1866,7 @@ private:
     size_t m_captured_length = 0;
     HttpStatusCode m_status = HttpStatusCode::OK_200;
     bool m_keep_alive = true;
+    bool m_can_keep_alive = true;
     bool m_head_only = false;
     bool m_committed = false;
     bool m_capture_body_only = false;

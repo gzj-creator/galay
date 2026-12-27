@@ -14,16 +14,13 @@
 #include <utility>
 
 using namespace galay::http2;
-using galay::utils::RingBufferBackendStrategy;
 
-static_assert(std::is_move_constructible_v<H2cClient<>>);
-static_assert(std::is_move_constructible_v<H2cClient<RingBufferBackendStrategy::Vector>>);
-static_assert(std::is_same_v<decltype(std::declval<H2cClientBuilder>().build()), H2cClient<>>);
+static_assert(std::is_move_constructible_v<H2cClient>);
+static_assert(std::is_same_v<decltype(std::declval<H2cClientBuilder>().build()), H2cClient>);
 
 #ifdef GALAY_SSL_FEATURE_ENABLED
-static_assert(std::is_move_constructible_v<H2Client<>>);
-static_assert(std::is_move_constructible_v<H2Client<RingBufferBackendStrategy::Vector>>);
-static_assert(std::is_same_v<decltype(std::declval<H2ClientBuilder>().build()), H2Client<>>);
+static_assert(std::is_move_constructible_v<H2Client>);
+static_assert(std::is_same_v<decltype(std::declval<H2ClientBuilder>().build()), H2Client>);
 #endif
 
 int main()

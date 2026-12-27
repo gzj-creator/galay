@@ -34,7 +34,7 @@ int register_io_scheduler_event(Scheduler* scheduler,
                              IOController* controller) noexcept
 {
     if (controller->m_track_owner_scheduler) {
-        controller->m_owner_scheduler.store(scheduler, std::memory_order_relaxed);
+        controller->m_owner_scheduler.store(scheduler, std::memory_order_release);
     }
     auto* io_scheduler = static_cast<IOSchedulerBackend*>(scheduler);
     switch (event) {
@@ -169,12 +169,12 @@ void fail_parked_controller_awaitables(IOController* controller,
     auto* seq_read = controller->m_sequence_owner[IOController::READ];
     auto* seq_write = controller->m_sequence_owner[IOController::WRITE];
     if (seq_read != nullptr) {
-        seq_read->m_error = IOError(kClosed, 0);
+        seq_read->on_controller_closed(IOError(kClosed, 0));
         seq_read->on_completed();
         wakers.push_back(std::move(seq_read->m_waker));
     }
     if (seq_write != nullptr && seq_write != seq_read) {
-        seq_write->m_error = IOError(kClosed, 0);
+        seq_write->on_controller_closed(IOError(kClosed, 0));
         seq_write->on_completed();
         wakers.push_back(std::move(seq_write->m_waker));
     }
@@ -220,7 +220,7 @@ bool AcceptAwaitable::suspend(Waker&& waker) {
         return false;
     }
     if (m_controller != nullptr && m_controller->m_track_owner_scheduler) {
-        m_controller->m_owner_scheduler.store(m_scheduler, std::memory_order_relaxed);
+        m_controller->m_owner_scheduler.store(m_scheduler, std::memory_order_release);
     }
     ensure_timer();
     return static_cast<IOSchedulerBackend*>(m_scheduler)->submit_accept(*this, std::move(waker));

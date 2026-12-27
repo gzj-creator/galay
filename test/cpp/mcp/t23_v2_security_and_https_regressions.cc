@@ -519,6 +519,240 @@ void test_p2_stdio_notifications_and_non_chunked_sse()
     }
 }
 
+void test_r1_94_http_and_https_tool_header_mirroring_and_single_parse()
+{
+    // 1. HTTP end-to-end: list_tools annotation cache, single-parse call_tool/get_prompt/read_resource, and validation
+    {
+        const uint16_t port = pick_port();
+        check(port != 0, "R1-94: pick_port failed");
+        v2::McpHttpServer server("127.0.0.1", port, 1, 0);
+        check(server.add_tool(
+            "annotated_echo",
+            "Annotated tool",
+            R"({"type":"object","properties":{"region":{"type":"string","x-mcp-header":"Region"},"count":{"type":"integer","x-mcp-header":"Count"}}})",
+            [](const json::Json& args, std::expected<std::string, McpError>& res) -> galay::kernel::Task<void> {
+                auto region = args.at("region").as_string();
+                auto count = args.at("count").as_int64();
+                if (!region || !count) {
+                    res = std::unexpected(McpError::invalid_params("missing region or count"));
+                    co_return;
+                }
+                res = std::string(*region) + ":" + std::to_string(*count);
+                co_return;
+            }).has_value(), "R1-94: add annotated_echo failed");
+        check(server.add_tool(
+            "plain_echo",
+            "Plain tool",
+            R"({"type":"object"})",
+            [](const json::Json&, std::expected<std::string, McpError>& res) -> galay::kernel::Task<void> {
+                res = "plain-ok";
+                co_return;
+            }).has_value(), "R1-94: add plain_echo failed");
+        check(server.add_resource(
+            "mem://doc",
+            "doc",
+            "Doc resource",
+            "text/plain",
+            [](const std::string& uri, std::expected<std::string, McpError>& res) -> galay::kernel::Task<void> {
+                res = "resource:" + uri;
+                co_return;
+            }).has_value(), "R1-94: add_resource failed");
+        check(server.add_prompt(
+            "review",
+            "Review prompt",
+            {v2::PromptArgument{.name = "lang", .description = "Language", .required = true}},
+            [](const std::string&, const json::Json& args, std::expected<std::string, McpError>& res)
+                -> galay::kernel::Task<void> {
+                auto lang = args.at("lang").as_string();
+                if (!lang) {
+                    res = std::unexpected(McpError::invalid_params("missing lang"));
+                    co_return;
+                }
+                v2::GetPromptResult out;
+                out.description = std::string(*lang);
+                auto encoded = out.encode();
+                if (!encoded) {
+                    res = std::unexpected(encoded.error());
+                    co_return;
+                }
+                res = std::move(*encoded);
+                co_return;
+            }).has_value(), "R1-94: add_prompt failed");
+
+        std::thread srv_thread([&server] { server.start(); });
+        const int probe = connect_retry(port);
+        check(probe >= 0, "R1-94: HTTP server start failed");
+        ::close(probe);
+
+        galay::kernel::Runtime rt =
+            galay::kernel::RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
+        check(rt.start().has_value(), "R1-94: rt start failed");
+
+        v2::McpHttpClient cli(rt, "http://127.0.0.1:" + std::to_string(port) + "/mcp");
+        std::atomic<bool> http_ok{false};
+        auto j = rt.spawn_io([&]() -> galay::kernel::Task<void> {
+            // Pre-connect invalid JSON and empty name/uri checks
+            std::expected<std::string, McpError> bad_json_before_connect;
+            co_await cli.call_tool("plain_echo", "{bad-json", bad_json_before_connect);
+            if (bad_json_before_connect ||
+                bad_json_before_connect.error().code() != McpErrorCode::kInvalidMessage) {
+                co_return;
+            }
+            std::expected<std::string, McpError> empty_name_res;
+            co_await cli.call_tool("", "{}", empty_name_res);
+            if (empty_name_res || empty_name_res.error().code() != McpErrorCode::kInvalidParams) {
+                co_return;
+            }
+            std::expected<std::string, McpError> empty_uri_res;
+            co_await cli.read_resource("", empty_uri_res);
+            if (empty_uri_res || empty_uri_res.error().code() != McpErrorCode::kInvalidParams) {
+                co_return;
+            }
+
+            std::expected<std::vector<v2::Tool>, McpError> tools;
+            co_await cli.list_tools(tools);
+            if (!tools || tools->size() != 2) co_return;
+
+            std::expected<std::string, McpError> annotated_call;
+            co_await cli.call_tool("annotated_echo", R"({"region":"us west","count":7})", annotated_call);
+            if (!annotated_call || annotated_call->find("us west:7") == std::string::npos) co_return;
+
+            std::expected<std::string, McpError> non_obj_args;
+            co_await cli.call_tool("annotated_echo", "[1,2]", non_obj_args);
+            if (non_obj_args || non_obj_args.error().code() != McpErrorCode::kInvalidParams) co_return;
+
+            std::expected<std::string, McpError> plain_call;
+            co_await cli.call_tool("plain_echo", "", plain_call);
+            if (!plain_call || plain_call->find("plain-ok") == std::string::npos) co_return;
+
+            std::expected<std::string, McpError> res_read;
+            co_await cli.read_resource("mem://doc", res_read);
+            if (!res_read || *res_read != "resource:mem://doc") co_return;
+
+            std::expected<std::string, McpError> prompt_get;
+            co_await cli.get_prompt("review", R"({"lang":"cpp23"})", prompt_get);
+            if (!prompt_get || prompt_get->find("cpp23") == std::string::npos) co_return;
+
+            if (auto c = cli.close()) (void)co_await std::move(*c);
+            http_ok.store(true, std::memory_order_release);
+        }());
+        if (j) (void)j->join();
+        rt.stop();
+        server.stop();
+        srv_thread.join();
+        check(http_ok.load(std::memory_order_acquire),
+              "R1-94: HTTP tool annotation mirroring or single-parse arguments failed");
+    }
+
+#ifdef GALAY_SSL_FEATURE_ENABLED
+    // 2. HTTPS post_json_rpc_http: tool header mirroring + Connection: close reconnect + JSON-RPC error status
+    {
+        const uint16_t tls_port = pick_port();
+        check(tls_port != 0, "R1-94: tls pick_port failed");
+        const std::string cert_dir = std::string(GALAY_PROJECT_SOURCE_DIR) + "/test/cpp/ssl/certs/";
+
+        galay::http::HttpsServer tls_server(galay::http::HttpsServerBuilder<>()
+            .host("127.0.0.1")
+            .port(tls_port)
+            .cert_path(cert_dir + "server.crt")
+            .key_path(cert_dir + "server.key")
+            .io_scheduler_count(1)
+            .build_config());
+
+        galay::http::HttpRouter router;
+        router.add_request_handler<galay::http::HttpMethod::POST>("/mcp",
+            [](galay::http::HttpRequest req)
+                -> galay::kernel::Task<std::expected<galay::http::HttpResponse, galay::http::HttpError>> {
+                auto parsed = v2::parse_request(req.body_str());
+                if (!parsed) {
+                    co_return galay::http::Http1_1ResponseBuilder::bad_request().text("bad").build();
+                }
+                if (parsed->request.method == v2::Methods::TOOLS_LIST) {
+                    v2::Tool tool;
+                    tool.name = "tls_echo";
+                    tool.inputSchema = R"({"type":"object","properties":{"region":{"type":"string","x-mcp-header":"Region"}}})";
+                    auto tool_json = tool.encode();
+                    v2::ListResult list;
+                    list.field = "tools";
+                    list.items.push_back(*tool_json);
+                    auto list_json = list.encode();
+                    auto wire = v2::make_result_response(parsed->request.id, *list_json);
+                    co_return galay::http::Http1_1ResponseBuilder::ok()
+                        .header("Content-Type", "application/json")
+                        .header("Connection", "close")
+                        .body(*wire)
+                        .build();
+                }
+                if (parsed->request.method == v2::Methods::TOOLS_CALL) {
+                    const auto name_hdr = v2::decode_header_value(
+                        req.header().header_pairs().get_value("Mcp-Name"));
+                    const auto region_hdr = v2::decode_header_value(
+                        req.header().header_pairs().get_value("Mcp-Param-Region"));
+                    if (!name_hdr || *name_hdr != "tls_echo" || !region_hdr || *region_hdr != "eu central") {
+                        auto err_wire = v2::make_error_response(
+                            parsed->request.id, v2::ErrorCodes::HEADER_MISMATCH, "Header mismatch");
+                        co_return galay::http::Http1_1ResponseBuilder::bad_request()
+                            .header("Content-Type", "application/json")
+                            .body(*err_wire)
+                            .build();
+                    }
+                    auto res_obj = v2::ToolCallResult::text("tls:" + *region_hdr);
+                    auto res_json = res_obj->encode();
+                    auto wire = v2::make_result_response(parsed->request.id, *res_json);
+                    co_return galay::http::Http1_1ResponseBuilder::ok()
+                        .header("Content-Type", "application/json")
+                        .body(*wire)
+                        .build();
+                }
+                auto err_wire = v2::make_error_response(
+                    parsed->request.id, v2::ErrorCodes::METHOD_NOT_FOUND, "Method not found");
+                co_return galay::http::Http1_1ResponseBuilder::not_found()
+                    .header("Content-Type", "application/json")
+                    .body(*err_wire)
+                    .build();
+            });
+        tls_server.start(std::move(router));
+        std::this_thread::sleep_for(50ms);
+
+        galay::kernel::Runtime rt =
+            galay::kernel::RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
+        check(rt.start().has_value(), "R1-94: tls rt start failed");
+
+        v2::ClientConfig tls_cfg;
+        tls_cfg.caPath = cert_dir + "ca.crt";
+        tls_cfg.verifyPeer = true;
+        v2::McpHttpClient https_cli(
+            rt, "https://localhost:" + std::to_string(tls_port) + "/mcp", tls_cfg);
+
+        std::atomic<bool> https_ok{false};
+        auto j = rt.spawn_io([&]() -> galay::kernel::Task<void> {
+            std::expected<std::vector<v2::Tool>, McpError> tools;
+            co_await https_cli.list_tools(tools);
+            if (!tools || tools->size() != 1 || tools->front().name != "tls_echo") co_return;
+
+            // Server returned Connection: close on list_tools; call_tool must auto-reconnect over TLS
+            // and mirror Mcp-Name + Mcp-Param-Region
+            std::expected<std::string, McpError> call_res;
+            co_await https_cli.call_tool("tls_echo", R"({"region":"eu central"})", call_res);
+            if (!call_res || call_res->find("tls:eu central") == std::string::npos) co_return;
+
+            // Non-200 JSON-RPC error status (404 METHOD_NOT_FOUND) must parse into McpErrorCode::kMethodNotFound
+            std::expected<std::vector<v2::Prompt>, McpError> prompts;
+            co_await https_cli.list_prompts(prompts);
+            if (prompts || prompts.error().code() != McpErrorCode::kMethodNotFound) co_return;
+
+            if (auto c = https_cli.close()) (void)co_await std::move(*c);
+            https_ok.store(true, std::memory_order_release);
+        }());
+        if (j) (void)j->join();
+        rt.stop();
+        tls_server.stop();
+        check(https_ok.load(std::memory_order_acquire),
+              "R1-94: HTTPS post_json_rpc_http tool header mirroring, reconnect, or RPC error parsing failed");
+    }
+#endif
+}
+
 } // namespace
 
 int main()
@@ -528,6 +762,7 @@ int main()
     test_auth_bearer_sse_cap_and_https_client();
     test_p1_mcp_header_bijection_and_subscription_fd_sync();
     test_p2_stdio_notifications_and_non_chunked_sse();
+    test_r1_94_http_and_https_tool_header_mirroring_and_single_parse();
     std::cout << "T23-V2SecurityAndHttpsRegressions PASS\n";
     return 0;
 }

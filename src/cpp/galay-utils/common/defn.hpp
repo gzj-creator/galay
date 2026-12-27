@@ -1,11 +1,10 @@
 /**
  * @file defn.hpp
- * @brief 公共类型定义和平台检测宏
+ * @brief 公共类型定义和无异常存储分配辅助
  * @author galay-utils
  * @version 1.0.0
  *
- * @details 定义平台检测宏、架构检测宏、编译器检测宏、常用类型别名、
- *          智能指针别名、不可拷贝/不可移动基类和单例基类等基础设施。
+ * @details 定义常用整数/浮点/字符串/函数类型别名与无异常原始对象构造辅助。
  */
 
 #ifndef GALAY_UTILS_DEFN_HPP
@@ -42,16 +41,6 @@ using f64 = double;
 using usize = size_t;
 using isize = ptrdiff_t;
 
-/// 智能指针别名
-template<typename T>
-using UniquePtr = std::unique_ptr<T>;
-
-template<typename T>
-using SharedPtr = std::shared_ptr<T>;
-
-template<typename T>
-using WeakPtr = std::weak_ptr<T>;
-
 /// 函数类型别名
 template<typename T>
 using Func = std::function<T>;
@@ -75,54 +64,6 @@ template<typename T, typename... Args>
     }
     return std::construct_at(static_cast<T*>(storage), std::forward<Args>(args)...);
 }
-
-/**
- * @brief 不可拷贝基类
- * @details 继承此类的对象不可被拷贝构造和拷贝赋值。
- */
-class NonCopyable {
-protected:
-    NonCopyable() = default;
-    ~NonCopyable() = default;
-
-    NonCopyable(const NonCopyable&) = delete;
-    NonCopyable& operator=(const NonCopyable&) = delete;
-};
-
-/**
- * @brief 不可移动基类
- * @details 继承此类的对象不可被移动构造和移动赋值。
- */
-class NonMovable {
-protected:
-    NonMovable() = default;
-    ~NonMovable() = default;
-
-    NonMovable(NonMovable&&) = delete;
-    NonMovable& operator=(NonMovable&&) = delete;
-};
-
-/**
- * @brief 单例基类
- * @details 继承此类的对象将获得线程安全的单例模式。
- * @tparam T 单例类型
- */
-template<typename T>
-class Singleton : public NonCopyable, public NonMovable {
-public:
-    /**
-     * @brief 获取单例实例
-     * @return 单例的引用
-     */
-    static T& instance() {
-        static T instance;
-        return instance;
-    }
-
-protected:
-    Singleton() = default;
-    ~Singleton() = default;
-};
 
 } // namespace galay::utils
 

@@ -29,12 +29,18 @@ std::atomic<bool> g_done{false};
  * @return 执行该操作的协程任务，完成后无结果值
  */
 Task<void> test_client(const std::string& host, uint16_t port, int num_requests) {
-    H2cClient<> client(H2cClientBuilder().build());
+    H2cClient client(H2cClientBuilder().build());
 
     std::cout << "Connecting to " << host << ":" << port << "..." << std::endl;
     auto connect_result = co_await client.connect(host, port);
     if (!connect_result) {
         std::cerr << "Connect failed: " << connect_result.error().message() << std::endl;
+        fail_count++;
+        g_done = true;
+        co_return;
+    }
+    if (!*connect_result) {
+        std::cerr << "Connect failed: " << connect_result->error().message() << std::endl;
         fail_count++;
         g_done = true;
         co_return;
@@ -83,7 +89,9 @@ Task<void> test_client(const std::string& host, uint16_t port, int num_requests)
     }
 
     // Close connection
-    co_await client.shutdown();
+    if (const auto closed = co_await client.shutdown(); !closed || !*closed) {
+        std::cerr << "Shutdown failed\n";
+    }
 
     g_done = true;
     co_return;
@@ -105,53 +113,50 @@ int main(int argc, char* argv[]) {
     std::cout << "Requests: " << num_requests << "\n";
     std::cout << "========================================\n\n";
 
-    try {
-        Runtime runtime = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
-        runtime.start();
+    Runtime runtime = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
+    if (const auto started = runtime.start(); !started) {
+        std::cerr << "Failed to start runtime: " << started.error().message() << "\n";
+        return 1;
+    }
 
-        auto join = runtime.spawn_io(test_client(host, port, num_requests));
-        if (!join) {
-            std::cerr << "Failed to spawn client coroutine: " << join.error().message() << "\n";
+    auto join = runtime.spawn_io(test_client(host, port, num_requests));
+    if (!join) {
+        std::cerr << "Failed to spawn client coroutine: " << join.error().message() << "\n";
+        runtime.stop();
+        return 1;
+    }
+
+    // Wait for coroutine completion (max 30 seconds)
+    for (int i = 0; i < 300; i++) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        if (g_done.load()) {
+            break;
+        }
+    }
+
+    if (g_done.load()) {
+        auto join_result = join->join();
+        if (!join_result) {
+            std::cerr << "Client coroutine join failed: "
+                      << join_result.error().message() << "\n";
             runtime.stop();
             return 1;
         }
+    }
 
-        // Wait for coroutine completion (max 30 seconds)
-        for (int i = 0; i < 300; i++) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
-            if (g_done.load()) {
-                break;
-            }
-        }
+    runtime.stop();
 
-        if (g_done.load()) {
-            auto join_result = join->join();
-            if (!join_result) {
-                std::cerr << "Client coroutine join failed: "
-                          << join_result.error().message() << "\n";
-                runtime.stop();
-                return 1;
-            }
-        }
+    std::cout << "\n========================================\n";
+    std::cout << "Test Results:\n";
+    std::cout << "========================================\n";
+    std::cout << "Success: " << success_count << "\n";
+    std::cout << "Failed: " << fail_count << "\n";
+    std::cout << "Total: " << (success_count + fail_count) << "/" << num_requests << "\n";
+    std::cout << "========================================\n";
 
-        runtime.stop();
-
-        std::cout << "\n========================================\n";
-        std::cout << "Test Results:\n";
-        std::cout << "========================================\n";
-        std::cout << "Success: " << success_count << "\n";
-        std::cout << "Failed: " << fail_count << "\n";
-        std::cout << "Total: " << (success_count + fail_count) << "/" << num_requests << "\n";
-        std::cout << "========================================\n";
-
-        if (!g_done.load()) {
-            std::cerr << "Client coroutine timeout.\n";
-            return 1;
-        }
-        return (fail_count > 0) ? 1 : 0;
-
-    } catch (const std::exception& e) {
-        std::cerr << "Error: " << e.what() << "\n";
+    if (!g_done.load()) {
+        std::cerr << "Client coroutine timeout.\n";
         return 1;
     }
+    return (fail_count > 0) ? 1 : 0;
 }

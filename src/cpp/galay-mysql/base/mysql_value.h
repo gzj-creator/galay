@@ -11,6 +11,8 @@
 #ifndef GALAY_MYSQL_VALUE_H
 #define GALAY_MYSQL_VALUE_H
 
+#include "../../galay-utils/buffer/result_arena.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -26,84 +28,6 @@ namespace galay::mysql
 {
 
 class MysqlResultSet;
-
-namespace detail
-{
-
-struct MysqlArenaCell
-{
-    uint32_t block_idx = 0;
-    uint32_t offset = 0;
-    uint32_t length = 0;
-    bool is_null = true;
-};
-
-struct MysqlResultArena
-{
-    std::vector<std::string> blocks;
-    std::vector<MysqlArenaCell> cells;
-    size_t next_block_capacity = 4096;
-
-    void reserve_cells(size_t total_cells)
-    {
-        if (cells.capacity() < total_cells) {
-            cells.reserve(total_cells);
-        }
-    }
-
-    void append_null()
-    {
-        cells.push_back(MysqlArenaCell{0, 0, 0, true});
-    }
-
-    void append_bytes(const char* data, size_t len)
-    {
-        if (len == 0) {
-            cells.push_back(MysqlArenaCell{0, 0, 0, false});
-            return;
-        }
-        if (blocks.empty() || blocks.back().size() + len > blocks.back().capacity()) {
-            const size_t cap = len > next_block_capacity ? len : next_block_capacity;
-            std::string block;
-            block.reserve(cap);
-            blocks.push_back(std::move(block));
-            if (next_block_capacity < (1ULL << 20)) {
-                next_block_capacity <<= 1;
-            }
-        }
-        std::string& cur = blocks.back();
-        const uint32_t block_idx = static_cast<uint32_t>(blocks.size() - 1);
-        const uint32_t offset = static_cast<uint32_t>(cur.size());
-        cur.append(data, len);
-        cells.push_back(MysqlArenaCell{block_idx, offset, static_cast<uint32_t>(len), false});
-    }
-
-    [[nodiscard]] std::string_view cell_view(const MysqlArenaCell& cell) const noexcept
-    {
-        if (cell.is_null || cell.length == 0) {
-            return {};
-        }
-        const std::string& blk = blocks[cell.block_idx];
-        return std::string_view(blk.data() + cell.offset, cell.length);
-    }
-
-    [[nodiscard]] std::unique_ptr<MysqlResultArena> clone() const
-    {
-        auto copy = std::make_unique<MysqlResultArena>();
-        copy->blocks.reserve(blocks.size());
-        for (const auto& blk : blocks) {
-            std::string dup;
-            dup.reserve(blk.size());
-            dup.assign(blk.data(), blk.size());
-            copy->blocks.push_back(std::move(dup));
-        }
-        copy->cells = cells;
-        copy->next_block_capacity = next_block_capacity;
-        return copy;
-    }
-};
-
-} // namespace detail
 
 /**
  * @brief MySQL字段类型枚举
@@ -340,7 +264,7 @@ public:
 private:
     friend class MysqlResultSet;
 
-    MysqlRow(const detail::MysqlResultArena* arena,
+    MysqlRow(const galay::utils::ResultArena* arena,
              uint32_t cell_offset,
              uint32_t col_count) noexcept
         : m_arena(arena)
@@ -350,14 +274,9 @@ private:
     {
     }
 
-    void rebind_arena(const detail::MysqlResultArena* arena) noexcept
-    {
-        m_arena = arena;
-    }
-
     void ensure_materialized() const;
 
-    const detail::MysqlResultArena* m_arena = nullptr;
+    const galay::utils::ResultArena* m_arena = nullptr;
     uint32_t m_cell_offset = 0;
     uint32_t m_col_count = 0;
     mutable bool m_values_materialized = true;
@@ -417,12 +336,12 @@ public:
     bool has_result_set() const { return !m_fields.empty(); }
 
     /** @brief 获取或延迟创建底层连续单元格内存池（内部解析器快速路径使用）。 */
-    detail::MysqlResultArena& ensure_arena();
+    galay::utils::ResultArena& ensure_arena();
     /** @brief 提交由 ensure_arena() 写入的一行单元格。 */
     void commit_arena_row(uint32_t cell_offset, uint32_t col_count);
 
 private:
-    std::unique_ptr<detail::MysqlResultArena> m_arena; ///< 连续单元格字符串存储池
+    std::unique_ptr<galay::utils::ResultArena> m_arena; ///< 连续单元格字符串存储池
     std::vector<MysqlField> m_fields;                  ///< 列定义数组
     std::vector<MysqlRow> m_rows;                      ///< 行数据数组
     std::string m_info;                                ///< 附加信息

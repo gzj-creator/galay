@@ -13,7 +13,7 @@ using namespace galay::redis;
 
 namespace
 {
-    using DefaultRedisClient = RedisClient<>;
+    using DefaultRedisClient = RedisClient;
 
     template <typename T>
     concept HasUnifiedBorrowedAndBufferFastPath = requires(T& client,

@@ -203,7 +203,6 @@ int observe_plain_server_tcp_no_delay(bool tcp_no_delay)
 }
 
 #ifdef GALAY_SSL_FEATURE_ENABLED
-#if defined(__linux__)
 class AcceptSchedulerProbe final : public plugin::AcceptPlugin<galay::ssl::SslSocket> {
 public:
     explicit AcceptSchedulerProbe(std::atomic<Scheduler*>& accepted_on)
@@ -212,6 +211,7 @@ public:
     Task<bool> handle(Runtime& runtime, galay::ssl::SslSocket&, const Host&) override {
         auto* current = galay::kernel::detail::current_scheduler();
         require(current != nullptr, "accept plugin must run on an I/O scheduler");
+#if defined(__linux__)
         // Leave the round-robin cursor on the accepting scheduler so the old
         // cross-thread dispatch deterministically selects the other scheduler.
         Scheduler* selected = nullptr;
@@ -220,6 +220,9 @@ public:
             if (selected == current) break;
         }
         require(selected == current, "accepting scheduler must be part of the runtime");
+#else
+        (void)runtime;
+#endif
         m_accepted_on.store(current, std::memory_order_release);
         co_return true;
     }
@@ -250,20 +253,24 @@ void test_https_dispatch_retains_accept_scheduler()
 
     galay::ssl::SslContext context(galay::ssl::SslMethod::TLS_Client);
     require(context.is_valid(), "create HTTPS client context");
-    const int fd = connect_with_retry(port);
-    const timeval deadline{2, 0};
-    require(::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &deadline, sizeof(deadline)) == 0,
-            "set client receive timeout");
-    galay::ssl::SslEngine engine(&context);
-    require(engine.set_fd(fd).has_value() && SSL_connect(engine.native()) == 1,
-            "complete local TLS handshake");
-    wait_for_count(completed, 1, "HTTPS handler did not complete");
-    require(::close(fd) == 0, "close HTTPS client descriptor");
+    for (int iter = 1; iter <= 2; ++iter) {
+        accepted_on.store(nullptr, std::memory_order_release);
+        handled_on.store(nullptr, std::memory_order_release);
+        const int fd = connect_with_retry(port);
+        const timeval deadline{2, 0};
+        require(::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &deadline, sizeof(deadline)) == 0,
+                "set client receive timeout");
+        galay::ssl::SslEngine engine(&context);
+        require(engine.set_fd(fd).has_value() && SSL_connect(engine.native()) == 1,
+                "complete local TLS handshake");
+        wait_for_count(completed, iter, "HTTPS handler did not complete");
+        require(::close(fd) == 0, "close HTTPS client descriptor");
+        require(handled_on.load(std::memory_order_acquire) != nullptr &&
+                    handled_on.load(std::memory_order_acquire) == accepted_on.load(std::memory_order_acquire),
+                "HTTPS handler and AcceptPlugin must run on the exact same IOScheduler");
+    }
     server.stop();
-    require(handled_on.load() != nullptr && handled_on.load() == accepted_on.load(),
-            "HTTPS handler must run on the scheduler that accepted the connection");
 }
-#endif
 
 int observe_https_server_tcp_no_delay(bool tcp_no_delay)
 {
@@ -347,9 +354,7 @@ int main()
     test_plain_server_applies_config_to_accepted_socket();
 #ifdef GALAY_SSL_FEATURE_ENABLED
     test_https_server_applies_config_to_accepted_socket();
-#if defined(__linux__)
     test_https_dispatch_retains_accept_scheduler();
-#endif
 #endif
 
     std::cout << "T86-ServerNoDelayConfig PASS\n";

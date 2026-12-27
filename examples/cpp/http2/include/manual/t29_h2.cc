@@ -23,7 +23,7 @@ static std::atomic<int> g_success{0};
 static std::atomic<int> g_fail{0};
 
 Task<void> run_client(const std::string& host, uint16_t port, int num_requests) {
-    H2Client<> client(H2ClientBuilder()
+    H2Client client(H2ClientBuilder()
         .verify_peer(false)
         .build());
 
@@ -50,7 +50,9 @@ Task<void> run_client(const std::string& host, uint16_t port, int num_requests) 
     if (alpn != "h2") {
         std::cerr << "[alpn-fail] expected h2, got " << alpn << "\n";
         g_fail += num_requests;
-        co_await client.close();
+        if (const auto closed = co_await client.close(); !closed || !*closed) {
+            std::cerr << "[close-fail]\n";
+        }
         co_return;
     }
 
@@ -80,7 +82,9 @@ Task<void> run_client(const std::string& host, uint16_t port, int num_requests) 
         }
     }
 
-    co_await client.close();
+    if (const auto closed = co_await client.close(); !closed || !*closed) {
+        std::cerr << "[close-fail]\n";
+    }
     co_return;
 }
 
@@ -101,7 +105,10 @@ int main(int argc, char* argv[]) {
     std::cout << "========================================\n\n";
 
     Runtime runtime = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
-    runtime.start();
+    if (const auto started = runtime.start(); !started) {
+        std::cerr << "Failed to start runtime: " << started.error().message() << "\n";
+        return 1;
+    }
 
     auto* scheduler = runtime.get_next_io_scheduler();
     if (!scheduler) {

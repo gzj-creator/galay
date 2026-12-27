@@ -149,13 +149,6 @@ public:
         m_ready.clear();
     }
 
-    void recycle_spare(std::vector<Http2Stream::ptr>&& spare) noexcept {
-        if (spare.capacity() > m_ready.capacity()) {
-            spare.clear();
-            m_ready = std::move(spare);
-        }
-    }
-
     bool empty() const {
         return m_ready.empty();
     }
@@ -620,11 +613,11 @@ private:
  * 2. 运行帧写入协程（Writer），从连接内 send_queue 批量发送到 socket
  * 3. 新流创建后自动 spawn 用户 handler
  */
-template<typename SocketType, RingBufferBackendStrategy Strategy>
+template<typename SocketType>
 class Http2StreamManagerImpl
 {
 public:
-    Http2StreamManagerImpl(Http2ConnImpl<SocketType, Strategy>& conn)
+    Http2StreamManagerImpl(Http2ConnImpl<SocketType>& conn)
         : m_conn_ptr(&conn)
         , m_io_owner(galay::kernel::detail::current_scheduler())
         , m_running(false)
@@ -642,7 +635,7 @@ public:
         });
     }
 
-    void rebind_connection(Http2ConnImpl<SocketType, Strategy>& conn) noexcept {
+    void rebind_connection(Http2ConnImpl<SocketType>& conn) noexcept {
         m_conn_ptr = &conn;
         if (m_hot_stream && m_hot_stream->m_io_attached) {
             m_hot_stream->m_encoder = &conn.encoder();
@@ -684,41 +677,59 @@ public:
     Task<void> start(Http2StreamHandler handler) {
         prepare_for_start(false);
         if (!start_background_loops()) {
-            co_await finish_foreground_run();
+            if (const auto done = co_await finish_foreground_run(); !done) {
+                HTTP_LOG_DEBUG("[h2] [finish]", "error={}", done.error().message());
+            }
             co_return;
         }
         if constexpr (is_ssl_socket_v<SocketType>) {
-            co_await ssl_service_loop(std::move(handler));
+            if (const auto loop = co_await ssl_service_loop(std::move(handler)); !loop) {
+                HTTP_LOG_DEBUG("[h2] [ssl-loop]", "error={}", loop.error().message());
+            }
         } else {
-            co_await reader_loop(std::move(handler));
+            if (const auto loop = co_await reader_loop(std::move(handler)); !loop) {
+                HTTP_LOG_DEBUG("[h2] [reader-loop]", "error={}", loop.error().message());
+            }
         }
-        co_await finish_foreground_run();
+        if (const auto done = co_await finish_foreground_run(); !done) {
+            HTTP_LOG_DEBUG("[h2] [finish]", "error={}", done.error().message());
+        }
     }
 
     Task<void> start(Http2ActiveConnHandler handler) {
         prepare_for_start(true);
         if (!start_background_loops()) {
-            co_await finish_foreground_run();
+            if (const auto done = co_await finish_foreground_run(); !done) {
+                HTTP_LOG_DEBUG("[h2] [finish]", "error={}", done.error().message());
+            }
             co_return;
         }
 
         Http2ConnContext ctx(m_active_stream_mailbox);
-        m_active_handlers.fetch_add(1, std::memory_order_acq_rel);
+        m_active_conn_handler_scheduled = true;
         if (!schedule_task(galay::kernel::detail::current_scheduler(), run_active_handler(std::move(handler), &ctx))) {
-            finish_active_handler_slot();
+            m_active_conn_handler_scheduled = false;
             close_active_stream_queue();
             conn().initiate_close();
             finish_io_owner_queues();
-            co_await finish_foreground_run();
+            if (const auto done = co_await finish_foreground_run(); !done) {
+                HTTP_LOG_DEBUG("[h2] [finish]", "error={}", done.error().message());
+            }
             co_return;
         }
 
         if constexpr (is_ssl_socket_v<SocketType>) {
-            co_await ssl_service_loop(nullptr);
+            if (const auto loop = co_await ssl_service_loop(nullptr); !loop) {
+                HTTP_LOG_DEBUG("[h2] [ssl-loop]", "error={}", loop.error().message());
+            }
         } else {
-            co_await reader_loop(nullptr);
+            if (const auto loop = co_await reader_loop(nullptr); !loop) {
+                HTTP_LOG_DEBUG("[h2] [reader-loop]", "error={}", loop.error().message());
+            }
         }
-        co_await finish_foreground_run();
+        if (const auto done = co_await finish_foreground_run(); !done) {
+            HTTP_LOG_DEBUG("[h2] [finish]", "error={}", done.error().message());
+        }
     }
 
     /**
@@ -750,9 +761,9 @@ public:
 
     /**
      * @brief 获取连接引用（供用户 handler 使用）
-     * @return Http2ConnImpl<SocketType, Strategy>& 引用
+     * @return Http2ConnImpl<SocketType>& 引用
      */
-    Http2ConnImpl<SocketType, Strategy>& conn() const noexcept { return *m_conn_ptr; }
+    Http2ConnImpl<SocketType>& conn() const noexcept { return *m_conn_ptr; }
 
     /**
      * @brief 从非协程上下文启动 StreamManager
@@ -786,8 +797,32 @@ public:
      * @details 客户端自动分配奇数 ID（3, 5, 7, ...），服务端自动分配偶数 ID（2, 4, 6, ...）
      */
     Http2Stream::ptr allocate_stream() {
-        uint32_t id = m_next_local_stream_id;
-        m_next_local_stream_id += 2;
+        if (m_reject_new_streams ||
+            conn().is_closing() ||
+            conn().is_peer_closed() ||
+            conn().is_draining() ||
+            conn().is_goaway_sent() ||
+            conn().is_goaway_received()) {
+            return nullptr;
+        }
+        if (m_next_local_stream_id == 0) {
+            m_next_local_stream_id = conn().is_client() ? 1u : 2u;
+        }
+        if (m_next_local_stream_id > kMaxStreamId) {
+            return nullptr;
+        }
+        const uint32_t max_streams = conn().peer_settings().max_concurrent_streams;
+        if (max_streams == 0) {
+            return nullptr;
+        }
+        drain_retired_streams();
+        if (conn().stream_count() >= max_streams &&
+            count_open_local_streams() >= max_streams) {
+            return nullptr;
+        }
+        const uint32_t id = m_next_local_stream_id;
+        m_next_local_stream_id =
+            (id >= kMaxStreamId - 1u) ? (kMaxStreamId + 1u) : (id + 2u);
         return new_stream(id);
     }
 
@@ -839,8 +874,12 @@ public:
             // 服务端等待活跃流处理完成，避免直接断开造成业务中断。
             auto deadline = std::chrono::steady_clock::now();
             deadline += conn().runtime_config().graceful_shutdown_timeout;
-            while (m_active_handlers.load(std::memory_order_acquire) > 0 &&
-                   std::chrono::steady_clock::now() < deadline) {
+            while (std::chrono::steady_clock::now() < deadline) {
+                drain_retired_streams();
+                if (m_active_handlers.load(std::memory_order_acquire) == 0 &&
+                    (!m_active_conn_mode || conn().stream_count() == 0)) {
+                    break;
+                }
                 co_await galay::kernel::sleep(std::chrono::milliseconds(5));
             }
 
@@ -853,16 +892,19 @@ public:
                 }
             });
 
-            // 批量入队 RST_STREAM 帧
+            // 批量入队 RST_STREAM 帧并等待发送完成
             if (!rst_frames.empty()) {
+                auto rst_waiter = std::make_shared<Http2OutgoingFrame::Waiter>();
+                rst_frames.back().waiter = rst_waiter;
                 enqueue_outgoing_batch(std::move(rst_frames));
-                co_await galay::kernel::sleep(std::chrono::milliseconds(10));
+                const auto rst_sent = co_await rst_waiter->wait();
+                if (!rst_sent) {
+                    HTTP_LOG_DEBUG("[h2] [rst-stream]", "shutdown send failed {}", rst_sent.error().message());
+                }
             }
 
-            // 关闭所有流的帧队列
-            conn().for_each_stream([](uint32_t, Http2Stream::ptr& stream) {
-                stream->close_frame_queue();
-            });
+            // 关闭所有流的帧队列与 active_conn 队列
+            close_all_stream_queues();
 
             // 先只触发 transport shutdown，保留现有 awaitable，
             // 让 reader_loop 从 read_frames_batch() 正常收到 closing/peer-closed 并退出。
@@ -881,6 +923,9 @@ private:
         m_started = true;
         m_running = true;
         m_active_conn_mode = active_conn_mode;
+        m_active_conn_handler_scheduled = false;
+        std::destroy_at(&m_active_conn_handler_done);
+        std::construct_at(&m_active_conn_handler_done);
         m_active_stream_queue_closed = false;
         m_active_stream_mailbox.reset();
         m_draining_handlers.store(false, std::memory_order_release);
@@ -929,7 +974,6 @@ private:
                 mark_detached_startup_failed(true, false);
                 return false;
             }
-            m_writer_ready.notify();
             return true;
         }
 
@@ -945,19 +989,26 @@ private:
             m_monitor_wake.notify();
             m_send_channel.close();
             m_monitor_done.notify();
-            m_writer_ready.notify();
             close_active_stream_queue();
             return false;
         }
 
-        m_writer_ready.notify();
         return true;
     }
 
     Task<void> finish_foreground_run() {
+        close_active_stream_queue();
+        if (m_active_conn_handler_scheduled) {
+            if (const auto active_done = co_await m_active_conn_handler_done.wait(); !active_done) {
+                HTTP_LOG_DEBUG("[h2] [active-done-wait]", "error={}", active_done.error().message());
+            }
+            m_active_conn_handler_scheduled = false;
+        }
         m_draining_handlers.store(true, std::memory_order_release);
         if (m_active_handlers.load(std::memory_order_acquire) > 0) {
-            co_await m_handler_waiter.wait();
+            if (const auto handlers_done = co_await m_handler_waiter.wait(); !handlers_done) {
+                HTTP_LOG_DEBUG("[h2] [handler-wait]", "error={}", handlers_done.error().message());
+            }
         }
 
         m_running = false;
@@ -965,9 +1016,13 @@ private:
         m_ssl_wake_gate->trigger();
         if constexpr (!is_ssl_socket_v<SocketType>) {
             m_send_channel.close();
-            co_await m_writer_done.wait();
+            if (const auto writer_done = co_await m_writer_done.wait(); !writer_done) {
+                HTTP_LOG_DEBUG("[h2] [writer-wait]", "error={}", writer_done.error().message());
+            }
         }
-        co_await m_monitor_done.wait();
+        if (const auto monitor_done = co_await m_monitor_done.wait(); !monitor_done) {
+            HTTP_LOG_DEBUG("[h2] [monitor-wait]", "error={}", monitor_done.error().message());
+        }
         // The public stop observer and shutdown may wait independently.
         [[maybe_unused]] const bool observed = m_stop_waiter.notify();
         [[maybe_unused]] const bool shutdown_ready = m_shutdown_waiter.notify();
@@ -976,12 +1031,18 @@ private:
     Task<void> run_detached(Http2StreamHandler handler) {
         if (start_background_loops()) {
             if constexpr (is_ssl_socket_v<SocketType>) {
-                co_await ssl_service_loop(std::move(handler));
+                if (const auto loop = co_await ssl_service_loop(std::move(handler)); !loop) {
+                    HTTP_LOG_DEBUG("[h2] [ssl-loop]", "error={}", loop.error().message());
+                }
             } else {
-                co_await reader_loop(std::move(handler));
+                if (const auto loop = co_await reader_loop(std::move(handler)); !loop) {
+                    HTTP_LOG_DEBUG("[h2] [reader-loop]", "error={}", loop.error().message());
+                }
             }
         }
-        co_await finish_foreground_run();
+        if (const auto done = co_await finish_foreground_run(); !done) {
+            HTTP_LOG_DEBUG("[h2] [finish]", "error={}", done.error().message());
+        }
     }
 
     void mark_detached_startup_failed(bool monitor_done, bool writer_done) {
@@ -994,7 +1055,6 @@ private:
         if (writer_done) {
             m_writer_done.notify();
         }
-        m_writer_ready.notify();
         close_active_stream_queue();
         // The public stop observer and shutdown may wait independently.
         [[maybe_unused]] const bool observed = m_stop_waiter.notify();
@@ -1037,7 +1097,6 @@ public:
     }
 
 private:
-    static constexpr size_t kSslIoOwnerBatchSize = 64;
     static constexpr size_t kMaxWritevIovecs = 1024;
     static constexpr size_t kTlsCoalesceChunkSize = 65536;
 
@@ -1209,7 +1268,9 @@ private:
     }
 
     Task<void> writer_loop_then_notify(AsyncWaiter<void>* done) {
-        co_await writer_loop();
+        if (const auto loop = co_await writer_loop(); !loop) {
+            HTTP_LOG_DEBUG("[h2] [writer-loop]", "error={}", loop.error().message());
+        }
         if (done) {
             done->notify();
         }
@@ -1217,7 +1278,9 @@ private:
     }
 
     Task<void> monitor_loop_then_notify(AsyncWaiter<void>* done) {
-        co_await monitor_loop();
+        if (const auto loop = co_await monitor_loop(); !loop) {
+            HTTP_LOG_DEBUG("[h2] [monitor-loop]", "error={}", loop.error().message());
+        }
         if (done) {
             done->notify();
         }
@@ -1351,7 +1414,10 @@ private:
         remember_hot_stream(stream);
         if (try_send_static_response(stream) || try_send_static_file(stream)) {
             flush_static_response_batch();
-            retire_stream_now(stream->stream_id());
+            if (stream->state() == Http2StreamState::Closed) {
+                stream->close_frame_queue();
+                retire_stream_now(stream->stream_id());
+            }
             co_return;
         }
         if (m_active_conn_mode) {
@@ -1386,7 +1452,9 @@ private:
      * @return 执行该操作的协程任务，完成后无结果值
      */
     Task<void> reader_loop(Http2StreamHandler handler) {
-        co_await deliver_initial_upgrade_stream_if_any(handler);
+        if (const auto init = co_await deliver_initial_upgrade_stream_if_any(handler); !init) {
+            HTTP_LOG_DEBUG("[h2] [initial-upgrade]", "error={}", init.error().message());
+        }
         // reader_loop 只在 IO 错误（peer closed / connection error）或连接关闭时退出。
         // GOAWAY（无论收到还是发出）不退出：GOAWAY 只表示不再有新流，
         // 已有流的帧仍需继续读取直到连接关闭（RFC 9113 §6.8）。
@@ -1440,7 +1508,12 @@ private:
         if (m_fatal_connection_error) {
             if (m_fatal_goaway_waiter &&
                 !m_send_channel.is_closed()) {
-                (void)co_await m_fatal_goaway_waiter->wait().timeout(std::chrono::milliseconds(100));
+                // Best-effort bounded flush of fatal GOAWAY before closing socket.
+                if (const auto flushed =
+                        co_await m_fatal_goaway_waiter->wait().timeout(std::chrono::milliseconds(100));
+                    !flushed) {
+                    HTTP_LOG_DEBUG("[h2] [fatal-goaway]", "error={}", flushed.error().message());
+                }
             }
             conn().initiate_close();
         }
@@ -1457,7 +1530,9 @@ private:
         coalesced_buffer.reserve(kTlsCoalesceChunkSize);
         recv_scratch.reserve(65536);
 
-        co_await deliver_initial_upgrade_stream_if_any(handler);
+        if (const auto init = co_await deliver_initial_upgrade_stream_if_any(handler); !init) {
+            HTTP_LOG_DEBUG("[h2] [initial-upgrade]", "error={}", init.error().message());
+        }
 
         while (true) {
             outgoing_batch.clear();
@@ -1638,18 +1713,25 @@ private:
     }
 
     Task<void> run_handler(Http2StreamHandler handler, Http2Stream::ptr stream) {
-        co_await handler(stream);
+        if (const auto handled = co_await handler(stream); !handled) {
+            HTTP_LOG_WARN("[h2] [handler-fail]",
+                          "stream={} error={}",
+                          stream ? stream->stream_id() : 0u,
+                          handled.error().message());
+        }
         // Handler 可能在非 IO owner 线程恢复，流表回收统一回送给主循环串行处理。
         enqueue_retire_stream(stream ? stream->stream_id() : 0);
         finish_active_handler_slot();
     }
 
     Task<void> run_active_handler(Http2ActiveConnHandler handler, Http2ConnContext* ctx) {
-        co_await handler(*ctx);
-        if (m_running && !conn().is_closing()) {
+        if (const auto handled = co_await handler(*ctx); !handled) {
+            HTTP_LOG_WARN("[h2] [active-handler-fail]", "error={}", handled.error().message());
+        }
+        if (m_running && !conn().is_closing() && !m_active_stream_queue_closed) {
             conn().initiate_close();
         }
-        finish_active_handler_slot();
+        [[maybe_unused]] const bool notified = m_active_conn_handler_done.notify();
     }
 
     std::optional<std::chrono::milliseconds> next_monitor_deadline(
@@ -1694,11 +1776,15 @@ private:
             const auto plan_now = std::chrono::steady_clock::now();
             const auto wait_ms = next_monitor_deadline(plan_now);
             if (!wait_ms.has_value()) {
-                const auto woke = co_await m_monitor_wake.wait();
-                (void)woke;
+                if (const auto woke = co_await m_monitor_wake.wait(); !woke && m_running) {
+                    HTTP_LOG_DEBUG("[h2] [monitor-wake]", "error={}", woke.error().message());
+                }
             } else {
                 const auto woke = co_await m_monitor_wake.wait().timeout(*wait_ms);
-                (void)woke;
+                if (!woke && !galay::kernel::IOError::contains(woke.error().code(), galay::kernel::kTimeout) &&
+                    m_running) {
+                    HTTP_LOG_DEBUG("[h2] [monitor-wake]", "error={}", woke.error().message());
+                }
             }
             if (!m_running) {
                 break;
@@ -1711,7 +1797,11 @@ private:
                 enqueue_goaway(Http2ErrorCode::kSettingsTimeout, "SETTINGS ACK timeout", goaway_waiter);
                 m_ssl_wake_gate->trigger();
                 if (!m_send_channel.is_closed()) {
-                    (void)co_await goaway_waiter->wait().timeout(std::chrono::milliseconds(100));
+                    if (const auto flushed =
+                            co_await goaway_waiter->wait().timeout(std::chrono::milliseconds(100));
+                        !flushed) {
+                        HTTP_LOG_DEBUG("[h2] [settings-timeout-goaway]", "error={}", flushed.error().message());
+                    }
                 }
                 conn().initiate_close();
                 m_ssl_wake_gate->trigger();
@@ -1742,7 +1832,11 @@ private:
                 enqueue_goaway(Http2ErrorCode::kProtocolError, "PING ACK timeout", goaway_waiter);
                 m_ssl_wake_gate->trigger();
                 if (!m_send_channel.is_closed()) {
-                    (void)co_await goaway_waiter->wait().timeout(std::chrono::milliseconds(100));
+                    if (const auto flushed =
+                            co_await goaway_waiter->wait().timeout(std::chrono::milliseconds(100));
+                        !flushed) {
+                        HTTP_LOG_DEBUG("[h2] [ping-timeout-goaway]", "error={}", flushed.error().message());
+                    }
                 }
                 conn().initiate_close();
                 m_ssl_wake_gate->trigger();
@@ -1853,7 +1947,7 @@ private:
                     return;
                 }
                 auto* settings = frame->as_settings();
-                auto err = Http2ConnImpl<SocketType, Strategy>::validate_settings_frame(*settings);
+                auto err = Http2ConnImpl<SocketType>::validate_settings_frame(*settings);
                 if (err != Http2ErrorCode::kNoError) {
                     enqueue_goaway_action(err);
                     return;
@@ -2191,11 +2285,8 @@ private:
         if (!fields) {
             if (fields.error() == Http2ErrorCode::kProtocolError ||
                 conn().decoder().last_decode_exceeded_header_list_size()) {
-                stream->on_rst_stream_sent();
-                mark_stream_active(stream, Http2StreamEvent::Reset);
-                stream->close_frame_queue();
-                enqueue_rst_stream_action(stream->stream_id(), Http2ErrorCode::kProtocolError);
-                retire_stream_now(stream->stream_id());
+                fail_stream_with_rst(
+                    stream, Http2ErrorCode::kProtocolError, "invalid HTTP/2 HPACK header block");
                 return false;
             }
             m_reject_new_streams = true;
@@ -2372,13 +2463,15 @@ private:
         return chunks;
     }
 
-    bool can_send_static_file_body_now(uintmax_t length) {
+    bool can_send_static_file_body_now(uintmax_t length,
+                                       const Http2Stream::ptr& stream = nullptr) {
         if (length == 0) {
             return true;
         }
-        const auto max_body = std::min<int64_t>(
-            conn().conn_send_window(),
-            static_cast<int64_t>(conn().peer_settings().initial_window_size));
+        const int64_t stream_window = stream
+            ? static_cast<int64_t>(stream->send_window())
+            : static_cast<int64_t>(conn().peer_settings().initial_window_size);
+        const auto max_body = std::min<int64_t>(conn().conn_send_window(), stream_window);
         return max_body >= 0 && length <= static_cast<uintmax_t>(max_body);
     }
 
@@ -2426,24 +2519,8 @@ private:
         }
     }
 
-    void append_static_file_data_frames(uint32_t stream_id,
-                                    std::vector<std::string>&& chunks) {
-        uintmax_t total = 0;
-        for (size_t i = 0; i < chunks.size(); ++i) {
-            auto& chunk = chunks[i];
-            const bool end_stream = i + 1 == chunks.size();
-            total += chunk.size();
-            m_static_response_batch.push_back(
-                Http2OutgoingFrame{Http2FrameBuilder::data_bytes(
-                    stream_id, chunk, end_stream)});
-        }
-        if (total > 0) {
-            conn().adjust_conn_send_window(-static_cast<int32_t>(total));
-        }
-    }
-
     void append_static_file_shared_data_frames(uint32_t stream_id,
-                                          std::shared_ptr<const std::string> body) {
+                                          const std::shared_ptr<const std::string>& body) {
         if (!body || body->empty()) {
             return;
         }
@@ -2467,26 +2544,56 @@ private:
 
     using StaticFileChunks = std::expected<std::vector<std::string>, H2StaticFileBodyReadError>;
 
-    Task<void> finish_static_file_read(uint32_t stream_id,
+    Http2Stream::ptr prepare_internal_static_stream(
+        uint32_t stream_id,
+        const Http2Stream::ptr& existing_stream = nullptr) {
+        Http2Stream::ptr stream = existing_stream ? existing_stream : find_attached_stream(stream_id);
+        if (!stream) {
+            stream = create_stream_internal(stream_id);
+            if (!stream) {
+                return nullptr;
+            }
+            conn().set_last_peer_stream_id(std::max(conn().last_peer_stream_id(), stream_id));
+            stream->on_headers_received(true);
+            stream->set_end_headers_received();
+            stream->mark_request_completed();
+        }
+        stream->m_internal_static = true;
+        stream->set_frame_queue_enabled(false);
+        attach_stream_io(stream);
+        stream->m_max_frame_size =
+            Http2Stream::normalize_max_frame_size(conn().peer_settings().max_frame_size);
+        stream->m_max_header_list_size = conn().peer_settings().max_header_list_size;
+        stream->set_retire_callback([this](uint32_t id) {
+            enqueue_retire_stream(id);
+        });
+        return stream;
+    }
+
+    Task<void> finish_static_file_read(Http2Stream::ptr stream,
                                        std::shared_ptr<const std::string> header_block,
                                        std::shared_ptr<H2StaticFileBodyCacheSlot> cache_slot,
-                                       int32_t length,
+                                       uintmax_t length,
                                        JoinHandle<StaticFileChunks> pending) {
         // Only the IO owner touches the encoder. The file may finish after other streams
-        // have already published HEADERS, or after another SETTINGS frame has arrived.
+        // have already published HEADERS, after RST_STREAM, or after peer SETTINGS updates.
+        const uint32_t stream_id = stream ? stream->stream_id() : 0;
         auto result = co_await pending;
-        if (!result || !*result || conn().is_closing()) {
-            conn().adjust_conn_send_window(length);
-            if (!conn().is_closing()) {
-                enqueue_outgoing_item(Http2OutgoingFrame::rst_stream(stream_id, Http2ErrorCode::kInternalError));
+        if (!result || !*result) {
+            if (!conn().is_closing() && stream && stream->m_io_attached &&
+                stream->state() != Http2StreamState::Closed &&
+                conn().get_stream(stream_id) == stream) {
+                stream->send_rst_stream(Http2ErrorCode::kInternalError);
+                retire_stream_now(stream_id);
             }
+            drain_retired_streams();
             finish_active_handler_slot();
             co_return;
         }
 
         auto& chunks = **result;
         std::shared_ptr<const std::string> cached_body;
-        if (cache_slot) {
+        if (cache_slot && length <= static_cast<uintmax_t>(std::numeric_limits<size_t>::max())) {
             auto body = std::make_shared<std::string>();
             body->reserve(static_cast<size_t>(length));
             for (const auto& chunk : chunks) {
@@ -2502,36 +2609,63 @@ private:
             }
         }
 
-        std::vector<Http2OutgoingFrame> frames;
-        frames.reserve(chunks.size() + 1);
+        if (conn().is_closing() || !stream || !stream->m_io_attached ||
+            stream->is_frame_queue_closed() ||
+            stream->state() != Http2StreamState::HalfClosedRemote ||
+            conn().get_stream(stream_id) != stream) {
+            drain_retired_streams();
+            finish_active_handler_slot();
+            co_return;
+        }
+
+        flush_static_response_batch();
+        if (!header_block || header_block->size() > conn().peer_settings().max_header_list_size) {
+            stream->send_rst_stream(Http2ErrorCode::kInternalError);
+            retire_stream_now(stream_id);
+            drain_retired_streams();
+            finish_active_handler_slot();
+            co_return;
+        }
+
         header_block = with_pending_hpack_table_update(std::move(header_block));
-        const auto frame_size = conn().peer_settings().max_frame_size;
-        append_fragmented_static_headers(frames, stream_id, header_block, false, frame_size);
-        size_t offset = 0;
-        for (auto& chunk : chunks) {
-            const size_t bytes = chunk.size();
-            // A peer can lower its maximum frame size while the file is being read.
-            size_t pos = 0;
-            while (pos < bytes) {
-                const auto count = std::min<size_t>(frame_size, bytes - pos);
-                auto header = Http2FrameBuilder::data_header_bytes(
-                    stream_id, count, offset + count == static_cast<size_t>(length));
-                if (cached_body) {
-                    frames.push_back(Http2OutgoingFrame::segmented_shared(
-                        std::move(header), cached_body, offset, count));
-                } else {
-                    frames.push_back(Http2OutgoingFrame::segmented(
-                        std::move(header), count == bytes ? std::move(chunk) : chunk.substr(pos, count)));
+        stream->m_max_frame_size =
+            Http2Stream::normalize_max_frame_size(conn().peer_settings().max_frame_size);
+        stream->m_max_header_list_size = conn().peer_settings().max_header_list_size;
+        if (!stream->send_encoded_headers_internal(
+                std::move(header_block), false, true, nullptr, true)) {
+            retire_stream_now(stream_id);
+            drain_retired_streams();
+            finish_active_handler_slot();
+            co_return;
+        }
+
+        bool queued_ok = true;
+        if (cached_body) {
+            queued_ok = stream->queue_data_for_send(std::move(cached_body), true, nullptr);
+        } else {
+            for (size_t i = 0; i < chunks.size(); ++i) {
+                const bool is_last = (i + 1 == chunks.size());
+                if (!stream->queue_data_for_send(
+                        std::make_shared<const std::string>(std::move(chunks[i])),
+                        is_last,
+                        nullptr)) {
+                    queued_ok = false;
+                    break;
                 }
-                offset += count;
-                pos += count;
             }
         }
-        enqueue_outgoing_batch(std::move(frames));
+        if (!queued_ok && !conn().is_closing() && stream->state() != Http2StreamState::Closed) {
+            stream->send_rst_stream(Http2ErrorCode::kInternalError);
+            retire_stream_now(stream_id);
+        } else if (stream->state() == Http2StreamState::Closed) {
+            retire_stream_now(stream_id);
+        }
+        drain_retired_streams();
         finish_active_handler_slot();
     }
 
     bool schedule_static_file_body_read(uint32_t stream_id,
+                                        const Http2Stream::ptr& existing_stream,
                                         std::shared_ptr<const std::string> header_block,
                                         std::shared_ptr<H2StaticFileBodyCacheSlot> cache_slot,
                                         std::string file_path,
@@ -2540,7 +2674,7 @@ private:
         auto runtime = RuntimeHandle::try_current();
         auto* owner = galay::kernel::detail::current_scheduler();
         if (!runtime || !owner || !header_block || length == 0 ||
-            length > static_cast<uintmax_t>(std::numeric_limits<int32_t>::max())) {
+            length > static_cast<uintmax_t>(std::numeric_limits<size_t>::max())) {
             return false;
         }
         const auto frame_size = std::max(conn().peer_settings().max_frame_size, kMinFrameSize);
@@ -2551,16 +2685,31 @@ private:
         if (!pending || !pending->is_valid()) {
             return false;
         }
-        const auto credit = static_cast<int32_t>(length);
-        auto completion = finish_static_file_read(stream_id, std::move(header_block),
-            offset == 0 ? std::move(cache_slot) : nullptr, credit, std::move(*pending));
-        if (!completion.is_valid()) return false;
+        const bool created_here =
+            (existing_stream == nullptr && conn().get_stream(stream_id) == nullptr);
+        auto stream = prepare_internal_static_stream(stream_id, existing_stream);
+        if (!stream) {
+            return false;
+        }
+        auto completion = finish_static_file_read(
+            stream,
+            std::move(header_block),
+            offset == 0 ? std::move(cache_slot) : nullptr,
+            length,
+            std::move(*pending));
+        if (!completion.is_valid()) {
+            if (created_here) {
+                retire_stream_now(stream_id);
+            }
+            return false;
+        }
         // finish_foreground_run waits for this slot before releasing the connection.
         m_active_handlers.fetch_add(1, std::memory_order_acq_rel);
-        conn().adjust_conn_send_window(-credit);
         if (!schedule_task(owner, std::move(completion))) {
-            conn().adjust_conn_send_window(credit);
             finish_active_handler_slot();
+            if (created_here) {
+                retire_stream_now(stream_id);
+            }
             return false;
         }
         return true;
@@ -2586,7 +2735,8 @@ private:
                                    const std::shared_ptr<const std::string>& body,
                                    bool body_cacheable,
                                    const std::shared_ptr<H2StaticFileBodyCacheSlot>& body_cache_slot,
-                                   const std::filesystem::path& file_path) {
+                                   const std::filesystem::path& file_path,
+                                   const Http2Stream::ptr& existing_stream = nullptr) {
         if (!header_block) {
             return false;
         }
@@ -2596,11 +2746,38 @@ private:
         if (has_body && !body) {
             return schedule_static_file_body_read(
                 stream_id,
+                existing_stream,
                 std::move(header_block),
                 body_cacheable ? body_cache_slot : nullptr,
                 file_path.string(),
                 body_offset,
                 length);
+        }
+
+        if (has_body && body && !can_send_static_file_body_now(length, existing_stream)) {
+            const bool created_here =
+                (existing_stream == nullptr && conn().get_stream(stream_id) == nullptr);
+            auto stream = prepare_internal_static_stream(stream_id, existing_stream);
+            if (!stream) {
+                return false;
+            }
+            flush_static_response_batch();
+            header_block = with_pending_hpack_table_update(std::move(header_block));
+            if (!stream->send_encoded_headers_internal(
+                    std::move(header_block), false, true, nullptr, true)) {
+                if (created_here) {
+                    retire_stream_now(stream_id);
+                }
+                return false;
+            }
+            if (!stream->queue_data_for_send(body, true, nullptr)) {
+                if (!conn().is_closing() && stream->state() != Http2StreamState::Closed) {
+                    stream->send_rst_stream(Http2ErrorCode::kInternalError);
+                }
+                retire_stream_now(stream_id);
+                return true;
+            }
+            return true;
         }
 
         header_block = with_pending_hpack_table_update(std::move(header_block));
@@ -2613,18 +2790,19 @@ private:
         if (has_body && body) {
             append_static_file_shared_data_frames(stream_id, body);
         }
+        if (existing_stream) {
+            existing_stream->set_state(Http2StreamState::Closed);
+        }
         return true;
     }
 
     bool send_static_file_lookup(uint32_t stream_id,
                               std::string_view method,
-                              const H2StaticFileLookup& lookup) {
+                              const H2StaticFileLookup& lookup,
+                              const Http2Stream::ptr& existing_stream = nullptr) {
         const uintmax_t length = static_file_content_length(lookup);
         const bool has_body = method != "HEAD" && length > 0 &&
             lookup.status != 304 && lookup.status != 416;
-        if (has_body && !can_send_static_file_body_now(length)) {
-            return false;
-        }
         auto header_block = lookup.encoded_headers
             ? lookup.encoded_headers
             : encode_h2_static_file_headers(lookup.status, lookup.headers);
@@ -2638,29 +2816,29 @@ private:
                                          lookup.body,
                                          can_cache_full_body,
                                          can_cache_full_body ? lookup.body_cache_slot : nullptr,
-                                         lookup.file_path);
+                                         lookup.file_path,
+                                         existing_stream);
     }
 
     bool send_static_file_fast_lookup(uint32_t stream_id,
                                   std::string_view method,
-                                  const H2StaticFileFastLookup& lookup) {
+                                  H2StaticFileFastLookup&& lookup,
+                                  const Http2Stream::ptr& existing_stream = nullptr) {
         if (!lookup.encoded_headers) {
             return false;
         }
         const uintmax_t length = lookup.content_length;
         const bool has_body = method != "HEAD" && length > 0;
-        if (has_body && !can_send_static_file_body_now(length)) {
-            return false;
-        }
         return send_resolved_static_file(stream_id,
                                          has_body,
                                          0,
                                          length,
-                                         lookup.encoded_headers,
+                                         std::move(lookup.encoded_headers),
                                          lookup.body,
                                          lookup.body_cacheable,
                                          lookup.body_cache_slot,
-                                         lookup.file_path);
+                                         lookup.file_path,
+                                         existing_stream);
     }
 
     static HpackDecoder::RequestTargetView extract_request_target_view(
@@ -2687,7 +2865,8 @@ private:
                            std::string_view path,
                            std::string_view if_none_match,
                            std::string_view range,
-                           std::string_view if_range = {}) {
+                           std::string_view if_range = {},
+                           const Http2Stream::ptr& existing_stream = nullptr) {
         if (!is_static_file_method(method)) {
             return false;
         }
@@ -2703,7 +2882,8 @@ private:
         if (if_none_match.empty() && range.empty()) {
             auto fast_lookup = mount->cache->lookup_fast200(mounted_path);
             if (fast_lookup.has_value()) {
-                return send_static_file_fast_lookup(stream_id, method, *fast_lookup);
+                return send_static_file_fast_lookup(
+                    stream_id, method, std::move(*fast_lookup), existing_stream);
             }
         }
 
@@ -2713,7 +2893,7 @@ private:
             .range = std::string(range),
             .if_range = std::string(if_range),
         });
-        return send_static_file_lookup(stream_id, method, lookup);
+        return send_static_file_lookup(stream_id, method, lookup, existing_stream);
     }
 
     bool try_send_static_file(uint32_t stream_id,
@@ -2736,7 +2916,8 @@ private:
                                  request.path,
                                  request.get_header("if-none-match"),
                                  request.get_header("range"),
-                                 request.get_header("if-range"));
+                                 request.get_header("if-range"),
+                                 stream);
     }
 
     bool can_send_static_body_now(const H2StaticResponse& response,
@@ -2764,18 +2945,43 @@ private:
             return false;
         }
         const bool is_head = method == "HEAD";
-        if (!can_send_static_body_now(route->response, nullptr, is_head)) {
-            return false;
-        }
-
         auto payload = route->encoded_headers
             ? route->encoded_headers
             : encode_h2_static_response_headers(route->response);
         if (!payload || payload->size() > conn().peer_settings().max_header_list_size) {
             return false;
         }
-        payload = with_pending_hpack_table_update(std::move(payload));
         const bool headers_end_stream = is_head || route->response.body.empty();
+        if (!can_send_static_body_now(route->response, nullptr, is_head)) {
+            const bool created_here = (conn().get_stream(stream_id) == nullptr);
+            auto stream = prepare_internal_static_stream(stream_id);
+            if (!stream) {
+                return false;
+            }
+            flush_static_response_batch();
+            payload = with_pending_hpack_table_update(std::move(payload));
+            if (!stream->send_encoded_headers_internal(
+                    std::move(payload), headers_end_stream, true, nullptr, true)) {
+                if (created_here) {
+                    retire_stream_now(stream_id);
+                }
+                return false;
+            }
+            if (!headers_end_stream) {
+                auto body = route->shared_body
+                    ? route->shared_body
+                    : std::make_shared<const std::string>(route->response.body);
+                if (!stream->queue_data_for_send(std::move(body), true, nullptr)) {
+                    if (!conn().is_closing() && stream->state() != Http2StreamState::Closed) {
+                        stream->send_rst_stream(Http2ErrorCode::kInternalError);
+                    }
+                    retire_stream_now(stream_id);
+                }
+            }
+            return true;
+        }
+
+        payload = with_pending_hpack_table_update(std::move(payload));
         append_fragmented_static_headers(
             m_static_response_batch,
             stream_id,
@@ -2831,31 +3037,38 @@ private:
             return false;
         }
         const bool is_head = request.method == "HEAD";
-        if (!can_send_static_body_now(route->response, stream, is_head)) {
-            return false;
-        }
-
         auto header_block = route->encoded_headers
             ? route->encoded_headers
             : encode_h2_static_response_headers(route->response);
         if (!header_block || header_block->size() > conn().peer_settings().max_header_list_size) {
             return false;
         }
-        header_block = with_pending_hpack_table_update(std::move(header_block));
+        flush_static_response_batch();
         const bool headers_end_stream =
             is_head || route->response.body.empty();
-        if (headers_end_stream) {
-            stream->send_encoded_headers(std::move(header_block), true, true);
-        } else {
-            stream->send_encoded_headers_and_data(
-                std::move(header_block), route->response.body, true);
+        if (!can_send_static_body_now(route->response, stream, is_head)) {
+            prepare_internal_static_stream(stream->stream_id(), stream);
+        }
+        header_block = with_pending_hpack_table_update(std::move(header_block));
+        if (!stream->send_encoded_headers_internal(
+                std::move(header_block), headers_end_stream, true, nullptr, true)) {
+            return false;
+        }
+        if (!headers_end_stream) {
+            auto body = route->shared_body
+                ? route->shared_body
+                : std::make_shared<const std::string>(route->response.body);
+            if (!stream->queue_data_for_send(std::move(body), true, nullptr)) {
+                return false;
+            }
         }
         return true;
     }
 
     static bool are_decoded_request_headers_valid(
         const std::vector<Http2HeaderField>& fields,
-        bool initial_headers = true) noexcept {
+        bool initial_headers = true,
+        std::optional<size_t>* out_content_length = nullptr) noexcept {
         bool seen_regular = false;
         bool seen_method = false;
         bool seen_scheme = false;
@@ -2863,6 +3076,10 @@ private:
         bool seen_authority = false;
         bool seen_protocol = false;
         bool is_connect = false;
+        bool seen_host = false;
+        std::string_view authority_value;
+        std::string_view host_value;
+        std::optional<size_t> expected_content_length;
         for (const auto& field : fields) {
             if (!field.name.empty() && field.name.front() == ':') {
                 if (!initial_headers || seen_regular || !is_valid_http2_header_value(field.value)) {
@@ -2889,6 +3106,7 @@ private:
                         return false;
                     }
                     seen_authority = true;
+                    authority_value = field.value;
                 } else if (field.name == ":protocol") {
                     if (seen_protocol || field.value.empty()) {
                         return false;
@@ -2902,7 +3120,34 @@ private:
                 if (!is_valid_http2_regular_request_header(field.name, field.value)) {
                     return false;
                 }
+                if (field.name == "content-length") {
+                    if (!initial_headers) {
+                        return false;
+                    }
+                    const auto parsed_cl = detail::parse_strict_http2_content_length(field.value);
+                    if (!parsed_cl.has_value()) {
+                        return false;
+                    }
+                    if (expected_content_length.has_value() &&
+                        *expected_content_length != *parsed_cl) {
+                        return false;
+                    }
+                    expected_content_length = *parsed_cl;
+                } else if (field.name == "host") {
+                    if (!initial_headers || seen_host) {
+                        return false;
+                    }
+                    seen_host = true;
+                    host_value = field.value;
+                }
             }
+        }
+        if (seen_authority && seen_host &&
+            !detail::equals_ignore_case_ascii(authority_value, host_value)) {
+            return false;
+        }
+        if (out_content_length != nullptr) {
+            *out_content_length = expected_content_length;
         }
         if (!initial_headers) {
             return true;
@@ -2919,24 +3164,37 @@ private:
         return seen_scheme && seen_path;
     }
 
+    void fail_stream_with_rst(const Http2Stream::ptr& stream,
+                              Http2ErrorCode error,
+                              std::string_view debug_message) {
+        if (!stream) {
+            return;
+        }
+        const uint32_t stream_id = stream->stream_id();
+        if (conn().is_client() && !stream->has_go_away_error()) {
+            Http2GoAwayError err;
+            err.stream_id = stream_id;
+            err.last_stream_id = conn().last_peer_stream_id();
+            err.error_code = error;
+            err.retryable = (error == Http2ErrorCode::kRefusedStream);
+            err.debug.assign(debug_message.data(), debug_message.size());
+            stream->set_go_away_error(std::move(err));
+        }
+        stream->on_rst_stream_sent();
+        mark_stream_active(stream, Http2StreamEvent::Reset);
+        stream->close_frame_queue();
+        enqueue_rst_stream_action(stream_id, error);
+        retire_stream_now(stream_id);
+    }
+
     void complete_decoded_headers(const Http2Stream::ptr& stream, bool end_stream) {
         const bool initial_headers = !stream->is_end_headers_received();
         stream->set_end_headers_received();
         if (conn().is_client()) {
-            stream->consume_decoded_headers_as_response();
+            stream->consume_decoded_headers_as_response(end_stream);
             if (stream->has_invalid_response_headers()) {
-                Http2GoAwayError err;
-                err.stream_id = stream->stream_id();
-                err.last_stream_id = conn().last_peer_stream_id();
-                err.error_code = Http2ErrorCode::kProtocolError;
-                err.retryable = false;
-                err.debug = "invalid HTTP/2 response headers";
-                stream->set_go_away_error(std::move(err));
-                stream->on_rst_stream_sent();
-                mark_stream_active(stream, Http2StreamEvent::Reset);
-                stream->close_frame_queue();
-                enqueue_rst_stream_action(stream->stream_id(), Http2ErrorCode::kProtocolError);
-                retire_stream_now(stream->stream_id());
+                fail_stream_with_rst(
+                    stream, Http2ErrorCode::kProtocolError, "invalid HTTP/2 response headers");
                 return;
             }
             auto events = Http2StreamEvent::HeadersReady;
@@ -2948,8 +3206,15 @@ private:
             return;
         }
 
-        if ((!initial_headers && !end_stream) ||
-            !are_decoded_request_headers_valid(stream->decoded_headers(), initial_headers)) {
+        std::optional<size_t> parsed_cl;
+        const bool valid_headers =
+            (initial_headers || end_stream) &&
+            are_decoded_request_headers_valid(
+                stream->decoded_headers(), initial_headers, &parsed_cl) &&
+            !(initial_headers && end_stream && parsed_cl.has_value() && *parsed_cl != 0) &&
+            !(!initial_headers && stream->expected_request_content_length().has_value() &&
+              stream->received_request_data_bytes() != *stream->expected_request_content_length());
+        if (!valid_headers) {
             stream->on_rst_stream_sent();
             if (!initial_headers) {
                 mark_stream_active(stream, Http2StreamEvent::Reset);
@@ -2967,8 +3232,10 @@ private:
             events |= Http2StreamEvent::RequestComplete;
         }
         if (try_send_static_response(stream) || try_send_static_file(stream)) {
-            stream->close_frame_queue();
-            retire_stream_now(stream->stream_id());
+            if (stream->state() == Http2StreamState::Closed) {
+                stream->close_frame_queue();
+                retire_stream_now(stream->stream_id());
+            }
             return;
         }
         if (m_active_conn_mode) {
@@ -3017,9 +3284,14 @@ private:
     }
 
     void append_stream_data_and_mark_events(const Http2Stream::ptr& stream, Http2DataFrame* data) {
+        const bool steal_frame_data = m_active_conn_mode || !stream->is_frame_queue_enabled();
         if (conn().is_client()) {
-            stream->append_response_data(data->data());
-        } else if (m_active_conn_mode) {
+            if (steal_frame_data) {
+                stream->append_response_data(std::move(data->data()));
+            } else {
+                stream->append_response_data(data->data());
+            }
+        } else if (steal_frame_data) {
             stream->append_request_data(std::move(data->data()));
         } else {
             stream->append_request_data(data->data());
@@ -3049,7 +3321,10 @@ private:
         }
     }
 
-    Http2Stream::ptr accept_incoming_data(uint32_t stream_id, size_t data_size, bool end_stream) {
+    Http2Stream::ptr accept_incoming_data(uint32_t stream_id,
+                                          size_t flow_controlled_size,
+                                          size_t data_size,
+                                          bool end_stream) {
         if (stream_id == 0) {
             enqueue_goaway_action(Http2ErrorCode::kProtocolError);
             return nullptr;
@@ -3061,29 +3336,82 @@ private:
             return nullptr;
         }
 
-        if (data_size > static_cast<size_t>(std::max<int32_t>(conn().conn_recv_window(), 0))) {
+        if (flow_controlled_size > static_cast<size_t>(std::max<int32_t>(conn().conn_recv_window(), 0))) {
             enqueue_goaway_action(Http2ErrorCode::kFlowControlError);
             return nullptr;
         }
 
-        const auto data_size_delta = static_cast<int32_t>(data_size);
-        conn().adjust_conn_recv_window(-data_size_delta);
+        const auto flow_controlled_delta = static_cast<int32_t>(flow_controlled_size);
+        conn().adjust_conn_recv_window(-flow_controlled_delta);
 
         if (!stream || !stream->can_receive_data()) {
-            apply_conn_only_recv_window_update(data_size);
+            apply_conn_only_recv_window_update(flow_controlled_size);
             enqueue_rst_stream_action(stream_id, Http2ErrorCode::kStreamClosed);
             return nullptr;
         }
-        if (data_size > static_cast<size_t>(std::max<int32_t>(stream->recv_window(), 0))) {
-            apply_conn_only_recv_window_update(data_size);
+        if (flow_controlled_size > static_cast<size_t>(std::max<int32_t>(stream->recv_window(), 0))) {
+            apply_conn_only_recv_window_update(flow_controlled_size);
             enqueue_rst_stream_action(stream_id, Http2ErrorCode::kFlowControlError);
             return nullptr;
         }
 
+        if (conn().is_client() && !stream->has_final_response_headers()) {
+            apply_conn_only_recv_window_update(flow_controlled_size);
+            fail_stream_with_rst(
+                stream, Http2ErrorCode::kProtocolError, "DATA before HTTP/2 response headers");
+            return nullptr;
+        }
+
+        const size_t max_body = conn().runtime_config().max_body_size;
+        const size_t received_so_far = conn().is_client()
+            ? stream->received_response_data_bytes()
+            : stream->received_request_data_bytes();
+        if (max_body > 0 && (data_size > max_body || received_so_far > max_body - data_size)) {
+            apply_conn_only_recv_window_update(flow_controlled_size);
+            fail_stream_with_rst(
+                stream, Http2ErrorCode::kRefusedStream, "HTTP/2 body exceeds max_body_size");
+            return nullptr;
+        }
+
+        if (conn().is_client()) {
+            const bool bodyless = stream->is_outbound_head_request() ||
+                                  stream->response().status == 204 ||
+                                  stream->response().status == 304;
+            if (bodyless && data_size > 0) {
+                apply_conn_only_recv_window_update(flow_controlled_size);
+                fail_stream_with_rst(
+                    stream, Http2ErrorCode::kProtocolError, "unexpected DATA on bodyless HTTP/2 response");
+                return nullptr;
+            }
+            if (const auto expected = stream->expected_response_content_length(); expected.has_value()) {
+                if (data_size > *expected ||
+                    received_so_far > *expected - data_size ||
+                    (end_stream && received_so_far + data_size != *expected)) {
+                    apply_conn_only_recv_window_update(flow_controlled_size);
+                    fail_stream_with_rst(
+                        stream, Http2ErrorCode::kProtocolError, "HTTP/2 response content-length mismatch");
+                    return nullptr;
+                }
+            }
+        } else if (const auto expected = stream->expected_request_content_length(); expected.has_value()) {
+            if (data_size > *expected ||
+                received_so_far > *expected - data_size ||
+                (end_stream && received_so_far + data_size != *expected)) {
+                apply_conn_only_recv_window_update(flow_controlled_size);
+                fail_stream_with_rst(
+                    stream, Http2ErrorCode::kProtocolError, "HTTP/2 request content-length mismatch");
+                return nullptr;
+            }
+        }
+
         stream->on_data_received(end_stream);
-        stream->adjust_recv_window(-data_size_delta);
-        apply_recv_window_update(stream, stream_id, data_size);
+        stream->adjust_recv_window(-flow_controlled_delta);
+        apply_recv_window_update(stream, stream_id, flow_controlled_size);
         return stream;
+    }
+
+    Http2Stream::ptr accept_incoming_data(uint32_t stream_id, size_t data_size, bool end_stream) {
+        return accept_incoming_data(stream_id, data_size, data_size, end_stream);
     }
 
     std::expected<Http2Frame::uptr, Http2ErrorCode> materialize_frame_view(
@@ -3157,7 +3485,10 @@ private:
                     return true;
                 }
 
-                if (!conn().is_client() && !are_decoded_request_headers_valid(*fields)) {
+                std::optional<size_t> parsed_cl;
+                if (!conn().is_client() &&
+                    (!are_decoded_request_headers_valid(*fields, true, &parsed_cl) ||
+                     (end_stream && parsed_cl.has_value() && *parsed_cl != 0))) {
                     conn().set_last_peer_stream_id(stream_id);
                     enqueue_rst_stream_action(stream_id, Http2ErrorCode::kProtocolError);
                     return true;
@@ -3388,7 +3719,8 @@ private:
         auto* data = frame->as_data();
         const size_t flow_controlled_bytes =
             std::max<size_t>(frame->header().length, data->flow_controlled_length());
-        auto stream = accept_incoming_data(stream_id, flow_controlled_bytes, data->is_end_stream());
+        auto stream = accept_incoming_data(
+            stream_id, flow_controlled_bytes, data->data().size(), data->is_end_stream());
         if (!stream) {
             return;
         }
@@ -3435,6 +3767,20 @@ private:
             return;
         }
 
+        if (conn().is_client() && !stream->is_response_completed() && !stream->has_go_away_error()) {
+            const auto rst_code = frame && frame->as_rst_stream()
+                ? frame->as_rst_stream()->error_code()
+                : Http2ErrorCode::kStreamClosed;
+            Http2GoAwayError err;
+            err.stream_id = stream_id;
+            err.last_stream_id = conn().last_peer_stream_id();
+            err.error_code = (rst_code != Http2ErrorCode::kNoError)
+                ? rst_code
+                : Http2ErrorCode::kStreamClosed;
+            err.retryable = (rst_code == Http2ErrorCode::kRefusedStream);
+            err.debug = "peer RST_STREAM";
+            stream->set_go_away_error(std::move(err));
+        }
         stream->on_rst_stream_received();
         mark_stream_active(stream, Http2StreamEvent::Reset);
         push_stream_frame_if_needed(stream, std::move(frame));
@@ -3661,7 +4007,7 @@ private:
     }
 
     void mark_stream_active(const Http2Stream::ptr& stream, Http2StreamEvent events) {
-        if (!m_active_conn_mode) {
+        if (!m_active_conn_mode || !stream || stream->m_internal_static) {
             return;
         }
         m_active_batch.mark(stream, events);
@@ -3697,10 +4043,8 @@ private:
     }
 
     void push_stream_frame_if_needed(const Http2Stream::ptr& stream, Http2Frame::uptr frame) {
-        if (!stream || stream->is_frame_queue_closed()) {
-            return;
-        }
-        if (m_active_conn_mode) {
+        if (!stream || stream->is_frame_queue_closed() ||
+            m_active_conn_mode || !stream->is_frame_queue_enabled()) {
             return;
         }
         stream->push_frame(std::move(frame));
@@ -3767,7 +4111,9 @@ private:
                          conn().peer_settings().max_header_list_size,
                          std::move(on_enqueue),
                          m_io_owner);
-        if ((m_active_conn_mode && !conn().is_client()) || conn().is_client()) {
+        if ((m_active_conn_mode && !conn().is_client()) ||
+            conn().is_client() ||
+            stream->m_internal_static) {
             stream->set_retire_callback([this](uint32_t stream_id) {
                 enqueue_retire_stream(stream_id);
             });
@@ -3783,19 +4129,36 @@ private:
         m_hot_stream = stream;
     }
 
+    size_t count_open_local_streams() {
+        const uint32_t local_parity = conn().is_client() ? 1u : 0u;
+        size_t open_local = 0;
+        conn().for_each_stream([&](uint32_t id, const Http2Stream::ptr& s) {
+            if (!s || (id & 1u) != local_parity) {
+                return;
+            }
+            const auto st = s->state();
+            if (st == Http2StreamState::Idle ||
+                st == Http2StreamState::Open ||
+                st == Http2StreamState::HalfClosedLocal ||
+                st == Http2StreamState::HalfClosedRemote) {
+                ++open_local;
+            }
+        });
+        return open_local;
+    }
+
     void clear_hot_stream(uint32_t stream_id) {
         if (m_hot_stream && m_hot_stream->stream_id() == stream_id) {
             m_hot_stream.reset();
         }
     }
 
-    Http2ConnImpl<SocketType, Strategy>* m_conn_ptr;
+    Http2ConnImpl<SocketType>* m_conn_ptr;
     galay::kernel::Scheduler* m_io_owner;
     bool m_started = false;
     bool m_running;
     galay::kernel::AsyncWaiter<void> m_stop_waiter;
     galay::kernel::AsyncWaiter<void> m_shutdown_waiter;
-    galay::kernel::AsyncWaiter<void> m_writer_ready;
     galay::kernel::AsyncWaiter<void> m_writer_done;
     galay::kernel::AsyncWaiter<void> m_monitor_done;
     galay::kernel::AsyncWaiter<void> m_monitor_wake;
@@ -3803,6 +4166,8 @@ private:
     std::atomic<int> m_active_handlers{0};
     std::atomic<bool> m_draining_handlers{false};
     galay::kernel::AsyncWaiter<void> m_handler_waiter;
+    bool m_active_conn_handler_scheduled = false;
+    galay::kernel::AsyncWaiter<void> m_active_conn_handler_done;
     Http2Stream::ptr m_hot_stream;
     Http2Stream::ptr m_initial_upgrade_stream;
     bool m_reject_new_streams = false;

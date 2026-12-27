@@ -10,13 +10,11 @@
 
 #include "console_sink.h"
 
-#include "log_level.h"
+#include "log_format_utils.h"
 
 #include <galay/thirdparty/concurrentqueue/moodycamel/concurrentqueue.h>
 
-#include <array>
 #include <atomic>
-#include <charconv>
 #include <iostream>
 #include <string>
 #include <thread>
@@ -45,38 +43,6 @@ public:
     ConsoleStreamGuard& operator=(const ConsoleStreamGuard&) = delete;
 };
 
-void append_escaped_log_text(std::string& out, std::string_view text) {
-    static constexpr char kHex[] = "0123456789abcdef";
-    for (const unsigned char ch : text) {
-        switch (ch) {
-        case '"':
-            out.append("\\\"");
-            break;
-        case '\\':
-            out.append("\\\\");
-            break;
-        case '\n':
-            out.append("\\n");
-            break;
-        case '\r':
-            out.append("\\r");
-            break;
-        case '\t':
-            out.append("\\t");
-            break;
-        default:
-            if (ch < 0x20) {
-                out.append("\\x");
-                out.push_back(kHex[ch >> 4U]);
-                out.push_back(kHex[ch & 0x0FU]);
-            } else {
-                out.push_back(static_cast<char>(ch));
-            }
-            break;
-        }
-    }
-}
-
 } // namespace
 
 ConsoleSink::ConsoleSink(std::ostream& out)
@@ -91,32 +57,7 @@ void ConsoleSink::write(const LogRecord& record) {
     if (m_out == nullptr) {
         return;
     }
-    const std::string_view file_sv = record.source.file != nullptr
-        ? std::string_view(record.source.file)
-        : std::string_view{};
-    std::string line;
-    line.reserve(96 + file_sv.size() + record.message.size());
-    line.append("level=");
-    line.append(log_level_name(record.level));
-    if (record.context.has_value()) {
-        const auto trace_hex = record.context->trace_id().to_hex_array();
-        const auto span_hex = record.context->span_id().to_hex_array();
-        line.append(" trace_id=");
-        line.append(trace_hex.data(), trace_hex.size());
-        line.append(" span_id=");
-        line.append(span_hex.data(), span_hex.size());
-    }
-    line.append(" file=");
-    append_escaped_log_text(line, file_sv);
-    line.push_back(':');
-    std::array<char, 16> line_buf{};
-    auto [end, err] = std::to_chars(line_buf.data(), line_buf.data() + line_buf.size(), record.source.line);
-    if (err == std::errc{}) {
-        line.append(line_buf.data(), static_cast<std::size_t>(end - line_buf.data()));
-    }
-    line.append(" msg=\"");
-    append_escaped_log_text(line, record.message);
-    line.append("\"\n");
+    const std::string line = detail::format_log_record(record, true);
     ConsoleStreamGuard guard;
     m_out->write(line.data(), static_cast<std::streamsize>(line.size()));
 }

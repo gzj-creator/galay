@@ -27,6 +27,7 @@
 #include <galay/cpp/galay-utils/buffer/ring_buffer.hpp>
 
 using namespace galay::websocket;
+using galay::async::AsyncTcpSocket;
 
 namespace {
 
@@ -399,6 +400,56 @@ void test_protocol_errors()
         const auto second_res = second.take_result();
         check(!second_res.has_value() && second_res.error().code() == kWsMaskRequired,
               "second call must surface kWsMaskRequired");
+    }
+    // R1-34: get_frames() must validate Close payload (1-byte, wire-forbidden codes, invalid UTF-8 reason)
+    // and deliver preceding valid frames in the batch before surfacing the Close error!
+    {
+        WsReaderSetting setting;
+        Ring ring(1024);
+        write_all(ring, encode_masked(WsOpcode::Close, std::string("X")));
+        galay::websocket::detail::WsFramesReadState one_byte(
+            ring, setting, true, [](const WsFrameView&) {});
+        check(one_byte.parse_from_buffer(), "1-byte Close in get_frames must fail");
+        const auto r1 = one_byte.take_result();
+        check(!r1.has_value() && r1.error().code() == kWsInvalidPayloadLength,
+              "1-byte Close in get_frames must report kWsInvalidPayloadLength");
+    }
+    for (uint16_t bad_code : {uint16_t{999}, uint16_t{1005}, uint16_t{1006}, uint16_t{1015}}) {
+        WsReaderSetting setting;
+        Ring ring(1024);
+        std::string close_payload(2, '\0');
+        close_payload[0] = static_cast<char>((bad_code >> 8) & 0xFF);
+        close_payload[1] = static_cast<char>(bad_code & 0xFF);
+        write_all(ring,
+                  encode_masked(WsOpcode::Text, "before-bad-close") +
+                      encode_masked(WsOpcode::Close, close_payload));
+
+        std::vector<std::string> got;
+        galay::websocket::detail::WsFramesReadState batch1(
+            ring, setting, true, [&](const WsFrameView& v) { got.emplace_back(v.payload); });
+        check(batch1.parse_from_buffer(), "batch with trailing bad Close must deliver valid frame first");
+        const auto b1 = batch1.take_result();
+        check(b1.has_value() && *b1 == 1 && got.size() == 1 && got[0] == "before-bad-close",
+              "preceding valid frame before bad Close must deliver intact");
+
+        galay::websocket::detail::WsFramesReadState batch2(
+            ring, setting, true, [](const WsFrameView&) {});
+        check(batch2.parse_from_buffer(), "second get_frames call must fail on untouched bad Close");
+        const auto b2 = batch2.take_result();
+        check(!b2.has_value() && b2.error().code() == kWsInvalidCloseCode,
+              "forbidden Close code in get_frames must report kWsInvalidCloseCode");
+    }
+    {
+        WsReaderSetting setting;
+        Ring ring(1024);
+        std::string bad_reason("\x03\xE8\xFF\xFE", 4); // code 1000 + invalid UTF-8
+        write_all(ring, encode_masked(WsOpcode::Close, bad_reason));
+        galay::websocket::detail::WsFramesReadState bad_utf8(
+            ring, setting, true, [](const WsFrameView&) {});
+        check(bad_utf8.parse_from_buffer(), "invalid UTF-8 Close reason in get_frames must fail");
+        const auto ru = bad_utf8.take_result();
+        check(!ru.has_value() && ru.error().code() == kWsInvalidUtf8,
+              "invalid UTF-8 Close reason in get_frames must report kWsInvalidUtf8");
     }
 }
 

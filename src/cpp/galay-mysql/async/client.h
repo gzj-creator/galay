@@ -16,6 +16,7 @@
 
 #include "../../galay-kernel/async/async_dns.h"
 #include "../../galay-kernel/async/async_tcp.h"
+#include "../../galay-kernel/async/async_waiter.h"
 #include "../../galay-kernel/core/awaitable.h"
 #include "../../galay-kernel/core/io_scheduler.hpp"
 #include "../../galay-kernel/core/task.h"
@@ -25,10 +26,12 @@
 #include "../../galay-utils/buffer/ring_buffer.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <coroutine>
 #include <expected>
 #include <functional>
 #include <memory>
+#include <new>
 #include <optional>
 #include <span>
 #include <string>
@@ -53,34 +56,28 @@ using galay::kernel::Host;
 using galay::kernel::IOError;
 using galay::kernel::IPType;
 using galay::kernel::Task;
-using galay::utils::RingBufferBackendStrategy;
 using galay::utils::RingBuffer;
+using MysqlRingBuffer = RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>;
 
 using MysqlResult = std::expected<MysqlResultSet, MysqlError>;
 using MysqlVoidResult = std::expected<void, MysqlError>;
 
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 class AsyncMysqlClient;
 
 namespace details
 {
-template<RingBufferBackendStrategy Strategy> class MysqlConnectAwaitable;
-template<RingBufferBackendStrategy Strategy> class MysqlQueryAwaitable;
-template<RingBufferBackendStrategy Strategy> class MysqlPrepareAwaitable;
-template<RingBufferBackendStrategy Strategy> class MysqlStmtExecuteAwaitable;
-template<RingBufferBackendStrategy Strategy> class MysqlPipelineAwaitable;
+class MysqlConnectAwaitable;
+class MysqlQueryAwaitable;
+class MysqlPrepareAwaitable;
+class MysqlStmtExecuteAwaitable;
+class MysqlPipelineAwaitable;
 } // namespace details
 
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
-using MysqlConnectAwaitable = details::MysqlConnectAwaitable<Strategy>;
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
-using MysqlQueryAwaitable = details::MysqlQueryAwaitable<Strategy>;
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
-using MysqlPrepareAwaitable = details::MysqlPrepareAwaitable<Strategy>;
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
-using MysqlStmtExecuteAwaitable = details::MysqlStmtExecuteAwaitable<Strategy>;
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
-using MysqlPipelineAwaitable = details::MysqlPipelineAwaitable<Strategy>;
+using MysqlConnectAwaitable = details::MysqlConnectAwaitable;
+using MysqlQueryAwaitable = details::MysqlQueryAwaitable;
+using MysqlPrepareAwaitable = details::MysqlPrepareAwaitable;
+using MysqlStmtExecuteAwaitable = details::MysqlStmtExecuteAwaitable;
+using MysqlPipelineAwaitable = details::MysqlPipelineAwaitable;
 
 /**
  * @brief 异步MySQL客户端构建器
@@ -136,7 +133,7 @@ public:
         return *this;
     }
 
-    AsyncMysqlClient<> build() const;
+    AsyncMysqlClient build() const;
 
     AsyncMysqlConfig build_config() const
     {
@@ -150,15 +147,15 @@ private:
 
 // ======================== AsyncMysqlClient ========================
 
-template<RingBufferBackendStrategy Strategy>
 class AsyncMysqlClient
 {
 public:
-    using ConnectAwaitable = details::MysqlConnectAwaitable<Strategy>;
-    using QueryAwaitable = details::MysqlQueryAwaitable<Strategy>;
-    using PrepareAwaitable = details::MysqlPrepareAwaitable<Strategy>;
-    using StmtExecuteAwaitable = details::MysqlStmtExecuteAwaitable<Strategy>;
-    using PipelineAwaitable = details::MysqlPipelineAwaitable<Strategy>;
+    using RingBufferType = MysqlRingBuffer;
+    using ConnectAwaitable = details::MysqlConnectAwaitable;
+    using QueryAwaitable = details::MysqlQueryAwaitable;
+    using PrepareAwaitable = details::MysqlPrepareAwaitable;
+    using StmtExecuteAwaitable = details::MysqlStmtExecuteAwaitable;
+    using PipelineAwaitable = details::MysqlPipelineAwaitable;
     using RowViewCallback = std::function<void(std::span<const std::optional<std::string_view>>)>;
 
     AsyncMysqlClient(IOScheduler* scheduler,
@@ -174,56 +171,209 @@ public:
 
     // ======================== 连接 ========================
 
-    MysqlConnectAwaitable<Strategy> connect(MysqlConfig config);
+    MysqlConnectAwaitable connect(MysqlConfig config);
 
-    MysqlConnectAwaitable<Strategy> connect(std::string_view host, uint16_t port,
+    MysqlConnectAwaitable connect(std::string_view host, uint16_t port,
                                             std::string_view user, std::string_view password,
                                             std::string_view database = "");
 
     // ======================== 查询 ========================
 
-    MysqlQueryAwaitable<Strategy> query(std::string_view sql);
-    MysqlQueryAwaitable<Strategy> query_view(std::string_view sql, RowViewCallback on_row);
+    MysqlQueryAwaitable query(std::string_view sql);
+    MysqlQueryAwaitable query_view(std::string_view sql, RowViewCallback on_row);
 
-    MysqlPipelineAwaitable<Strategy> batch(std::span<const protocol::MysqlCommandView> commands);
-    MysqlPipelineAwaitable<Strategy> pipeline(std::span<const std::string_view> sqls);
+    MysqlPipelineAwaitable batch(std::span<const protocol::MysqlCommandView> commands);
+    MysqlPipelineAwaitable pipeline(std::span<const std::string_view> sqls);
 
     // ======================== 预处理语句 ========================
 
-    MysqlPrepareAwaitable<Strategy> prepare(std::string_view sql);
+    MysqlPrepareAwaitable prepare(std::string_view sql);
 
-    MysqlStmtExecuteAwaitable<Strategy> stmt_execute(uint32_t stmt_id,
+    MysqlStmtExecuteAwaitable stmt_execute(uint32_t stmt_id,
                                                      std::span<const std::optional<std::string>> params,
                                                      std::span<const uint8_t> param_types = {});
 
-    MysqlStmtExecuteAwaitable<Strategy> stmt_execute(uint32_t stmt_id,
+    MysqlStmtExecuteAwaitable stmt_execute(uint32_t stmt_id,
                                                      std::span<const std::optional<std::string_view>> params,
                                                      std::span<const uint8_t> param_types = {});
 
-    MysqlQueryAwaitable<Strategy> stmt_close(uint32_t stmt_id);
+    MysqlQueryAwaitable stmt_close(uint32_t stmt_id);
 
     // ======================== 事务 ========================
 
-    MysqlQueryAwaitable<Strategy> begin_transaction();
-    MysqlQueryAwaitable<Strategy> commit();
-    MysqlQueryAwaitable<Strategy> rollback();
+    MysqlQueryAwaitable begin_transaction();
+    MysqlQueryAwaitable commit();
+    MysqlQueryAwaitable rollback();
 
     // ======================== 工具命令 ========================
 
-    MysqlQueryAwaitable<Strategy> ping();
-    MysqlQueryAwaitable<Strategy> reset_connection();
-    MysqlQueryAwaitable<Strategy> use_database(std::string_view database);
+    MysqlQueryAwaitable ping();
+    MysqlQueryAwaitable reset_connection();
+    MysqlQueryAwaitable use_database(std::string_view database);
 
     // ======================== 连接管理 ========================
 
-    auto close()
+    class CloseAwaitable
+        : public galay::kernel::TimeoutMethods<CloseAwaitable>
     {
-        set_closed(true);
-        m_socket_used = false;
-        if (!has_in_flight_io()) {
-            clear_tls();
+    public:
+        using CloseResult = std::expected<void, IOError>;
+
+        explicit CloseAwaitable(AsyncMysqlClient* client) noexcept
+            : m_client(client)
+        {
         }
-        return m_socket.close();
+
+        CloseAwaitable(const CloseAwaitable&) = delete;
+        CloseAwaitable& operator=(const CloseAwaitable&) = delete;
+        CloseAwaitable(CloseAwaitable&& other) noexcept
+            : m_client(std::exchange(other.m_client, nullptr))
+            , m_waiter(std::move(other.m_waiter))
+            , m_waitable(std::move(other.m_waitable))
+            , m_timeout_timer(std::move(other.m_timeout_timer))
+            , m_result(std::move(other.m_result))
+            , m_timed_out(std::exchange(other.m_timed_out, false))
+        {
+        }
+
+        CloseAwaitable& operator=(CloseAwaitable&& other) noexcept
+        {
+            if (this != &other) {
+                m_client = std::exchange(other.m_client, nullptr);
+                m_waiter = std::move(other.m_waiter);
+                m_waitable = std::move(other.m_waitable);
+                m_timeout_timer = std::move(other.m_timeout_timer);
+                m_result = std::move(other.m_result);
+                m_timed_out = std::exchange(other.m_timed_out, false);
+            }
+            return *this;
+        }
+
+        ~CloseAwaitable() noexcept = default;
+
+        bool await_ready() const noexcept { return m_timed_out; }
+
+        template <typename Promise>
+        bool await_suspend(std::coroutine_handle<Promise> handle) noexcept
+        {
+            if (m_timed_out) {
+                m_timeout_timer.reset();
+                m_result = std::unexpected(IOError(galay::kernel::kTimeout, 0));
+                return false;
+            }
+            if (m_client == nullptr) {
+                if (m_timeout_timer != nullptr) {
+                    (void)m_timeout_timer->try_complete_operation();
+                    m_timeout_timer.reset();
+                }
+                m_result = std::unexpected(IOError(galay::kernel::kClosed, 0));
+                return false;
+            }
+
+            IOScheduler* owner = m_client->resolve_owner_scheduler();
+            auto* cur = galay::kernel::detail::current_scheduler();
+            if (owner != nullptr &&
+                cur == static_cast<const galay::kernel::Scheduler*>(owner)) {
+                m_result = m_client->close_on_owner(owner);
+                if (m_timeout_timer != nullptr) {
+                    (void)m_timeout_timer->try_complete_operation();
+                    m_timeout_timer.reset();
+                }
+                return false;
+            }
+            if (owner == nullptr) {
+                if (cur != nullptr && cur->type() == galay::kernel::kIOScheduler) {
+                    m_result = m_client->close_on_owner(static_cast<IOScheduler*>(cur));
+                } else {
+                    m_result = m_client->close_inline_stopped();
+                }
+                if (m_timeout_timer != nullptr) {
+                    (void)m_timeout_timer->try_complete_operation();
+                    m_timeout_timer.reset();
+                }
+                return false;
+            }
+
+            m_waiter = create_waiter();
+            auto close_on_owner_task =
+                [](AsyncMysqlClient* client,
+                   IOScheduler* target,
+                   std::shared_ptr<Waiter> waiter) -> galay::kernel::Task<void> {
+                auto res = client->close_on_owner(target);
+                (void)waiter->notify(std::move(res));
+                co_return;
+            };
+            if (m_waiter == nullptr ||
+                !owner->schedule_resume(
+                    galay::kernel::detail::TaskAccess::detach_task(
+                        close_on_owner_task(m_client, owner, m_waiter)))) {
+                m_waiter.reset();
+                m_result = m_client->close_inline_stopped();
+                if (m_timeout_timer != nullptr) {
+                    (void)m_timeout_timer->try_complete_operation();
+                    m_timeout_timer.reset();
+                }
+                return false;
+            }
+
+            m_waitable.emplace(m_waiter->wait());
+            if (m_timeout_timer != nullptr) {
+                m_waitable->bind_timeout_timer(m_timeout_timer);
+                m_timeout_timer.reset();
+            }
+            return m_waitable->await_suspend(handle);
+        }
+
+        CloseResult await_resume() noexcept
+        {
+            m_timeout_timer.reset();
+            if (m_timed_out) {
+                return std::unexpected(IOError(galay::kernel::kTimeout, 0));
+            }
+            if (m_waitable.has_value()) {
+                auto outer = m_waitable->await_resume();
+                if (!outer.has_value()) {
+                    return std::unexpected(outer.error());
+                }
+                return std::move(*outer);
+            }
+            return std::move(m_result);
+        }
+
+        void bind_timeout_timer(const galay::kernel::TimeoutTimer::ptr& timer) noexcept
+        {
+            m_timeout_timer = timer;
+        }
+
+        void mark_timeout() noexcept
+        {
+            m_timed_out = true;
+            m_timeout_timer.reset();
+            if (m_waitable.has_value()) {
+                m_waitable->mark_timeout();
+            }
+        }
+
+    private:
+        using Waiter = galay::kernel::AsyncWaiter<CloseResult>;
+        using Waitable = galay::kernel::AsyncWaiterAwaitable<CloseResult>;
+
+        static std::shared_ptr<Waiter> create_waiter() noexcept
+        {
+            return std::shared_ptr<Waiter>(new (std::nothrow) Waiter());
+        }
+
+        AsyncMysqlClient* m_client = nullptr;
+        std::shared_ptr<Waiter> m_waiter;
+        std::optional<Waitable> m_waitable;
+        galay::kernel::TimeoutTimer::ptr m_timeout_timer{};
+        CloseResult m_result{};
+        bool m_timed_out = false;
+    };
+
+    CloseAwaitable close() noexcept
+    {
+        return CloseAwaitable(this);
     }
 
     [[nodiscard]] bool has_in_flight_io() noexcept;
@@ -236,7 +386,7 @@ public:
      */
     void set_closed(bool closed) noexcept
     {
-        m_is_closed = closed;
+        m_is_closed.store(closed, std::memory_order_release);
         if (closed) {
             m_in_transaction = false;
             m_status_flags = protocol::SERVER_STATUS_AUTOCOMMIT;
@@ -283,8 +433,8 @@ public:
     // ======================== 内部访问 ========================
 
     AsyncTcpSocket& socket() { return m_socket; }
-    RingBuffer<Strategy, std::dynamic_extent>& ring_buffer() { return m_ring_buffer; }
-    const RingBuffer<Strategy, std::dynamic_extent>& ring_buffer() const { return m_ring_buffer; }
+    MysqlRingBuffer& ring_buffer() { return m_ring_buffer; }
+    const MysqlRingBuffer& ring_buffer() const { return m_ring_buffer; }
     protocol::MysqlParser& parser() { return m_parser; }
     protocol::MysqlEncoder& encoder() { return m_encoder; }
     std::string& parse_scratch() noexcept { return m_parse_scratch; }
@@ -335,6 +485,13 @@ public:
     [[nodiscard]] IOScheduler* scheduler() const noexcept { return m_scheduler; }
     void ensure_socket_for_ip_type(IPType ip_type, bool force_recreate);
 
+private:
+    [[nodiscard]] IOScheduler* resolve_owner_scheduler() noexcept;
+    std::expected<void, IOError> close_on_owner(IOScheduler* owner) noexcept;
+    std::expected<void, IOError> close_inline_stopped() noexcept;
+
+public:
+
     struct InboundLargeFrameAccess
     {
         static std::string& buf(AsyncMysqlClient& c) noexcept { return c.m_large_frame_buf; }
@@ -346,16 +503,16 @@ public:
     };
 
 private:
-    friend class details::MysqlConnectAwaitable<Strategy>;
-    friend class details::MysqlQueryAwaitable<Strategy>;
-    friend class details::MysqlPrepareAwaitable<Strategy>;
-    friend class details::MysqlStmtExecuteAwaitable<Strategy>;
-    friend class details::MysqlPipelineAwaitable<Strategy>;
+    friend class details::MysqlConnectAwaitable;
+    friend class details::MysqlQueryAwaitable;
+    friend class details::MysqlPrepareAwaitable;
+    friend class details::MysqlStmtExecuteAwaitable;
+    friend class details::MysqlPipelineAwaitable;
 
     AsyncTcpSocket m_socket;
     IOScheduler* m_scheduler;
     AsyncMysqlConfig m_config;
-    RingBuffer<Strategy, std::dynamic_extent> m_ring_buffer;
+    MysqlRingBuffer m_ring_buffer;
     std::string m_parse_scratch;
     std::string m_large_frame_buf;
     std::vector<std::optional<std::string_view>> m_row_view_scratch;
@@ -373,12 +530,12 @@ private:
     bool m_large_frame_ready = false;
     bool m_socket_used = false;
     bool m_in_transaction = false;
-    bool m_is_closed = false;
+    std::atomic<bool> m_is_closed{false};
 };
 
-inline galay::mysql::AsyncMysqlClient<> galay::mysql::AsyncMysqlClientBuilder::build() const
+inline galay::mysql::AsyncMysqlClient galay::mysql::AsyncMysqlClientBuilder::build() const
 {
-    return AsyncMysqlClient<>(m_scheduler, m_config);
+    return AsyncMysqlClient(m_scheduler, m_config);
 }
 
 } // namespace galay::mysql
@@ -391,11 +548,10 @@ namespace galay::mysql
 /**
  * @brief 异步 MySQL 事务守卫（跟踪活跃事务状态并支持幂等回滚）
  */
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 class MysqlTransactionGuard
 {
 public:
-    explicit MysqlTransactionGuard(AsyncMysqlClient<Strategy>& client) noexcept
+    explicit MysqlTransactionGuard(AsyncMysqlClient& client) noexcept
         : m_client(&client)
     {
     }
@@ -491,7 +647,7 @@ public:
     }
 
 private:
-    AsyncMysqlClient<Strategy>* m_client = nullptr;
+    AsyncMysqlClient* m_client = nullptr;
     bool m_active = false;
 };
 
@@ -509,15 +665,15 @@ struct MysqlTxTaskResult<galay::kernel::Task<T>>
 /**
  * @brief 异步作用域事务组合器（取消安全：中途销毁协程自动通过守卫关闭脏连接）
  */
-template<RingBufferBackendStrategy Strategy, typename Fn>
-auto with_transaction(AsyncMysqlClient<Strategy>& client, Fn fn)
+template<typename Fn>
+auto with_transaction(AsyncMysqlClient& client, Fn fn)
     -> galay::kernel::Task<typename detail::MysqlTxTaskResult<
-        std::remove_cvref_t<std::invoke_result_t<Fn&, AsyncMysqlClient<Strategy>&>>>::type>
+        std::remove_cvref_t<std::invoke_result_t<Fn&, AsyncMysqlClient&>>>::type>
 {
     using ResultT = typename detail::MysqlTxTaskResult<
-        std::remove_cvref_t<std::invoke_result_t<Fn&, AsyncMysqlClient<Strategy>&>>>::type;
+        std::remove_cvref_t<std::invoke_result_t<Fn&, AsyncMysqlClient&>>>::type;
 
-    MysqlTransactionGuard<Strategy> guard(client);
+    MysqlTransactionGuard guard(client);
     auto began = co_await guard.begin();
     if (!began) {
         co_return std::unexpected(MysqlError(MysqlErrorType::kTransaction, "BEGIN task failed"));

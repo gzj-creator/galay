@@ -272,6 +272,10 @@ MysqlVoidResult MysqlClient::connect(const MysqlConfig& config)
             MysqlErrorType::kConnection,
             "Synchronous MysqlClient does not support TLS; use AsyncMysqlClient or set ssl_mode = MysqlSslMode::kDisable"));
     }
+    const auto charset_id = protocol::resolve_charset_id(config.charset);
+    if (!charset_id) {
+        return std::unexpected(charset_id.error());
+    }
 
     m_max_packet_size = config.max_packet_size > 0
         ? config.max_packet_size
@@ -338,7 +342,7 @@ MysqlVoidResult MysqlClient::connect(const MysqlConfig& config)
     resp.max_packet_size = m_max_packet_size > 0xFFFFFFFFULL
         ? 0xFFFFFFFFU
         : static_cast<uint32_t>(m_max_packet_size);
-    resp.character_set = protocol::CHARSET_UTF8MB4_GENERAL_CI;
+    resp.character_set = *charset_id;
     resp.username = config.username;
     resp.database = config.database;
     resp.auth_plugin_name = hs->auth_plugin_name;

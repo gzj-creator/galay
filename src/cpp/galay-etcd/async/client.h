@@ -62,11 +62,13 @@ class KeepAliveAwaitable;
 class RevokeLeaseAwaitable;
 class PipelineAwaitable;
 struct AsyncEtcdClientPoolState;
-struct EndpointAsyncClientSlot;
+template <typename ClientType>
+struct EtcdEndpointClientSlot;
 struct EtcdWatchDrainState;
 struct EtcdWatchWorkerState;
 struct EtcdWatchRegistry;
 struct SharedEtcdAuthTokenState;
+struct SharedEtcdWatchStats;
 struct EtcdClientSharedConfig;
 struct AsyncConnectWaitState;
 struct AsyncPostAuthWaitState;
@@ -183,10 +185,7 @@ public:
     PipelineAwaitable pipeline(std::span<const PipelineOp> operations);
     PipelineAwaitable pipeline(std::vector<PipelineOp> operations);
 
-    [[nodiscard]] EtcdClientStats get_stats() const
-    {
-        return m_stats;
-    }
+    [[nodiscard]] EtcdClientStats get_stats() const;
 
     EtcdBoolResult watch(const std::string& key, WatchTaskHandler handler);
     EtcdBoolResult watch(const std::string& key, EtcdWatchOptions options, WatchTaskHandler handler);
@@ -218,8 +217,7 @@ private:
     [[nodiscard]] EtcdBoolResult current_bool_result() const;
     std::expected<std::string, EtcdError> resume_post_or_current(
         PostJsonAwaitable* post_awaitable);
-    [[nodiscard]] std::string current_auth_token() const;
-    void store_auth_token(std::string token);
+    [[nodiscard]] std::string_view static_auth_token_view() const noexcept;
     [[nodiscard]] bool needs_password_auth_flow() const noexcept;
     [[nodiscard]] std::string build_serialized_post_request(std::string_view api_path,
                                                             std::string_view body) const;
@@ -232,10 +230,6 @@ private:
         std::optional<std::chrono::milliseconds> timeout,
         std::shared_ptr<details::AsyncPostAuthWaitState>& out_state);
 
-    PostJsonAwaitable post_json_internal(
-        const std::string& api_path,
-        const std::string& body,
-        std::optional<std::chrono::milliseconds> force_timeout = std::nullopt);
     EtcdBoolResult start_watch_worker(const std::string& key,
                                       EtcdWatchOptions options,
                                       std::function<void(EtcdWatchResponse)> dispatch);
@@ -253,9 +247,8 @@ private:
     std::string m_api_prefix;                                              ///< API 路径前缀
     std::string m_host_header;                                             ///< HTTP Host 头
     std::string m_endpoint_host;                                           ///< 端点主机名
-    std::string m_serialized_request_prefix;                               ///< 序列化请求前缀缓存
-    std::string m_serialized_request_headers;                              ///< 序列化请求头缓存
     std::shared_ptr<details::SharedEtcdAuthTokenState> m_auth_state;       ///< 共享鉴权 token 状态
+    std::shared_ptr<details::SharedEtcdWatchStats> m_watch_stats;          ///< 共享 Watch 计数状态
     std::shared_ptr<const details::EtcdClientSharedConfig> m_shared_config;///< 异步协程共享只读配置快照
     std::shared_ptr<details::EtcdWatchRegistry> m_watch_registry;          ///< 共享协程与 Watch 注册表
     std::optional<galay::kernel::Host> m_server_host;                      ///< 解析后的服务端主机地址
@@ -397,10 +390,10 @@ private:
 
     AsyncEtcdClientLease(
         std::shared_ptr<details::AsyncEtcdClientPoolState> state,
-        details::EndpointAsyncClientSlot* slot) noexcept;
+        details::EtcdEndpointClientSlot<AsyncEtcdClient>* slot) noexcept;
 
     std::shared_ptr<details::AsyncEtcdClientPoolState> m_state;
-    details::EndpointAsyncClientSlot* m_slot = nullptr;
+    details::EtcdEndpointClientSlot<AsyncEtcdClient>* m_slot = nullptr;
     AsyncEtcdClient* m_client = nullptr;
 };
 

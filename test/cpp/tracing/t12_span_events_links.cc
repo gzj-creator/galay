@@ -159,6 +159,41 @@ void file_exporter_escapes_jsonl_control_characters() {
     std::filesystem::remove(path);
 }
 
+void file_exporter_batch_writes_multiple_jsonl_lines() {
+    const auto path = std::filesystem::temp_directory_path() / "galay-tracing-t12-batch.jsonl";
+    std::filesystem::remove(path);
+
+    std::vector<galay::tracing::Span> spans;
+    for (int i = 0; i < 4; ++i) {
+        auto ctx = make_context("00f067aa0ba902b" + std::to_string(i));
+        ctx.set_parent_span_id(galay::tracing::SpanId::from_hex("1111111111111111"));
+        galay::tracing::Span span("batch-" + std::to_string(i), ctx);
+        span.end();
+        spans.push_back(std::move(span));
+    }
+
+    {
+        galay::tracing::FileSpanExporter exporter(path);
+        assert(exporter.export_spans(std::span<const galay::tracing::Span>(spans)) == galay::tracing::ExportResult::kSuccess);
+        assert(exporter.force_flush(std::chrono::milliseconds(0)));
+    }
+
+    std::ifstream in(path);
+    std::vector<std::string> lines;
+    std::string line;
+    while (std::getline(in, line)) {
+        lines.push_back(line);
+    }
+    assert(lines.size() == 4);
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        assert(lines[i].find("\"name\":\"batch-" + std::to_string(i) + "\"") != std::string::npos);
+        assert(lines[i].find("\"span_id\":\"00f067aa0ba902b" + std::to_string(i) + "\"") != std::string::npos);
+        assert(lines[i].find("\"parent_span_id\":\"1111111111111111\"") != std::string::npos);
+    }
+
+    std::filesystem::remove(path);
+}
+
 } // namespace
 
 int main() {
@@ -167,4 +202,5 @@ int main() {
     otlp_json_exporter_encodes_events_and_links();
     file_exporter_encodes_events_and_links();
     file_exporter_escapes_jsonl_control_characters();
+    file_exporter_batch_writes_multiple_jsonl_lines();
 }

@@ -64,6 +64,15 @@ uint32_t frame_stream_id(const std::string& bytes) {
            static_cast<uint32_t>(static_cast<uint8_t>(bytes[8]));
 }
 
+std::vector<Http2OutgoingFrame> drain_channel(
+    const std::shared_ptr<galay::mpsc::UnboundedChannel<Http2OutgoingFrame>>& channel) {
+    std::vector<Http2OutgoingFrame> out;
+    while (auto item = channel->try_recv()) {
+        out.push_back(std::move(*item));
+    }
+    return out;
+}
+
 bool assert_inbound_uses_local_max_frame_size_for_rejection() {
     bool ok = true;
     galay::async::AsyncTcpSocket socket(GHandle{-1});
@@ -123,11 +132,12 @@ bool assert_outbound_data_splits_by_peer_max_frame_size() {
         settings_frame(Http2SettingsId::MaxFrameSize, kMinFrameSize)) == Http2ErrorCode::kNoError,
         "peer MAX_FRAME_SIZE setup for outbound split must succeed");
 
-    std::vector<Http2OutgoingFrame> send_queue;
+    auto send_channel = std::make_shared<galay::mpsc::UnboundedChannel<Http2OutgoingFrame>>();
     auto stream = conn.create_stream(1);
-    stream->attach_io(&send_queue, &conn.encoder(), &conn.decoder(), nullptr, conn.peer_settings().max_frame_size);
+    stream->attach_io(send_channel, &conn.encoder(), &conn.decoder(), nullptr, conn.peer_settings().max_frame_size);
     std::string payload(kMinFrameSize + 1, 'x');
     stream->send_data(payload, true);
+    auto send_queue = drain_channel(send_channel);
 
     ok &= check(send_queue.size() >= 1,
                 "outbound DATA larger than peer MAX_FRAME_SIZE must enqueue first fragment");
@@ -347,12 +357,13 @@ bool assert_outbound_data_batch_splits_by_peer_max_frame_size() {
         settings_frame(Http2SettingsId::MaxFrameSize, kMinFrameSize)) == Http2ErrorCode::kNoError,
         "peer MAX_FRAME_SIZE setup for outbound DATA batch split must succeed");
 
-    std::vector<Http2OutgoingFrame> send_queue;
+    auto send_channel = std::make_shared<galay::mpsc::UnboundedChannel<Http2OutgoingFrame>>();
     auto stream = conn.create_stream(11);
-    stream->attach_io(&send_queue, nullptr, nullptr, nullptr, conn.peer_settings().max_frame_size);
+    stream->attach_io(send_channel, nullptr, nullptr, nullptr, conn.peer_settings().max_frame_size);
 
     std::vector<std::string> chunks = {std::string(kMinFrameSize + 1, 'b')};
     stream->send_data_batch(chunks, true);
+    auto send_queue = drain_channel(send_channel);
 
     ok &= check(send_queue.size() == 2,
                 "outbound DATA batch larger than peer MAX_FRAME_SIZE must split into fragments");
@@ -382,14 +393,15 @@ bool assert_outbound_data_chunks_split_by_peer_max_frame_size() {
         settings_frame(Http2SettingsId::MaxFrameSize, kMinFrameSize)) == Http2ErrorCode::kNoError,
         "peer MAX_FRAME_SIZE setup for outbound DATA chunks split must succeed");
 
-    std::vector<Http2OutgoingFrame> send_queue;
+    auto send_channel = std::make_shared<galay::mpsc::UnboundedChannel<Http2OutgoingFrame>>();
     auto stream = conn.create_stream(13);
-    stream->attach_io(&send_queue, nullptr, nullptr, nullptr, conn.peer_settings().max_frame_size);
+    stream->attach_io(send_channel, nullptr, nullptr, nullptr, conn.peer_settings().max_frame_size);
 
     std::vector<std::string> chunks;
     chunks.emplace_back(kMinFrameSize + 1, 'u');
     chunks.emplace_back("v");
     stream->send_data_chunks(std::move(chunks), true);
+    auto send_queue = drain_channel(send_channel);
 
     ok &= check(send_queue.size() == 3,
                 "outbound DATA chunks path must split oversized chunks by peer MAX_FRAME_SIZE");

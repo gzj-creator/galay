@@ -308,9 +308,11 @@ struct WaiterSlotClaimCleanup
 
 struct MongoConnectionPoolConfig
 {
+    static constexpr size_t kDefaultMaxConnections = 16;
+
     MongoConfig mongo;
     AsyncMongoConfig async_config;
-    size_t max_connections = 16;
+    size_t max_connections = 0;
 };
 
 namespace detail { class MongoPoolSharedState; }
@@ -548,41 +550,45 @@ public:
     static Task<size_t> evict_expired_idle(std::shared_ptr<MongoPoolSharedState> pool)
     {
         const auto now = std::chrono::steady_clock::now();
-        std::vector<IdleEntry> kept;
+        const size_t scan_budget = pool->m_idle_count.load(std::memory_order_acquire);
         std::vector<std::shared_ptr<AsyncMongoClient>> expired;
 
-        IdleEntry entry;
-        while (pool->m_idle.try_dequeue(entry)) {
+        for (size_t scanned = 0; scanned < scan_budget; ++scanned) {
+            IdleEntry entry;
+            if (!pool->m_idle.try_dequeue(entry)) {
+                break;
+            }
             pool->m_idle_count.fetch_sub(1, std::memory_order_acq_rel);
-            if (!entry.client || entry.client->is_closed()) {
+            if (!entry.client) {
+                continue;
+            }
+            if (entry.client->is_closed()) {
+                retire_client_safely(std::move(entry.client));
                 continue;
             }
             if (pool->m_closed.load(std::memory_order_acquire) ||
                 pool->is_idle_expired(entry.idle_since, now)) {
                 expired.push_back(std::move(entry.client));
-            } else {
-                kept.push_back(std::move(entry));
-            }
-        }
-
-        for (auto& live : kept) {
-            if (pool->m_closed.load(std::memory_order_acquire)) {
-                expired.push_back(std::move(live.client));
                 continue;
             }
-            pool->m_idle_count.fetch_add(1, std::memory_order_acq_rel);
-            if (!pool->m_idle.enqueue(std::move(live))) {
-                pool->m_idle_count.fetch_sub(1, std::memory_order_acq_rel);
-            }
-        }
 
-        if (pool->m_closed.load(std::memory_order_seq_cst)) {
-            IdleEntry drained;
-            while (pool->m_idle.try_dequeue(drained)) {
+            pool->m_idle_count.fetch_add(1, std::memory_order_acq_rel);
+            if (!pool->m_idle.enqueue(entry)) {
                 pool->m_idle_count.fetch_sub(1, std::memory_order_acq_rel);
-                if (drained.client) {
-                    expired.push_back(std::move(drained.client));
+                retire_client_safely(std::move(entry.client));
+                continue;
+            }
+            entry.client.reset();
+
+            if (pool->m_closed.load(std::memory_order_seq_cst)) {
+                IdleEntry drained;
+                while (pool->m_idle.try_dequeue(drained)) {
+                    pool->m_idle_count.fetch_sub(1, std::memory_order_acq_rel);
+                    if (drained.client) {
+                        expired.push_back(std::move(drained.client));
+                    }
                 }
+                break;
             }
         }
 
@@ -603,6 +609,18 @@ public:
     {
         m_closed.store(true, std::memory_order_seq_cst);
         m_permits->close();
+    }
+
+    void shutdown_detached() noexcept
+    {
+        stop_admission();
+        IdleEntry entry;
+        while (m_idle.try_dequeue(entry)) {
+            m_idle_count.fetch_sub(1, std::memory_order_acq_rel);
+            if (entry.client) {
+                retire_client_safely(std::move(entry.client));
+            }
+        }
     }
 
     static Task<void> close(std::shared_ptr<MongoPoolSharedState> pool)
@@ -640,13 +658,13 @@ private:
 
     static size_t resolve_max_connections(const MongoConnectionPoolConfig& config) noexcept
     {
-        if (config.max_connections != 16) {
-            return config.max_connections == 0 ? 1 : config.max_connections;
+        if (config.max_connections > 0) {
+            return config.max_connections;
         }
-        if (config.mongo.pool.max_size > 1) {
+        if (config.mongo.pool.max_size > 0) {
             return config.mongo.pool.max_size;
         }
-        return config.max_connections == 0 ? 1 : config.max_connections;
+        return MongoConnectionPoolConfig::kDefaultMaxConnections;
     }
 
     [[nodiscard]] bool is_idle_expired(
@@ -685,7 +703,7 @@ public:
 
     MongoConnectionPool(const MongoConnectionPool&) = delete;
     MongoConnectionPool& operator=(const MongoConnectionPool&) = delete;
-    ~MongoConnectionPool() { m_state->stop_admission(); }
+    ~MongoConnectionPool() { m_state->shutdown_detached(); }
 
     // Copy the state before initial_suspend. A queued operation may outlive the handle.
     Task<std::expected<MongoConnectionLease, MongoError>> acquire()

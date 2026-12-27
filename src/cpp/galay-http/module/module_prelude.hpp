@@ -90,6 +90,9 @@
 #if __has_include("../../galay-kernel/core/blocking_executor.h")
 #include "../../galay-kernel/core/blocking_executor.h"
 #endif
+#if __has_include("../../galay-kernel/core/configured_io_timeout.hpp")
+#include "../../galay-kernel/core/configured_io_timeout.hpp"
+#endif
 #if __has_include("../../galay-kernel/core/epoll_reactor.h")
 #include "../../galay-kernel/core/epoll_reactor.h"
 #endif
@@ -302,10 +305,6 @@
 #endif
 #if __has_include(<iomanip>)
 #include <iomanip>
-#endif
-// <libaio.h> 的 io_* 帮助函数是 static inline：在 purview 内展开同样触发 "exporting declaration ... with internal linkage"。
-#if __has_include(<libaio.h>)
-#include <libaio.h>
 #endif
 // liburing 通过 Linux 头文件暴露通用的 BLOCK_SIZE 宏；清理该宏以免与 vendored concurrentqueue 的同名类成员冲突。
 #if __has_include(<liburing.h>)

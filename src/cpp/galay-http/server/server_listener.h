@@ -214,13 +214,17 @@ private:
 inline std::expected<async::AsyncTcpSocket, kernel::IOError> create_listener(
     const std::string& host, std::uint16_t port, int backlog)
 {
-    auto listener = async::AsyncTcpSocket::create(kernel::IPType::IPV4);
+    const kernel::Host bind_addr(kernel::IPType::AUTO, host, port);
+    if (!bind_addr.valid()) {
+        return std::unexpected(kernel::IOError(kernel::kParamInvalid, EINVAL));
+    }
+    const kernel::IPType ip_type = bind_addr.is_ipv6() ? kernel::IPType::IPV6 : kernel::IPType::IPV4;
+    auto listener = async::AsyncTcpSocket::create(ip_type);
     if (!listener) return std::unexpected(listener.error());
     if (const auto result = listener->option().handle_reuse_addr(); !result) return std::unexpected(result.error());
     if (const auto result = listener->option().handle_reuse_port(); !result) return std::unexpected(result.error());
     if (const auto result = listener->option().handle_non_block(); !result) return std::unexpected(result.error());
-    const kernel::Host address(kernel::IPType::IPV4, host, port);
-    if (const auto result = listener->bind(address); !result) return std::unexpected(result.error());
+    if (const auto result = listener->bind(bind_addr); !result) return std::unexpected(result.error());
     if (const auto result = listener->listen(backlog); !result) return std::unexpected(result.error());
     return std::move(*listener);
 }

@@ -460,14 +460,21 @@ protected:
         return scheduler->schedule(std::move(task_ref));
     }
 
-    static Task<bool> flush_write_buffer(SocketType& socket, std::string& write_buf,
-                                         const HttpTimeoutPolicy& timeouts)
+    enum class SyncFlushStatus : uint8_t {
+        kDone,
+        kNeedAsync,
+        kFailed,
+    };
+
+    static SyncFlushStatus try_flush_write_buffer_sync(SocketType& socket,
+                                                       std::string& write_buf,
+                                                       size_t& sent_total) noexcept
     {
-        if (write_buf.empty()) {
-            co_return true;
-        }
-        size_t sent_total = 0;
+        sent_total = 0;
         const size_t total = write_buf.size();
+        if (total == 0) {
+            return SyncFlushStatus::kDone;
+        }
         if constexpr (std::is_same_v<SocketType, AsyncTcpSocket>) {
             const int fd = socket.handle().fd;
             int send_flags = MSG_DONTWAIT;
@@ -484,35 +491,52 @@ protected:
                     continue;
                 }
                 if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                    while (sent_total < total) {
-                        auto send_res = co_await socket.send(
-                            write_buf.data() + sent_total, total - sent_total)
-                            .timeout(timeouts.response_write_timeout);
-                        if (!send_res || send_res.value() == 0) {
-                            write_buf.clear();
-                            co_return false;
-                        }
-                        sent_total += send_res.value();
-                    }
-                    break;
+                    return SyncFlushStatus::kNeedAsync;
                 }
+                write_buf.clear();
+                return SyncFlushStatus::kFailed;
+            }
+            write_buf.clear();
+            return SyncFlushStatus::kDone;
+        } else {
+            return SyncFlushStatus::kNeedAsync;
+        }
+    }
+
+    static Task<bool> flush_write_buffer_async_tail(SocketType& socket,
+                                                    std::string& write_buf,
+                                                    size_t sent_total,
+                                                    const HttpTimeoutPolicy& timeouts)
+    {
+        const size_t total = write_buf.size();
+        while (sent_total < total) {
+            auto send_res = timeouts.response_write_timeout > std::chrono::milliseconds::zero()
+                ? co_await socket.send(write_buf.data() + sent_total, total - sent_total)
+                      .timeout(timeouts.response_write_timeout)
+                : co_await socket.send(write_buf.data() + sent_total, total - sent_total);
+            if (!send_res || send_res.value() == 0) {
                 write_buf.clear();
                 co_return false;
             }
-        } else {
-            while (sent_total < total) {
-                auto send_res = co_await socket.send(
-                    write_buf.data() + sent_total, total - sent_total)
-                    .timeout(timeouts.response_write_timeout);
-                if (!send_res || send_res.value() == 0) {
-                    write_buf.clear();
-                    co_return false;
-                }
-                sent_total += send_res.value();
-            }
+            sent_total += send_res.value();
         }
         write_buf.clear();
         co_return true;
+    }
+
+    static Task<bool> flush_write_buffer(SocketType& socket, std::string& write_buf,
+                                         const HttpTimeoutPolicy& timeouts)
+    {
+        size_t sent_total = 0;
+        const SyncFlushStatus sync_status = try_flush_write_buffer_sync(socket, write_buf, sent_total);
+        if (sync_status == SyncFlushStatus::kDone) {
+            co_return true;
+        }
+        if (sync_status == SyncFlushStatus::kFailed) {
+            co_return false;
+        }
+        const auto flushed = co_await flush_write_buffer_async_tail(socket, write_buf, sent_total, timeouts);
+        co_return flushed && *flushed;
     }
 
     Task<void> handle_route_connection(
@@ -631,10 +655,19 @@ protected:
                 // Path 2: Async request handler
                 if (entry != nullptr && entry->request_handler) {
                     if (!write_buf.empty()) {
-                        const auto flushed = co_await flush_write_buffer(socket, write_buf, timeouts);
-                        if (!flushed || !*flushed) {
+                        size_t sent_total = 0;
+                        const auto sync_status = try_flush_write_buffer_sync(socket, write_buf, sent_total);
+                        if (sync_status == SyncFlushStatus::kFailed) {
                             write_failed = true;
                             break;
+                        }
+                        if (sync_status == SyncFlushStatus::kNeedAsync) {
+                            const auto flushed = co_await flush_write_buffer_async_tail(
+                                socket, write_buf, sent_total, timeouts);
+                            if (!flushed || !*flushed) {
+                                write_failed = true;
+                                break;
+                            }
                         }
                     }
                     owned_request.populate_from_view(req_view, route_params_view);
@@ -665,8 +698,9 @@ protected:
                                 cursor.reset(iovs, 2);
                                 while (cursor.remaining_bytes() > 0) {
                                     std::span<const struct iovec> span_iov(cursor.data(), cursor.count());
-                                    auto wres = co_await socket.writev(span_iov)
-                                        .timeout(timeouts.response_write_timeout);
+                                    auto wres = timeouts.response_write_timeout > std::chrono::milliseconds::zero()
+                                        ? co_await socket.writev(span_iov).timeout(timeouts.response_write_timeout)
+                                        : co_await socket.writev(span_iov);
                                     if (!wres || wres.value() == 0) {
                                         write_buf.clear();
                                         write_failed = true;
@@ -678,8 +712,8 @@ protected:
                                 if (write_failed) {
                                     break;
                                 }
-                                continue;
                             }
+                            continue;
                         }
                     }
                     append_http_response_to_buffer(write_buf, response, keep_alive, head);
@@ -697,10 +731,19 @@ protected:
                         : (is_fallback_proxy ? m_router->fallback_proxy_handler() : nullptr);
                     if (conn_handler != nullptr) {
                         if (!write_buf.empty()) {
-                            const auto flushed = co_await flush_write_buffer(socket, write_buf, timeouts);
-                            if (!flushed || !*flushed) {
+                            size_t sent_total = 0;
+                            const auto sync_status = try_flush_write_buffer_sync(socket, write_buf, sent_total);
+                            if (sync_status == SyncFlushStatus::kFailed) {
                                 write_failed = true;
                                 break;
+                            }
+                            if (sync_status == SyncFlushStatus::kNeedAsync) {
+                                const auto flushed = co_await flush_write_buffer_async_tail(
+                                    socket, write_buf, sent_total, timeouts);
+                                if (!flushed || !*flushed) {
+                                    write_failed = true;
+                                    break;
+                                }
                             }
                         }
                         if (connection_scope && !is_managed_conn) {
@@ -708,7 +751,12 @@ protected:
                             connection_scope.reset();
                         }
                         HttpWriterSetting writer_setting;
-                        writer_setting.set_send_timeout(static_cast<int>(timeouts.response_write_timeout.count()));
+                        const auto write_timeout_ms = timeouts.response_write_timeout.count();
+                        writer_setting.set_send_timeout(
+                            write_timeout_ms <= 0
+                                ? 0
+                                : static_cast<int>(std::min<int64_t>(
+                                      write_timeout_ms, std::numeric_limits<int>::max())));
                         owned_request.populate_from_view(req_view, route_params_view);
                         HttpConnImpl<AsyncTcpSocket> conn(std::move(socket));
                         conn.set_connection_id(conn_id);
@@ -729,6 +777,16 @@ protected:
                             HTTP_LOG_ERROR("[route] [handler-task-fail]", "error={}", handled.error().message());
                             keep_alive = false;
                             break;
+                        }
+                        if (!connection_scope.has_value() && keep_alive) {
+                            auto reattached = lane_index.has_value()
+                                ? m_connections.attach_sync(*lane_index, socket.handle().fd)
+                                : co_await m_connections.attach(socket.handle().fd);
+                            if (!reattached) {
+                                keep_alive = false;
+                                break;
+                            }
+                            connection_scope.emplace(std::move(*reattached));
                         }
                         if (conn.ring_buffer().readable() > 0) {
                             const size_t rb_avail = conn.ring_buffer().readable();
@@ -785,54 +843,16 @@ protected:
             // Flush all responses generated in this batch (1 or N pipelined responses) in one syscall/TLS record batch!
             if (!write_buf.empty()) {
                 size_t sent_total = 0;
-                const size_t total = write_buf.size();
-                bool ok = true;
-                if constexpr (std::is_same_v<SocketType, AsyncTcpSocket>) {
-                    const int fd = socket.handle().fd;
-                    int send_flags = MSG_DONTWAIT;
-#if defined(MSG_NOSIGNAL)
-                    send_flags |= MSG_NOSIGNAL;
-#endif
-                    while (sent_total < total) {
-                        const ssize_t n = ::send(fd, write_buf.data() + sent_total, total - sent_total, send_flags);
-                        if (n > 0) {
-                            sent_total += static_cast<size_t>(n);
-                            continue;
-                        }
-                        if (n < 0 && errno == EINTR) {
-                            continue;
-                        }
-                        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                            while (sent_total < total) {
-                                auto send_res = co_await socket.send(
-                                    write_buf.data() + sent_total, total - sent_total)
-                                    .timeout(timeouts.response_write_timeout);
-                                if (!send_res || send_res.value() == 0) {
-                                    ok = false;
-                                    break;
-                                }
-                                sent_total += send_res.value();
-                            }
-                            break;
-                        }
-                        ok = false;
+                const auto sync_status = try_flush_write_buffer_sync(socket, write_buf, sent_total);
+                if (sync_status == SyncFlushStatus::kFailed) {
+                    break;
+                }
+                if (sync_status == SyncFlushStatus::kNeedAsync) {
+                    const auto flushed = co_await flush_write_buffer_async_tail(
+                        socket, write_buf, sent_total, timeouts);
+                    if (!flushed || !*flushed) {
                         break;
                     }
-                } else {
-                    while (sent_total < total) {
-                        auto send_res = co_await socket.send(
-                            write_buf.data() + sent_total, total - sent_total)
-                            .timeout(timeouts.response_write_timeout);
-                        if (!send_res || send_res.value() == 0) {
-                            ok = false;
-                            break;
-                        }
-                        sent_total += send_res.value();
-                    }
-                }
-                write_buf.clear();
-                if (!ok) {
-                    break;
                 }
             }
 
@@ -889,41 +909,51 @@ protected:
             const bool waiting_for_initial_request = (handled_requests == 0);
             const bool request_in_progress =
                 waiting_for_initial_request || (read_len > read_pos) || partial_header_complete;
-            std::chrono::milliseconds read_timeout = ka_policy.keep_alive_idle_timeout;
+            std::optional<std::chrono::milliseconds> read_timeout;
             if (request_in_progress) {
                 const auto phase_budget = partial_header_complete
                     ? timeouts.request_body_timeout
                     : (waiting_for_initial_request
                            ? timeouts.request_header_timeout
                            : ka_policy.keep_alive_idle_timeout);
-                if (!active_phase_deadline.has_value() ||
-                    deadline_is_body != partial_header_complete) {
-                    active_phase_deadline = SteadyClock::now() + phase_budget;
-                    deadline_is_body = partial_header_complete;
-                }
-                const auto now = SteadyClock::now();
-                if (now >= *active_phase_deadline) {
-                    if (waiting_for_initial_request) {
-                        auto response = HttpHelper::default_http_response(HttpStatusCode::RequestTimeout_408);
-                        append_http_response_to_buffer(write_buf, response, false, false);
-                        (void)co_await flush_write_buffer(socket, write_buf, timeouts);
+                if (phase_budget > std::chrono::milliseconds::zero()) {
+                    if (!active_phase_deadline.has_value() ||
+                        deadline_is_body != partial_header_complete) {
+                        active_phase_deadline = SteadyClock::now() + phase_budget;
+                        deadline_is_body = partial_header_complete;
                     }
-                    break;
-                }
-                read_timeout = std::chrono::duration_cast<std::chrono::milliseconds>(
-                    *active_phase_deadline - now);
-                if (read_timeout <= std::chrono::milliseconds(0)) {
-                    read_timeout = std::chrono::milliseconds(1);
+                    const auto now = SteadyClock::now();
+                    if (now >= *active_phase_deadline) {
+                        if (waiting_for_initial_request) {
+                            auto response = HttpHelper::default_http_response(HttpStatusCode::RequestTimeout_408);
+                            append_http_response_to_buffer(write_buf, response, false, false);
+                            (void)co_await flush_write_buffer(socket, write_buf, timeouts);
+                        }
+                        break;
+                    }
+                    auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        *active_phase_deadline - now);
+                    if (remaining <= std::chrono::milliseconds::zero()) {
+                        remaining = std::chrono::milliseconds(1);
+                    }
+                    read_timeout = remaining;
+                } else {
+                    active_phase_deadline.reset();
+                    deadline_is_body = partial_header_complete;
                 }
             } else {
                 active_phase_deadline.reset();
                 deadline_is_body = false;
+                if (ka_policy.keep_alive_idle_timeout > std::chrono::milliseconds::zero()) {
+                    read_timeout = ka_policy.keep_alive_idle_timeout;
+                }
             }
 
             // Uses socket.recv -> hits io_uring multishot recv on TCP, direct plaintext decrypt into read_buf on SSL!
-            auto recv_result = co_await socket.recv(
-                read_buf.data() + read_len, read_buf.size() - read_len)
-                .timeout(read_timeout);
+            auto recv_result = read_timeout.has_value()
+                ? co_await socket.recv(read_buf.data() + read_len, read_buf.size() - read_len)
+                      .timeout(*read_timeout)
+                : co_await socket.recv(read_buf.data() + read_len, read_buf.size() - read_len);
 
             if (!recv_result) {
                 const auto& err = recv_result.error();
@@ -1105,6 +1135,7 @@ protected:
             SocketType client_socket = std::move(*client_socket_opt);
             auto nonblock_result = client_socket.option().handle_non_block();
             if (!nonblock_result) {
+                (void)co_await client_socket.close();
                 continue;
             }
             if (m_config.tcp_no_delay) {
@@ -1120,13 +1151,6 @@ protected:
             }
 #endif
 
-            if (!m_accept_plugins.empty()) {
-                auto continuing_result = co_await run_accept_plugins(client_socket, client_host);
-                if (!continuing_result.value_or(false)) {
-                    continue;
-                }
-            }
-
             IOScheduler* target_scheduler = scheduler;
             size_t target_lane_index = local_lane_index;
 #if defined(__APPLE__)
@@ -1138,6 +1162,30 @@ protected:
             }
 #endif
 
+            if (!m_accept_plugins.empty()) {
+                if (target_scheduler != scheduler) {
+                    if (!schedule_runtime_task(
+                            target_scheduler,
+                            handle_migrated_accepted_connection(
+                                std::move(client_socket), client_host, target_lane_index))) {
+                        HTTP_LOG_ERROR("[runtime] [schedule-fail]", "context=migrated-connection-handler");
+                    }
+                    continue;
+                }
+                auto continuing_result = co_await run_accept_plugins(client_socket, client_host);
+                if (!continuing_result.value_or(false)) {
+                    if (client_socket.handle() != GHandle::invalid()) {
+                        auto close_result = co_await client_socket.close();
+                        if (!close_result && close_result.error().code() != kClosed) {
+                            HTTP_LOG_WARN("[socket] [close-fail]",
+                                          "context=accept-plugin-stop error={}",
+                                          close_result.error().message());
+                        }
+                    }
+                    continue;
+                }
+            }
+
             if constexpr (std::is_same_v<SocketType, AsyncTcpSocket>) {
                 if (m_use_fast_route_loop) {
                     if (!schedule_runtime_task(target_scheduler,
@@ -1148,9 +1196,8 @@ protected:
                 }
             }
 
-            static std::atomic<uint64_t> s_next_direct_conn_id{1ULL << 62U};
             HttpConnImpl<SocketType> conn(std::move(client_socket));
-            conn.set_connection_id(s_next_direct_conn_id.fetch_add(1, std::memory_order_relaxed));
+            conn.set_connection_id(next_direct_connection_id());
             if (!schedule_runtime_task(target_scheduler, m_handler(std::move(conn)))) {
                 HTTP_LOG_ERROR("[runtime] [schedule-fail]", "context=connection-handler");
             }
@@ -1194,6 +1241,40 @@ protected:
             --m_started_plugin_count;
             m_accept_plugins[m_started_plugin_count]->stop();
         }
+    }
+
+    static uint64_t next_direct_connection_id() noexcept {
+        static std::atomic<uint64_t> s_next_direct_conn_id{1ULL << 62U};
+        return s_next_direct_conn_id.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    Task<void> handle_migrated_accepted_connection(SocketType socket,
+                                                   Host client_host,
+                                                   size_t target_lane_index) {
+        auto continuing_result = co_await run_accept_plugins(socket, client_host);
+        if (!continuing_result.value_or(false)) {
+            if (socket.handle() != GHandle::invalid()) {
+                auto close_result = co_await socket.close();
+                if (!close_result && close_result.error().code() != kClosed) {
+                    HTTP_LOG_WARN("[socket] [close-fail]",
+                                  "context=accept-plugin-stop error={}",
+                                  close_result.error().message());
+                }
+            }
+            co_return;
+        }
+
+        if constexpr (std::is_same_v<SocketType, AsyncTcpSocket>) {
+            if (m_use_fast_route_loop) {
+                co_await handle_route_connection(std::move(socket), target_lane_index);
+                co_return;
+            }
+        }
+
+        HttpConnImpl<SocketType> conn(std::move(socket));
+        conn.set_connection_id(next_direct_connection_id());
+        co_await m_handler(std::move(conn));
+        co_return;
     }
 
     Task<bool> run_accept_plugins(SocketType& client_socket, const Host& client_host) {
@@ -1464,21 +1545,6 @@ protected:
                 }
             }
 
-            // 阶段 11：执行 accept plugin，允许用户在 TLS 握手前拦截 socket
-            auto continuing_result = co_await this->run_accept_plugins(client_socket, client_host);
-            bool continuing = continuing_result.value_or(false);
-            if (!continuing) {
-                if (client_socket.handle() != GHandle::invalid()) {
-                    auto close_result = co_await client_socket.close();
-                    if (!close_result && close_result.error().code() != kClosed) {
-                        HTTP_LOG_WARN("[socket] [close-fail]",
-                                      "context=ssl-accept-plugin-stop error={}",
-                                      close_result.error().message());
-                    }
-                }
-                continue;
-            }
-
             // Each Linux scheduler accepts from its own SO_REUSEPORT listener.
             auto* target_scheduler = scheduler;
 #if defined(__APPLE__)
@@ -1486,6 +1552,31 @@ protected:
                 target_scheduler = worker;
             }
 #endif
+
+            // 阶段 11：执行 accept plugin，允许用户在 TLS 握手前拦截 socket
+            if (!this->m_accept_plugins.empty()) {
+                if (target_scheduler != scheduler) {
+                    if (!this->schedule_runtime_task(
+                            target_scheduler,
+                            handle_migrated_ssl_connection(std::move(client_socket), client_host))) {
+                        HTTP_LOG_WARN("[runtime] [schedule-fail]", "context=ssl-migrated-connection-handler");
+                    }
+                    continue;
+                }
+                auto continuing_result = co_await this->run_accept_plugins(client_socket, client_host);
+                bool continuing = continuing_result.value_or(false);
+                if (!continuing) {
+                    if (client_socket.handle() != GHandle::invalid()) {
+                        auto close_result = co_await client_socket.close();
+                        if (!close_result && close_result.error().code() != kClosed) {
+                            HTTP_LOG_WARN("[socket] [close-fail]",
+                                          "context=ssl-accept-plugin-stop error={}",
+                                          close_result.error().message());
+                        }
+                    }
+                    continue;
+                }
+            }
 
             // 阶段 13：投递 TLS 连接处理任务，投递失败时关闭客户端 socket
             if (!this->schedule_runtime_task(target_scheduler, handle_ssl_connection(std::move(client_socket)))) {
@@ -1542,6 +1633,23 @@ private:
         HttpConnImpl<galay::ssl::SslSocket> conn(std::move(socket));
         if (connection_scope) connection_scope->release_handle();
         co_await m_handler(std::move(conn));
+        co_return;
+    }
+
+    Task<void> handle_migrated_ssl_connection(galay::ssl::SslSocket socket, Host client_host) {
+        auto continuing_result = co_await this->run_accept_plugins(socket, client_host);
+        if (!continuing_result.value_or(false)) {
+            if (socket.handle() != GHandle::invalid()) {
+                auto close_result = co_await socket.close();
+                if (!close_result && close_result.error().code() != kClosed) {
+                    HTTP_LOG_WARN("[socket] [close-fail]",
+                                  "context=ssl-accept-plugin-stop error={}",
+                                  close_result.error().message());
+                }
+            }
+            co_return;
+        }
+        co_await handle_ssl_connection(std::move(socket));
         co_return;
     }
 

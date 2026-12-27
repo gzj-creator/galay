@@ -205,24 +205,6 @@ std::expected<PacketHeader, ParseError> MysqlParser::parse_header(const char* da
     return header;
 }
 
-std::expected<MysqlParser::PacketView, ParseError>
-MysqlParser::extract_packet(const char* data, size_t len, size_t& consumed)
-{
-    auto header_result = parse_header(data, len);
-    if (!header_result) return std::unexpected(header_result.error());
-
-    auto& header = header_result.value();
-    size_t total = MYSQL_PACKET_HEADER_SIZE + static_cast<size_t>(header.length);
-    if (len < total) return std::unexpected(ParseError::kIncomplete);
-
-    consumed = total;
-    return PacketView{
-        data + MYSQL_PACKET_HEADER_SIZE,
-        static_cast<size_t>(header.length),
-        header.sequence_id
-    };
-}
-
 std::expected<HandshakeV10, ParseError>
 MysqlParser::parse_handshake(const char* data, size_t len)
 {
@@ -321,20 +303,6 @@ MysqlParser::parse_auth_switch_request(const char* data, size_t len)
         }
     }
     return request;
-}
-
-ResponseType MysqlParser::identify_response(uint8_t first_byte, size_t payload_len)
-{
-    if (first_byte == 0x00 && payload_len >= 7) {
-        return ResponseType::OK;
-    } else if (first_byte == 0xFF) {
-        return ResponseType::ERR;
-    } else if (first_byte == 0xFE && payload_len < 9) {
-        return ResponseType::EOF_PKT;
-    } else if (first_byte == 0xFB) {
-        return ResponseType::LOCAL_INFILE;
-    }
-    return ResponseType::OK;
 }
 
 std::expected<OkPacket, ParseError>
@@ -541,33 +509,6 @@ MysqlParser::parse_text_row_view(const char* data, size_t len, size_t column_cou
 }
 
 namespace {
-
-struct ArenaCheckpoint
-{
-    size_t cells_size = 0;
-    size_t blocks_size = 0;
-    size_t last_block_size = 0;
-
-    static ArenaCheckpoint capture(const detail::MysqlResultArena& arena) noexcept
-    {
-        return ArenaCheckpoint{
-            arena.cells.size(),
-            arena.blocks.size(),
-            arena.blocks.empty() ? 0 : arena.blocks.back().size()
-        };
-    }
-
-    void rollback(detail::MysqlResultArena& arena) const noexcept
-    {
-        arena.cells.resize(cells_size);
-        while (arena.blocks.size() > blocks_size) {
-            arena.blocks.pop_back();
-        }
-        if (!arena.blocks.empty() && blocks_size > 0) {
-            arena.blocks.back().resize(last_block_size);
-        }
-    }
-};
 
 template <typename EmitNullFn, typename EmitBytesFn>
 ParseError decode_binary_row_cells(const char* data,
@@ -807,7 +748,7 @@ ParseError MysqlParser::parse_text_row_into_result(const char* data,
                                                    MysqlResultSet& result)
 {
     auto& arena = result.ensure_arena();
-    const ArenaCheckpoint ckpt = ArenaCheckpoint::capture(arena);
+    const auto ckpt = galay::utils::ResultArenaCheckpoint::capture(arena);
     const uint32_t row_offset = static_cast<uint32_t>(arena.cells.size());
     size_t pos = 0;
 
@@ -858,7 +799,7 @@ ParseError MysqlParser::parse_binary_row_into_result(const char* data,
                                                      MysqlResultSet& result)
 {
     auto& arena = result.ensure_arena();
-    const ArenaCheckpoint ckpt = ArenaCheckpoint::capture(arena);
+    const auto ckpt = galay::utils::ResultArenaCheckpoint::capture(arena);
     const uint32_t row_offset = static_cast<uint32_t>(arena.cells.size());
     const ParseError err = decode_binary_row_cells(
         data,

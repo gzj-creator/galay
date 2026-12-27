@@ -60,6 +60,9 @@
 /// 单生产者单消费者 typed 环形缓冲区
 #include "buffer/type_ring_buffer.hpp"
 
+/// 结果集连续块单元格内存池
+#include "buffer/result_arena.hpp"
+
 /// 线程池
 #include "thread/thread.hpp"
 
@@ -116,5 +119,7 @@
 #include "crypto/hmac.hpp"
 /// PBKDF2-HMAC-SHA256
 #include "crypto/pbkdf2.hpp"
+/// SCRAM-SHA-256 派生与密钥缓存
+#include "crypto/scram_sha256.hpp"
 
 #endif // GALAY_UTILS_HPP

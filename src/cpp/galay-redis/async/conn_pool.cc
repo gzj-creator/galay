@@ -36,6 +36,23 @@ namespace galay::redis
             }
         }
 
+        void decrement_counter_by(std::atomic<size_t>& counter, size_t delta) noexcept
+        {
+            if (delta == 0) {
+                return;
+            }
+            size_t current = counter.load(std::memory_order_acquire);
+            while (current > 0) {
+                const size_t next = current > delta ? (current - delta) : size_t{0};
+                if (counter.compare_exchange_weak(current,
+                                                  next,
+                                                  std::memory_order_acq_rel,
+                                                  std::memory_order_acquire)) {
+                    return;
+                }
+            }
+        }
+
         template <typename OptionalT, typename... Args>
         bool emplace_optional(OptionalT& target, Args&&... args)
         {
@@ -251,7 +268,7 @@ namespace galay::redis
             return;
         }
         if (m_owner_lifo_state->closed || m_is_shutting_down.load(std::memory_order_acquire)) {
-            schedule_client_close(conn->take_client());
+            destroy_connection_slot_internal(conn, false);
             return;
         }
         conn->update_last_used();
@@ -317,26 +334,102 @@ namespace galay::redis
     }
 
     template <typename ClientT, typename ConfigT>
-    Task<void> detail::RedisPoolState<ClientT, ConfigT>::shutdown_owner_lifo_on_owner_task(
-        std::shared_ptr<OwnerLifoState> lifo_state)
+    struct detail::RedisPoolState<ClientT, ConfigT>::OwnerLifoShutdownGuard
     {
-        if (!lifo_state) {
+        std::shared_ptr<RedisPoolState> pool;
+        bool completed = false;
+
+        explicit OwnerLifoShutdownGuard(std::shared_ptr<RedisPoolState> pool_in) noexcept
+            : pool(std::move(pool_in))
+        {
+        }
+
+        OwnerLifoShutdownGuard(const OwnerLifoShutdownGuard&) = delete;
+        OwnerLifoShutdownGuard& operator=(const OwnerLifoShutdownGuard&) = delete;
+
+        OwnerLifoShutdownGuard(OwnerLifoShutdownGuard&& other) noexcept
+            : pool(std::move(other.pool))
+            , completed(std::exchange(other.completed, true))
+        {
+        }
+
+        OwnerLifoShutdownGuard& operator=(OwnerLifoShutdownGuard&&) = delete;
+
+        ~OwnerLifoShutdownGuard() noexcept
+        {
+            if (!completed && pool != nullptr) {
+                pool->drain_owner_lifo_fallback_stopped();
+            }
+        }
+    };
+
+    template <typename ClientT, typename ConfigT>
+    void detail::RedisPoolState<ClientT, ConfigT>::drain_owner_lifo_fallback_stopped() noexcept
+    {
+        if (!m_owner_lifo_state) {
+            return;
+        }
+        m_owner_lifo_state->closed = true;
+        std::vector<std::shared_ptr<PooledConnectionType>> local_lifo =
+            std::move(m_owner_lifo_state->lifo);
+        m_owner_lifo_state->lifo.clear();
+        m_owner_idle_count.store(0, std::memory_order_release);
+        if (local_lifo.empty()) {
+            return;
+        }
+        decrement_counter_by(m_live_connections, local_lifo.size());
+        increment_counter(
+            m_total_destroyed,
+            static_cast<uint64_t>(local_lifo.size()),
+            std::memory_order_relaxed);
+        for (auto& conn : local_lifo) {
+            if (!conn) {
+                continue;
+            }
+            if (auto client = conn->take_client(); client != nullptr) {
+                client->shutdown_socket();
+            }
+        }
+    }
+
+    template <typename ClientT, typename ConfigT>
+    Task<void> detail::RedisPoolState<ClientT, ConfigT>::shutdown_owner_lifo_on_owner_task(
+        OwnerLifoShutdownGuard guard)
+    {
+        guard.completed = true;
+        auto pool = std::move(guard.pool);
+        if (!pool || !pool->m_owner_lifo_state) {
             co_return;
         }
-        lifo_state->closed = true;
-        while (!lifo_state->lifo.empty()) {
-            auto conn = std::move(lifo_state->lifo.back());
-            lifo_state->lifo.pop_back();
+        auto& lifo_state = *pool->m_owner_lifo_state;
+        lifo_state.closed = true;
+        std::vector<std::shared_ptr<PooledConnectionType>> local_lifo =
+            std::move(lifo_state.lifo);
+        lifo_state.lifo.clear();
+        pool->m_owner_idle_count.store(0, std::memory_order_release);
+        if (!local_lifo.empty()) {
+            decrement_counter_by(pool->m_live_connections, local_lifo.size());
+            increment_counter(
+                pool->m_total_destroyed,
+                static_cast<uint64_t>(local_lifo.size()),
+                std::memory_order_relaxed);
+        }
+        for (auto& conn : local_lifo) {
             if (!conn) {
                 continue;
             }
             auto client = conn->take_client();
-            if (client && client->has_active_socket()) {
+            if (!client) {
+                continue;
+            }
+            if (client->has_active_socket()) {
                 auto close_res = co_await client->close();
                 if (!close_res && !client->is_closed()) {
                     REDIS_LOG_DEBUG("[client]", "Pool owner LIFO shutdown close failed: {}",
                                     close_res.error().message());
                 }
+            } else {
+                client->set_closed(true);
             }
         }
         co_return;
@@ -466,7 +559,11 @@ namespace galay::redis
     void detail::RedisPoolState<ClientT, ConfigT>::schedule_client_close(
         std::shared_ptr<ClientT> client) noexcept
     {
-        if (!client || !client->has_active_socket()) {
+        if (!client) {
+            return;
+        }
+        if (!client->has_active_socket()) {
+            client->shutdown_socket();
             return;
         }
         if (m_scheduler != nullptr) {
@@ -477,15 +574,7 @@ namespace galay::redis
                 return;
             }
         }
-        if constexpr (requires { client->socket().handle().fd; }) {
-            const int fd = client->socket().handle().fd;
-            if (fd >= 0) {
-                if (::shutdown(fd, SHUT_RDWR) != 0 && errno != ENOTCONN && errno != EBADF) {
-                    // 套接字可能尚未连接或已关闭。
-                }
-            }
-        }
-        client->set_closed(true);
+        client->shutdown_socket();
     }
 
     template <typename ClientT, typename ConfigT>
@@ -550,6 +639,8 @@ namespace galay::redis
                 REDIS_LOG_DEBUG("[client]", "Aborted refill slot close failed: {}",
                                 close_res.error().message());
             }
+            decrement_counter(pool->m_live_connections);
+            increment_counter(pool->m_total_destroyed, uint64_t{1}, std::memory_order_relaxed);
             co_return;
         }
 
@@ -575,6 +666,8 @@ namespace galay::redis
                 REDIS_LOG_DEBUG("[client]", "Shutdown refill slot close failed: {}",
                                 close_res.error().message());
             }
+            decrement_counter(pool->m_live_connections);
+            increment_counter(pool->m_total_destroyed, uint64_t{1}, std::memory_order_relaxed);
             co_return;
         }
 
@@ -635,6 +728,10 @@ namespace galay::redis
         if (!conn) {
             return false;
         }
+        if (m_is_shutting_down.load(std::memory_order_acquire)) {
+            destroy_connection_slot_internal(conn, false);
+            return true;
+        }
         conn->update_last_used();
         const size_t shard_index = idle_shard_index();
         auto queued = conn;
@@ -643,6 +740,14 @@ namespace galay::redis
             return false;
         }
         increment_counter(m_idle_connections);
+        if (m_is_shutting_down.load(std::memory_order_acquire)) {
+            std::vector<std::shared_ptr<PooledConnectionType>> late_drained;
+            const size_t late_count = drain_available_connections(&late_drained);
+            for (auto& late_conn : late_drained) {
+                destroy_connection_slot_internal(late_conn, false);
+            }
+            (void)late_count; // Explicit drain count accounted per slot in destroy_connection_slot_internal.
+        }
         return true;
     }
 
@@ -771,7 +876,7 @@ namespace galay::redis
 
         const bool on_owner = is_on_owner_scheduler();
         if (m_is_shutting_down.load(std::memory_order_acquire)) {
-            schedule_client_close(conn->take_client());
+            destroy_connection_slot_internal(conn, false);
             record_active_abandoned(on_owner);
             return;
         }
@@ -904,9 +1009,12 @@ namespace galay::redis
     template <typename ClientT, typename ConfigT>
     void detail::RedisPoolState<ClientT, ConfigT>::warmup()
     {
+        const size_t target_connections = std::min(
+            m_config.max_connections,
+            std::max(m_config.min_connections, m_config.initial_connections));
         size_t current_size = m_live_connections.load(std::memory_order_acquire);
         size_t created = 0;
-        while (current_size < m_config.min_connections) {
+        while (current_size < target_connections) {
             auto result = get_connection_sync();
             if (!result) {
                 REDIS_LOG_ERROR("[client]", "Failed to create warmup connection: {}", result.error().message());
@@ -1034,31 +1142,31 @@ namespace galay::redis
         std::vector<std::shared_ptr<PooledConnectionType>> idle_connections;
         std::vector<std::shared_ptr<WaiterType>> waiters_to_wake;
 
-        size_t drained_count = drain_available_connections(&idle_connections);
+        const size_t drained_count = drain_available_connections(&idle_connections);
+        for (auto& conn : idle_connections) {
+            if (conn) {
+                schedule_client_close(conn->take_client());
+            }
+        }
+        if (drained_count > 0) {
+            decrement_counter_by(m_live_connections, drained_count);
+            increment_counter(
+                m_total_destroyed,
+                static_cast<uint64_t>(drained_count),
+                std::memory_order_relaxed);
+        }
+
         if (m_owner_lifo_state) {
             if (is_on_owner_scheduler() || m_scheduler == nullptr) {
                 m_owner_lifo_state->closed = true;
             } else {
                 const bool scheduled = galay::kernel::schedule_task(
                     m_scheduler,
-                    shutdown_owner_lifo_on_owner_task(m_owner_lifo_state));
+                    shutdown_owner_lifo_on_owner_task(
+                        OwnerLifoShutdownGuard(this->shared_from_this())));
                 if (!scheduled) {
-                    m_owner_lifo_state->closed = true;
-                    auto& lifo = m_owner_lifo_state->lifo;
-                    while (!lifo.empty()) {
-                        auto conn = std::move(lifo.back());
-                        lifo.pop_back();
-                        ++drained_count;
-                        if (conn) {
-                            idle_connections.push_back(std::move(conn));
-                        }
-                    }
+                    REDIS_LOG_DEBUG("[client]", "Owner scheduler stopped during pool shutdown; closed LIFO sockets inline");
                 }
-            }
-        }
-        for (auto& conn : idle_connections) {
-            if (conn) {
-                schedule_client_close(conn->take_client());
             }
         }
 
@@ -1072,11 +1180,6 @@ namespace galay::redis
                 waiters_to_wake.push_back(std::move(waiter));
             }
         }
-        m_owner_active_delta.store(0, std::memory_order_relaxed);
-        m_shared_active_delta.store(0, std::memory_order_release);
-        m_owner_idle_count.store(0, std::memory_order_relaxed);
-        m_idle_connections.store(0, std::memory_order_release);
-        m_live_connections.store(0, std::memory_order_release);
 
         for (auto& w : waiters_to_wake) {
             wake_pool_waiter(*w);
@@ -1127,9 +1230,9 @@ namespace galay::redis
         return stats;
     }
 
-    template class detail::RedisPoolState<RedisClient<>, ConnectionPoolConfig>;
+    template class detail::RedisPoolState<RedisClient, ConnectionPoolConfig>;
     template class BasicRedisConnectionPool<
-        RedisClient<>,
+        RedisClient,
         ConnectionPoolConfig,
         PoolInitializeAwaitable,
         PoolAcquireAwaitable>;

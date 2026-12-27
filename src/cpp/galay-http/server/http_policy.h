@@ -34,16 +34,7 @@ struct HttpRequestLimits
     size_t max_body_size = DEFAULT_HTTP_MAX_BODY_SIZE;     ///< 请求体字节上限。
     size_t max_header_count = 0;                           ///< 最大 header 数量，0 表示不额外限制。
     size_t max_header_line_size = 0;                       ///< 单行 header 字节上限，0 表示不额外限制。
-    size_t max_uri_size = 0;                               ///< URI 字节上限，0 表示沿用现有全局限制。
-};
-
-/**
- * @brief HTTP 响应写入限制。
- * @details 默认响应体上限与现有 `HttpWriterSetting` 保持一致。
- */
-struct HttpResponseLimits
-{
-    size_t max_response_size = DEFAULT_HTTP_MAX_BODY_SIZE; ///< 响应总字节上限。
+    size_t max_uri_size = 0;                               ///< URI 字节上限，0 表示不额外限制。
 };
 
 /**
@@ -87,32 +78,17 @@ struct HttpProxyPolicy
 };
 
 /**
- * @brief 静态文件服务默认策略。
- * @details 当前仅作为聚合策略的一部分保存，具体强制逻辑由后续静态文件加固任务接入。
- */
-struct HttpStaticPolicy
-{
-    size_t max_range_count = 0;                ///< 最大 Range 数，0 表示不额外限制。
-    size_t max_aggregate_range_bytes = 0;      ///< 多 Range 聚合字节上限，0 表示不额外限制。
-    bool follow_symlinks = false;              ///< 是否允许跟随符号链接。
-    bool reject_encoded_path_separators = true; ///< 是否拒绝编码后的路径分隔符。
-    bool head_sends_body = false;              ///< HEAD 是否发送 body，默认不发送。
-};
-
-/**
  * @brief HTTP/1.1 route-mode 聚合生产策略。
  * @details
- * 该类型可放入 `HttpServerConfig` 或 `HttpRouter`，用于后续任务在读、写、代理、
- * 静态文件、keep-alive 和 TLS 边界中读取一致的默认值。
+ * 该类型可放入 `HttpServerConfig` 或 `HttpRouter`，用于在读、写、代理、
+ * keep-alive 和 TLS 边界中读取一致的默认值。
  */
 struct HttpServerPolicy
 {
     HttpRequestLimits request_limits;   ///< 请求解析和接收限制。
-    HttpResponseLimits response_limits; ///< 响应写入限制。
     HttpTimeoutPolicy timeouts;         ///< 请求/响应超时策略。
     HttpKeepAlivePolicy keep_alive;     ///< Keep-Alive 生命周期策略。
     HttpProxyPolicy proxy;              ///< 反向代理默认策略。
-    HttpStaticPolicy static_files;      ///< 静态文件默认策略。
 };
 
 } // namespace galay::http

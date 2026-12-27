@@ -60,7 +60,6 @@ namespace galay::rpc
 {
 
 using namespace galay::kernel;
-using ::galay::utils::RingBufferBackendStrategy;
 using ::galay::utils::RingBuffer;
 
 /**
@@ -538,7 +537,7 @@ private:
 };
 
 // 前向声明
-template<typename SocketType, RingBufferBackendStrategy Strategy> class StreamReaderImpl;
+template<typename SocketType> class StreamReaderImpl;
 template<typename SocketType> class StreamWriterImpl;
 
 namespace detail {
@@ -549,13 +548,12 @@ namespace detail {
  * @details 从RingBuffer中逐步读取流消息（头部+体）。
  *          内部维护ReadHeader/ReadBody两阶段状态。
  */
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
-class StreamMessageReadState : public RpcRingBufferReadStateBase<RpcAwaitableResult, Strategy>
+class StreamMessageReadState : public RpcRingBufferReadStateBase<RpcAwaitableResult>
 {
 public:
-    using Base = RpcRingBufferReadStateBase<RpcAwaitableResult, Strategy>;
+    using Base = RpcRingBufferReadStateBase<RpcAwaitableResult>;
 
-    StreamMessageReadState(RingBuffer<Strategy, std::dynamic_extent>& ring_buffer,
+    StreamMessageReadState(RpcRingBuffer& ring_buffer,
                            StreamMessage& message,
                            RpcStreamLimits limits = {})
         : Base(ring_buffer)
@@ -974,15 +972,15 @@ concept StreamMessageViewVisitor =
     (std::is_void_v<std::invoke_result_t<Visitor&, const StreamMessageView&>> ||
      std::convertible_to<std::invoke_result_t<Visitor&, const StreamMessageView&>, bool>);
 
-template<typename Visitor, RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
+template<typename Visitor>
 class StreamMessagesReadState
-    : public RpcRingBufferReadStateBase<std::expected<size_t, RpcError>, Strategy>
+    : public RpcRingBufferReadStateBase<std::expected<size_t, RpcError>>
 {
 public:
     using ResultType = std::expected<size_t, RpcError>;
-    using Base = RpcRingBufferReadStateBase<ResultType, Strategy>;
+    using Base = RpcRingBufferReadStateBase<ResultType>;
 
-    StreamMessagesReadState(RingBuffer<Strategy, std::dynamic_extent>& ring_buffer,
+    StreamMessagesReadState(RpcRingBuffer& ring_buffer,
                             Visitor&& visitor,
                             RpcStreamLimits limits = {})
         : Base(ring_buffer)
@@ -1326,17 +1324,17 @@ private:
 /**
  * @brief 流消息接收等待体
  */
-template<typename SocketType, RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
+template<typename SocketType>
 class GetStreamMessageAwaitable
-    : public ForwardingAwaitable<GetStreamMessageAwaitable<SocketType, Strategy>>
-    , public TimeoutSupport<GetStreamMessageAwaitable<SocketType, Strategy>>
+    : public ForwardingAwaitable<GetStreamMessageAwaitable<SocketType>>
+    , public TimeoutSupport<GetStreamMessageAwaitable<SocketType>>
 {
 public:
-    friend class ForwardingAwaitable<GetStreamMessageAwaitable<SocketType, Strategy>>;
+    friend class ForwardingAwaitable<GetStreamMessageAwaitable<SocketType>>;
     using Result = detail::RpcAwaitableResult;
-    using ReadState = detail::StreamMessageReadState<Strategy>;
+    using ReadState = detail::StreamMessageReadState;
 
-    GetStreamMessageAwaitable(RingBuffer<Strategy, std::dynamic_extent>& ring_buffer,
+    GetStreamMessageAwaitable(RpcRingBuffer& ring_buffer,
                               SocketType& socket,
                               StreamMessage& msg,
                               RpcStreamLimits limits = {})
@@ -1360,10 +1358,9 @@ private:
 };
 
 template<typename SocketType,
-         typename Visitor,
-         RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
+         typename Visitor>
 using GetStreamMessagesAwaitable =
-    RpcRingReadStateAwaitable<detail::StreamMessagesReadState<Visitor, Strategy>>;
+    RpcRingReadStateAwaitable<detail::StreamMessagesReadState<Visitor>>;
 
 template<typename SocketType>
 using SendStreamBatchAwaitable =
@@ -1372,10 +1369,10 @@ using SendStreamBatchAwaitable =
 /**
  * @brief 流读取器
  */
-template<typename SocketType, RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
+template<typename SocketType>
 class StreamReaderImpl {
 public:
-    StreamReaderImpl(RingBuffer<Strategy, std::dynamic_extent>& ring_buffer, SocketType& socket, RpcStreamLimits limits = {})
+    StreamReaderImpl(RpcRingBuffer& ring_buffer, SocketType& socket, RpcStreamLimits limits = {})
         : m_ring_buffer(&ring_buffer)
         , m_socket(&socket)
         , m_limits(limits)
@@ -1402,8 +1399,8 @@ public:
      * @param msg 输出消息
      * @return 等待体，co_await返回后表示一条完整流消息
      */
-    GetStreamMessageAwaitable<SocketType, Strategy> get_message(StreamMessage& msg) {
-        return GetStreamMessageAwaitable<SocketType, Strategy>(*m_ring_buffer, *m_socket, msg, m_limits);
+    GetStreamMessageAwaitable<SocketType> get_message(StreamMessage& msg) {
+        return GetStreamMessageAwaitable<SocketType>(*m_ring_buffer, *m_socket, msg, m_limits);
     }
 
     /**
@@ -1411,13 +1408,13 @@ public:
      */
     template<typename Visitor>
         requires detail::StreamMessageViewVisitor<std::decay_t<Visitor>>
-    GetStreamMessagesAwaitable<SocketType, std::decay_t<Visitor>, Strategy> get_messages(Visitor&& visitor) {
-        return GetStreamMessagesAwaitable<SocketType, std::decay_t<Visitor>, Strategy>(
+    GetStreamMessagesAwaitable<SocketType, std::decay_t<Visitor>> get_messages(Visitor&& visitor) {
+        return GetStreamMessagesAwaitable<SocketType, std::decay_t<Visitor>>(
             m_socket->controller(), *m_ring_buffer, std::forward<Visitor>(visitor), m_limits);
     }
 
 private:
-    RingBuffer<Strategy, std::dynamic_extent>* m_ring_buffer = nullptr;  ///< 环形缓冲区指针
+    RpcRingBuffer* m_ring_buffer = nullptr;  ///< 环形缓冲区指针
     SocketType* m_socket = nullptr;       ///< Socket指针
     RpcStreamLimits m_limits;             ///< 流帧边界配置
 };
@@ -1562,7 +1559,7 @@ private:
  *          以及流ID和路由信息。每条连接同一时刻只处理一个活跃流会话。
  * @tparam SocketType Socket类型
  */
-template<typename SocketType, RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
+template<typename SocketType>
 class RpcStreamImpl {
 public:
     /**
@@ -1574,7 +1571,7 @@ public:
      * @param method_name 方法名
      */
     RpcStreamImpl(SocketType& socket,
-                  RingBuffer<Strategy, std::dynamic_extent>& ring_buffer,
+                  RpcRingBuffer& ring_buffer,
                   uint32_t stream_id,
                   std::string service_name = {},
                   std::string method_name = {},
@@ -1591,7 +1588,7 @@ public:
     {}
 
     RpcStreamImpl(SocketType& socket,
-                  RingBuffer<Strategy, std::dynamic_extent>& ring_buffer,
+                  RpcRingBuffer& ring_buffer,
                   uint32_t stream_id,
                   RpcStreamLimits limits)
         : RpcStreamImpl(socket, ring_buffer, stream_id, {}, {}, nullptr, limits)
@@ -1649,16 +1646,16 @@ public:
     }
 
     /// @brief 获取流读取器
-    /// @return StreamReaderImpl<SocketType, Strategy>& 引用
-    StreamReaderImpl<SocketType, Strategy>& get_reader() { return m_reader; }
+    /// @return StreamReaderImpl<SocketType>& 引用
+    StreamReaderImpl<SocketType>& get_reader() { return m_reader; }
     /// @brief 获取流写入器
     /// @return StreamWriterImpl<SocketType>& 引用
     StreamWriterImpl<SocketType>& get_writer() { return m_writer; }
 
     /// @brief 读取流消息
     /// @param msg 消息文本
-    /// @return GetStreamMessageAwaitable<SocketType, Strategy> 等待体，通过 co_await 执行并取得操作结果
-    GetStreamMessageAwaitable<SocketType, Strategy> read(StreamMessage& msg) {
+    /// @return GetStreamMessageAwaitable<SocketType> 等待体，通过 co_await 执行并取得操作结果
+    GetStreamMessageAwaitable<SocketType> read(StreamMessage& msg) {
         return m_reader.get_message(msg);
     }
 
@@ -1723,17 +1720,17 @@ public:
     /// @return SocketType& 引用
     SocketType& socket() { return *m_socket; }
     /// @brief 获取环形缓冲区
-    /// @return RingBuffer<Strategy, std::dynamic_extent>& 引用
-    RingBuffer<Strategy, std::dynamic_extent>& ring_buffer() { return *m_ring_buffer; }
+    /// @return RpcRingBuffer& 引用
+    RpcRingBuffer& ring_buffer() { return *m_ring_buffer; }
 
 private:
     std::shared_ptr<void> m_owner_lifetime;                  ///< 持有的底层通道生命周期守卫
     SocketType* m_socket = nullptr;                          ///< Socket指针
-    RingBuffer<Strategy, std::dynamic_extent>* m_ring_buffer = nullptr;           ///< 环形缓冲区指针
+    RpcRingBuffer* m_ring_buffer = nullptr;           ///< 环形缓冲区指针
     uint32_t m_stream_id;                                    ///< 流ID
     std::string m_service_name;                              ///< 服务名
     std::string m_method_name;                               ///< 方法名
-    StreamReaderImpl<SocketType, Strategy> m_reader;         ///< 流读取器
+    StreamReaderImpl<SocketType> m_reader;         ///< 流读取器
     StreamWriterImpl<SocketType> m_writer;                   ///< 流写入器
 };
 

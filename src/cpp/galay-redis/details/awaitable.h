@@ -18,6 +18,16 @@
         using RedisBufferExchangeResult =
             std::expected<size_t, RedisError>;
 
+        [[nodiscard]] constexpr bool is_valid_redis_client_name(std::string_view name) noexcept
+        {
+            for (const unsigned char ch : name) {
+                if (ch <= 0x20U || ch == 0x7FU) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
         /**
          * @brief 连接级协议与订阅/事务脏状态追踪器
          */
@@ -73,41 +83,80 @@
         };
 
         /**
-         * @brief Redis 命令交换共享状态
-         * @details 保存单次命令发送/接收过程中所有中间状态和缓冲区
+         * @brief 非 I/O 握手协议状态（TCP 与 TLS 共享 HELLO 3 / AUTH / SETNAME / SELECT 编解码）
          */
-        template<galay::utils::RingBufferBackendStrategy Strategy,
-                 typename ResultT = RedisExchangeResult>
-        struct RedisExchangeSharedState
+        struct RedisHandshakeProtocolState
         {
-            /**
-             * @brief 交换阶段枚举
-             */
-            enum class Phase : uint8_t {
-                Invalid, ///< 无效状态
-                Start,   ///< 起始状态
-                Send,    ///< 发送中
-                Parse,   ///< 解析中
-                Done     ///< 完成
+            enum class PendingCommand : uint8_t {
+                None,    ///< 无
+                Hello,   ///< HELLO 命令（RESP3 协商）
+                Auth,    ///< AUTH 命令
+                SetName, ///< CLIENT SETNAME 命令（RESP2 客户端命名）
+                Select   ///< SELECT 命令
             };
 
-            RedisExchangeSharedState(RedisClient<Strategy>& client,
-                                     std::string encoded_command,
-                                     size_t expected_replies,
-                                     bool recv_only,
-                                     std::vector<RedisValue>* external_values = nullptr,
-                                     uint8_t state_flags = 0);
+            RedisHandshakeProtocolState() = default;
+            explicit RedisHandshakeProtocolState(RedisConnectOptions opts) noexcept;
 
-            RedisExchangeSharedState(RedisClient<Strategy>& client,
-                                     std::string_view encoded_command,
-                                     size_t expected_replies,
-                                     bool recv_only,
-                                     std::vector<RedisValue>* external_values = nullptr,
-                                     uint8_t state_flags = 0);
+            bool prepare_next_command();
 
-            RedisExchangeSharedState(RedisClient<Strategy>& client,
-                                     std::span<const RedisCommandView> commands,
-                                     std::vector<RedisValue>* external_values = nullptr);
+            std::expected<bool, RedisError> try_parse_reply(
+                RedisRingBuffer& ring_buffer,
+                protocol::RespParser& parser,
+                RedisConnectionStateTracker& state_tracker,
+                const std::function<void(RedisValue)>& push_handler,
+                bool& handshake_complete);
+
+            RedisConnectOptions options;
+            std::string encoded_cmd;
+            std::vector<RedisValue> values;
+            size_t sent = 0;
+            PendingCommand pending_command = PendingCommand::None;
+            bool hello_sent = false;
+            bool auth_sent = false;
+            bool setname_sent = false;
+            bool select_sent = false;
+        };
+
+        /**
+         * @brief 命令交换状态阶段枚举（TCP 与 TLS 共享）
+         */
+        enum class RedisExchangePhase : uint8_t
+        {
+            Invalid, ///< 无效状态
+            Start,   ///< 起始状态
+            Send,    ///< 发送中
+            Parse,   ///< 解析中
+            Done     ///< 完成
+        };
+
+        /**
+         * @brief 非 I/O 命令交换协议核心（TCP 与 TLS 共享命令分析、状态追踪、RESP3 Push 与回复聚合）
+         */
+        template<typename ResultT = RedisExchangeResult>
+        struct RedisExchangeProtocolCore
+        {
+            using Phase = RedisExchangePhase;
+
+            RedisExchangeProtocolCore() = default;
+
+            RedisExchangeProtocolCore(const RedisConnectionStateTracker* tracker,
+                                      std::string encoded_command,
+                                      size_t expected_replies_in,
+                                      bool recv_only_in,
+                                      std::vector<RedisValue>* external_values_in = nullptr,
+                                      uint8_t state_flags = 0);
+
+            RedisExchangeProtocolCore(const RedisConnectionStateTracker* tracker,
+                                      std::string_view encoded_command,
+                                      size_t expected_replies_in,
+                                      bool recv_only_in,
+                                      std::vector<RedisValue>* external_values_in = nullptr,
+                                      uint8_t state_flags = 0);
+
+            RedisExchangeProtocolCore(const RedisConnectionStateTracker* tracker,
+                                      std::span<const RedisCommandView> commands,
+                                      std::vector<RedisValue>* external_values_in = nullptr);
 
             [[nodiscard]] std::string_view active_encoded_view() const noexcept
             {
@@ -119,39 +168,99 @@
                 return external_values != nullptr ? *external_values : values;
             }
 
-            std::string encoded_cmd;                    ///< 已编码的命令字符串
-            std::vector<RedisValue> values;             ///< 解析得到的值（无外部缓冲时使用）
-            std::vector<RedisValue>* external_values = nullptr; ///< 调用方复用的输出缓冲
+            void apply_command_state_on_send(RedisConnectionStateTracker& tracker) const noexcept;
+            void apply_command_state_on_complete(RedisConnectionStateTracker& tracker) const noexcept;
+            void complete_empty() noexcept;
+            void complete_values() noexcept;
+            void fail(RedisError error) noexcept;
+            void enter_initial_phase(RedisConnectionStateTracker& tracker) noexcept;
+            bool advance_after_send(size_t bytes_sent,
+                                    RedisConnectionStateTracker& tracker) noexcept;
+
+            std::expected<bool, RedisError> try_parse_replies(
+                RedisRingBuffer& ring_buffer,
+                protocol::RespParser& parser,
+                RedisConnectionStateTracker& state_tracker,
+                const std::function<void(RedisValue)>& push_handler);
+
+            std::string encoded_cmd;
+            std::string_view encoded_view;
+            std::vector<RedisValue> values;
+            std::vector<RedisValue>* external_values = nullptr;
+            std::optional<ResultT> result;
+            size_t expected_replies = 0;
+            size_t sent = 0;
+            Phase phase = Phase::Start;
+            bool recv_only = false;
+            bool expect_pubsub_reply = false;
+            bool sets_transaction = false;
+            bool clears_transaction = false;
+            bool sets_watch = false;
+            bool clears_watch = false;
+
+        private:
+            void init_command_metadata(std::string_view wire,
+                                       uint8_t state_flags,
+                                       const RedisConnectionStateTracker* tracker) noexcept;
+            void reserve_output_storage();
+        };
+
+        /**
+         * @brief Redis 命令交换共享状态
+         * @details 保存单次命令发送/接收过程中所有中间状态和缓冲区
+         */
+        template<typename ResultT = RedisExchangeResult>
+        struct RedisExchangeSharedState
+        {
+            using Phase = RedisExchangePhase;
+
+            RedisExchangeSharedState(RedisClient& client,
+                                     std::string encoded_command,
+                                     size_t expected_replies,
+                                     bool recv_only,
+                                     std::vector<RedisValue>* external_values = nullptr,
+                                     uint8_t state_flags = 0);
+
+            RedisExchangeSharedState(RedisClient& client,
+                                     std::string_view encoded_command,
+                                     size_t expected_replies,
+                                     bool recv_only,
+                                     std::vector<RedisValue>* external_values = nullptr,
+                                     uint8_t state_flags = 0);
+
+            RedisExchangeSharedState(RedisClient& client,
+                                     std::span<const RedisCommandView> commands,
+                                     std::vector<RedisValue>* external_values = nullptr);
+
+            [[nodiscard]] std::string_view active_encoded_view() const noexcept
+            {
+                return core.active_encoded_view();
+            }
+
+            [[nodiscard]] std::vector<RedisValue>& target_values() noexcept
+            {
+                return core.target_values();
+            }
+
+            RedisExchangeProtocolCore<ResultT> core;    ///< 协议交换核心状态
             std::array<struct iovec, 2> read_iovecs{};  ///< 读取 iovec 数组
-            std::optional<ResultT> result;              ///< 交换结果
-            std::string_view encoded_view;              ///< 借用模式下的已编码命令视图
-            RedisClient<Strategy>* client = nullptr;    ///< 关联的客户端
+            RedisClient* client = nullptr;              ///< 关联的客户端
             ExchangePhaseTimerHook phase_timer_hook{};  ///< 配置超时阶段切换钩子
-            size_t expected_replies = 0;                ///< 期望的回复数量
-            size_t sent = 0;                            ///< 已发送字节数
             size_t read_iov_count = 0;                  ///< 读取 iovec 数量
-            Phase phase = Phase::Start;                 ///< 当前阶段
-            bool recv_only = false;                     ///< 是否仅接收模式
-            bool expect_pubsub_reply = false;           ///< 是否正在等待订阅/退订确认帧
-            bool sets_transaction = false;              ///< 是否包含 MULTI
-            bool clears_transaction = false;            ///< 是否包含 EXEC/DISCARD
-            bool sets_watch = false;                    ///< 是否包含 WATCH
-            bool clears_watch = false;                  ///< 是否包含 UNWATCH/EXEC/DISCARD
         };
 
         /**
          * @brief Redis 命令交换状态机
          * @details 驱动命令发送和回复解析的异步状态机
          */
-        template<galay::utils::RingBufferBackendStrategy Strategy,
-                 typename ResultT = RedisExchangeResult>
+        template<typename ResultT = RedisExchangeResult>
         struct RedisExchangeMachine
         {
             using result_type = ResultT;
             static constexpr galay::kernel::SequenceOwnerDomain kSequenceOwnerDomain =
                 galay::kernel::SequenceOwnerDomain::ReadWrite;
 
-            explicit RedisExchangeMachine(RedisExchangeSharedState<Strategy, ResultT> state);
+            explicit RedisExchangeMachine(RedisExchangeSharedState<ResultT> state);
 
             galay::kernel::MachineAction<result_type> advance();
             void on_read(std::expected<size_t, IOError> result);
@@ -159,12 +268,12 @@
 
             [[nodiscard]] bool is_send_phase() const noexcept
             {
-                return m_state.phase == RedisExchangeSharedState<Strategy, ResultT>::Phase::Send;
+                return m_state.core.phase == RedisExchangePhase::Send;
             }
 
             [[nodiscard]] bool is_parse_phase() const noexcept
             {
-                return m_state.phase == RedisExchangeSharedState<Strategy, ResultT>::Phase::Parse;
+                return m_state.core.phase == RedisExchangePhase::Parse;
             }
 
             void set_phase_timer_hook(ExchangePhaseTimerHook hook) noexcept
@@ -181,23 +290,17 @@
 
         private:
             bool prepare_read_window();
-            std::expected<bool, RedisError> try_parse_replies();
-            void apply_command_state_on_send() noexcept;
-            void apply_command_state_on_complete() noexcept;
-            void complete_empty() noexcept;
-            void complete_values() noexcept;
             void set_error(RedisError error) noexcept;
             void set_send_error(const IOError& io_error) noexcept;
             void set_recv_error(const IOError& io_error) noexcept;
 
-            RedisExchangeSharedState<Strategy, ResultT> m_state; ///< 内联状态
+            RedisExchangeSharedState<ResultT> m_state; ///< 内联状态
         };
 
         /**
          * @brief Redis 连接建立共享状态
          * @details 保存连接、认证和数据库选择过程中的所有中间状态
          */
-        template<galay::utils::RingBufferBackendStrategy Strategy>
         struct RedisConnectSharedState
         {
             enum class Phase : uint8_t {
@@ -208,55 +311,36 @@
                 Done     ///< 完成
             };
 
-            enum class PendingCommand : uint8_t {
-                None,   ///< 无
-                Hello,  ///< HELLO 命令（RESP3 协商）
-                Auth,   ///< AUTH 命令
-                Select  ///< SELECT 命令
-            };
+            using PendingCommand = RedisHandshakeProtocolState::PendingCommand;
 
-            RedisConnectSharedState(RedisClient<Strategy>& client,
+            RedisConnectSharedState(RedisClient& client,
                                     galay::kernel::Host resolved_host,
                                     std::string ip,
                                     int32_t port,
-                                    std::string username,
-                                    std::string password,
-                                    int32_t db_index,
-                                    int version);
+                                    RedisConnectOptions options);
 
             galay::kernel::Host host;                   ///< 主机地址
             std::string ip;                             ///< 服务器主机/IP
-            std::string username;                       ///< 用户名
-            std::string password;                       ///< 密码
-            std::string encoded_cmd;                    ///< 已编码命令
-            std::vector<RedisValue> values;             ///< 解析得到的值
+            RedisHandshakeProtocolState handshake;      ///< 握手协议状态
             std::array<struct iovec, 2> read_iovecs{};  ///< 读取 iovec 数组
             std::optional<RedisVoidResult> result;      ///< 连接结果
-            RedisClient<Strategy>* client = nullptr;    ///< 关联的客户端
-            size_t sent = 0;                            ///< 已发送字节数
+            RedisClient* client = nullptr;              ///< 关联的客户端
             size_t read_iov_count = 0;                  ///< 读取 iovec 数量
             int32_t port = 0;                           ///< 服务器端口
-            int32_t db_index = 0;                       ///< 数据库索引
-            int version = 2;                            ///< RESP 协议版本
             Phase phase = Phase::Connect;               ///< 当前阶段
-            PendingCommand pending_command = PendingCommand::None; ///< 待处理命令
-            bool hello_sent = false;                    ///< HELLO 是否已发送
-            bool auth_sent = false;                     ///< AUTH 是否已发送
-            bool select_sent = false;                   ///< SELECT 是否已发送
         };
 
         /**
          * @brief Redis 连接建立状态机
          * @details 驱动 TCP 连接、认证和数据库选择的异步状态机
          */
-        template<galay::utils::RingBufferBackendStrategy Strategy>
         struct RedisConnectMachine
         {
             using result_type = RedisVoidResult;
             static constexpr galay::kernel::SequenceOwnerDomain kSequenceOwnerDomain =
                 galay::kernel::SequenceOwnerDomain::ReadWrite;
 
-            explicit RedisConnectMachine(RedisConnectSharedState<Strategy> state);
+            explicit RedisConnectMachine(RedisConnectSharedState state);
 
             galay::kernel::MachineAction<result_type> advance();
             void on_connect(std::expected<void, IOError> result);
@@ -265,26 +349,23 @@
 
         private:
             bool prepare_read_window();
-            bool prepare_next_command();
-            std::expected<bool, RedisError> try_parse_reply();
             void set_error(RedisError error) noexcept;
             void set_connect_error(const IOError& io_error) noexcept;
             void set_send_error(const IOError& io_error) noexcept;
             void set_recv_error(const IOError& io_error) noexcept;
 
-            RedisConnectSharedState<Strategy> m_state; ///< 内联状态
+            RedisConnectSharedState m_state; ///< 内联状态
         };
 
         /**
          * @brief 支持 AsyncRedisConfig 分阶段 send/recv 超时与零分配 InlineIoTimeoutTimer 的交换等待体
          */
-        template<galay::utils::RingBufferBackendStrategy Strategy,
-                 typename ResultT = RedisExchangeResult>
+        template<typename ResultT = RedisExchangeResult>
         class RedisExchangeOperation
         {
         public:
             using StateMachineOp =
-                galay::kernel::StateMachineAwaitable<RedisExchangeMachine<Strategy, ResultT>>;
+                galay::kernel::StateMachineAwaitable<RedisExchangeMachine<ResultT>>;
             using result_type = ResultT;
             static constexpr bool kSupportsPostSuspendTimeoutBind = true;
 
@@ -302,7 +383,7 @@
             auto timeout(std::chrono::milliseconds t) &&
             {
                 m_use_config_timeout = false;
-                return galay::kernel::WithTimeout<RedisExchangeOperation<Strategy, ResultT>>{
+                return galay::kernel::WithTimeout<RedisExchangeOperation<ResultT>>{
                     std::move(*this), t};
             }
 
@@ -310,7 +391,7 @@
             auto timeout(std::chrono::milliseconds t) &
             {
                 m_use_config_timeout = false;
-                return galay::kernel::WithTimeout<RedisExchangeOperation<Strategy, ResultT>>{
+                return galay::kernel::WithTimeout<RedisExchangeOperation<ResultT>>{
                     *this, t};
             }
 
@@ -392,19 +473,18 @@
         /**
          * @brief 支持零分配快路径与非阻塞异步 DNS 回退的连接建立等待体
          */
-        template<galay::utils::RingBufferBackendStrategy Strategy>
         class RedisConnectOperation : public galay::kernel::TimeoutTimerBinding,
-                                      public galay::kernel::TimeoutMethods<RedisConnectOperation<Strategy>>
+                                      public galay::kernel::TimeoutMethods<RedisConnectOperation>
         {
         public:
             using StateMachineOp =
-                galay::kernel::StateMachineAwaitable<RedisConnectMachine<Strategy>>;
+                galay::kernel::StateMachineAwaitable<RedisConnectMachine>;
             using result_type = RedisVoidResult;
             static constexpr bool kSupportsPostSuspendTimeoutBind = true;
 
             struct ColdDnsParams
             {
-                RedisClient<Strategy>* client = nullptr;
+                RedisClient* client = nullptr;
                 std::string host;
                 int32_t port = 0;
                 RedisConnectOptions options;
@@ -470,15 +550,9 @@
     } // namespace detail
 
     using RedisBufferResult = detail::RedisBufferExchangeResult;
-    template<galay::utils::RingBufferBackendStrategy Strategy = galay::utils::RingBufferBackendStrategy::Vector>
-    using RedisExchangeOperationFor = detail::RedisExchangeOperation<Strategy, detail::RedisExchangeResult>;
-    template<galay::utils::RingBufferBackendStrategy Strategy = galay::utils::RingBufferBackendStrategy::Vector>
-    using RedisBufferExchangeOperationFor = detail::RedisExchangeOperation<Strategy, detail::RedisBufferExchangeResult>;
-    template<galay::utils::RingBufferBackendStrategy Strategy = galay::utils::RingBufferBackendStrategy::Vector>
-    using RedisConnectOperationFor = detail::RedisConnectOperation<Strategy>;
-    using RedisExchangeOperation = RedisExchangeOperationFor<>;
-    using RedisBufferExchangeOperation = RedisBufferExchangeOperationFor<>;
-    using RedisConnectOperation = RedisConnectOperationFor<>;
+    using RedisExchangeOperation = detail::RedisExchangeOperation<detail::RedisExchangeResult>;
+    using RedisBufferExchangeOperation = detail::RedisExchangeOperation<detail::RedisBufferExchangeResult>;
+    using RedisConnectOperation = detail::RedisConnectOperation;
 
 #ifdef GALAY_SSL_FEATURE_ENABLED
     namespace detail
@@ -489,13 +563,7 @@
         template<typename ResultT = RedissCommandResult>
         struct RedissExchangeSharedStateT
         {
-            enum class Phase : uint8_t {
-                Invalid,
-                Start,
-                Send,
-                Parse,
-                Done
-            };
+            using Phase = RedisExchangePhase;
 
             RedissExchangeSharedStateT(RedissClientImpl* impl,
                                        std::string encoded_command,
@@ -511,35 +579,26 @@
                                        std::vector<RedisValue>* external_values = nullptr,
                                        uint8_t state_flags = 0);
 
+            RedissExchangeSharedStateT(RedissClientImpl* impl,
+                                       std::span<const RedisCommandView> commands,
+                                       std::vector<RedisValue>* external_values = nullptr);
+
             [[nodiscard]] std::string_view active_encoded_view() const noexcept
             {
-                return encoded_cmd.empty() ? encoded_view : std::string_view(encoded_cmd);
+                return core.active_encoded_view();
             }
 
             [[nodiscard]] std::vector<RedisValue>& target_values() noexcept
             {
-                return external_values != nullptr ? *external_values : values;
+                return core.target_values();
             }
 
-            std::string encoded_cmd;
-            std::string_view encoded_view;
-            std::vector<RedisValue> values;
-            std::vector<RedisValue>* external_values = nullptr;
+            RedisExchangeProtocolCore<ResultT> core;
             std::array<struct iovec, 2> read_iovecs{};
-            std::optional<ResultT> result;
             RedissClientImpl* impl = nullptr;
             char* read_buffer = nullptr;
-            size_t expected_replies = 0;
-            size_t sent = 0;
             size_t read_iov_count = 0;
             size_t read_length = 0;
-            Phase phase = Phase::Start;
-            bool recv_only = false;
-            bool expect_pubsub_reply = false;
-            bool sets_transaction = false;
-            bool clears_transaction = false;
-            bool sets_watch = false;
-            bool clears_watch = false;
         };
 
         using RedissExchangeSharedState = RedissExchangeSharedStateT<RedissCommandResult>;
@@ -560,11 +619,6 @@
 
         private:
             bool prepare_read_window();
-            std::expected<bool, RedisError> try_parse_replies();
-            void apply_command_state_on_send() noexcept;
-            void apply_command_state_on_complete() noexcept;
-            void complete_empty() noexcept;
-            void complete_values() noexcept;
             void set_error(RedisError error) noexcept;
             void set_send_error(const galay::ssl::SslError& ssl_error) noexcept;
             void set_recv_error(const galay::ssl::SslError& ssl_error) noexcept;
@@ -586,12 +640,7 @@
                 Done
             };
 
-            enum class PendingCommand : uint8_t {
-                None,
-                Hello,
-                Auth,
-                Select
-            };
+            using PendingCommand = RedisHandshakeProtocolState::PendingCommand;
 
             RedissConnectSharedState(RedissClientImpl* impl,
                                      galay::kernel::Host resolved_host,
@@ -600,23 +649,16 @@
                                      RedisConnectOptions options);
 
             galay::kernel::Host host;
-            RedisConnectOptions options;
             std::string ip;
-            std::string encoded_cmd;
-            std::vector<RedisValue> values;
+            RedisHandshakeProtocolState handshake;
             std::array<struct iovec, 2> read_iovecs{};
             std::optional<RedisVoidResult> result;
             RedissClientImpl* impl = nullptr;
             char* read_buffer = nullptr;
-            size_t sent = 0;
             size_t read_iov_count = 0;
             size_t read_length = 0;
             int32_t port = 0;
             Phase phase = Phase::Connect;
-            PendingCommand pending_command = PendingCommand::None;
-            bool hello_sent = false;
-            bool auth_sent = false;
-            bool select_sent = false;
         };
 
         struct RedissConnectMachine
@@ -634,7 +676,6 @@
 
         private:
             bool prepare_read_window();
-            bool prepare_next_command();
             std::expected<bool, RedisError> try_parse_reply();
             galay::kernel::MachineAction<result_type> advance_ssl();
             void set_error(RedisError error) noexcept;

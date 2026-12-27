@@ -261,19 +261,6 @@ inline std::string normalize_api_prefix(std::string prefix)
     return prefix;
 }
 
-inline std::string make_prefix_range_end(std::string key)
-{
-    for (std::ptrdiff_t i = static_cast<std::ptrdiff_t>(key.size()) - 1; i >= 0; --i) {
-        const unsigned char ch = static_cast<unsigned char>(key[static_cast<size_t>(i)]);
-        if (ch < 0xFF) {
-            key[static_cast<size_t>(i)] = static_cast<char>(ch + 1);
-            key.resize(static_cast<size_t>(i) + 1);
-            return key;
-        }
-    }
-    return std::string(1, '\0');
-}
-
 [[nodiscard]] constexpr size_t base64_encoded_size(size_t raw_len) noexcept
 {
     return ((raw_len + 2) / 3) * 4;

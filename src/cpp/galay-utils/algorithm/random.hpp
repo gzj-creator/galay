@@ -12,12 +12,26 @@
 #define GALAY_UTILS_RANDOM_HPP
 
 #include "../common/defn.hpp"
+#include "../common/string.hpp"
 #include <atomic>
 #include <random>
 #include <string>
 #include <string_view>
 
 namespace galay::utils {
+
+namespace detail {
+
+inline std::mt19937_64& thread_local_rng() {
+    thread_local std::mt19937_64 rng([] {
+        std::random_device rd;
+        std::seed_seq seq{rd(), rd(), rd(), rd()};
+        return std::mt19937_64(seq);
+    }());
+    return rng;
+}
+
+} // namespace detail
 
 /**
  * @brief 本地随机数生成器
@@ -144,7 +158,7 @@ public:
     std::string random_hex(size_t length, bool uppercase = false) {
         if (length == 0) return "";
 
-        const char* hexChars = uppercase ? "0123456789ABCDEF" : "0123456789abcdef";
+        const char* hexChars = uppercase ? detail::kHexDigitsUpper : detail::kHexDigitsLower;
 
         std::string result;
         result.resize(length);
@@ -201,7 +215,6 @@ public:
      * @return 36 字符的 UUID 字符串
      */
     std::string uuid() {
-        static constexpr char hexChars[] = "0123456789abcdef";
         uint64_t hi = m_engine();
         uint64_t lo = m_engine();
         // RFC 4122 version 4 & variant 10xx
@@ -212,8 +225,8 @@ public:
         static constexpr int kHiPositions[16] = {0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 14, 15, 16, 17};
         static constexpr int kLoPositions[16] = {19, 20, 21, 22, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35};
         for (int i = 0; i < 16; ++i) {
-            out[kHiPositions[i]] = hexChars[(hi >> ((15 - i) * 4)) & 0x0Fu];
-            out[kLoPositions[i]] = hexChars[(lo >> ((15 - i) * 4)) & 0x0Fu];
+            out[kHiPositions[i]] = detail::kHexDigitsLower[(hi >> ((15 - i) * 4)) & 0x0Fu];
+            out[kLoPositions[i]] = detail::kHexDigitsLower[(lo >> ((15 - i) * 4)) & 0x0Fu];
         }
         return out;
     }

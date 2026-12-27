@@ -316,7 +316,7 @@ private:
     uint16_t m_port = 0;
 };
 
-using AsyncQueryResult = PostgresQueryAwaitable<>::Result;
+using AsyncQueryResult = PostgresQueryAwaitable::Result;
 
 struct HeldQueryState
 {
@@ -324,7 +324,7 @@ struct HeldQueryState
     std::atomic<bool> notified{false};
 };
 
-Task<void> run_held_query(AsyncPostgresClient<>* client, HeldQueryState* state)
+Task<void> run_held_query(AsyncPostgresClient* client, HeldQueryState* state)
 {
     auto result = co_await client->query("SELECT held").timeout(3s);
     state->notified.store(state->completed.notify(std::move(result)),
@@ -335,7 +335,7 @@ Task<int> run_client(IOScheduler* scheduler, uint16_t port)
 {
     AsyncPostgresConfig async_config;
     async_config.buffer_size = 256;
-    AsyncPostgresClient<> client(scheduler, async_config);
+    AsyncPostgresClient client(scheduler, async_config);
 
     PostgresConfig config = PostgresConfig::create("127.0.0.1", port, "mock", "", "mock");
     auto connected = co_await client.connect(std::move(config)).timeout(3s);

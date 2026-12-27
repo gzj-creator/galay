@@ -53,13 +53,6 @@ Task<void> run(uint16_t p, State* state)
         state->ok = false;
         state->error = "metrics callback did not observe success event";
     }
-    RpcPendingGauge gauge;
-    gauge.increment();
-    gauge.decrement();
-    if (gauge.value() != 0) {
-        state->ok = false;
-        state->error = "pending gauge did not return to zero";
-    }
     state->done.store(true, std::memory_order_release);
     co_return;
 }

@@ -27,8 +27,9 @@ bool check_disconnected(Awaitable awaitable, const char* operation) {
         std::cerr << operation << " must complete synchronously without a connection\n";
         return false;
     }
-    if (awaitable.await_resume().has_value()) {
-        std::cerr << operation << " must report a disconnected error\n";
+    auto res = awaitable.await_resume();
+    if (res.has_value() || res.error().type() != EtcdErrorType::kNotConnected) {
+        std::cerr << operation << " must report a kNotConnected error\n";
         return false;
     }
     return true;
@@ -208,9 +209,12 @@ bool test_revoke_and_watch_resume_loopback() {
 
         auto waited = co_await done_waiter.wait().timeout(std::chrono::seconds(2));
         auto closed = co_await client.close();
+        const EtcdClientStats stats = client.get_stats();
         co_return waited.has_value() &&
                   closed.has_value() &&
                   *closed &&
+                  stats.watch_reconnects == 1 &&
+                  stats.watch_compactions == 0 &&
                   waiter_signals.load(std::memory_order_relaxed) >= 0 &&
                   received_events.load(std::memory_order_acquire) >= 2 &&
                   last_rev.load(std::memory_order_acquire) == 16;
@@ -759,7 +763,11 @@ bool test_sync_overflow_and_header_bounds() {
 } // namespace
 
 int main() {
-    auto client = AsyncEtcdClientBuilder().build();
+    EtcdCredentialConfig static_creds;
+    static_creds.auth_token = "static-tok-r1-71";
+    auto client = AsyncEtcdClientBuilder()
+        .credentials(std::move(static_creds))
+        .build();
     bool ok = check_disconnected(client.put("key", "value"), "put");
     ok = check_disconnected(client.get("key"), "get") && ok;
     ok = check_disconnected(client.del("key"), "delete") && ok;
@@ -770,6 +778,13 @@ int main() {
     operations.push_back(PipelineOp::put("key", "value"));
     ok = check_disconnected(client.pipeline(std::move(operations)),
                             "pipeline") && ok;
+    const EtcdClientStats disconnected_stats = client.get_stats();
+    if (disconnected_stats.requests != 7 ||
+        disconnected_stats.request_failures != 7 ||
+        disconnected_stats.lease_keepalive_failures != 1) {
+        std::cerr << "disconnected fast-path must preserve request/failure stats\n";
+        ok = false;
+    }
     auto close = client.close();
     if (!close.await_ready() || !close.await_resume()) {
         std::cerr << "closing a disconnected client must complete synchronously\n";

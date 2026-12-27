@@ -52,8 +52,8 @@ std::atomic<uint64_t> g_peer_closed{0};
 bool configure_benchmark_tls_context(SslContext& ctx) {
     ctx.disable_session_cache();
     ctx.set_session_timeout(0);
-    ctx.disable_session_tickets();
-    return ctx.set_ciphersuites("TLS_AES_128_GCM_SHA256").has_value();
+    return ctx.disable_session_tickets().has_value() &&
+           ctx.set_ciphersuites("TLS_AES_128_GCM_SHA256").has_value();
 }
 
 std::string benchmark_cert_path(const char* name) {

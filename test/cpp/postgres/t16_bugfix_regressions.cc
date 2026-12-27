@@ -1,3 +1,4 @@
+#include <galay/cpp/galay-kernel/common/sleep.hpp>
 #include <galay/cpp/galay-kernel/core/runtime.h>
 #include <galay/cpp/galay-postgres/async/client.h>
 #include <galay/cpp/galay-postgres/async/conn_pool.h>
@@ -11,9 +12,11 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <csignal>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <iostream>
 #include <memory>
 #include <netinet/in.h>
@@ -382,6 +385,24 @@ private:
                 break;
             }
             const std::string_view sql(fpayload.data(), fpayload.size() - 1);
+            if (sql == "SELECT seam_rows") {
+                std::array<std::string_view, 3> cols{"id", "pad", "tail"};
+                std::string reply = make_row_desc(cols);
+                // 600 rows * ~530 bytes = ~318 KiB (> 256 KiB sync ring capacity -> forces ring-seam wraps!)
+                const std::string pad(500, 'R');
+                for (int r = 0; r < 600; ++r) {
+                    const std::string id_str = std::to_string(r);
+                    const std::string tail_str = "end_" + id_str;
+                    std::array<std::string_view, 3> row{id_str, pad, tail_str};
+                    reply += make_data_row(row);
+                }
+                reply += make_cmd_complete("SELECT 600") +
+                         pg_backend_msg(protocol::kMsgReadyForQuery, "I");
+                if (!send_all_fd(fd, reply)) {
+                    break;
+                }
+                continue;
+            }
             if (sql == "SELECT 2mb") {
                 const std::string huge(2 * 1024 * 1024, 'Z');
                 std::array<std::string_view, 1> cols{"huge"};
@@ -556,7 +577,7 @@ Task<int> test_async_and_pool_regressions(IOScheduler* sched, MockPgRegressionSe
 {
 #if defined(GALAY_SSL_FEATURE_ENABLED)
     {
-        AsyncPostgresClient<> tls_client(sched);
+        AsyncPostgresClient tls_client(sched);
         PostgresConfig tls_cfg =
             PostgresConfig::create("127.0.0.1", server->port(), "postgres", "", "postgres");
         tls_cfg.ssl_mode = PostgresSslMode::kPrefer;
@@ -609,7 +630,7 @@ Task<int> test_async_and_pool_regressions(IOScheduler* sched, MockPgRegressionSe
     // DB-B4, DB-B5, DB-B10, DB-B12 on 256-byte RingBuffer via "localhost"
     AsyncPostgresConfig async_cfg = AsyncPostgresConfig::no_timeout();
     async_cfg.buffer_size = 256;
-    AsyncPostgresClient<> client(sched, async_cfg);
+    AsyncPostgresClient client(sched, async_cfg);
     auto connected = co_await client
                          .connect(PostgresConfig::create(
                              "localhost", server->port(), "postgres", "", "postgres"))
@@ -647,7 +668,7 @@ Task<int> test_async_and_pool_regressions(IOScheduler* sched, MockPgRegressionSe
     server->implicit_rollback_next_commit.store(true, std::memory_order_release);
     auto tx_res = co_await with_transaction(
         client,
-        [](AsyncPostgresClient<>& tx_client) -> Task<std::expected<int, PostgresError>> {
+        [](AsyncPostgresClient& tx_client) -> Task<std::expected<int, PostgresError>> {
             auto ignored_err = co_await tx_client.query("SELECT fail_in_tx");
             (void)ignored_err; // Intentionally swallow error inside callback to trigger implicit rollback on COMMIT
             co_return 99;
@@ -684,7 +705,7 @@ Task<int> test_async_and_pool_regressions(IOScheduler* sched, MockPgRegressionSe
         }
         const uint16_t silent_port = ntohs(saddr.sin_port);
         {
-            auto ephemeral_client = std::make_unique<AsyncPostgresClient<>>(sched, AsyncPostgresConfig::no_timeout());
+            auto ephemeral_client = std::make_unique<AsyncPostgresClient>(sched, AsyncPostgresConfig::no_timeout());
             auto timed_conn = co_await ephemeral_client
                                   ->connect(PostgresConfig::create("localhost", silent_port, "postgres", "", "postgres"))
                                   .timeout(15ms);
@@ -751,7 +772,7 @@ Task<int> test_async_and_pool_regressions(IOScheduler* sched, MockPgRegressionSe
     {
         AsyncPostgresConfig small_buf_cfg = AsyncPostgresConfig::no_timeout();
         small_buf_cfg.buffer_size = 4096;
-        AsyncPostgresClient<> huge_cli(sched, small_buf_cfg);
+        AsyncPostgresClient huge_cli(sched, small_buf_cfg);
         auto hc = co_await huge_cli
                       .connect(PostgresConfig::create(
                           "127.0.0.1", server->port(), "postgres", "", "postgres"))
@@ -765,6 +786,367 @@ Task<int> test_async_and_pool_regressions(IOScheduler* sched, MockPgRegressionSe
             co_return 31;
         }
         (void)co_await huge_cli.close();
+    }
+
+    co_return 0;
+}
+
+Task<int> test_r1_batch8_pool_timeout_retire_close_and_guards(
+    Runtime* runtime,
+    IOScheduler* sched0,
+    IOScheduler* sched1,
+    MockPgRegressionServer* server)
+{
+    auto open_silent_listener = []() -> std::pair<int, uint16_t> {
+        const int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (lfd < 0) {
+            return {-1, 0};
+        }
+        const int one = 1;
+        (void)::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        socklen_t len = sizeof(addr);
+        if (::bind(lfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
+            ::listen(lfd, 8) != 0 ||
+            ::getsockname(lfd, reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
+            ::close(lfd);
+            return {-1, 0};
+        }
+        return {lfd, ntohs(addr.sin_port)};
+    };
+
+    // 1) R1-01 (State::kCreating timeout): deregisters active connect/startup I/O without UAF and returns slot
+    {
+        auto [silent_fd, silent_port] = open_silent_listener();
+        if (silent_fd < 0) {
+            co_return 101;
+        }
+        PostgresConnectionPoolConfig pcfg;
+        pcfg.postgres_config =
+            PostgresConfig::create("127.0.0.1", silent_port, "postgres", "", "postgres");
+        pcfg.min_connections = 0;
+        pcfg.max_connections = 1;
+        {
+            PostgresConnectionPool pool(sched0, pcfg);
+            auto t1 = co_await pool.lease().timeout(25ms);
+            if (t1.has_value() || t1.error().type() != PostgresErrorType::kTimeout) {
+                ::close(silent_fd);
+                co_return 102;
+            }
+            // Slot capacity must not be leaked after kCreating timeout: second attempt also enters kCreating & times out
+            auto t2 = co_await pool.acquire().timeout(25ms);
+            if (t2.has_value() || t2.error().type() != PostgresErrorType::kTimeout) {
+                ::close(silent_fd);
+                co_return 103;
+            }
+        }
+        ::close(silent_fd);
+    }
+
+    // 2) R1-01 (State::kWaiting timeout + next live waiter handoff + CPU scheduler waiter timeout)
+    {
+        PostgresConnectionPoolConfig pcfg;
+        pcfg.postgres_config =
+            PostgresConfig::create("127.0.0.1", server->port(), "postgres", "", "postgres");
+        pcfg.min_connections = 0;
+        pcfg.max_connections = 1;
+        PostgresConnectionPool pool(sched0, pcfg);
+
+        auto first = co_await pool.lease().timeout(2s);
+        if (!first || !first->has_value()) {
+            co_return 104;
+        }
+
+        // Waiter 1 (on CPU/parallel scheduler) times out in kWaiting
+        auto cpu_waiter = runtime->spawn_cpu([](PostgresConnectionPool* p) -> Task<int> {
+            auto r = co_await p->lease().timeout(25ms);
+            if (r.has_value() || r.error().type() != PostgresErrorType::kTimeout) {
+                co_return 1;
+            }
+            co_return 0;
+        }(&pool));
+        if (!cpu_waiter) {
+            co_return 105;
+        }
+        auto cpu_rc = co_await std::move(*cpu_waiter);
+        if (!cpu_rc || *cpu_rc != 0) {
+            co_return 106;
+        }
+
+        // Enqueue a short-timeout IO waiter followed by a long-timeout live waiter, let first expire, then release!
+        auto expired_io = runtime->spawn_io([](PostgresConnectionPool* p) -> Task<int> {
+            auto r = co_await p->lease().timeout(20ms);
+            co_return (!r.has_value() && r.error().type() == PostgresErrorType::kTimeout) ? 0 : 1;
+        }(&pool));
+        auto live_io = runtime->spawn_io([](PostgresConnectionPool* p) -> Task<int> {
+            auto r = co_await p->lease().timeout(2s);
+            if (!r || !r->has_value()) {
+                co_return 1;
+            }
+            auto q = co_await (*r)->get()->ping().timeout(2s);
+            co_return (q && q->has_value()) ? 0 : 2;
+        }(&pool));
+        if (!expired_io || !live_io) {
+            co_return 107;
+        }
+        auto exp_rc = co_await std::move(*expired_io);
+        if (!exp_rc || *exp_rc != 0) {
+            co_return 108;
+        }
+        first->value().release();
+        auto live_rc = co_await std::move(*live_io);
+        if (!live_rc || *live_rc != 0) {
+            co_return 109;
+        }
+    }
+
+    // 3) R1-06 & R1-45: Pool retirement with in-flight parked query + !has_in_flight_io() TLS/socket guards
+    {
+        auto [hang_listen_fd, hang_port] = open_silent_listener();
+        if (hang_listen_fd < 0) {
+            co_return 110;
+        }
+        std::atomic<bool> stop_hang_peer{false};
+        std::thread hang_peer([hang_listen_fd, &stop_hang_peer]() {
+            const int cfd = ::accept(hang_listen_fd, nullptr, nullptr);
+            if (cfd < 0) {
+                return;
+            }
+            timeval tv{.tv_sec = 2, .tv_usec = 0};
+            (void)::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            if (recv_startup(cfd)) {
+                std::string auth_ok;
+                protocol::write_int32(auth_ok, 0);
+                std::string reply = pg_backend_msg(protocol::kMsgAuthentication, auth_ok) +
+                                    pg_backend_msg(protocol::kMsgReadyForQuery, "I");
+                (void)send_all_fd(cfd, reply);
+                char qbuf[256];
+                (void)::recv(cfd, qbuf, sizeof(qbuf), 0);
+                while (!stop_hang_peer.load(std::memory_order_acquire)) {
+                    std::this_thread::sleep_for(5ms);
+                }
+            }
+            ::close(cfd);
+        });
+
+        PostgresConnectionPoolConfig pcfg;
+        pcfg.postgres_config =
+            PostgresConfig::create("127.0.0.1", hang_port, "postgres", "", "postgres");
+        pcfg.min_connections = 0;
+        pcfg.max_connections = 1;
+        auto pool = std::make_unique<PostgresConnectionPool>(sched0, pcfg);
+        auto leased = co_await pool->lease().timeout(2s);
+        if (!leased || !leased->has_value()) {
+            stop_hang_peer.store(true, std::memory_order_release);
+            ::close(hang_listen_fd);
+            hang_peer.join();
+            co_return 111;
+        }
+        AsyncPostgresClient* raw_client = (*leased)->get();
+#if defined(GALAY_SSL_FEATURE_ENABLED)
+        PostgresConfig dummy_tls_cfg = pcfg.postgres_config;
+        dummy_tls_cfg.ssl_mode = PostgresSslMode::kPrefer;
+        if (!raw_client->init_tls(dummy_tls_cfg)) {
+            stop_hang_peer.store(true, std::memory_order_release);
+            ::close(hang_listen_fd);
+            hang_peer.join();
+            co_return 112;
+        }
+#endif
+        const GHandle orig_handle = raw_client->socket().handle();
+        std::atomic<bool> query_finished{false};
+        std::atomic<int> query_status{0};
+        const bool spawned = schedule_task(
+            sched0,
+            [](AsyncPostgresClient* cli,
+               std::atomic<bool>* done,
+               std::atomic<int>* status) -> Task<void> {
+                auto q = co_await cli->query("SELECT hang");
+                status->store(
+                    (!q.has_value() && q.error().type() == PostgresErrorType::kConnectionClosed)
+                        ? 1
+                        : -1,
+                    std::memory_order_release);
+                done->store(true, std::memory_order_release);
+                co_return;
+            }(raw_client, &query_finished, &query_status));
+        if (!spawned) {
+            stop_hang_peer.store(true, std::memory_order_release);
+            ::close(hang_listen_fd);
+            hang_peer.join();
+            co_return 113;
+        }
+        // Yield once on sched0 so query("SELECT hang") registers READV on IOController
+        co_await galay::kernel::sleep(15ms);
+        if (!raw_client->has_in_flight_io()) {
+            stop_hang_peer.store(true, std::memory_order_release);
+            ::close(hang_listen_fd);
+            hang_peer.join();
+            co_return 114;
+        }
+
+        // R1-45: clear_tls() and connect() while has_in_flight_io() must NOT free m_tls or replace m_socket
+        raw_client->clear_tls();
+#if defined(GALAY_SSL_FEATURE_ENABLED)
+        if (raw_client->tls_state() == nullptr) {
+            stop_hang_peer.store(true, std::memory_order_release);
+            ::close(hang_listen_fd);
+            hang_peer.join();
+            co_return 115;
+        }
+#endif
+        auto conflict_connect = co_await raw_client->connect(
+            PostgresConfig::create("::1", hang_port, "postgres", "", "postgres"));
+        if (conflict_connect.has_value() || raw_client->socket().handle() != orig_handle) {
+            stop_hang_peer.store(true, std::memory_order_release);
+            ::close(hang_listen_fd);
+            hang_peer.join();
+            co_return 116;
+        }
+
+        // R1-06: Release dirty lease (has_in_flight_io() == true) and destroy pool ->
+        // retire_client_on_owner force-closes socket on owner and delivers kClosed synchronously before ~Client!
+        leased->value().release();
+        pool.reset();
+
+        const auto wait_deadline = std::chrono::steady_clock::now() + 2s;
+        while (!query_finished.load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now() < wait_deadline) {
+            co_await galay::kernel::sleep(5ms);
+        }
+        stop_hang_peer.store(true, std::memory_order_release);
+        ::close(hang_listen_fd);
+        hang_peer.join();
+        if (!query_finished.load(std::memory_order_acquire) ||
+            query_status.load(std::memory_order_acquire) != 1) {
+            co_return 117;
+        }
+    }
+
+    // 4) R1-06: Off-owner AsyncPostgresClient::close() from CPU scheduler and from sched1
+    {
+        AsyncPostgresClient pg_cli(sched0);
+        auto conn = co_await pg_cli
+                        .connect(PostgresConfig::create(
+                            "127.0.0.1", server->port(), "postgres", "", "postgres"))
+                        .timeout(2s);
+        if (!conn || !conn->has_value()) {
+            co_return 118;
+        }
+        auto close_on_cpu = runtime->spawn_cpu([](AsyncPostgresClient* c) -> Task<int> {
+            auto r = co_await c->close();
+            if (!r || !r->has_value()) {
+                co_return 1;
+            }
+            co_return (c->is_closed() && c->socket().handle() == GHandle::invalid()) ? 0 : 2;
+        }(&pg_cli));
+        if (!close_on_cpu) {
+            co_return 119;
+        }
+        auto close_cpu_rc = co_await std::move(*close_on_cpu);
+        if (!close_cpu_rc || *close_cpu_rc != 0) {
+            co_return 120;
+        }
+
+        // Also verify off-owner close from second IOScheduler (sched1)
+        AsyncPostgresClient pg_cli2(sched0);
+        auto conn2 = co_await pg_cli2
+                         .connect(PostgresConfig::create(
+                             "127.0.0.1", server->port(), "postgres", "", "postgres"))
+                         .timeout(2s);
+        if (!conn2 || !conn2->has_value()) {
+            co_return 121;
+        }
+        std::atomic<int> sched1_close_rc{-1};
+        std::atomic<bool> sched1_done{false};
+        if (!schedule_task(
+                sched1,
+                [](AsyncPostgresClient* c,
+                   std::atomic<int>* rc_out,
+                   std::atomic<bool>* done_out) -> Task<void> {
+                    auto r = co_await c->close();
+                    rc_out->store(
+                        (r && r->has_value() && c->is_closed() &&
+                         c->socket().handle() == GHandle::invalid())
+                            ? 0
+                            : 1,
+                        std::memory_order_release);
+                    done_out->store(true, std::memory_order_release);
+                    co_return;
+                }(&pg_cli2, &sched1_close_rc, &sched1_done))) {
+            co_return 122;
+        }
+        while (!sched1_done.load(std::memory_order_acquire)) {
+            co_await galay::kernel::sleep(5ms);
+        }
+        if (sched1_close_rc.load(std::memory_order_acquire) != 0) {
+            co_return 123;
+        }
+    }
+
+    // 5) R1-06: Bounded Terminate send loop when peer receive window is saturated and send_timeout <= 0
+    {
+        auto [stall_listen_fd, stall_port] = open_silent_listener();
+        if (stall_listen_fd < 0) {
+            co_return 124;
+        }
+        const int small_rcv = 4096;
+        (void)::setsockopt(stall_listen_fd, SOL_SOCKET, SO_RCVBUF, &small_rcv, sizeof(small_rcv));
+        std::atomic<bool> release_stall_peer{false};
+        std::thread stall_peer([stall_listen_fd, small_rcv, &release_stall_peer]() {
+            const int cfd = ::accept(stall_listen_fd, nullptr, nullptr);
+            if (cfd < 0) {
+                return;
+            }
+            (void)::setsockopt(cfd, SOL_SOCKET, SO_RCVBUF, &small_rcv, sizeof(small_rcv));
+            if (recv_startup(cfd)) {
+                std::string auth_ok;
+                protocol::write_int32(auth_ok, 0);
+                std::string reply = pg_backend_msg(protocol::kMsgAuthentication, auth_ok) +
+                                    pg_backend_msg(protocol::kMsgReadyForQuery, "I");
+                (void)send_all_fd(cfd, reply);
+                while (!release_stall_peer.load(std::memory_order_acquire)) {
+                    std::this_thread::sleep_for(10ms);
+                }
+            }
+            ::close(cfd);
+        });
+
+        AsyncPostgresClient stall_cli(sched0, AsyncPostgresConfig::no_timeout());
+        auto sconn = co_await stall_cli
+                         .connect(PostgresConfig::create(
+                             "127.0.0.1", stall_port, "postgres", "", "postgres"))
+                         .timeout(2s);
+        if (!sconn || !sconn->has_value()) {
+            release_stall_peer.store(true, std::memory_order_release);
+            ::close(stall_listen_fd);
+            stall_peer.join();
+            co_return 125;
+        }
+        const int cli_fd = stall_cli.socket().handle().fd;
+        const int small_snd = 4096;
+        (void)::setsockopt(cli_fd, SOL_SOCKET, SO_SNDBUF, &small_snd, sizeof(small_snd));
+        std::string filler(65536, 'X');
+        while (::send(cli_fd, filler.data(), filler.size(), MSG_DONTWAIT | MSG_NOSIGNAL) > 0) {
+        }
+
+        const auto t_start = std::chrono::steady_clock::now();
+        auto closed = co_await stall_cli.close();
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t_start);
+        release_stall_peer.store(true, std::memory_order_release);
+        ::close(stall_listen_fd);
+        stall_peer.join();
+
+        if (!closed || !closed->has_value() ||
+            !stall_cli.is_closed() ||
+            stall_cli.socket().handle() != GHandle::invalid() ||
+            elapsed > 2500ms) {
+            co_return 126;
+        }
     }
 
     co_return 0;
@@ -805,6 +1187,77 @@ void test_p1_sync_batch_sync_guard_param_desc_and_progressive_frame(MockPgRegres
     client.close();
 }
 
+void test_r1_55_73_sync_cloexec_nosigpipe_and_zerocopy_seam_wrap(MockPgRegressionServer& server)
+{
+    // R1-55: Locate the connected PostgresClient socket FD (uniquely identified by
+    // peer port == server.port() && local port != server.port()) and verify FD_CLOEXEC
+    // (and SO_NOSIGPIPE on BSD/macOS).
+    const int probe_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    require_true(probe_fd >= 0, "R1-55: probe socket() failed");
+    require_true(::close(probe_fd) == 0, "R1-55: close(probe_fd) failed");
+
+    auto cfg = PostgresConfig::create("127.0.0.1", server.port(), "postgres", "", "postgres");
+    PostgresClient client;
+    require_true(client.connect(cfg).has_value(), "R1-55/73: sync connect failed");
+
+    int client_fd = -1;
+    for (int fd = 3; fd < probe_fd + 64; ++fd) {
+        sockaddr_in local{};
+        sockaddr_in peer{};
+        socklen_t local_len = sizeof(local);
+        socklen_t peer_len = sizeof(peer);
+        if (::getsockname(fd, reinterpret_cast<sockaddr*>(&local), &local_len) == 0 &&
+            ::getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &peer_len) == 0 &&
+            local.sin_family == AF_INET &&
+            peer.sin_family == AF_INET &&
+            ntohs(peer.sin_port) == server.port() &&
+            ntohs(local.sin_port) != server.port()) {
+            client_fd = fd;
+            break;
+        }
+    }
+    require_true(client_fd >= 0,
+                 "R1-55: failed to locate connected sync PostgresClient socket FD");
+
+    const int fd_flags = ::fcntl(client_fd, F_GETFD);
+    require_true(fd_flags >= 0 && (fd_flags & FD_CLOEXEC) != 0,
+                 "R1-55: sync PostgresClient socket missing FD_CLOEXEC");
+
+#ifdef SO_NOSIGPIPE
+    int nosigpipe = 0;
+    socklen_t opt_len = sizeof(nosigpipe);
+    require_true(::getsockopt(client_fd, SOL_SOCKET, SO_NOSIGPIPE, &nosigpipe, &opt_len) == 0 &&
+                     nosigpipe != 0,
+                 "R1-55: sync PostgresClient socket missing SO_NOSIGPIPE");
+#endif
+
+    // R1-73: Zero-copy MessageView extraction + m_parse_scratch seam wrap across > 256 KiB multi-row stream
+    // and pipelined queries!
+    for (int round = 0; round < 2; ++round) {
+        auto res = client.query("SELECT seam_rows");
+        require_true(res.has_value() && res->row_count() == 600 && res->field_count() == 3,
+                     "R1-73: sync seam_rows row/field count mismatch");
+        for (size_t r = 0; r < 600; ++r) {
+            const auto& row = res->row(r);
+            require_true(row.get_int64(0, -1) == static_cast<int64_t>(r) &&
+                             row.get_string(1).size() == 500 &&
+                             row.get_string(1).front() == 'R' &&
+                             row.get_string(1).back() == 'R' &&
+                             row.get_string(2) == ("end_" + std::to_string(r)),
+                         "R1-73: sync seam_rows corrupted DataRow across ring buffer wrap");
+        }
+    }
+
+    std::array<std::string_view, 2> pipe_sqls{"SELECT seam_rows", "SELECT seam_rows"};
+    auto pipe_res = client.pipeline(pipe_sqls);
+    require_true(pipe_res.has_value() && pipe_res->size() == 2 &&
+                     (*pipe_res)[0].row_count() == 600 &&
+                     (*pipe_res)[1].row_count() == 600 &&
+                     (*pipe_res)[1].row(599).get_string(2) == "end_599",
+                 "R1-73: sync pipeline across multiple ring wraps failed");
+    client.close();
+}
+
 } // namespace
 
 int main()
@@ -814,13 +1267,20 @@ int main()
     MockPgRegressionServer server;
     test_sync_client_regressions(server);
     test_p1_sync_batch_sync_guard_param_desc_and_progressive_frame(server);
+    test_r1_55_73_sync_cloexec_nosigpipe_and_zerocopy_seam_wrap(server);
 
-    Runtime runtime = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
+    Runtime runtime = RuntimeBuilder().io_scheduler_count(2).parallel_scheduler_count(1).build();
     require_true(static_cast<bool>(runtime.start()), "runtime.start() failed");
-    auto* sched = runtime.get_io_scheduler(0);
-    auto rc = runtime.block_on_io(test_async_and_pool_regressions(sched, &server));
-    runtime.stop();
+    auto* sched0 = runtime.get_io_scheduler(0);
+    auto* sched1 = runtime.get_io_scheduler(1);
+    auto rc = runtime.block_on_io(test_async_and_pool_regressions(sched0, &server));
     require_true(rc.has_value() && *rc == 0,
                  "async/pool regressions failed with code " + std::to_string(rc ? *rc : -1));
+    auto r1_rc = runtime.block_on_io(
+        test_r1_batch8_pool_timeout_retire_close_and_guards(&runtime, sched0, sched1, &server));
+    runtime.stop();
+    require_true(r1_rc.has_value() && *r1_rc == 0,
+                 "R1 batch8 postgres regressions failed with code " +
+                     std::to_string(r1_rc ? *r1_rc : -1));
     return EXIT_SUCCESS;
 }

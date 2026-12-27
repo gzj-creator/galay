@@ -135,8 +135,11 @@ private:
                                           std::optional<net::MacAddress> unicast_target = std::nullopt);
     /// @brief 填写二层目的 MAC 并提交给队列；仅成功入队才转移报文所有权。
     std::expected<void, DpdkError> send_resolved(QueueContext& context, net::MacAddress mac, Mbuf&& packet);
+    bool within_solicitation_window(const SolicitTracker& tracker, uint64_t now) const noexcept;
+    void record_solicitation(net::Ipv4Address ip, uint64_t now, uint8_t attempts);
+    void erase_solicitation(net::Ipv4Address ip) noexcept;
     bool has_pending_for(net::Ipv4Address ip) const noexcept;
-    bool flush_pending_for(QueueContext& context, net::Ipv4Address ip, net::MacAddress mac);
+    bool flush_pending_for(QueueContext& context, net::MacAddress mac, net::Ipv4Address ip);
 
     net::Ipv4Address m_ip;
     net::MacAddress m_mac;
