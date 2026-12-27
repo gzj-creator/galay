@@ -1041,6 +1041,7 @@ void KqueueReactor::poll(const struct timespec& timeout, WakeCoordinator& wake_c
         if (flush_pending_changes() < 0) {
             GALAY_KERNEL_LOG_WARN("[kqueue] [flush]",
                                   "flush_pending_changes failed before poll");
+            return;
         }
     }
     const int nev = kevent(m_kqueue_fd, nullptr, 0,

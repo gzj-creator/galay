@@ -355,9 +355,6 @@ public:
         if (m_connect_awaitable.has_value()) {
             Traits::bind_connect_timeout_timer(*m_connect_awaitable, timer);
         }
-        if (m_waiter != nullptr) {
-            Traits::bind_waiter_timeout_timer(*m_waiter, timer);
-        }
     }
 
     /** @brief 供外层 WithTimeout 判断当前是否仍持有未完成的 IO 注册或排队等待。 */
@@ -651,7 +648,6 @@ struct AsyncSlotPoolWaiter
     ~AsyncSlotPoolWaiter()
     {
         waker.clear_waker();
-        Policy::reset_waiter_timeout_timer(timeout_timer);
         if (auto* orphan = client.exchange(nullptr, std::memory_order_acq_rel); orphan != nullptr) {
             if (pool_state != nullptr) {
                 if (needs_reconnect.load(std::memory_order_acquire)) {
@@ -668,7 +664,7 @@ struct AsyncSlotPoolWaiter
 
     std::shared_ptr<State> pool_state;
     DeferredWaker waker;
-    TimeoutTimerPtr timeout_timer{};
+    const TimeoutTimerPtr timeout_timer;
     IOScheduler* fallback_io_scheduler = nullptr;
     std::atomic<Client*> client{nullptr};
     std::optional<Error> connect_error;
@@ -1402,19 +1398,13 @@ struct AsyncSlotPoolAwaitableTraitsBase
 
     static void reset_timeout_timer(TimeoutTimerPtr& timer) noexcept
     {
-        Policy::reset_waiter_timeout_timer(timer);
+        timer = TimeoutTimerPtr{};
     }
 
     static void bind_connect_timeout_timer(ConnectAwaitable& ca,
                                            const TimeoutTimerPtr& timer) noexcept
     {
         ca.bind_timeout_timer(timer);
-    }
-
-    static void bind_waiter_timeout_timer(Waiter& waiter,
-                                          const TimeoutTimerPtr& timer) noexcept
-    {
-        waiter.timeout_timer = timer;
     }
 
     static bool connect_owns_io_registration(ConnectAwaitable& ca) noexcept
@@ -1559,7 +1549,7 @@ struct AsyncSlotPoolAwaitableTraitsBase
     static void clear_waiter_waker(Waiter& waiter) noexcept
     {
         waiter.waker.clear_waker();
-        Policy::reset_waiter_timeout_timer(waiter.timeout_timer);
+        Policy::clear_waiter_timeout_waker(waiter.timeout_timer);
     }
 
     static void release_client(const PoolStatePtr& state, Client* client)

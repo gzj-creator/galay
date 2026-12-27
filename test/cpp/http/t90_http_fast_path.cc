@@ -740,6 +740,115 @@ bool test_response_fast_parser()
     return true;
 }
 
+bool test_r2_fast_slow_ows_and_status_code_parity()
+{
+    using namespace galay::http;
+
+    // 1. Request trailing OWS trimming parity (fast path vs slow path)
+    const std::string_view req_raw =
+        "GET /items HTTP/1.1\r\n"
+        "Host: example.com \t \r\n"
+        "If-None-Match: \"etag-1\" \t\r\n"
+        "X-Custom: value-with-spaces  \t \r\n"
+        "Content-Length: 4 \t \r\n"
+        "\r\n"
+        "ping";
+
+    HttpRequestLimits limits;
+    HttpRequestView fast_view;
+    std::string decode_scratch;
+    std::string chunk_scratch;
+    bool header_done = false;
+    auto [fast_req_err, fast_req_consumed] = parse_http1_request_fast(
+        req_raw.data(), req_raw.size(), limits, fast_view, decode_scratch, chunk_scratch, header_done);
+    if (!require(fast_req_err == kNoError && fast_req_consumed == req_raw.size(),
+                 "R2-07 fast request parse with trailing OWS failed")) {
+        return false;
+    }
+
+    HttpRequest slow_req;
+    std::vector<iovec> req_iov{{const_cast<char*>(req_raw.data()), req_raw.size()}};
+    auto [slow_req_err, slow_req_consumed] = slow_req.from_io_vec(req_iov);
+    if (!require(slow_req_err == kNoError && static_cast<size_t>(slow_req_consumed) == req_raw.size(),
+                 "R2-07 slow request parse with trailing OWS failed")) {
+        return false;
+    }
+
+    if (!require(fast_view.header("host") == "example.com" &&
+                     fast_view.header("host") == slow_req.header().header_pairs().get_value("host"),
+                 "R2-07 request Host trailing OWS parity mismatch") ||
+        !require(fast_view.header("if-none-match") == "\"etag-1\"" &&
+                     fast_view.header("if-none-match") == slow_req.header().header_pairs().get_value("if-none-match"),
+                 "R2-07 request If-None-Match trailing OWS parity mismatch") ||
+        !require(fast_view.header("x-custom") == "value-with-spaces" &&
+                     fast_view.header("x-custom") == slow_req.header().header_pairs().get_value("x-custom"),
+                 "R2-07 request custom header trailing OWS parity mismatch") ||
+        !require(fast_view.body() == "ping" && fast_view.body() == slow_req.body_str(),
+                 "R2-07 request Content-Length with trailing OWS body parity mismatch")) {
+        return false;
+    }
+
+    // 2. Response trailing OWS trimming parity (fast path vs slow path)
+    const std::string_view resp_raw =
+        "HTTP/1.1 200 OK\r\n"
+        "ETag: \"v42\" \t \r\n"
+        "X-Custom: resp-val\t  \r\n"
+        "Content-Length: 4 \t\r\n"
+        "\r\n"
+        "pong";
+
+    HttpResponse fast_resp;
+    auto [fast_resp_err, fast_resp_consumed] = parse_http1_response_fast(
+        resp_raw.data(), resp_raw.size(), 1024, HttpMethod::GET, fast_resp);
+    if (!require(fast_resp_err == kNoError && fast_resp_consumed == resp_raw.size() && fast_resp.is_complete(),
+                 "R2-07 fast response parse with trailing OWS failed")) {
+        return false;
+    }
+
+    HttpResponse slow_resp;
+    std::vector<iovec> resp_iov{{const_cast<char*>(resp_raw.data()), resp_raw.size()}};
+    auto [slow_resp_err, slow_resp_consumed] = slow_resp.from_io_vec(resp_iov, 1024, HttpMethod::GET);
+    if (!require(slow_resp_err == kNoError && static_cast<size_t>(slow_resp_consumed) == resp_raw.size() &&
+                     slow_resp.is_complete(),
+                 "R2-07 slow response parse with trailing OWS failed")) {
+        return false;
+    }
+
+    if (!require(fast_resp.header().header_pairs().get_value("etag") == "\"v42\"" &&
+                     fast_resp.header().header_pairs().get_value("etag") ==
+                         slow_resp.header().header_pairs().get_value("etag"),
+                 "R2-07 response ETag trailing OWS parity mismatch") ||
+        !require(fast_resp.header().header_pairs().get_value("x-custom") == "resp-val" &&
+                     fast_resp.header().header_pairs().get_value("x-custom") ==
+                         slow_resp.header().header_pairs().get_value("x-custom"),
+                 "R2-07 response custom header trailing OWS parity mismatch") ||
+        !require(fast_resp.body_str() == "pong" && fast_resp.body_str() == slow_resp.body_str(),
+                 "R2-07 response Content-Length with trailing OWS body parity mismatch")) {
+        return false;
+    }
+
+    // 3. Non-3-digit status code rejection parity (e.g. "0200")
+    const std::string_view bad_status_cases[] = {
+        "HTTP/1.1 0200 OK\r\n\r\n",
+        "HTTP/1.1 2000 OK\r\n\r\n",
+        "HTTP/1.1 20 OK\r\n\r\n",
+    };
+    for (const auto raw : bad_status_cases) {
+        HttpResponse f_out;
+        auto [fe, fn] = parse_http1_response_fast(raw.data(), raw.size(), 1024, HttpMethod::GET, f_out);
+        HttpResponse s_out;
+        std::vector<iovec> iov{{const_cast<char*>(raw.data()), raw.size()}};
+        auto [se, sn] = s_out.from_io_vec(iov, 1024, HttpMethod::GET);
+        (void)sn; // 仅校验错误码一致性
+        if (!require(fe == kHttpCodeInvalid && fn == 0 && se == kHttpCodeInvalid,
+                     "R2-07 non-3-digit status code must fail with kHttpCodeInvalid in both fast and slow parsers")) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 } // namespace
 
 void* operator new(std::size_t size) { return tracked_alloc(size); }
@@ -779,7 +888,8 @@ int main()
 {
     if (!test_zero_allocation_hot_path() ||
         !test_security_and_chunked_and_populate() ||
-        !test_response_fast_parser()) {
+        !test_response_fast_parser() ||
+        !test_r2_fast_slow_ows_and_status_code_parity()) {
         return 1;
     }
     std::cout << "T90-HttpFastPath PASS\n";

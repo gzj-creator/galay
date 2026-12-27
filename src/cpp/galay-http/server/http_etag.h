@@ -476,37 +476,6 @@ private:
         return 0;
 #endif
     }
-
-    /**
-     * @brief 获取文件的真实修改时间
-     * @param filePath 文件路径
-     * @return 文件修改时间；查询失败时为 0
-     * @details 使用 stat 系统调用获取文件的 mtime
-     */
-    static std::time_t get_file_modification_time(const fs::path& filePath)
-    {
-#ifdef _WIN32
-        // Windows 使用 filesystem 库
-        std::error_code ec;
-        auto ftime = fs::last_write_time(filePath, ec);
-        if (ec) return 0;
-
-        // 转换为 time_t
-        auto sctp = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
-            ftime - fs::file_time_type::clock::now() + std::chrono::system_clock::now()
-        );
-        return std::chrono::system_clock::to_time_t(sctp);
-#else
-        struct stat fileStat{};
-        if (stat(filePath.c_str(), &fileStat) == 0 &&
-            S_ISREG(fileStat.st_mode) &&
-            fileStat.st_size >= 0 &&
-            fileStat.st_mtime >= 0) {
-            return fileStat.st_mtime;
-        }
-        return 0;
-#endif
-    }
 };
 
 } // namespace galay::http

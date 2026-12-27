@@ -602,6 +602,14 @@ long retry_bio_write_cb(BIO* bio, int operation, const char*, size_t, int, long,
     return result;
 }
 
+long clear_err_on_ctrl_cb(BIO*, int operation, const char*, size_t, int, long, int result, size_t*)
+{
+    if (operation == BIO_CB_CTRL) {
+        ERR_clear_error();
+    }
+    return result;
+}
+
 bool pump_bio_session_handshake(SslMemoryBioSession& cli, SslEngine& srv)
 {
     for (int round = 0; round < 32; ++round) {
@@ -810,6 +818,49 @@ bool test_r1_batch6_deferred_decrypt_key_update_flush_and_ctx_lifetime()
     return true;
 }
 
+bool test_r2_encrypt_with_scratch_error_ordering()
+{
+    SslContext srv_ctx(SslMethod::TLS_1_3_Server);
+    if (!require_cond(srv_ctx.is_valid() &&
+                          srv_ctx.load_certificate("test/cpp/ssl/certs/server.crt").has_value() &&
+                          srv_ctx.load_private_key("test/cpp/ssl/certs/server.key").has_value(),
+                      "R2-06 server context setup failed")) {
+        return false;
+    }
+    SslEngine srv(&srv_ctx);
+    if (!require_cond(srv.init_memory_bio().has_value(), "R2-06 server memory BIO failed")) {
+        return false;
+    }
+    srv.set_accept_state();
+
+    SslMemoryBioSession cli;
+    if (!require_cond(cli.configure_client_tls(
+                          "test/cpp/ssl/certs/ca.crt", "", "", "localhost", true, true).has_value() &&
+                          pump_bio_session_handshake(cli, srv),
+                      "R2-06 handshake failed")) {
+        return false;
+    }
+
+    // Force SSL_write to fail with SSL_R_PROTOCOL_IS_SHUTDOWN while a wbio callback clears
+    // the OpenSSL error queue on BIO_ctrl: encrypt_with_scratch must capture from_open_ssl()
+    // BEFORE calling drain_wbio().
+    SSL_set_shutdown(cli.engine.native(), SSL_SENT_SHUTDOWN);
+    BIO* cli_wbio = SSL_get_wbio(cli.engine.native());
+    BIO_set_callback_ex(cli_wbio, clear_err_on_ctrl_cb);
+    std::string payload = "r2-06-write-failure-ordering";
+    const auto enc = cli.encrypt_with_scratch(payload);
+    BIO_set_callback_ex(cli_wbio, nullptr);
+
+    return require_cond(!enc.has_value(), "R2-06 encrypt_with_scratch unexpectedly succeeded") &&
+           require_cond(enc.error().code() == SslErrorCode::kWriteFailed,
+                        "R2-06 expected kWriteFailed error code") &&
+           require_cond(enc.error().ssl_error() != 0 &&
+                            ERR_GET_REASON(enc.error().ssl_error()) == SSL_R_PROTOCOL_IS_SHUTDOWN,
+                        "R2-06 OpenSSL error queue was cleared before from_open_ssl()") &&
+           require_cond(ERR_peek_error() == 0,
+                        "R2-06 trailing OpenSSL error left in queue");
+}
+
 } // namespace
 
 int main()
@@ -827,6 +878,9 @@ int main()
         return 1;
     }
     if (!test_r1_batch6_deferred_decrypt_key_update_flush_and_ctx_lifetime()) {
+        return 1;
+    }
+    if (!test_r2_encrypt_with_scratch_error_ordering()) {
         return 1;
     }
     std::cout << "t17_bio_zerocopy_and_eof PASS\n";

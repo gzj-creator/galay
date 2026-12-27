@@ -1,3 +1,4 @@
+#include <galay/cpp/galay-kernel/async/async_waiter.h>
 #include <galay/cpp/galay-kernel/common/sleep.hpp>
 #include <galay/cpp/galay-kernel/core/runtime.h>
 #include <galay/cpp/galay-postgres/async/client.h>
@@ -1085,6 +1086,26 @@ Task<int> test_r1_batch8_pool_timeout_retire_close_and_guards(
         if (sched1_close_rc.load(std::memory_order_acquire) != 0) {
             co_return 123;
         }
+
+        // R2-03: Stopped-owner off-owner close must return kConnectionClosed without mutating
+        // m_socket/m_tls inline on the wrong thread.
+        {
+            Runtime ephemeral_rt =
+                RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
+            if (!ephemeral_rt.start()) {
+                co_return 127;
+            }
+            AsyncPostgresClient stopped_pg(ephemeral_rt.get_io_scheduler(0));
+            stopped_pg.set_closed(false);
+            ephemeral_rt.stop();
+            auto stopped_res = co_await stopped_pg.close();
+            if (!stopped_res || stopped_res->has_value() ||
+                stopped_res->error().type() != PostgresErrorType::kConnectionClosed ||
+                stopped_pg.is_closed() ||
+                stopped_pg.socket().handle() == GHandle::invalid()) {
+                co_return 128;
+            }
+        }
     }
 
     // 5) R1-06: Bounded Terminate send loop when peer receive window is saturated and send_timeout <= 0
@@ -1258,6 +1279,63 @@ void test_r1_55_73_sync_cloexec_nosigpipe_and_zerocopy_seam_wrap(MockPgRegressio
     client.close();
 }
 
+static_assert(std::is_const_v<decltype(galay::postgres::detail::PostgresPoolWaiter::timeout_timer)>);
+
+Task<int> test_r2_02_pg_pool_waiter_timeout_vs_release_race(
+    IOScheduler* sched0, IOScheduler* sched1, MockPgRegressionServer* server)
+{
+    PostgresConnectionPoolConfig pcfg;
+    pcfg.postgres_config = PostgresConfig::create(
+        "127.0.0.1", server->port(), "postgres", "", "postgres");
+    pcfg.async_config = AsyncPostgresConfig::with_timeout(2s, 2s);
+    pcfg.min_connections = 0;
+    pcfg.max_connections = 1;
+
+    PostgresConnectionPool pool(sched0, pcfg);
+    auto first = co_await pool.acquire().timeout(2s);
+    if (!first || !first->has_value() || first->value() == nullptr) {
+        co_return 1;
+    }
+    auto* held = first->value();
+
+    for (int round = 0; round < 30; ++round) {
+        auto done = std::make_shared<AsyncWaiter<void>>();
+        std::atomic<AsyncPostgresClient*> acquired_client{nullptr};
+        auto waiter_task = [&pool, done, &acquired_client]() -> Task<void> {
+            auto r = co_await pool.acquire().timeout(1ms);
+            if (r && r->has_value() && r->value() != nullptr) {
+                acquired_client.store(r->value(), std::memory_order_release);
+            }
+            done->notify();
+        };
+        if (!schedule_task(sched1, waiter_task())) {
+            pool.release(held);
+            co_return 2;
+        }
+        if ((round & 1) == 0) {
+            co_await sleep(1ms);
+        }
+        pool.release(held);
+        auto w = co_await done->wait().timeout(3s);
+        if (!w) {
+            co_return 3;
+        }
+        if (auto* got = acquired_client.exchange(nullptr, std::memory_order_acq_rel);
+            got != nullptr) {
+            held = got;
+        } else {
+            auto re = co_await pool.acquire().timeout(2s);
+            if (!re || !re->has_value() || re->value() == nullptr) {
+                co_return 4;
+            }
+            held = re->value();
+        }
+    }
+
+    pool.release(held);
+    co_return 0;
+}
+
 } // namespace
 
 int main()
@@ -1278,9 +1356,14 @@ int main()
                  "async/pool regressions failed with code " + std::to_string(rc ? *rc : -1));
     auto r1_rc = runtime.block_on_io(
         test_r1_batch8_pool_timeout_retire_close_and_guards(&runtime, sched0, sched1, &server));
+    auto r2_02_rc = runtime.block_on_io(
+        test_r2_02_pg_pool_waiter_timeout_vs_release_race(sched0, sched1, &server));
     runtime.stop();
     require_true(r1_rc.has_value() && *r1_rc == 0,
                  "R1 batch8 postgres regressions failed with code " +
                      std::to_string(r1_rc ? *r1_rc : -1));
+    require_true(r2_02_rc.has_value() && *r2_02_rc == 0,
+                 "R2-02 postgres pool waiter timeout vs release race failed with code " +
+                     std::to_string(r2_02_rc ? *r2_02_rc : -1));
     return EXIT_SUCCESS;
 }

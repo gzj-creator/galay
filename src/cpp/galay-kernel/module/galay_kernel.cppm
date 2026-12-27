@@ -40,6 +40,7 @@ using ::galay::utils::ByteQueueView;
 #include "../async/async_mutex.h"
 #include "../async/async_semaphore.h"
 #include "../async/async_waiter.h"
+#include "../async/cross_scheduler_close_awaitable.hpp"
 #include "../async/cancellation_token.h"
 #include "../async/async_byte_stream.h"
 #include "../async/async_dns.h"

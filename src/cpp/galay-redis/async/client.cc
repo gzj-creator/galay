@@ -566,18 +566,34 @@ namespace galay::redis
         return m_scheduler;
     }
 
-    std::expected<void, IOError>
-    RedisClient::close_on_owner(IOScheduler* owner) noexcept
+    RedisClient::DetachedClosePayload RedisClient::detach_close_payload() noexcept
     {
-        auto* ctrl = m_socket.controller();
+        const bool prev_used = m_socket_used;
+        const auto prev_state = m_state.load(std::memory_order_acquire);
+        DetachedClosePayload payload{std::move(m_socket), prev_used, prev_state};
+        m_socket_used = false;
+        set_closed(true);
+        return payload;
+    }
+
+    void RedisClient::restore_close_payload(DetachedClosePayload&& payload) noexcept
+    {
+        m_socket = std::move(payload.socket);
+        m_socket_used = payload.socket_used;
+        m_state.store(payload.prev_state, std::memory_order_release);
+    }
+
+    std::expected<void, IOError>
+    RedisClient::close_detached_on_owner(DetachedClosePayload& payload,
+                                         IOScheduler* owner) noexcept
+    {
+        auto* ctrl = payload.socket.controller();
         if (ctrl == nullptr || ctrl->m_handle == GHandle::invalid()) {
-            AsyncTcpSocket released(std::move(m_socket));
-            m_socket_used = false;
-            set_closed(true);
+            AsyncTcpSocket released(std::move(payload.socket));
             return std::unexpected(IOError(galay::kernel::kClosed, 0));
         }
         std::expected<void, IOError> result{};
-        if (m_socket.get_shared_count() <= 1) {
+        if (owner != nullptr && payload.socket.get_shared_count() <= 1) {
             const int rc = galay::kernel::detail::register_io_scheduler_close(owner, ctrl);
             if (rc != 0) {
                 result = std::unexpected(IOError(
@@ -585,24 +601,15 @@ namespace galay::redis
                     galay::kernel::detail::normalize_awaitable_errno(rc)));
             }
         }
-        AsyncTcpSocket released(std::move(m_socket));
-        m_socket_used = false;
-        set_closed(true);
+        AsyncTcpSocket released(std::move(payload.socket));
         return result;
     }
 
     std::expected<void, IOError>
-    RedisClient::close_inline_stopped() noexcept
+    RedisClient::close_on_owner(IOScheduler* owner) noexcept
     {
-        auto* ctrl = m_socket.controller();
-        const bool was_valid = (ctrl != nullptr && ctrl->m_handle != GHandle::invalid());
-        AsyncTcpSocket released(std::move(m_socket));
-        m_socket_used = false;
-        set_closed(true);
-        if (!was_valid) {
-            return std::unexpected(IOError(galay::kernel::kClosed, 0));
-        }
-        return {};
+        auto payload = detach_close_payload();
+        return close_detached_on_owner(payload, owner);
     }
 
     RedisClient::RedisClient(RedisClient&& other) noexcept
@@ -2615,54 +2622,62 @@ namespace galay::redis
         return m_impl->scheduler;
     }
 
+    RedissClient::DetachedClosePayload RedissClient::detach_close_payload() noexcept
+    {
+        DetachedClosePayload payload{};
+        if (!m_impl) {
+            return payload;
+        }
+        payload.was_closed = m_impl->is_closed.load(std::memory_order_acquire);
+        payload.socket = std::move(m_impl->socket);
+        m_impl->socket.reset();
+        m_impl->is_closed.store(true, std::memory_order_release);
+        m_impl->reset_protocol_state();
+        return payload;
+    }
+
+    void RedissClient::restore_close_payload(DetachedClosePayload&& payload) noexcept
+    {
+        if (!m_impl) {
+            return;
+        }
+        m_impl->socket = std::move(payload.socket);
+        m_impl->is_closed.store(payload.was_closed, std::memory_order_release);
+    }
+
+    std::expected<void, IOError>
+    RedissClient::close_detached_on_owner(DetachedClosePayload& payload,
+                                          IOScheduler* owner) noexcept
+    {
+        if (!payload.socket.has_value()) {
+            return std::unexpected(IOError(galay::kernel::kClosed, 0));
+        }
+        auto* ctrl = payload.socket->controller();
+        if (ctrl == nullptr || ctrl->m_handle == GHandle::invalid()) {
+            payload.socket.reset();
+            return std::unexpected(IOError(galay::kernel::kClosed, 0));
+        }
+        std::expected<void, IOError> result{};
+        if (owner != nullptr) {
+            const int rc = galay::kernel::detail::register_io_scheduler_close(owner, ctrl);
+            if (rc != 0) {
+                result = std::unexpected(IOError(
+                    galay::kernel::kDisconnectError,
+                    galay::kernel::detail::normalize_awaitable_errno(rc)));
+            }
+        }
+        payload.socket.reset();
+        return result;
+    }
+
     std::expected<void, IOError>
     RedissClient::close_on_owner(IOScheduler* owner) noexcept
     {
         if (!m_impl) {
             return std::unexpected(IOError(galay::kernel::kClosed, 0));
         }
-        if (!m_impl->socket.has_value()) {
-            m_impl->is_closed.store(true, std::memory_order_release);
-            m_impl->reset_protocol_state();
-            return std::unexpected(IOError(galay::kernel::kClosed, 0));
-        }
-        auto* ctrl = m_impl->socket->controller();
-        if (ctrl == nullptr || ctrl->m_handle == GHandle::invalid()) {
-            m_impl->socket.reset();
-            m_impl->is_closed.store(true, std::memory_order_release);
-            m_impl->reset_protocol_state();
-            return std::unexpected(IOError(galay::kernel::kClosed, 0));
-        }
-        std::expected<void, IOError> result{};
-        const int rc = galay::kernel::detail::register_io_scheduler_close(owner, ctrl);
-        if (rc != 0) {
-            result = std::unexpected(IOError(
-                galay::kernel::kDisconnectError,
-                galay::kernel::detail::normalize_awaitable_errno(rc)));
-        }
-        m_impl->socket.reset();
-        m_impl->is_closed.store(true, std::memory_order_release);
-        m_impl->reset_protocol_state();
-        return result;
-    }
-
-    std::expected<void, IOError>
-    RedissClient::close_inline_stopped() noexcept
-    {
-        if (!m_impl) {
-            return std::unexpected(IOError(galay::kernel::kClosed, 0));
-        }
-        const bool was_valid =
-            m_impl->socket.has_value() &&
-            m_impl->socket->controller() != nullptr &&
-            m_impl->socket->controller()->m_handle != GHandle::invalid();
-        m_impl->socket.reset();
-        m_impl->is_closed.store(true, std::memory_order_release);
-        m_impl->reset_protocol_state();
-        if (!was_valid) {
-            return std::unexpected(IOError(galay::kernel::kClosed, 0));
-        }
-        return {};
+        auto payload = detach_close_payload();
+        return close_detached_on_owner(payload, owner);
     }
 #endif // GALAY_SSL_FEATURE_ENABLED
 } // namespace galay::redis

@@ -108,9 +108,11 @@ struct PostgresSlotPoolPolicy
         return timer != nullptr;
     }
 
-    static void reset_waiter_timeout_timer(TimeoutTimerPtr& timer) noexcept
+    static void clear_waiter_timeout_waker(const TimeoutTimerPtr& timer) noexcept
     {
-        timer.reset();
+        if (timer != nullptr) {
+            timer->completion_waker().clear_waker();
+        }
     }
 
     static bool is_waiter_timed_out(const TimeoutTimerPtr& timer) noexcept

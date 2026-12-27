@@ -66,7 +66,7 @@ struct RejectingPoolPolicy {
     static IOScheduler* current_io_scheduler_or(IOScheduler* owner) { return owner; }
     static bool is_reusable_idle(const Client&) { return false; }
     static bool has_waiter_timeout_timer(const TimeoutTimerPtr& t) noexcept { return t != nullptr; }
-    static void reset_waiter_timeout_timer(TimeoutTimerPtr& t) noexcept { t = nullptr; }
+    static void clear_waiter_timeout_waker(const TimeoutTimerPtr&) noexcept {}
     static bool is_waiter_timed_out(const TimeoutTimerPtr&) noexcept { return false; }
     static bool try_complete_waiter_timer(const TimeoutTimerPtr&) noexcept { return true; }
     template <typename WaiterT>

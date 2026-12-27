@@ -2119,7 +2119,7 @@ namespace
         }
 
         std::thread server([listen_fd]() {
-            for (int i = 0; i < 2; ++i) {
+            for (int i = 0; i < 4; ++i) {
                 const int c = accept_with_timeout(listen_fd);
                 if (c < 0) {
                     return;
@@ -2217,8 +2217,8 @@ namespace
                 co_return false;
             }
 
-            // 3) Stopped-owner fallback on RedisClient
-            std::optional<galay::redis::RedisClient> stopped_cli;
+            // 3) R2-03: Stopped-owner off-owner close on RedisClient must keep Runtime alive and
+            // return kClosed / ESHUTDOWN without closing socket on the wrong thread.
             {
                 galay::kernel::Runtime tmp_rt =
                     galay::kernel::RuntimeBuilder()
@@ -2228,14 +2228,68 @@ namespace
                 if (!tmp_rt.start()) {
                     co_return false;
                 }
-                stopped_cli.emplace(tmp_rt.get_io_scheduler(0));
+                galay::redis::RedisClient stopped_cli(tmp_rt.get_io_scheduler(0));
                 tmp_rt.stop();
+                auto stopped_res = co_await stopped_cli.close();
+                if (stopped_res.has_value() ||
+                    !galay::kernel::IOError::contains(
+                        stopped_res.error().code(), galay::kernel::kClosed) ||
+                    static_cast<uint32_t>(stopped_res.error().code() >> 32) !=
+                        static_cast<uint32_t>(ESHUTDOWN) ||
+                    stopped_cli.is_closed() ||
+                    stopped_cli.socket().handle() == GHandle::invalid()) {
+                    co_return false;
+                }
             }
-            auto stopped_res = co_await stopped_cli->close();
-            if (!stopped_res.has_value() ||
-                !stopped_cli->is_closed() ||
-                stopped_cli->socket().handle() != GHandle::invalid()) {
-                co_return false;
+
+            // 3b) R2-03: Off-owner RedisClient::close().timeout(0ms) + immediate destroy/move-assign
+            {
+                auto cli_destroy = std::make_unique<galay::redis::RedisClient>(sched0);
+                auto c1 = co_await cli_destroy->connect("127.0.0.1", port).timeout(2s);
+                if (!c1) {
+                    co_return false;
+                }
+                auto cpu_destroy = runtime.spawn_cpu(
+                    [](std::unique_ptr<galay::redis::RedisClient> c) -> galay::kernel::Task<bool> {
+                        auto r = co_await c->close().timeout(0ms);
+                        const bool ok = r.has_value() ||
+                            galay::kernel::IOError::contains(
+                                r.error().code(), galay::kernel::kTimeout);
+                        c.reset();
+                        co_return ok;
+                    }(std::move(cli_destroy)));
+                if (!cpu_destroy) {
+                    co_return false;
+                }
+                auto d_ok = co_await std::move(*cpu_destroy);
+                if (!d_ok || !*d_ok) {
+                    co_return false;
+                }
+
+                galay::redis::RedisClient cli_move(sched0);
+                auto c2 = co_await cli_move.connect("127.0.0.1", port).timeout(2s);
+                if (!c2) {
+                    co_return false;
+                }
+                auto cpu_move = runtime.spawn_cpu(
+                    [](galay::redis::RedisClient* c,
+                       galay::kernel::IOScheduler* s) -> galay::kernel::Task<bool> {
+                        auto r = co_await c->close().timeout(0ms);
+                        const bool ok = r.has_value() ||
+                            galay::kernel::IOError::contains(
+                                r.error().code(), galay::kernel::kTimeout);
+                        *c = galay::redis::RedisClient(s);
+                        co_return ok;
+                    }(&cli_move, sched0));
+                if (!cpu_move) {
+                    co_return false;
+                }
+                auto m_ok = co_await std::move(*cpu_move);
+                if (!m_ok || !*m_ok) {
+                    co_return false;
+                }
+                co_await galay::kernel::sleep(20ms);
+                (void)co_await cli_move.close();
             }
 
 #ifdef GALAY_SSL_FEATURE_ENABLED
@@ -2259,6 +2313,31 @@ namespace
             auto tls_ok = co_await std::move(*tls_cpu_close);
             if (!tls_ok || !*tls_ok) {
                 co_return false;
+            }
+
+            // 4b) R2-03: Off-owner RedissClient::close().timeout(0ms) + immediate destroy
+            {
+                auto tls_destroy = std::make_unique<galay::redis::RedissClient>(sched0);
+                tls_destroy->set_closed(false);
+                auto tls_cpu_destroy = runtime.spawn_cpu(
+                    [](std::unique_ptr<galay::redis::RedissClient> c) -> galay::kernel::Task<bool> {
+                        auto r = co_await c->close().timeout(0ms);
+                        const bool ok = !r.has_value() &&
+                            (galay::kernel::IOError::contains(
+                                 r.error().code(), galay::kernel::kTimeout) ||
+                             galay::kernel::IOError::contains(
+                                 r.error().code(), galay::kernel::kClosed));
+                        c.reset();
+                        co_return ok;
+                    }(std::move(tls_destroy)));
+                if (!tls_cpu_destroy) {
+                    co_return false;
+                }
+                auto td_ok = co_await std::move(*tls_cpu_destroy);
+                if (!td_ok || !*td_ok) {
+                    co_return false;
+                }
+                co_await galay::kernel::sleep(20ms);
             }
 #endif
             co_return true;

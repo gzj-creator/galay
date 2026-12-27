@@ -1178,6 +1178,9 @@ void EpollReactor::process_event(struct epoll_event& ev) {
                     ? static_cast<uint32_t>(-ret)
                     : static_cast<uint32_t>(errno);
                 detail::store_backend_error(m_last_error_code, kNotReady, sys);
+                if (!owner->m_error.has_value()) {
+                    owner->m_error = IOError(kNotReady, sys);
+                }
                 owner->on_completed();
                 sync_events(controller);
                 flush_after_completion();

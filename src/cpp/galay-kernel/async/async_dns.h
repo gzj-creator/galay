@@ -339,12 +339,12 @@ struct SlowDnsConnectBridge
 
         if (timeout_timer != nullptr) {
             if (!timeout_timer->try_complete_operation()) {
-                timeout_timer.reset();
+                timeout_timer->completion_waker().clear_waker();
                 waker.clear_waker();
                 state.store(kCancelled, std::memory_order_release);
                 return false;
             }
-            auto timer = std::move(timeout_timer);
+            auto timer = timeout_timer;
             connected_client = std::move(candidate_client);
             result.emplace(std::move(outcome));
             state.store(kCompleted, std::memory_order_release);
@@ -365,24 +365,55 @@ struct SlowDnsConnectBridge
             return;
         }
         auto bridge = std::move(bridge_slot);
-        while (bridge->state.load(std::memory_order_acquire) == kCompleting) {
-            slow_dns_spin_pause();
-        }
-        const uint8_t prev = bridge->state.exchange(kCancelled, std::memory_order_acq_rel);
-        bridge->waker.clear_waker();
-        bridge->timeout_timer.reset();
-        if (prev == kCompleted && bridge->connected_client != nullptr) {
-            auto orphan = std::move(bridge->connected_client);
-            if (auto* sched = orphan->scheduler(); sched != nullptr) {
-                auto close_task = [](std::unique_ptr<ClientT> c) -> Task<void> {
-                    if (c != nullptr) {
-                        auto cl = co_await c->close();
-                        (void)cl; // Best-effort cleanup of cancelled slow-DNS client
+        uint8_t current = bridge->state.load(std::memory_order_acquire);
+        for (;;) {
+            if (current == kPending) {
+                if (bridge->state.compare_exchange_weak(
+                        current,
+                        kCancelled,
+                        std::memory_order_acq_rel,
+                        std::memory_order_acquire)) {
+                    bridge->waker.clear_waker();
+                    if (bridge->timeout_timer != nullptr) {
+                        bridge->timeout_timer->completion_waker().clear_waker();
                     }
-                    co_return;
-                };
-                (void)schedule_task(sched, close_task(std::move(orphan)));
+                    return;
+                }
+                continue;
             }
+            if (current == kCompleting) {
+                slow_dns_spin_pause();
+                current = bridge->state.load(std::memory_order_acquire);
+                continue;
+            }
+            if (current == kCompleted) {
+                if (bridge->state.compare_exchange_weak(
+                        current,
+                        kCancelled,
+                        std::memory_order_acq_rel,
+                        std::memory_order_acquire)) {
+                    bridge->waker.clear_waker();
+                    if (bridge->timeout_timer != nullptr) {
+                        bridge->timeout_timer->completion_waker().clear_waker();
+                    }
+                    if (bridge->connected_client != nullptr) {
+                        auto orphan = std::move(bridge->connected_client);
+                        if (auto* sched = orphan->scheduler(); sched != nullptr) {
+                            auto close_task = [](std::unique_ptr<ClientT> c) -> Task<void> {
+                                if (c != nullptr) {
+                                    auto cl = co_await c->close();
+                                    (void)cl; // Best-effort cleanup of cancelled slow-DNS client
+                                }
+                                co_return;
+                            };
+                            (void)schedule_task(sched, close_task(std::move(orphan)));
+                        }
+                    }
+                    return;
+                }
+                continue;
+            }
+            return;
         }
     }
 
@@ -395,18 +426,49 @@ struct SlowDnsConnectBridge
         if (bridge == nullptr) {
             return std::move(incomplete_fallback);
         }
-        while (bridge->state.load(std::memory_order_acquire) == kCompleting) {
-            slow_dns_spin_pause();
+        uint8_t current = bridge->state.load(std::memory_order_acquire);
+        for (;;) {
+            if (current == kPending) {
+                if (bridge->state.compare_exchange_weak(
+                        current,
+                        kCancelled,
+                        std::memory_order_acq_rel,
+                        std::memory_order_acquire)) {
+                    bridge->waker.clear_waker();
+                    if (bridge->timeout_timer != nullptr) {
+                        bridge->timeout_timer->completion_waker().clear_waker();
+                    }
+                    return std::move(incomplete_fallback);
+                }
+                continue;
+            }
+            if (current == kCompleting) {
+                slow_dns_spin_pause();
+                current = bridge->state.load(std::memory_order_acquire);
+                continue;
+            }
+            if (current == kCompleted) {
+                if (bridge->state.compare_exchange_weak(
+                        current,
+                        kCancelled,
+                        std::memory_order_acq_rel,
+                        std::memory_order_acquire)) {
+                    bridge->waker.clear_waker();
+                    if (bridge->timeout_timer != nullptr) {
+                        bridge->timeout_timer->completion_waker().clear_waker();
+                    }
+                    if (bridge->connected_client != nullptr && target != nullptr) {
+                        *target = std::move(*bridge->connected_client);
+                    }
+                    if (bridge->result.has_value()) {
+                        return std::move(*bridge->result);
+                    }
+                    return std::move(incomplete_fallback);
+                }
+                continue;
+            }
+            return std::move(incomplete_fallback);
         }
-        bridge->waker.clear_waker();
-        bridge->timeout_timer.reset();
-        if (bridge->connected_client != nullptr && target != nullptr) {
-            *target = std::move(*bridge->connected_client);
-        }
-        if (bridge->result.has_value()) {
-            return std::move(*bridge->result);
-        }
-        return std::move(incomplete_fallback);
     }
 };
 

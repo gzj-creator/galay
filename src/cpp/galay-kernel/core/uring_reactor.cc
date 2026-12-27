@@ -2426,8 +2426,11 @@ void IOUringReactor::process_completion(struct io_uring_cqe* cqe) {
         } else {
             const int ret = add_sequence(controller);
             if (ret < 0) {
-                detail::store_backend_error(
-                    m_last_error_code, kNotReady, negative_ret_or_errno(ret));
+                const uint32_t sys = negative_ret_or_errno(ret);
+                detail::store_backend_error(m_last_error_code, kNotReady, sys);
+                if (!sequence->m_error.has_value()) {
+                    sequence->m_error = IOError(kNotReady, sys);
+                }
                 sequence->on_completed();
                 sequence->m_waker.wake_up();
             }
@@ -2597,8 +2600,11 @@ void IOUringReactor::process_recv_completion(IOController* controller,
                         const auto err_progress =
                             sequence->on_active_event(&err_cqe, controller->m_handle);
                         if (err_progress != SequenceProgress::kCompleted) {
-                            detail::store_backend_error(
-                                m_last_error_code, kNotReady, negative_ret_or_errno(ret));
+                            const uint32_t sys = negative_ret_or_errno(ret);
+                            detail::store_backend_error(m_last_error_code, kNotReady, sys);
+                            if (!sequence->m_error.has_value()) {
+                                sequence->m_error = IOError(kNotReady, sys);
+                            }
                         }
                         sequence->on_completed();
                         sequence->m_waker.wake_up();
@@ -2677,8 +2683,11 @@ void IOUringReactor::process_recv_completion(IOController* controller,
             err_cqe.res = ret;
             const auto err_progress = sequence->on_active_event(&err_cqe, controller->m_handle);
             if (err_progress != SequenceProgress::kCompleted) {
-                detail::store_backend_error(
-                    m_last_error_code, kNotReady, negative_ret_or_errno(ret));
+                const uint32_t sys = negative_ret_or_errno(ret);
+                detail::store_backend_error(m_last_error_code, kNotReady, sys);
+                if (!sequence->m_error.has_value()) {
+                    sequence->m_error = IOError(kNotReady, sys);
+                }
             }
             sequence->on_completed();
             sequence->m_waker.wake_up();

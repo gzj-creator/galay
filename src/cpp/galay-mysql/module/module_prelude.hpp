@@ -24,6 +24,9 @@
 #if __has_include("../../galay-kernel/async/async_waiter.h")
 #include "../../galay-kernel/async/async_waiter.h"
 #endif
+#if __has_include("../../galay-kernel/async/cross_scheduler_close_awaitable.hpp")
+#include "../../galay-kernel/async/cross_scheduler_close_awaitable.hpp"
+#endif
 #if __has_include("../../galay-kernel/common/concepts.h")
 #include "../../galay-kernel/common/concepts.h"
 #endif

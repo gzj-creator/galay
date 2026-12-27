@@ -1093,8 +1093,12 @@ inline std::pair<HttpErrorCode, size_t> parse_http1_request_fast(
         while (val_begin < hcr && (*val_begin == ' ' || *val_begin == '\t')) {
             ++val_begin;
         }
-        const size_t val_len = static_cast<size_t>(hcr - val_begin);
-        if (std::any_of(val_begin, hcr, detail::is_invalid_field_byte)) {
+        const char* val_end = hcr;
+        while (val_end > val_begin && (val_end[-1] == ' ' || val_end[-1] == '\t')) {
+            --val_end;
+        }
+        const size_t val_len = static_cast<size_t>(val_end - val_begin);
+        if (std::any_of(val_begin, val_end, detail::is_invalid_field_byte)) {
             return {kBadRequest, 0};
         }
         const size_t line_size = key_len + 2 + val_len;
@@ -1274,7 +1278,7 @@ inline std::pair<HttpErrorCode, size_t> parse_http1_response_fast(
     if (code_end == nullptr) {
         code_end = line_cr;
     }
-    if (code_end == p) {
+    if (code_end - p != 3) {
         return {kHttpCodeInvalid, 0};
     }
     int status_int = 0;
@@ -1356,7 +1360,11 @@ inline std::pair<HttpErrorCode, size_t> parse_http1_response_fast(
         while (val_begin < hcr && (*val_begin == ' ' || *val_begin == '\t')) {
             ++val_begin;
         }
-        const size_t val_len = static_cast<size_t>(hcr - val_begin);
+        const char* val_end = hcr;
+        while (val_end > val_begin && (val_end[-1] == ' ' || val_end[-1] == '\t')) {
+            --val_end;
+        }
+        const size_t val_len = static_cast<size_t>(val_end - val_begin);
         const size_t line_size = key_len + 2 + val_len;
         if (line_size > kMaxResponseHeaderLineSize) {
             return {kHeaderTooLarge, 0};
@@ -1367,7 +1375,7 @@ inline std::pair<HttpErrorCode, size_t> parse_http1_response_fast(
         }
 
         const std::string_view val_sv(val_begin, val_len);
-        if (std::any_of(val_begin, hcr, detail::is_invalid_field_byte)) {
+        if (std::any_of(val_begin, val_end, detail::is_invalid_field_byte)) {
             return {kBadRequest, 0};
         }
         const CommonHeaderIndex common = fast_detail::match_common_header_icase(key_sv);

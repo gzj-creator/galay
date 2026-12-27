@@ -842,26 +842,6 @@ public:
 - `call_client_stream_frame(...)` 和 `call_bidi_stream_frame(...)` 需要显式传入 `end_of_stream`；`call_server_stream_request(...)` 固定以单请求触发服务端流响应。
 - `create_stream(...)` 只创建 `RpcStream` 会话对象，不会自动发送 `STREAM_INIT`；必须再显式调用 `send_init()`。
 
-#### `RecvRpcResponseChainAwaitable<SocketType>`
-
-`rpc_client.h` 中公开的高级响应读取上下文，主要供扩展点、测试和自定义调度桥接使用，不是常规业务层首选入口。
-
-```cpp
-template<typename SocketType>
-class RecvRpcResponseChainAwaitable : public ReadvIOContext {
-public:
-    RecvRpcResponseChainAwaitable(RingBuffer& ring_buffer,
-                                  const RpcReaderSetting& setting,
-                                  uint32_t expected_request_id,
-                                  RpcResponse& response);
-
-    const std::expected<void, RpcError>& result() const;
-};
-```
-
-- 它会持续从 `RingBuffer` + `readv` 链路里读取，直到解析出 `expected_request_id` 对应的完整响应，或返回 `RpcError`。
-- 这是 `RpcCallAwaitableImpl` 复用的底层公开类型；普通业务场景优先直接使用 `client.call(...)`。
-
 #### RpcCallAwaitable
 
 RPC 调用等待体，封装发送请求 + 接收响应的完整流程。

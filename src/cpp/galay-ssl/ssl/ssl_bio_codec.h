@@ -116,29 +116,6 @@ struct SslMemoryBioSession
         return {};
     }
 
-    [[nodiscard]] std::expected<void, SslError> encrypt_in_place(std::string& payload)
-    {
-        std::string cipher;
-        cipher.reserve(payload.size() + ((payload.size() >> 14) + 1) * 64);
-        if (auto drained = drain_wbio(cipher); !drained) return drained;
-        for (size_t offset = 0; offset < payload.size();) {
-            size_t written = 0;
-            const auto res = engine.write(payload.data() + offset, payload.size() - offset, written);
-            if ((res == SslIOResult::Success || res == SslIOResult::WantWrite ||
-                 res == SslIOResult::WantRead) && written > 0) {
-                if (auto drained = drain_wbio(cipher); !drained) return drained;
-                offset += written;
-                continue;
-            }
-            const auto err = SslError::from_open_ssl(SslErrorCode::kWriteFailed);
-            (void)drain_wbio(cipher);
-            return std::unexpected(err);
-        }
-        if (auto drained = drain_wbio(cipher); !drained) return drained;
-        payload = std::move(cipher);
-        return {};
-    }
-
     [[nodiscard]] bool has_pending_rx_triggered_tx() const noexcept
     {
         return rx_triggered_tx_sent < rx_triggered_tx.size();
@@ -194,16 +171,18 @@ struct SslMemoryBioSession
             size_t written = 0;
             const auto res = engine.write(
                 payload.data() + offset, payload.size() - offset, written);
-            if (auto drained = drain_wbio(cipher); !drained) {
-                return drained;
-            }
             if ((res == SslIOResult::Success || res == SslIOResult::WantWrite ||
                  res == SslIOResult::WantRead) &&
                 written > 0) {
+                if (auto drained = drain_wbio(cipher); !drained) {
+                    return drained;
+                }
                 offset += written;
                 continue;
             }
-            return std::unexpected(SslError::from_open_ssl(SslErrorCode::kWriteFailed));
+            const auto err = SslError::from_open_ssl(SslErrorCode::kWriteFailed);
+            (void)drain_wbio(cipher); // 错误已捕获，尽力清理残留 wbio 输出
+            return std::unexpected(err);
         }
         if (auto drained = drain_wbio(cipher); !drained) {
             return drained;

@@ -772,6 +772,4 @@ inline RpcClient RpcClientBuilder::build() const { return RpcClient(m_config); }
 
 } // namespace galay::rpc
 
-#include "../details/client_awaitable.h"
-
 #endif // GALAY_RPC_CLIENT_H

@@ -108,20 +108,59 @@ IOScheduler* AsyncMysqlClient::resolve_owner_scheduler() noexcept
     return m_scheduler;
 }
 
-std::expected<void, IOError>
-AsyncMysqlClient::close_on_owner(IOScheduler* owner) noexcept
+AsyncMysqlClient::DetachedClosePayload::DetachedClosePayload(
+    AsyncTcpSocket sock,
+    std::unique_ptr<TlsState> tls_state,
+    bool used,
+    bool closed) noexcept
+    : socket(std::move(sock))
+    , tls(std::move(tls_state))
+    , socket_used(used)
+    , was_closed(closed)
 {
-    auto* ctrl = m_socket.controller();
+}
+
+AsyncMysqlClient::DetachedClosePayload::DetachedClosePayload(
+    DetachedClosePayload&&) noexcept = default;
+
+AsyncMysqlClient::DetachedClosePayload&
+AsyncMysqlClient::DetachedClosePayload::operator=(
+    DetachedClosePayload&&) noexcept = default;
+
+AsyncMysqlClient::DetachedClosePayload::~DetachedClosePayload() noexcept = default;
+
+AsyncMysqlClient::DetachedClosePayload AsyncMysqlClient::detach_close_payload() noexcept
+{
+    const bool prev_used = m_socket_used;
+    const bool prev_closed = m_is_closed.load(std::memory_order_acquire);
+    DetachedClosePayload payload(
+        std::move(m_socket), std::move(m_tls), prev_used, prev_closed);
+    m_socket_used = false;
+    set_closed(true);
+    m_ring_buffer.clear();
+    return payload;
+}
+
+void AsyncMysqlClient::restore_close_payload(DetachedClosePayload&& payload) noexcept
+{
+    m_socket = std::move(payload.socket);
+    m_tls = std::move(payload.tls);
+    m_socket_used = payload.socket_used;
+    m_is_closed.store(payload.was_closed, std::memory_order_release);
+}
+
+std::expected<void, IOError>
+AsyncMysqlClient::close_detached_on_owner(DetachedClosePayload& payload,
+                                          IOScheduler* owner) noexcept
+{
+    auto* ctrl = payload.socket.controller();
     if (ctrl == nullptr || ctrl->m_handle == GHandle::invalid()) {
-        AsyncTcpSocket released(std::move(m_socket));
-        m_socket_used = false;
-        set_closed(true);
-        m_ring_buffer.clear();
-        clear_tls();
+        AsyncTcpSocket released(std::move(payload.socket));
+        payload.tls.reset();
         return std::unexpected(IOError(galay::kernel::kClosed, 0));
     }
     std::expected<void, IOError> result{};
-    if (m_socket.get_shared_count() <= 1) {
+    if (owner != nullptr && payload.socket.get_shared_count() <= 1) {
         const int rc = galay::kernel::detail::register_io_scheduler_close(owner, ctrl);
         if (rc != 0) {
             result = std::unexpected(IOError(
@@ -129,28 +168,16 @@ AsyncMysqlClient::close_on_owner(IOScheduler* owner) noexcept
                 galay::kernel::detail::normalize_awaitable_errno(rc)));
         }
     }
-    AsyncTcpSocket released(std::move(m_socket));
-    m_socket_used = false;
-    set_closed(true);
-    m_ring_buffer.clear();
-    clear_tls();
+    AsyncTcpSocket released(std::move(payload.socket));
+    payload.tls.reset();
     return result;
 }
 
 std::expected<void, IOError>
-AsyncMysqlClient::close_inline_stopped() noexcept
+AsyncMysqlClient::close_on_owner(IOScheduler* owner) noexcept
 {
-    auto* ctrl = m_socket.controller();
-    const bool was_valid = (ctrl != nullptr && ctrl->m_handle != GHandle::invalid());
-    AsyncTcpSocket released(std::move(m_socket));
-    m_socket_used = false;
-    set_closed(true);
-    m_ring_buffer.clear();
-    clear_tls();
-    if (!was_valid) {
-        return std::unexpected(IOError(galay::kernel::kClosed, 0));
-    }
-    return {};
+    auto payload = detach_close_payload();
+    return close_detached_on_owner(payload, owner);
 }
 
 bool AsyncMysqlClient::is_tls_active() const noexcept

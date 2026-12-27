@@ -28,8 +28,6 @@ static_assert(!std::derived_from<SendRawDataAwaitable<AsyncTcpSocket>, WritevAwa
 static_assert(!std::derived_from<SendStreamDataAwaitable<AsyncTcpSocket>, WritevAwaitable>);
 static_assert(!std::derived_from<GetStreamMessageAwaitable<AsyncTcpSocket>, ReadvAwaitable>);
 
-static_assert(!std::derived_from<RecvRpcResponseChainAwaitable<AsyncTcpSocket>, ReadvIOContext>);
-
 int main()
 {
     return 0;

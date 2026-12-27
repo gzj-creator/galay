@@ -1,6 +1,8 @@
 #include "client.h"
 #include "../details/awaitable.inl"
+#include "../../galay-kernel/async/async_waiter.h"
 
+#include <new>
 #include <utility>
 
 namespace galay::postgres
@@ -500,21 +502,48 @@ galay::kernel::Task<PostgresVoidResult> AsyncPostgresClient::close()
 galay::kernel::Task<PostgresVoidResult>
 AsyncPostgresClient::close_off_owner(galay::kernel::IOScheduler* owner)
 {
-    auto inner = close_impl();
-    if (inner.is_valid()) {
-        galay::kernel::detail::TaskAccess::task_ref(inner).state()->m_scheduler = owner;
+    using Waiter = galay::kernel::AsyncWaiter<PostgresVoidResult>;
+    auto waiter = std::shared_ptr<Waiter>(new (std::nothrow) Waiter());
+    if (waiter == nullptr) {
+        co_return std::unexpected(PostgresError(
+            PostgresErrorType::kInternal,
+            "Failed to allocate waiter for off-owner PostgreSQL close"));
     }
-    auto res = co_await std::move(inner);
-    if (res.has_value()) {
-        co_return std::move(*res);
+
+    auto run_on_owner = [](AsyncPostgresClient* self,
+                           std::shared_ptr<Waiter> w) -> galay::kernel::Task<void> {
+        auto res = co_await self->close_impl();
+        if (res.has_value()) {
+            (void)w->notify(std::move(*res));
+        } else {
+            (void)w->notify(std::unexpected(PostgresError(
+                PostgresErrorType::kConnectionClosed,
+                "PostgreSQL owner close task failed")));
+        }
+        co_return;
+    };
+
+    auto task = run_on_owner(this, waiter);
+    if (!task.is_valid()) {
+        co_return std::unexpected(PostgresError(
+            PostgresErrorType::kInternal,
+            "Failed to allocate off-owner PostgreSQL close task"));
     }
-    if (m_socket.handle() != GHandle::invalid()) {
-        galay::async::AsyncTcpSocket released(std::move(m_socket));
+    auto ref = galay::kernel::detail::TaskAccess::detach_task(std::move(task));
+    ref.state()->m_scheduler = owner;
+    if (!owner->schedule_resume(std::move(ref))) {
+        co_return std::unexpected(PostgresError(
+            PostgresErrorType::kConnectionClosed,
+            "PostgreSQL owner scheduler is stopped"));
     }
-    set_closed(true);
-    clear_tls();
-    m_socket_used = false;
-    co_return PostgresVoidResult{};
+
+    auto waited = co_await waiter->wait();
+    if (!waited.has_value()) {
+        co_return std::unexpected(PostgresError(
+            PostgresErrorType::kConnectionClosed,
+            waited.error().message()));
+    }
+    co_return std::move(*waited);
 }
 
 galay::kernel::Task<PostgresVoidResult> AsyncPostgresClient::close_impl()

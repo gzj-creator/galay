@@ -14,6 +14,7 @@
 #include <iostream>
 #include <new>
 #include <string>
+#include <thread>
 #include <unistd.h>
 
 using namespace galay::kernel;
@@ -211,6 +212,116 @@ bool verify_standalone_io_scheduler_fallback()
     return done.load(std::memory_order_acquire) && passed.load(std::memory_order_acquire);
 }
 
+struct MockSlowDnsClient
+{
+    MockSlowDnsClient() = default;
+    MockSlowDnsClient(IOScheduler* sched, std::atomic<int>* closed_counter, int id_val) noexcept
+        : m_scheduler(sched)
+        , m_closed_counter(closed_counter)
+        , m_id(id_val)
+    {
+    }
+    MockSlowDnsClient(MockSlowDnsClient&& other) noexcept
+        : m_scheduler(std::exchange(other.m_scheduler, nullptr))
+        , m_closed_counter(std::exchange(other.m_closed_counter, nullptr))
+        , m_id(std::exchange(other.m_id, 0))
+    {
+    }
+    MockSlowDnsClient& operator=(MockSlowDnsClient&& other) noexcept
+    {
+        if (this != &other) {
+            m_scheduler = std::exchange(other.m_scheduler, nullptr);
+            m_closed_counter = std::exchange(other.m_closed_counter, nullptr);
+            m_id = std::exchange(other.m_id, 0);
+        }
+        return *this;
+    }
+
+    IOScheduler* scheduler() const noexcept { return m_scheduler; }
+
+    Task<std::expected<void, IOError>> close()
+    {
+        if (m_closed_counter != nullptr) {
+            m_closed_counter->fetch_add(1, std::memory_order_acq_rel);
+        }
+        co_return std::expected<void, IOError>{};
+    }
+
+    IOScheduler* m_scheduler = nullptr;
+    std::atomic<int>* m_closed_counter = nullptr;
+    int m_id = 0;
+};
+
+bool verify_slow_dns_bridge_race()
+{
+    using Result = std::expected<int, IOError>;
+    using Bridge = detail::SlowDnsConnectBridge<MockSlowDnsClient, Result>;
+
+    Runtime rt = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
+    if (!rt.start()) {
+        std::cerr << "[T237] failed to start runtime for R2-01 slow DNS bridge race test\n";
+        return false;
+    }
+    auto* sched = rt.get_next_io_scheduler();
+
+    std::atomic<int> closed_count{0};
+    int transferred_count = 0;
+    constexpr int kRounds = 200;
+
+    for (int i = 0; i < kRounds; ++i) {
+        auto bridge = std::make_shared<Bridge>();
+        auto timer = TimeoutTimer::create(50ms);
+        bridge->timeout_timer = timer;
+
+        std::atomic<bool> go{false};
+        std::thread publisher([bridge, sched, &closed_count, &go, i]() {
+            while (!go.load(std::memory_order_acquire)) {
+                detail::slow_dns_spin_pause();
+            }
+            if (bridge->timeout_timer != nullptr) {
+                (void)bridge->timeout_timer->get_delay();
+            }
+            auto candidate = std::make_unique<MockSlowDnsClient>(sched, &closed_count, i + 1);
+            if (!bridge->try_publish(candidate, Result(i + 1)) && candidate != nullptr) {
+                closed_count.fetch_add(1, std::memory_order_acq_rel);
+            }
+        });
+
+        auto caller_slot = bridge;
+        MockSlowDnsClient target;
+        MockSlowDnsClient* target_ptr = &target;
+
+        go.store(true, std::memory_order_release);
+        if ((i & 1) == 0) {
+            Bridge::cancel(caller_slot);
+        } else {
+            auto res = Bridge::consume_on_resume(
+                caller_slot,
+                target_ptr,
+                Result(std::unexpected(IOError(kTimeout, 0))));
+            if (res.has_value() && target.m_id == i + 1) {
+                ++transferred_count;
+            }
+        }
+        publisher.join();
+    }
+
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (closed_count.load(std::memory_order_acquire) + transferred_count < kRounds &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(2ms);
+    }
+    rt.stop();
+
+    const int accounted = closed_count.load(std::memory_order_acquire) + transferred_count;
+    if (accounted != kRounds) {
+        std::cerr << "[T237] R2-01 slow DNS bridge race leaked clients: accounted="
+                  << accounted << " expected=" << kRounds << "\n";
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 void* operator new(std::size_t size)
@@ -270,7 +381,8 @@ int main()
 {
     if (!verify_sync_literals_and_localhost() ||
         !verify_zero_alloc_await_ready_and_cache_hit() ||
-        !verify_standalone_io_scheduler_fallback()) {
+        !verify_standalone_io_scheduler_fallback() ||
+        !verify_slow_dns_bridge_race()) {
         return 1;
     }
 

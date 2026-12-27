@@ -1007,22 +1007,76 @@ Task<int> test_r1_batch8_mysql_pool_timeout_and_close(
             co_return 117;
         }
 
-        // Stopped-owner fallback: client bound to a stopped Runtime closes inline cleanly
-        std::optional<AsyncMysqlClient> stopped_owner_cli;
+        // R2-03: Stopped-owner off-owner close must NOT close socket inline on wrong thread;
+        // keep ephemeral_rt alive across close() and expect kClosed / ESHUTDOWN with socket restored.
         {
             Runtime ephemeral_rt =
                 RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
             if (!ephemeral_rt.start()) {
                 co_return 118;
             }
-            stopped_owner_cli.emplace(ephemeral_rt.get_io_scheduler(0));
+            AsyncMysqlClient stopped_owner_cli(ephemeral_rt.get_io_scheduler(0));
             ephemeral_rt.stop();
+            auto stopped_res = co_await stopped_owner_cli.close();
+            if (stopped_res.has_value() ||
+                !galay::kernel::IOError::contains(stopped_res.error().code(), galay::kernel::kClosed) ||
+                static_cast<uint32_t>(stopped_res.error().code() >> 32) !=
+                    static_cast<uint32_t>(ESHUTDOWN) ||
+                stopped_owner_cli.is_closed() ||
+                stopped_owner_cli.socket().handle() == GHandle::invalid()) {
+                co_return 119;
+            }
         }
-        auto inline_closed = co_await stopped_owner_cli->close();
-        if (!inline_closed.has_value() ||
-            !stopped_owner_cli->is_closed() ||
-            stopped_owner_cli->socket().handle() != GHandle::invalid()) {
-            co_return 119;
+
+        // R2-03: Off-owner close().timeout(0ms) followed by immediate destruction / move-assignment
+        // must not UAF the detached owner close task.
+        {
+            auto cli_destroy = std::make_unique<AsyncMysqlClient>(sched0);
+            auto cd = co_await cli_destroy->connect(
+                MysqlConfig::create("127.0.0.1", server->port(), "root", "", "test")).timeout(2s);
+            if (!cd || !cd->has_value()) {
+                co_return 120;
+            }
+            auto close_destroy = runtime->spawn_cpu(
+                [](std::unique_ptr<AsyncMysqlClient> c) -> Task<int> {
+                    auto r = co_await c->close().timeout(0ms);
+                    // Whether timeout or close won the race, client is detached and safe to destroy immediately
+                    const bool ok = r.has_value() ||
+                        galay::kernel::IOError::contains(r.error().code(), galay::kernel::kTimeout);
+                    c.reset();
+                    co_return ok ? 0 : 1;
+                }(std::move(cli_destroy)));
+            if (!close_destroy) {
+                co_return 121;
+            }
+            auto destroy_rc = co_await std::move(*close_destroy);
+            if (!destroy_rc || *destroy_rc != 0) {
+                co_return 122;
+            }
+
+            AsyncMysqlClient cli_move(sched0);
+            auto cm = co_await cli_move.connect(
+                MysqlConfig::create("127.0.0.1", server->port(), "root", "", "test")).timeout(2s);
+            if (!cm || !cm->has_value()) {
+                co_return 123;
+            }
+            auto close_move = runtime->spawn_cpu(
+                [](AsyncMysqlClient* c, IOScheduler* s) -> Task<int> {
+                    auto r = co_await c->close().timeout(0ms);
+                    const bool ok = r.has_value() ||
+                        galay::kernel::IOError::contains(r.error().code(), galay::kernel::kTimeout);
+                    *c = AsyncMysqlClient(s);
+                    co_return ok ? 0 : 1;
+                }(&cli_move, sched0));
+            if (!close_move) {
+                co_return 124;
+            }
+            auto move_rc = co_await std::move(*close_move);
+            if (!move_rc || *move_rc != 0) {
+                co_return 125;
+            }
+            co_await galay::kernel::sleep(20ms);
+            (void)co_await cli_move.close();
         }
     }
 
@@ -1192,6 +1246,62 @@ Task<int> test_r1_49_async_mysql_charset_handshake(IOScheduler* sched, MockMysql
     co_return 0;
 }
 
+static_assert(std::is_const_v<decltype(galay::mysql::detail::MysqlPoolWaiter::timeout_timer)>);
+
+Task<int> test_r2_02_mysql_pool_waiter_timeout_vs_release_race(
+    IOScheduler* sched0, IOScheduler* sched1, MockMysqlRegressionServer* server)
+{
+    MysqlConnectionPoolConfig pcfg;
+    pcfg.mysql_config = MysqlConfig::create("127.0.0.1", server->port(), "root", "", "test");
+    pcfg.async_config = AsyncMysqlConfig::with_timeout(2s, 2s);
+    pcfg.min_connections = 0;
+    pcfg.max_connections = 1;
+
+    MysqlConnectionPool pool(sched0, pcfg);
+    auto first = co_await pool.acquire().timeout(2s);
+    if (!first || !first->has_value() || first->value() == nullptr) {
+        co_return 1;
+    }
+    auto* held = first->value();
+
+    for (int round = 0; round < 30; ++round) {
+        auto done = std::make_shared<AsyncWaiter<void>>();
+        std::atomic<AsyncMysqlClient*> acquired_client{nullptr};
+        auto waiter_task = [&pool, done, &acquired_client]() -> Task<void> {
+            auto r = co_await pool.acquire().timeout(1ms);
+            if (r && r->has_value() && r->value() != nullptr) {
+                acquired_client.store(r->value(), std::memory_order_release);
+            }
+            done->notify();
+        };
+        if (!schedule_task(sched1, waiter_task())) {
+            pool.release(held);
+            co_return 2;
+        }
+        if ((round & 1) == 0) {
+            co_await sleep(1ms);
+        }
+        pool.release(held);
+        auto w = co_await done->wait().timeout(3s);
+        if (!w) {
+            co_return 3;
+        }
+        if (auto* got = acquired_client.exchange(nullptr, std::memory_order_acq_rel);
+            got != nullptr) {
+            held = got;
+        } else {
+            auto re = co_await pool.acquire().timeout(2s);
+            if (!re || !re->has_value() || re->value() == nullptr) {
+                co_return 4;
+            }
+            held = re->value();
+        }
+    }
+
+    pool.release(held);
+    co_return 0;
+}
+
 } // namespace
 
 int main()
@@ -1217,6 +1327,8 @@ int main()
         test_r1_batch8_mysql_pool_timeout_and_close(&runtime, sched0, sched1, &server));
     auto r1_49_rc = runtime.block_on_io(
         test_r1_49_async_mysql_charset_handshake(sched0, &server));
+    auto r2_02_rc = runtime.block_on_io(
+        test_r2_02_mysql_pool_waiter_timeout_vs_release_race(sched0, sched1, &server));
     runtime.stop();
     require_true(r1_rc.has_value() && *r1_rc == 0,
                  "R1 batch8 mysql regressions failed with code " +
@@ -1224,5 +1336,8 @@ int main()
     require_true(r1_49_rc.has_value() && *r1_49_rc == 0,
                  "R1-49 async mysql charset regression failed with code " +
                      std::to_string(r1_49_rc ? *r1_49_rc : -1));
+    require_true(r2_02_rc.has_value() && *r2_02_rc == 0,
+                 "R2-02 mysql pool waiter timeout vs release race failed with code " +
+                     std::to_string(r2_02_rc ? *r2_02_rc : -1));
     return EXIT_SUCCESS;
 }
