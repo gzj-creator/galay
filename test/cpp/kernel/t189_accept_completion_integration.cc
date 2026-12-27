@@ -68,6 +68,7 @@ public:
     }
 
     bool flush() { return m_reactor.flush_pending_changes() == 0; }
+    void stop_accepts() { m_reactor.stop_accepts(); }
 
     bool poll_once() {
         m_reactor.poll(timespec{}, m_wake_coordinator);
@@ -746,6 +747,80 @@ bool run_submit_does_not_dispatch_other_operations() {
     return ok;
 }
 
+bool run_stop_accepts_detaches_all_before_inline_resume() {
+    ManualScheduler scheduler;
+    if (!scheduler.initialize()) { return false; }
+
+    auto make_listener = []() -> TestFd {
+        TestFd fd(::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (fd.get() < 0 ||
+            ::bind(fd.get(), reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0 ||
+            ::listen(fd.get(), 16) != 0) {
+            return TestFd{-1};
+        }
+        return fd;
+    };
+
+    TestFd fd0 = make_listener();
+    TestFd fd1 = make_listener();
+    if (fd0.get() < 0 || fd1.get() < 0) { return false; }
+    // Ensure first_fd < second_fd so stop_accepts() visits op0 before op1 when scanning m_fd_chunks.
+    const int first_fd = fd0.get() < fd1.get() ? fd0.get() : fd1.get();
+    const int second_fd = fd0.get() < fd1.get() ? fd1.get() : fd0.get();
+
+    auto ctrl0 = std::make_unique<IOController>(GHandle{.fd = first_fd});
+    auto ctrl1 = std::make_unique<IOController>(GHandle{.fd = second_fd});
+    auto op0 = std::make_unique<AcceptAwaitable>(ctrl0.get(), nullptr);
+    auto op1 = std::make_unique<AcceptAwaitable>(ctrl1.get(), nullptr);
+
+    struct Probe {
+        detail::ResumeTokenHeader header;
+        ManualScheduler* scheduler;
+        std::unique_ptr<AcceptAwaitable>* target_op;
+        std::unique_ptr<IOController>* target_ctrl;
+        unsigned resumes = 0;
+    };
+    static const detail::ResumeTokenHooks hooks{
+        .owner_scheduler = [](void* state) noexcept -> Scheduler* {
+            return static_cast<Probe*>(state)->scheduler;
+        },
+        .request_resume = [](void* state) noexcept {
+            auto& probe = *static_cast<Probe*>(state);
+            ++probe.resumes;
+            if (probe.target_op) {
+                probe.target_op->reset();
+            }
+            if (probe.target_ctrl) {
+                probe.target_ctrl->reset();
+            }
+            return true;
+        },
+    };
+
+    Probe probe0{{&hooks}, &scheduler, &op1, &ctrl1};
+    Probe probe1{{&hooks}, &scheduler, nullptr, nullptr};
+
+    if (!op0->suspend(Waker(detail::ResumeToken::from_non_owning_c_coroutine(&probe0))) ||
+        !op1->suspend(Waker(detail::ResumeToken::from_non_owning_c_coroutine(&probe1))) ||
+        !scheduler.flush()) {
+        return false;
+    }
+
+    scheduler.stop_accepts();
+
+    const auto res0 = op0->await_resume();
+    const bool ok = probe0.resumes == 1 && probe1.resumes == 1 &&
+        op1 == nullptr && ctrl1 == nullptr &&
+        !res0 && IOError::contains(res0.error().code(), kClosed) &&
+        !scheduler.last_error();
+    std::cout << "T189 stop-accepts-detaches-all-before-inline-resume " << (ok ? "PASS" : "FAIL")
+              << " probe0=" << probe0.resumes << " probe1=" << probe1.resumes << '\n';
+    return ok;
+}
+
 } // namespace
 #endif
 
@@ -784,6 +859,7 @@ int main(int argc, char** argv) {
         ok = run_inline_recovery_and_result_ownership() && ok;
         ok = run_generation_exhaustion_and_wheel() && ok;
         ok = run_submit_does_not_dispatch_other_operations() && ok;
+        ok = run_stop_accepts_detaches_all_before_inline_resume() && ok;
     }
     return ok ? 0 : 1;
 #endif

@@ -592,7 +592,10 @@ void EpollReactor::stop_accepts() {
         }
     }
 
-    // 统一处理所有 accept
+    // 统一处理所有 accept：先全部完成 select_error 与 detach，再统一执行恢复，
+    // 避免内联 C 恢复销毁/移动同 reactor 上其他监听器导致后续迭代 UAF。
+    std::vector<ResumeCapability> resumes;
+    resumes.reserve(pending_accepts.size());
     for (auto* pending : pending_accepts) {
         if (!pending->select_error(CompletionReason::kRuntimeStopped, IOError(kClosed, 0))) {
             detail::store_backend_error(m_last_error_code, kNotReady, EINVAL);
@@ -603,8 +606,11 @@ void EpollReactor::stop_accepts() {
             detail::store_backend_error(m_last_error_code, kNotReady, EINVAL);
             continue;
         }
-        std::move(*resume).resume();
-        // 内联 C 恢复允许销毁/移动其他资源
+        resumes.push_back(std::move(*resume));
+    }
+
+    for (auto& resume : resumes) {
+        std::move(resume).resume();
     }
 }
 

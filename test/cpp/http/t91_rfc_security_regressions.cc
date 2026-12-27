@@ -1762,6 +1762,159 @@ void test_r1_51_protocol_edges_and_r1_56_proxy_seqlock()
     }
 }
 
+void test_r7_02_ephemeral_port_single_listener_dispatch()
+{
+    class InspectableHttpServer : public HttpServer {
+    public:
+        using HttpServer::HttpServer;
+        size_t listener_count() const { return m_listeners.size(); }
+        uint16_t bound_port() const {
+            if (m_listeners.empty()) {
+                return 0;
+            }
+            sockaddr_in addr{};
+            socklen_t len = sizeof(addr);
+            if (::getsockname(m_listeners[0].handle().fd, reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
+                return 0;
+            }
+            return ntohs(addr.sin_port);
+        }
+    };
+
+    std::atomic<Scheduler*> first_sched{nullptr};
+    std::atomic<bool> saw_second_sched{false};
+    HttpRouter router;
+    router.add_fast_handler<HttpMethod::GET>(
+        "/sched",
+        [&](const HttpRequestView&, HttpResponseWriter& w) {
+            Scheduler* cur = galay::kernel::detail::current_scheduler();
+            Scheduler* expected = nullptr;
+            if (!first_sched.compare_exchange_strong(expected, cur, std::memory_order_acq_rel) &&
+                expected != cur) {
+                saw_second_sched.store(true, std::memory_order_release);
+            }
+            w.write_text(HttpStatusCode::OK_200, "ok");
+        });
+
+    InspectableHttpServer server(HttpServerBuilder<>()
+        .host("127.0.0.1")
+        .port(0)
+        .io_scheduler_count(2)
+        .parallel_scheduler_count(0)
+        .build_config());
+    server.start(std::move(router));
+    check(server.is_running(), "R7-02: HttpServer(port=0, io=2) failed to start");
+    check(server.listener_count() == 1,
+          "R7-02: HttpServer(port=0, io=2) must bind a single listener socket");
+    const uint16_t port = server.bound_port();
+    check(port > 0, "R7-02: HttpServer(port=0) must resolve a valid ephemeral port");
+
+    for (int i = 0; i < 6; ++i) {
+        const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        check(fd >= 0, "R7-02: client socket failed");
+        timeval tv{2, 0};
+        (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(port);
+        (void)::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        check(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0,
+              "R7-02: client connect failed");
+        const std::string_view req =
+            "GET /sched HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+        check(::send(fd, req.data(), req.size(), 0) == static_cast<ssize_t>(req.size()),
+              "R7-02: client send failed");
+        std::string resp;
+        char buf[512];
+        while (true) {
+            const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+            if (n <= 0) {
+                break;
+            }
+            resp.append(buf, static_cast<size_t>(n));
+        }
+        ::close(fd);
+        check(resp.find("200 OK") != std::string::npos && resp.find("ok") != std::string::npos,
+              "R7-02: expected 200 OK response from ephemeral-port HttpServer");
+    }
+    server.stop();
+    check(first_sched.load(std::memory_order_acquire) != nullptr &&
+              saw_second_sched.load(std::memory_order_acquire),
+          "R7-02: single-listener HttpServer(port=0, io=2) must dispatch across both IO schedulers");
+
+#ifdef GALAY_SSL_FEATURE_ENABLED
+    if (std::filesystem::exists("test/cpp/http/test.crt") &&
+        std::filesystem::exists("test/cpp/http/test.key")) {
+        class InspectableHttpsServer : public HttpsServer {
+        public:
+            using HttpsServer::HttpsServer;
+            size_t listener_count() const { return m_listeners.size(); }
+            uint16_t bound_port() const {
+                if (m_listeners.empty()) {
+                    return 0;
+                }
+                sockaddr_in addr{};
+                socklen_t len = sizeof(addr);
+                if (::getsockname(m_listeners[0].handle().fd, reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
+                    return 0;
+                }
+                return ntohs(addr.sin_port);
+            }
+        };
+
+        std::atomic<Scheduler*> first_https_sched{nullptr};
+        std::atomic<bool> saw_second_https_sched{false};
+        InspectableHttpsServer https_server(HttpsServerBuilder<>()
+            .host("127.0.0.1")
+            .port(0)
+            .io_scheduler_count(2)
+            .parallel_scheduler_count(0)
+            .cert_path("test/cpp/http/test.crt")
+            .key_path("test/cpp/http/test.key")
+            .build_config());
+        https_server.start([&](HttpsConn conn) -> Task<void> {
+            Scheduler* cur = galay::kernel::detail::current_scheduler();
+            Scheduler* expected = nullptr;
+            if (!first_https_sched.compare_exchange_strong(expected, cur, std::memory_order_acq_rel) &&
+                expected != cur) {
+                saw_second_https_sched.store(true, std::memory_order_release);
+            }
+            (void)co_await conn.close();
+        });
+        check(https_server.is_running(), "R7-02: HttpsServer(port=0, io=2) failed to start");
+        check(https_server.listener_count() == 1,
+              "R7-02: HttpsServer(port=0, io=2) must bind a single listener socket");
+        const uint16_t https_port = https_server.bound_port();
+        check(https_port > 0, "R7-02: HttpsServer(port=0) must resolve a valid ephemeral port");
+
+        galay::ssl::SslContext client_ctx(galay::ssl::SslMethod::TLS_Client);
+        check(client_ctx.is_valid(), "R7-02: create TLS client context failed");
+        for (int i = 0; i < 4; ++i) {
+            const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+            check(fd >= 0, "R7-02: HTTPS client socket failed");
+            timeval tv{2, 0};
+            (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_port = htons(https_port);
+            (void)::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+            check(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0,
+                  "R7-02: HTTPS client connect failed");
+            galay::ssl::SslEngine engine(&client_ctx);
+            check(engine.set_fd(fd).has_value() && SSL_connect(engine.native()) == 1,
+                  "R7-02: HTTPS client TLS handshake failed");
+            char drain[16];
+            (void)SSL_read(engine.native(), drain, sizeof(drain));
+            ::close(fd);
+        }
+        https_server.stop();
+        check(first_https_sched.load(std::memory_order_acquire) != nullptr &&
+                  saw_second_https_sched.load(std::memory_order_acquire),
+              "R7-02: single-listener HttpsServer(port=0, io=2) must dispatch across both IO schedulers");
+    }
+#endif
+}
+
 } // namespace
 
 int main()
@@ -1778,6 +1931,7 @@ int main()
     test_r1_03_large_bodiless_response_single_header_and_r1_25_ipv6();
     test_r1_23_proxy_streaming_static_close_pool_sweep_and_r1_26_zero_timeouts();
     test_r1_51_protocol_edges_and_r1_56_proxy_seqlock();
+    test_r7_02_ephemeral_port_single_listener_dispatch();
     std::cout << "T91-RfcSecurityRegressions PASS\n";
     return 0;
 }

@@ -1038,13 +1038,14 @@ protected:
             m_runtime.stop();
             return false;
         }
-        // macOS/BSD 的 SO_REUSEPORT 会把全部连接路由到最后 bind 的单个 socket；
-        // 在 __APPLE__ 上仅建 1 个监听 socket 并将接受的连接轮询分发到所有 IO 调度器，
-        // Linux 上则保持每 IO 调度器独立 SO_REUSEPORT 监听以实现零跨线程交接。
+        // macOS/BSD 的 SO_REUSEPORT 会把全部连接路由到最后 bind 的单个 socket，
+        // 动态临时端口（port == 0）若创建多个 listener 则会绑定到多个不同随机端口；
+        // 因此在这些场景下仅建 1 个监听 socket 并将接受的连接轮询分发到所有 IO 调度器，
+        // Linux 固定端口保持每 IO 调度器独立 SO_REUSEPORT 监听以实现零跨线程交接。
 #if defined(__APPLE__)
         const size_t listener_count = 1;
 #else
-        const size_t listener_count = io_scheduler_count;
+        const size_t listener_count = (m_config.port == 0) ? 1 : io_scheduler_count;
 #endif
         m_listeners.clear();
         m_listeners.reserve(listener_count);
@@ -1151,14 +1152,12 @@ protected:
 
             IOScheduler* target_scheduler = scheduler;
             size_t target_lane_index = local_lane_index;
-#if defined(__APPLE__)
-            if (io_count > 1) {
+            if (m_listeners.size() <= 1 && io_count > 1) {
                 target_lane_index = m_next_worker.fetch_add(1, std::memory_order_relaxed) % io_count;
                 if (auto* candidate = m_runtime.get_io_scheduler(target_lane_index); candidate != nullptr) {
                     target_scheduler = candidate;
                 }
             }
-#endif
 
             if (!m_accept_plugins.empty()) {
                 if (target_scheduler != scheduler) {
@@ -1302,7 +1301,7 @@ protected:
     std::vector<AsyncTcpSocket> m_listeners;     ///< 每个 IO 调度器独立 listener，stop() 同步关闭
     server_detail::ServerConnections m_connections;
     std::atomic<bool> m_running;            ///< 运行状态标志
-    std::atomic<size_t> m_next_worker{0};   ///< 跨核连接分发轮询计数（macOS/BSD 使用）
+    std::atomic<size_t> m_next_worker{0};   ///< 单监听器跨核连接分发轮询计数（macOS/BSD 或 port == 0 使用）
     bool m_start_attempted = false;
     bool m_use_fast_route_loop = false;
 };
@@ -1543,13 +1542,13 @@ protected:
                 }
             }
 
-            // Each Linux scheduler accepts from its own SO_REUSEPORT listener.
+            // Single-listener setups (macOS/BSD or port == 0) round-robin accepted sockets across IO schedulers.
             auto* target_scheduler = scheduler;
-#if defined(__APPLE__)
-            if (auto* worker = m_runtime.get_next_io_scheduler(); worker != nullptr) {
-                target_scheduler = worker;
+            if (m_listeners.size() <= 1 && m_runtime.get_io_scheduler_count() > 1) {
+                if (auto* worker = m_runtime.get_next_io_scheduler(); worker != nullptr) {
+                    target_scheduler = worker;
+                }
             }
-#endif
 
             // 阶段 11：执行 accept plugin，允许用户在 TLS 握手前拦截 socket
             if (!this->m_accept_plugins.empty()) {
