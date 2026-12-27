@@ -363,7 +363,6 @@ private:
     EtcdClientStats m_stats{};                                          ///< 统计快照占位
     int m_socket_fd = -1;                                               ///< TCP 套接字文件描述符
     uint16_t m_endpoint_port = 0;                                       ///< 端点端口号
-    bool m_endpoint_secure = false;                                     ///< 是否为 HTTPS 连接
     bool m_endpoint_ipv6 = false;                                       ///< 是否为 IPv6 地址
     bool m_endpoint_valid = false;                                      ///< 端点地址是否有效
     bool m_connected = false;                                           ///< 是否已连接

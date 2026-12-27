@@ -108,6 +108,32 @@ int main()
         return 1;
     }
 
+    // R6-01: Connection::connect() must capture errno before ::close(m_socket_fd)
+    // in both fcntl(F_GETFL) and fcntl(F_SETFL) error branches.
+    for (const std::string anchor : {
+             std::string("::fcntl(m_socket_fd, F_GETFL, 0)"),
+             std::string("::fcntl(m_socket_fd, F_SETFL, flags | O_NONBLOCK)")}) {
+        const auto anchor_pos = connection.find(anchor);
+        if (anchor_pos == std::string::npos) {
+            std::cerr << "R6-01: missing expected fcntl call: " << anchor << "\n";
+            return 1;
+        }
+        const auto close_pos = connection.find("::close(m_socket_fd)", anchor_pos);
+        const auto return_pos = connection.find("return std::unexpected(", anchor_pos);
+        const auto branch_end = connection.find('}', return_pos);
+        if (close_pos == std::string::npos || return_pos == std::string::npos ||
+            branch_end == std::string::npos || !(anchor_pos < close_pos && close_pos < return_pos)) {
+            std::cerr << "R6-01: unexpected fcntl error branch structure for: " << anchor << "\n";
+            return 1;
+        }
+        const std::string before_close = connection.substr(anchor_pos, close_pos - anchor_pos);
+        const std::string after_close = connection.substr(close_pos, branch_end - close_pos);
+        if (!contains(before_close, "= errno;") || contains(after_close, "std::strerror(errno)")) {
+            std::cerr << "R6-01: must capture errno before ::close(m_socket_fd) for: " << anchor << "\n";
+            return 1;
+        }
+    }
+
     std::cout << "T9-SocketOptionsSource PASS\n";
     return 0;
 }

@@ -188,18 +188,20 @@ Connection::connect(const ConnectOptions& options)
 
     int flags = ::fcntl(m_socket_fd, F_GETFL, 0);
     if (flags < 0) {
+        const int saved_errno = errno;
         ::close(m_socket_fd);
         m_socket_fd = -1;
         return std::unexpected(MongoError(MongoErrorType::kConnection,
-                                          "Failed to get socket flags: " + std::string(std::strerror(errno))));
+                                          "Failed to get socket flags: " + std::string(std::strerror(saved_errno))));
     }
 
     if (::fcntl(m_socket_fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        const int saved_errno = errno;
         ::close(m_socket_fd);
         m_socket_fd = -1;
         return std::unexpected(MongoError(MongoErrorType::kConnection,
                                           "Failed to set non-blocking socket: " +
-                                          std::string(std::strerror(errno))));
+                                          std::string(std::strerror(saved_errno))));
     }
 
     int ret = ::connect(m_socket_fd, resolved->sock_addr(), *resolved->addr_len());

@@ -395,7 +395,6 @@ EtcdClient::EtcdClient(EtcdConfig config)
 
     m_endpoint_host = endpoint_result->host;
     m_endpoint_port = endpoint_result->port;
-    m_endpoint_secure = endpoint_result->secure;
     m_endpoint_ipv6 = endpoint_result->ipv6;
     m_host_header = build_host_header(endpoint_result->host, endpoint_result->port, endpoint_result->ipv6);
     m_endpoint_valid = true;

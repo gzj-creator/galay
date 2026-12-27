@@ -381,10 +381,6 @@ void add_attribute_estimate(std::size_t& size, std::span<const SpanAttribute> at
            code == galay::http::kSendTimeOut;
 }
 
-[[nodiscard]] bool is_http_timeout_error(const galay::kernel::IOError& error) noexcept {
-    return galay::kernel::IOError::contains(error.code(), galay::kernel::kTimeout);
-}
-
 using TransportClock = std::chrono::steady_clock;
 
 [[nodiscard]] std::string timeout_error_message() {
