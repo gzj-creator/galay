@@ -800,16 +800,6 @@ public:
         return m_remaining_bytes <= total ? (total - m_remaining_bytes) : total;
     }
 
-    std::vector<iovec> get_iovecs_copy() const {
-        std::vector<iovec> out;
-        m_writev_cursor.export_window(out);
-        return out;
-    }
-
-    void copy_iovecs_to(std::vector<iovec>& out) const {
-        m_writev_cursor.export_window(out);
-    }
-
     const iovec* get_iovecs_data() const {
         return m_writev_cursor.data();
     }

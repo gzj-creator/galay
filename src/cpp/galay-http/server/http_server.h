@@ -913,9 +913,7 @@ protected:
             if (request_in_progress) {
                 const auto phase_budget = partial_header_complete
                     ? timeouts.request_body_timeout
-                    : (waiting_for_initial_request
-                           ? timeouts.request_header_timeout
-                           : ka_policy.keep_alive_idle_timeout);
+                    : timeouts.request_header_timeout;
                 if (phase_budget > std::chrono::milliseconds::zero()) {
                     if (!active_phase_deadline.has_value() ||
                         deadline_is_body != partial_header_complete) {

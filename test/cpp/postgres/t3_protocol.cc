@@ -2020,6 +2020,389 @@ void test_tls_key_update_deferred_encrypt_close_and_wrap()
 #endif
 }
 
+void test_tls_disconnect_direct_reconnect_without_close()
+{
+#if defined(GALAY_SSL_FEATURE_ENABLED)
+    using PkeyCtxPtr = std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)>;
+    using PkeyPtr = std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)>;
+    using X509Ptr = std::unique_ptr<X509, decltype(&X509_free)>;
+    using SslCtxPtr = std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)>;
+    using SslPtr = std::unique_ptr<SSL, decltype(&SSL_free)>;
+
+    PkeyCtxPtr kctx(EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, nullptr), &EVP_PKEY_CTX_free);
+    require(kctx && EVP_PKEY_keygen_init(kctx.get()) > 0 &&
+                EVP_PKEY_CTX_set_rsa_keygen_bits(kctx.get(), 2048) > 0,
+            "postgres R4-03 TLS keygen init failed");
+    EVP_PKEY* raw_key = nullptr;
+    require(EVP_PKEY_keygen(kctx.get(), &raw_key) > 0 && raw_key != nullptr,
+            "postgres R4-03 TLS keygen failed");
+    PkeyPtr pkey(raw_key, &EVP_PKEY_free);
+
+    X509Ptr cert(X509_new(), &X509_free);
+    require(cert != nullptr, "postgres R4-03 X509_new failed");
+    X509_set_version(cert.get(), 2);
+    ASN1_INTEGER_set(X509_get_serialNumber(cert.get()), 403);
+    X509_gmtime_adj(X509_get_notBefore(cert.get()), 0);
+    X509_gmtime_adj(X509_get_notAfter(cert.get()), 86400);
+    X509_set_pubkey(cert.get(), pkey.get());
+    X509_NAME* name = X509_get_subject_name(cert.get());
+    X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
+                               reinterpret_cast<const unsigned char*>("localhost"), -1, -1, 0);
+    X509_set_issuer_name(cert.get(), name);
+    X509V3_CTX v3ctx;
+    X509V3_set_ctx_nodb(&v3ctx);
+    X509V3_set_ctx(&v3ctx, cert.get(), cert.get(), nullptr, nullptr, 0);
+    if (X509_EXTENSION* san = X509V3_EXT_conf_nid(nullptr, &v3ctx, NID_subject_alt_name,
+                                                  "DNS:localhost,IP:127.0.0.1");
+        san != nullptr) {
+        X509_add_ext(cert.get(), san, -1);
+        X509_EXTENSION_free(san);
+    }
+    require(X509_sign(cert.get(), pkey.get(), EVP_sha256()) > 0, "postgres R4-03 cert sign failed");
+
+    const auto ca_path = std::filesystem::temp_directory_path() /
+                         ("galay_pg_r4_03_ca_" + std::to_string(static_cast<long>(::getpid())) + ".pem");
+    struct TempFileGuard {
+        std::filesystem::path path;
+        ~TempFileGuard() {
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+        }
+    } ca_guard{ca_path};
+    {
+        FILE* fp = std::fopen(ca_path.c_str(), "wb");
+        require(fp != nullptr && PEM_write_X509(fp, cert.get()) == 1, "write postgres R4-03 CA PEM failed");
+        std::fclose(fp);
+    }
+
+    SslCtxPtr server_ctx(SSL_CTX_new(TLS_server_method()), &SSL_CTX_free);
+    require(server_ctx != nullptr &&
+                SSL_CTX_use_certificate(server_ctx.get(), cert.get()) == 1 &&
+                SSL_CTX_use_PrivateKey(server_ctx.get(), pkey.get()) == 1,
+            "postgres R4-03 server SSL_CTX init failed");
+
+    int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    require(listen_fd >= 0, "postgres R4-03 listen socket failed");
+    int opt = 1;
+    require(::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) == 0,
+            "postgres R4-03 setsockopt failed");
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    require(::bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0 &&
+                ::listen(listen_fd, 8) == 0,
+            "postgres R4-03 bind/listen failed");
+    socklen_t addr_len = sizeof(addr);
+    require(::getsockname(listen_fd, reinterpret_cast<sockaddr*>(&addr), &addr_len) == 0,
+            "postgres R4-03 getsockname failed");
+    const uint16_t port = ntohs(addr.sin_port);
+
+    auto make_auth_ok = []() {
+        std::string out;
+        out.push_back('R');
+        write_int32(out, 8);
+        write_int32(out, 0);
+        out.push_back('Z');
+        write_int32(out, 5);
+        out.push_back('I');
+        return out;
+    };
+    auto make_ping_reply = []() {
+        std::string out;
+        out.push_back('C');
+        write_int32(out, 4 + 9);
+        out.append("SELECT 1\0", 9);
+        out.push_back('Z');
+        write_int32(out, 5);
+        out.push_back('I');
+        return out;
+    };
+    auto recv_plain = [](int fd, char* buf, size_t n) -> bool {
+        size_t got = 0;
+        while (got < n) {
+            const ssize_t r = ::recv(fd, buf + got, n - got, 0);
+            if (r <= 0) return false;
+            got += static_cast<size_t>(r);
+        }
+        return true;
+    };
+    auto send_plain = [](int fd, std::string_view data) -> bool {
+        size_t sent = 0;
+        while (sent < data.size()) {
+            const ssize_t w = ::send(fd, data.data() + sent, data.size() - sent, 0);
+            if (w <= 0) return false;
+            sent += static_cast<size_t>(w);
+        }
+        return true;
+    };
+
+    const std::string auth_ok = make_auth_ok();
+    const std::string ping_reply = make_ping_reply();
+
+    bool server_ok = false;
+    std::thread server_thread([&] {
+        // Session 1: TLS connect -> receive ping -> abrupt disconnect
+        {
+            int fd = ::accept(listen_fd, nullptr, nullptr);
+            if (fd < 0) return;
+            char ssl_req[8]{};
+            if (!recv_plain(fd, ssl_req, 8) ||
+                read_int32(ssl_req) != 8U ||
+                read_int32(ssl_req + 4) != kSslRequestCode) {
+                ::close(fd);
+                return;
+            }
+            const char accept_ssl = 'S';
+            if (!send_plain(fd, std::string_view(&accept_ssl, 1))) {
+                ::close(fd);
+                return;
+            }
+            SslPtr ssl(SSL_new(server_ctx.get()), &SSL_free);
+            if (!ssl || SSL_set_fd(ssl.get(), fd) != 1 || SSL_accept(ssl.get()) != 1) {
+                ::close(fd);
+                return;
+            }
+            auto ssl_read_exact = [&](char* buf, size_t n) -> bool {
+                size_t got = 0;
+                while (got < n) {
+                    const int r = SSL_read(ssl.get(), buf + got, static_cast<int>(n - got));
+                    if (r <= 0) return false;
+                    got += static_cast<size_t>(r);
+                }
+                return true;
+            };
+            auto ssl_write_all = [&](std::string_view data) -> bool {
+                size_t sent = 0;
+                while (sent < data.size()) {
+                    const int w = SSL_write(ssl.get(), data.data() + sent, static_cast<int>(data.size() - sent));
+                    if (w <= 0) return false;
+                    sent += static_cast<size_t>(w);
+                }
+                return true;
+            };
+            char len_buf[4]{};
+            if (!ssl_read_exact(len_buf, 4)) {
+                ::close(fd);
+                return;
+            }
+            const uint32_t startup_len = read_int32(len_buf);
+            if (startup_len < 8 || startup_len > 4096) {
+                ::close(fd);
+                return;
+            }
+            std::string startup_body(startup_len - 4, '\0');
+            if (!ssl_read_exact(startup_body.data(), startup_body.size()) ||
+                read_int32(startup_body.data()) != kProtocolVersion3 ||
+                !ssl_write_all(auth_ok)) {
+                ::close(fd);
+                return;
+            }
+            char q_hdr[5]{};
+            if (!ssl_read_exact(q_hdr, 5) || q_hdr[0] != 'Q') {
+                ::close(fd);
+                return;
+            }
+            const uint32_t q_len = read_int32(q_hdr + 1);
+            std::string q_body(q_len - 4, '\0');
+            if (!ssl_read_exact(q_body.data(), q_body.size())) {
+                ::close(fd);
+                return;
+            }
+            // Abruptly close TLS connection without answering ping
+            SSL_shutdown(ssl.get());
+            ::close(fd);
+        }
+
+        // Session 2: Direct TLS-to-TLS reconnect (without client.close()) -> 1st ping OK, 2nd ping drops
+        {
+            int fd = ::accept(listen_fd, nullptr, nullptr);
+            if (fd < 0) return;
+            char ssl_req[8]{};
+            if (!recv_plain(fd, ssl_req, 8) ||
+                read_int32(ssl_req) != 8U ||
+                read_int32(ssl_req + 4) != kSslRequestCode) {
+                ::close(fd);
+                return;
+            }
+            const char accept_ssl = 'S';
+            if (!send_plain(fd, std::string_view(&accept_ssl, 1))) {
+                ::close(fd);
+                return;
+            }
+            SslPtr ssl(SSL_new(server_ctx.get()), &SSL_free);
+            if (!ssl || SSL_set_fd(ssl.get(), fd) != 1 || SSL_accept(ssl.get()) != 1) {
+                ::close(fd);
+                return;
+            }
+            auto ssl_read_exact = [&](char* buf, size_t n) -> bool {
+                size_t got = 0;
+                while (got < n) {
+                    const int r = SSL_read(ssl.get(), buf + got, static_cast<int>(n - got));
+                    if (r <= 0) return false;
+                    got += static_cast<size_t>(r);
+                }
+                return true;
+            };
+            auto ssl_write_all = [&](std::string_view data) -> bool {
+                size_t sent = 0;
+                while (sent < data.size()) {
+                    const int w = SSL_write(ssl.get(), data.data() + sent, static_cast<int>(data.size() - sent));
+                    if (w <= 0) return false;
+                    sent += static_cast<size_t>(w);
+                }
+                return true;
+            };
+            char len_buf[4]{};
+            if (!ssl_read_exact(len_buf, 4)) {
+                ::close(fd);
+                return;
+            }
+            const uint32_t startup_len = read_int32(len_buf);
+            if (startup_len < 8 || startup_len > 4096) {
+                ::close(fd);
+                return;
+            }
+            std::string startup_body(startup_len - 4, '\0');
+            if (!ssl_read_exact(startup_body.data(), startup_body.size()) ||
+                read_int32(startup_body.data()) != kProtocolVersion3 ||
+                !ssl_write_all(auth_ok)) {
+                ::close(fd);
+                return;
+            }
+            for (int i = 0; i < 2; ++i) {
+                char q_hdr[5]{};
+                if (!ssl_read_exact(q_hdr, 5) || q_hdr[0] != 'Q') {
+                    ::close(fd);
+                    return;
+                }
+                const uint32_t q_len = read_int32(q_hdr + 1);
+                std::string q_body(q_len - 4, '\0');
+                if (!ssl_read_exact(q_body.data(), q_body.size())) {
+                    ::close(fd);
+                    return;
+                }
+                if (i == 0 && !ssl_write_all(ping_reply)) {
+                    ::close(fd);
+                    return;
+                }
+            }
+            SSL_shutdown(ssl.get());
+            ::close(fd);
+        }
+
+        // Session 3: Direct TLS-to-plaintext reconnect (without client.close())
+        {
+            int fd = ::accept(listen_fd, nullptr, nullptr);
+            if (fd < 0) return;
+            char len_buf[4]{};
+            if (!recv_plain(fd, len_buf, 4)) {
+                ::close(fd);
+                return;
+            }
+            const uint32_t startup_len = read_int32(len_buf);
+            if (startup_len < 8 || startup_len > 4096) {
+                ::close(fd);
+                return;
+            }
+            std::string startup_body(startup_len - 4, '\0');
+            if (!recv_plain(fd, startup_body.data(), startup_body.size()) ||
+                read_int32(startup_body.data()) != kProtocolVersion3 ||
+                !send_plain(fd, auth_ok)) {
+                ::close(fd);
+                return;
+            }
+            char q_hdr[5]{};
+            if (!recv_plain(fd, q_hdr, 5) || q_hdr[0] != 'Q') {
+                ::close(fd);
+                return;
+            }
+            const uint32_t q_len = read_int32(q_hdr + 1);
+            std::string q_body(q_len - 4, '\0');
+            if (!recv_plain(fd, q_body.data(), q_body.size()) ||
+                q_body != std::string("SELECT 1\0", 9) ||
+                !send_plain(fd, ping_reply)) {
+                ::close(fd);
+                return;
+            }
+            char term[5]{};
+            if (recv_plain(fd, term, 5) && term[0] == 'X' && read_int32(term + 1) == 4U) {
+                server_ok = true;
+            }
+            ::close(fd);
+        }
+    });
+
+    galay::kernel::Runtime runtime = galay::kernel::RuntimeBuilder()
+        .io_scheduler_count(1)
+        .parallel_scheduler_count(0)
+        .build();
+    require(runtime.start().has_value(), "postgres R4-03 runtime start failed");
+    auto* scheduler = runtime.get_io_scheduler(0);
+    auto join = runtime.spawn_io(
+        [](galay::kernel::IOScheduler* sched, uint16_t target_port, std::string ca_file)
+            -> galay::kernel::Task<bool> {
+            AsyncPostgresClient client(sched);
+
+            PostgresConfig tls_cfg = PostgresConfig::create("127.0.0.1", target_port, "pguser", "secret", "pgdb");
+            tls_cfg.ssl_mode = PostgresSslMode::kVerifyFull;
+            tls_cfg.ssl_ca_path = ca_file;
+            tls_cfg.ssl_server_name = "localhost";
+
+            PostgresConfig plain_cfg = PostgresConfig::create("127.0.0.1", target_port, "pguser", "secret", "pgdb");
+            plain_cfg.ssl_mode = PostgresSslMode::kDisable;
+
+            // 1) Initial TLS connect -> peer disconnects during ping
+            auto conn1 = co_await client.connect(tls_cfg);
+            if (!conn1 || !conn1->has_value() || !client.is_tls_active() || client.is_closed()) {
+                co_return false;
+            }
+            auto drop1 = co_await client.ping();
+            if (drop1.has_value()) {
+                co_return false;
+            }
+
+            // 2) Direct TLS-to-TLS reconnect WITHOUT calling close()
+            auto conn2 = co_await client.connect(tls_cfg);
+            if (!conn2 || !conn2->has_value() || !client.is_tls_active() || client.is_closed()) {
+                co_return false;
+            }
+            auto ping2 = co_await client.ping();
+            if (!ping2 || !ping2->has_value() || client.is_closed()) {
+                co_return false;
+            }
+            auto drop2 = co_await client.ping();
+            if (drop2.has_value()) {
+                co_return false;
+            }
+
+            // 3) Direct TLS-to-plaintext reconnect WITHOUT calling close()
+            auto conn3 = co_await client.connect(plain_cfg);
+            if (!conn3 || !conn3->has_value() || client.is_tls_active() || client.is_closed()) {
+                co_return false;
+            }
+            auto ping3 = co_await client.ping();
+            if (!ping3 || !ping3->has_value() || client.is_closed()) {
+                co_return false;
+            }
+
+            auto cl = co_await client.close();
+            co_return cl.has_value() && cl->has_value();
+        }(scheduler, port, ca_path.string()));
+
+    bool client_ok = false;
+    if (join) {
+        auto joined = join->join();
+        client_ok = joined.has_value() && *joined;
+    }
+    runtime.stop();
+    server_thread.join();
+    ::close(listen_fd);
+
+    require(client_ok && server_ok, "postgres R4-03 TLS disconnect direct reconnect failed");
+#endif
+}
+
 } // namespace
 
 int main()
@@ -2038,5 +2421,6 @@ int main()
     test_prepared_cache_and_transaction_guard_state();
     test_tls_large_result_ip_san_and_reconnect_clear_tls();
     test_tls_key_update_deferred_encrypt_close_and_wrap();
+    test_tls_disconnect_direct_reconnect_without_close();
     return EXIT_SUCCESS;
 }

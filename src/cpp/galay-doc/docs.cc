@@ -245,6 +245,10 @@ ApiResult<void> install_resources(PreparedRoutes& api, const DocsConfig& config,
         return std::unexpected(ApiError{ApiErrorCode::kResourceError,
             "Swagger UI directory must be a nonempty filesystem path without NUL", 500});
     }
+    for (const auto& path : {config.spec_path, config.ui_path}) {
+        auto checked = validate_document_path(path);
+        if (!checked) return checked;
+    }
     const auto assets = docs_detail::embedded_assets();
     std::vector<std::shared_ptr<const std::string>> loaded;
     if (directory) {
@@ -257,10 +261,6 @@ ApiResult<void> install_resources(PreparedRoutes& api, const DocsConfig& config,
     }
     auto initializer = make_initializer(config.spec_path);
     if (!initializer) return std::unexpected(std::move(initializer.error()));
-    for (const auto& path : {config.spec_path, config.ui_path}) {
-        auto checked = validate_document_path(path);
-        if (!checked) return checked;
-    }
     std::vector<DocumentRoute> routes;
     routes.push_back({config.spec_path,
         std::make_shared<const Resource>(api.document, "application/json; charset=utf-8")});

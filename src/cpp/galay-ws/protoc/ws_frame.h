@@ -249,9 +249,9 @@ private:
     /**
      * @brief 计算iovec总长度
      * @param iovecs 分散缓冲区数组
+     * @param iovec_count 缓冲区数量
      * @return 对应的大小或数量
      */
-    static size_t get_total_length(const std::vector<iovec>& iovecs);
     static size_t get_total_length(const struct iovec* iovecs, size_t iovec_count);
 };
 

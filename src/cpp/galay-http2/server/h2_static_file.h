@@ -12,7 +12,6 @@
 #include <chrono>
 #include <cstdint>
 #include <ctime>
-#include <deque>
 #include <filesystem>
 #include <functional>
 #include <list>
@@ -21,7 +20,6 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 #include <sys/stat.h>
 
@@ -141,9 +139,9 @@ std::shared_ptr<const std::string> encode_h2_static_file_headers(
 
 /**
  * @brief HTTP/2 static-file metadata and body cache.
- * @details Uses a shared lock-free copy-on-write snapshot for canonical entries and
- *          body cache slots across IO threads, fronted by a lightweight thread-local
- *          L1 path index with generation invalidation and stat-based TTL revalidation.
+ * @details Uses a shared bounded LRU store guarded by an internal spinlock for canonical
+ *          entries and body cache slots across IO threads, fronted by a lightweight
+ *          thread-local L1 path index with stat-based TTL revalidation.
  */
 class H2StaticFileCache {
 public:
@@ -248,6 +246,8 @@ private:
                 while (m_flag.test(std::memory_order_relaxed)) {
 #if defined(__x86_64__) || defined(__i386__)
                     __builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(__arm__)
+                    __asm__ __volatile__("yield" ::: "memory");
 #endif
                 }
             }

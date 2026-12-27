@@ -130,12 +130,7 @@ namespace galay::http
                 is_chunked = true;
             }
 
-            if (is_chunked) {
-                if (detail::get_header_value_ptr_loose(m_header.header_pairs(), "content-length") != nullptr) {
-                    return {kBadRequest, -1};
-                }
-                // chunked body 继续往下解析
-            } else {
+            if (!is_chunked) {
                 // header解析完成，获取Content-Length
                 if (content_length == nullptr || content_length->empty()) {
                     // 没有body，解析完成

@@ -1054,13 +1054,14 @@ public:
     galay::kernel::Task<std::expected<bool, WsError>> read_message_with_heartbeat(
         std::string& message,
         WsOpcode& opcode,
-        const WsHeartbeatConfig& heartbeat,
-        const WsReaderSetting& reader_setting = WsReaderSetting(),
+        WsHeartbeatConfig heartbeat,
+        WsReaderSetting reader_setting = WsReaderSetting(),
         WsWriterSetting writer_setting = WsWriterSetting::by_server())
     {
         auto reader = get_reader(reader_setting);
         auto writer = get_writer(writer_setting);
-        auto res = co_await read_ws_message_with_heartbeat(reader, writer, message, opcode, heartbeat);
+        auto res = co_await read_ws_message_with_heartbeat(
+            reader, writer, message, opcode, std::move(heartbeat));
         if (!res) {
             co_return std::unexpected(WsError(kWsConnectionError, "WebSocket heartbeat task failed"));
         }
@@ -1075,7 +1076,7 @@ public:
         WsWriterImpl<SocketType>& writer,
         std::string& message,
         WsOpcode& opcode,
-        const WsHeartbeatConfig& config)
+        WsHeartbeatConfig config)
     {
         if (config.ping_payload.size() > 125) {
             co_return std::unexpected(

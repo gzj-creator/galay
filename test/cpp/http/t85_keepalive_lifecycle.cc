@@ -376,42 +376,48 @@ void verify_initial_request_body_timeout_returns408()
 
 void verify_keep_alive_second_request_slow_header_closes_connection()
 {
-    g_request_count.store(0);
+    for (const auto idle_timeout : {10000ms, 0ms}) {
+        g_request_count.store(0);
 
-    HttpServerPolicy policy;
-    policy.timeouts.request_header_timeout = 1s;
-    policy.keep_alive.keep_alive_idle_timeout = 200ms;
+        HttpServerPolicy policy;
+        policy.timeouts.request_header_timeout = 200ms;
+        policy.keep_alive.keep_alive_idle_timeout = idle_timeout;
 
-    const uint16_t port = pick_free_port();
-    auto server = make_server(port, policy);
+        const uint16_t port = pick_free_port();
+        auto server = make_server(port, policy);
 
-    g_stage = 11;
-    server.start(make_router());
+        g_stage = 11;
+        server.start(make_router());
 
-    g_stage = 12;
-    int fd = connect_with_retry(port, 700ms);
-    send_all(fd,
-            "GET /ok HTTP/1.1\r\n"
-            "Host: localhost\r\n"
-            "Connection: keep-alive\r\n"
-            "\r\n");
-    std::string first_response = recv_once(fd);
-    assert_contains(first_response, "HTTP/1.1 200 OK");
-    assert_contains(first_response, "x-request-count: 1");
+        g_stage = 12;
+        int fd = connect_with_retry(port, 1000ms);
+        send_all(fd,
+                 "GET /ok HTTP/1.1\r\n"
+                 "Host: localhost\r\n"
+                 "Connection: keep-alive\r\n"
+                 "\r\n");
+        std::string first_response = recv_once(fd);
+        assert_contains(first_response, "HTTP/1.1 200 OK");
+        assert_contains(first_response, "x-request-count: 1");
 
-    send_all(fd,
-            "GET /ok HTTP/1.1\r\n"
-            "Host: localhost\r\n");
-    std::string second_response = recv_once(fd);
-    close_fd(fd, "verifyKeepAliveSecondRequestSlowHeaderClosesConnection");
+        const auto started_at = std::chrono::steady_clock::now();
+        send_all(fd,
+                 "GET /ok HTTP/1.1\r\n"
+                 "Host: localhost\r\n");
+        std::string second_response = recv_once(fd);
+        const auto elapsed = std::chrono::steady_clock::now() - started_at;
+        close_fd(fd, "verifyKeepAliveSecondRequestSlowHeaderClosesConnection");
 
-    require(second_response.empty(),
-            "slow keep-alive second header should close the connection");
-    require(g_request_count.load() == 1,
-            "server should not dispatch slow keep-alive second header");
+        require(second_response.empty(),
+                "R4-04: slow keep-alive second header should close the connection");
+        require(elapsed < 1000ms,
+                "R4-04: slow keep-alive second header must use request_header_timeout, not keep_alive_idle_timeout");
+        require(g_request_count.load() == 1,
+                "R4-04: server should not dispatch slow keep-alive second header");
 
-    g_stage = 13;
-    server.stop();
+        g_stage = 13;
+        server.stop();
+    }
 }
 
 void verify_keep_alive_second_request_body_timeout_closes_connection()

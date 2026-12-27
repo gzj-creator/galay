@@ -226,6 +226,23 @@ void invalid_paths_and_document()
         require(!result && result.error().code == ApiErrorCode::kInvalidPath,
                 "NUL, invalid UTF-8, oversized and noncanonical paths must fail");
     }
+    // R4-09: invalid UTF-8 spec_path must fail with kInvalidPath (400) before make_initializer / load_asset
+    {
+        auto api = prepared();
+        DocsConfig config{.spec_path = std::string("/\xff", 2)};
+        auto result = install_docs(api, config);
+        require(!result && result.error().code == ApiErrorCode::kInvalidPath &&
+                    result.error().status == 400,
+                "R4-09: invalid UTF-8 spec_path must fail with kInvalidPath (400), not kEncodingError (500)");
+        require(!api.docs_installed, "R4-09: invalid spec_path must not install docs");
+
+        auto dir_api = prepared();
+        auto dir_result = install_docs_from_directory(
+            dir_api, config, "/definitely-missing/galay-swagger-ui");
+        require(!dir_result && dir_result.error().code == ApiErrorCode::kInvalidPath &&
+                    dir_result.error().status == 400,
+                "R4-09: path validation must run before load_asset disk I/O");
+    }
     for (const bool null_document : {true, false}) {
         auto api = prepared();
         api.document = null_document ? nullptr : std::make_shared<const std::string>();

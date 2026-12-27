@@ -52,6 +52,44 @@ inline void H2cUpgradeAwaitable::bind_timeout_timer(TimeoutTimer* timer) noexcep
     SequenceAwaitableBase::bind_timeout_timer(timer);
 }
 
+inline void H2cUpgradeAwaitable::bind_inline_timeout_timer(
+    galay::kernel::InlineIoTimeoutTimer* timer) noexcept
+{
+    if (m_inner_operation != nullptr) {
+        m_inner_operation->bind_inline_timeout_timer(timer);
+    } else {
+        SequenceAwaitableBase::bind_inline_timeout_timer(timer);
+    }
+}
+
+inline void H2cUpgradeAwaitable::cancel_bound_timeout_timer() noexcept
+{
+    if (m_inner_operation != nullptr) {
+        m_inner_operation->cancel_bound_timeout_timer();
+    }
+    SequenceAwaitableBase::cancel_bound_timeout_timer();
+}
+
+inline bool H2cUpgradeAwaitable::owns_io_registration() noexcept
+{
+    return m_inner_operation != nullptr &&
+           galay::kernel::detail::awaitable_still_owns_io_registration(*m_inner_operation);
+}
+
+inline uint8_t H2cUpgradeAwaitable::owned_io_slot_mask() noexcept
+{
+    return m_inner_operation != nullptr
+        ? galay::kernel::detail::owned_io_slot_mask(*m_inner_operation)
+        : uint8_t{0};
+}
+
+inline IOController* H2cUpgradeAwaitable::io_registration_controller() noexcept
+{
+    return m_inner_operation != nullptr
+        ? galay::kernel::detail::io_registration_controller(*m_inner_operation)
+        : m_controller;
+}
+
 inline void H2cUpgradeAwaitable::mark_timeout()
 {
     m_result = std::unexpected(IOError(kTimeout, 0));

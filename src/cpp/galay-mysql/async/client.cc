@@ -262,6 +262,9 @@ MysqlConnectAwaitable AsyncMysqlClient::connect(MysqlConfig config)
         !config.host.empty() &&
         config.host.size() <= galay::kernel::DnsResolveAwaitable::kMaxHostBytes &&
         config.port != 0;
+    if (!has_in_flight_io() && input_plausible) {
+        clear_tls();
+    }
     std::expected<Host, IOError> fast_host{std::unexpected(IOError(galay::kernel::kNotReady, 0))};
     if (input_plausible &&
         galay::kernel::detail::try_resolve_host_fast(config.host, config.port, IPType::AUTO, fast_host) &&

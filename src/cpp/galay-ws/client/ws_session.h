@@ -691,10 +691,10 @@ public:
     galay::kernel::Task<std::expected<bool, WsError>> read_message_with_heartbeat(
         std::string& message,
         WsOpcode& opcode,
-        const WsHeartbeatConfig& heartbeat)
+        WsHeartbeatConfig heartbeat)
     {
         auto res = co_await WsConnImpl<SocketType, Strategy>::read_ws_message_with_heartbeat(
-            m_reader, m_writer, message, opcode, heartbeat);
+            m_reader, m_writer, message, opcode, std::move(heartbeat));
         if (!res) {
             co_return std::unexpected(WsError(kWsConnectionError, "WebSocket heartbeat task failed"));
         }

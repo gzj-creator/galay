@@ -211,7 +211,7 @@ bool prepare_read_window(AsyncPostgresClient& client,
                          PostgresError& error)
 {
 #if defined(GALAY_SSL_FEATURE_ENABLED)
-    if (auto* tls = client.tls_state(); tls != nullptr) {
+    if (auto* tls = client.tls_state(); tls != nullptr && (tls->active || !tls->peer_closed)) {
         if (tls->active) {
             if (tls->peer_closed) {
                 error = PostgresError(PostgresErrorType::kConnectionClosed,

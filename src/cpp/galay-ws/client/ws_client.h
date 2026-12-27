@@ -81,11 +81,11 @@ public:
      * @return 连接任务；失败通过 expected 错误传播
      * @note 对明文 `WsClient` 而言，若 URL 为 `wss://`，必须改用 `WssClient`
      */
-    galay::kernel::Task<std::expected<void, WsError>> connect(const std::string& url)
+    galay::kernel::Task<std::expected<void, WsError>> connect(std::string url)
     requires std::is_same_v<SocketType, galay::async::AsyncTcpSocket>
     {
         return connect_common(
-            url,
+            std::move(url),
             false,
             [](galay::kernel::IPType ip_type) {
                 return ::galay::utils::make_raw_nothrow<SocketType>(ip_type);
@@ -166,7 +166,7 @@ public:
 protected:
     template<typename MakeSocketFn>
     galay::kernel::Task<std::expected<void, WsError>> connect_common(
-        const std::string& url,
+        std::string url,
         bool expect_secure,
         MakeSocketFn make_socket,
         std::optional<WsError> preflight_error = std::nullopt)
@@ -327,7 +327,7 @@ public:
      * @return 连接任务；失败通过 expected 错误传播
      * @note 该函数不会自动完成 TLS 握手；成功连接后仍应先 `handshake()` 再执行 `session.upgrade()`
      */
-    galay::kernel::Task<std::expected<void, WsError>> connect(const std::string& url) {
+    galay::kernel::Task<std::expected<void, WsError>> connect(std::string url) {
         std::optional<WsError> preflight_error;
         if (!m_ssl_context_ready) {
             preflight_error = m_ssl_init_error.has_value()
@@ -335,7 +335,7 @@ public:
                 : WsError(kWsConnectionError, "WssClient TLS context initialization failed");
         }
         return connect_common(
-            url,
+            std::move(url),
             true,
             [ctx = &m_ssl_ctx](galay::kernel::IPType ip_type) {
                 return new (std::nothrow) galay::ssl::SslSocket(ctx, ip_type);

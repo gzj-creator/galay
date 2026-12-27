@@ -2101,6 +2101,184 @@ void test_r1_58_max_body_size_and_single_copy_frame_queue_disable()
     }
 }
 
+void test_r4_batch1_timeout_ownership_wake_gate_and_hotpath()
+{
+    // 1. R4-01: H2cUpgradeAwaitable & BufferedFastPathOperation timeout ownership delegation
+    {
+        static_assert(requires(H2cUpgradeAwaitable& op, InlineIoTimeoutTimer* timer) {
+            { op.owns_io_registration() } -> std::convertible_to<bool>;
+            { op.owned_io_slot_mask() } -> std::convertible_to<uint8_t>;
+            { op.io_registration_controller() } -> std::convertible_to<IOController*>;
+            op.bind_inline_timeout_timer(timer);
+            op.cancel_bound_timeout_timer();
+            op.mark_timeout();
+        });
+
+        using TcpReadOp = decltype(std::declval<Http2Conn&>().read_frames_batch(4));
+        static_assert(requires(TcpReadOp& op, InlineIoTimeoutTimer* timer) {
+            { op.owns_io_registration() } -> std::convertible_to<bool>;
+            { op.owned_io_slot_mask() } -> std::convertible_to<uint8_t>;
+            { op.io_registration_controller() } -> std::convertible_to<IOController*>;
+            op.bind_inline_timeout_timer(timer);
+            op.cancel_bound_timeout_timer();
+            op.mark_timeout();
+        });
+
+        // 1a. H2cUpgradeAwaitable::timeout() against a silent TCP peer
+        const int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        require(listen_fd >= 0, "R4-01: failed to create silent TCP listener");
+        int reuse = 1;
+        (void)::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        require(::bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0,
+                "R4-01: failed to bind silent TCP listener");
+        require(::listen(listen_fd, 4) == 0, "R4-01: failed to listen");
+        socklen_t addr_len = sizeof(addr);
+        require(::getsockname(listen_fd, reinterpret_cast<sockaddr*>(&addr), &addr_len) == 0,
+                "R4-01: getsockname failed");
+        const uint16_t port = ntohs(addr.sin_port);
+
+        std::atomic<bool> release_peer{false};
+        std::thread peer_thread([listen_fd, &release_peer]() {
+            const int accepted = ::accept(listen_fd, nullptr, nullptr);
+            if (accepted >= 0) {
+                while (!release_peer.load(std::memory_order_acquire)) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+                (void)::close(accepted);
+            }
+            (void)::close(listen_fd);
+        });
+
+        Runtime runtime = RuntimeBuilder()
+            .io_scheduler_count(1)
+            .parallel_scheduler_count(0)
+            .build();
+        auto rt_start = runtime.start();
+        require(rt_start.has_value(), "R4-01: runtime start failed");
+        auto* scheduler = runtime.get_next_io_scheduler();
+        require(scheduler != nullptr, "R4-01: missing IO scheduler");
+
+        std::atomic<bool> upgrade_done{false};
+        std::atomic<bool> upgrade_timed_out_ok{false};
+        auto upgrade_task = [port, &upgrade_done, &upgrade_timed_out_ok]() -> Task<void> {
+            H2cClient client(H2cClientBuilder().build());
+            auto connected = co_await client.connect("127.0.0.1", port);
+            if (!connected || !*connected) {
+                upgrade_done.store(true, std::memory_order_release);
+                co_return;
+            }
+            auto upgraded = co_await client.upgrade("/timeout-test")
+                                .timeout(std::chrono::milliseconds(60));
+            if (!upgraded &&
+                upgraded.error().code() == Http2ErrorCode::kConnectError &&
+                upgraded.error().message() == "upgrade timeout") {
+                upgrade_timed_out_ok.store(true, std::memory_order_release);
+            }
+            upgrade_done.store(true, std::memory_order_release);
+            co_return;
+        };
+        require(schedule_task(scheduler, upgrade_task()),
+                "R4-01: failed to schedule H2cUpgradeAwaitable timeout task");
+
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!upgrade_done.load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+
+        // 1b. BufferedFastPathOperation::timeout() on Http2Conn::read_frame()
+        int pair_fds[2] = {-1, -1};
+        require(::socketpair(AF_UNIX, SOCK_STREAM, 0, pair_fds) == 0,
+                "R4-01: socketpair failed");
+
+        std::atomic<bool> read_done{false};
+        std::atomic<bool> read_timed_out_ok{false};
+        auto read_task = [fd = pair_fds[0], &read_done, &read_timed_out_ok]() -> Task<void> {
+            AsyncTcpSocket sock(GHandle{fd});
+            auto nb = sock.option().handle_non_block();
+            if (!nb) {
+                read_done.store(true, std::memory_order_release);
+                co_return;
+            }
+            Http2Conn conn(std::move(sock));
+            auto frame_res = co_await conn.read_frames_batch(4).timeout(std::chrono::milliseconds(60));
+            const bool owner_cleared =
+                conn.socket().controller() != nullptr &&
+                conn.socket().controller()->m_sequence_owner[IOController::READ] == nullptr;
+            if (!frame_res && owner_cleared) {
+                read_timed_out_ok.store(true, std::memory_order_release);
+            }
+            read_done.store(true, std::memory_order_release);
+            co_return;
+        };
+        require(schedule_task(scheduler, read_task()),
+                "R4-01: failed to schedule BufferedFastPathOperation timeout task");
+
+        const auto read_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!read_done.load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now() < read_deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+
+        release_peer.store(true, std::memory_order_release);
+        (void)::close(pair_fds[1]);
+        runtime.stop();
+        peer_thread.join();
+
+        require(upgrade_done.load(std::memory_order_acquire) &&
+                    upgrade_timed_out_ok.load(std::memory_order_acquire),
+                "R4-01: H2cUpgradeAwaitable::timeout() must time out cleanly with kConnectError('upgrade timeout')");
+        require(read_done.load(std::memory_order_acquire) &&
+                    read_timed_out_ok.load(std::memory_order_acquire),
+                "R4-01: BufferedFastPathOperation::timeout() must time out cleanly and clear READ sequence owner");
+    }
+
+    // 2. R4-05: Wait-free detail::SslLoopWakeGate semantics & concurrent stress
+    {
+        galay::http2::detail::SslLoopWakeGate gate;
+        auto t1 = TimeoutTimer::create(std::chrono::hours(1));
+        gate.arm(t1);
+        gate.trigger();
+        require(t1->timeouted(), "R4-05: SslLoopWakeGate::trigger() must wake armed timer");
+        gate.trigger(); // idempotent when empty
+
+        auto t2 = TimeoutTimer::create(std::chrono::hours(1));
+        gate.arm(t2);
+        gate.disarm(t2);
+        gate.trigger();
+        require(!t2->timeouted(), "R4-05: SslLoopWakeGate::disarm() must prevent subsequent trigger()");
+
+        std::atomic<bool> stop{false};
+        std::vector<std::thread> trigger_threads;
+        for (int i = 0; i < 3; ++i) {
+            trigger_threads.emplace_back([&gate, &stop]() {
+                while (!stop.load(std::memory_order_acquire)) {
+                    gate.trigger();
+                }
+            });
+        }
+
+        for (int iter = 0; iter < 5000; ++iter) {
+            auto timer = TimeoutTimer::create(std::chrono::hours(1));
+            gate.arm(timer);
+            if ((iter & 1) == 0) {
+                gate.disarm(timer);
+            } else {
+                gate.trigger();
+            }
+        }
+
+        stop.store(true, std::memory_order_release);
+        for (auto& th : trigger_threads) {
+            th.join();
+        }
+    }
+}
+
 } // namespace
 
 int main()
@@ -2113,6 +2291,7 @@ int main()
     test_r1_32_header_content_length_host_upgrade_and_plugin_regressions();
     test_r1_52_server_start_error_propagation_and_auto_affinity();
     test_r1_58_max_body_size_and_single_copy_frame_queue_disable();
+    test_r4_batch1_timeout_ownership_wake_gate_and_hotpath();
     std::cout << "T95-H2ProtocolSecurityRegressions PASS\n";
     return 0;
 }

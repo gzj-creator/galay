@@ -142,6 +142,14 @@ public:
         }
 
         const size_t written = result.value();
+        if (written == 0 && m_writer->get_remaining_bytes() > 0) {
+            if (m_writer->sent_bytes() > 0) {
+                m_writer->mark_write_poisoned();
+            }
+            m_writer->reset_pending_state();
+            fail_with_message("TCP writev returned zero bytes");
+            return;
+        }
         if (written > 0) {
             m_writer->update_remaining_writev(written);
         }

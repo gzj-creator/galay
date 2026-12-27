@@ -126,16 +126,6 @@ struct Http2OutgoingFrame {
     {
     }
 
-    static Http2OutgoingFrame inline_raw(const void* data, size_t len, WaiterPtr w = nullptr) {
-        Http2OutgoingFrame out;
-        if (data != nullptr && len > 0 && len <= out.inline_bytes.size()) {
-            std::memcpy(out.inline_bytes.data(), data, len);
-            out.inline_size = static_cast<uint8_t>(len);
-        }
-        out.waiter = std::move(w);
-        return out;
-    }
-
     static Http2OutgoingFrame settings_ack(WaiterPtr w = nullptr) {
         Http2OutgoingFrame out;
         out.inline_bytes[0] = 0;

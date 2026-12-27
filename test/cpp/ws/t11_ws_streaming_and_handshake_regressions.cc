@@ -656,6 +656,340 @@ void test_p1_ws_streaming_timeout_resume_manual_fragments_and_short_write_upgrad
     }
 }
 
+void test_round4_batch2_ws_regressions()
+{
+    // 1. R4-02: Deferred Task resume with temporary URL / heartbeat / default reader_setting arguments
+    {
+        const int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        check(listen_fd >= 0, "R4-02 socket() failed");
+        int reuse = 1;
+        (void)::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        check(::bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0,
+              "R4-02 bind() failed");
+        check(::listen(listen_fd, 4) == 0, "R4-02 listen() failed");
+        socklen_t addr_len = sizeof(addr);
+        check(::getsockname(listen_fd, reinterpret_cast<sockaddr*>(&addr), &addr_len) == 0,
+              "R4-02 getsockname() failed");
+        const uint16_t port = ntohs(addr.sin_port);
+
+        std::thread acceptor([listen_fd]() {
+            const int cfd = ::accept(listen_fd, nullptr, nullptr);
+            if (cfd >= 0) {
+                ::close(cfd);
+            }
+            ::close(listen_fd);
+        });
+
+        Runtime rt = RuntimeBuilder().io_scheduler_count(1).build();
+        rt.start();
+
+        auto make_hb = [](std::string ping_payload) {
+            WsHeartbeatConfig hb;
+            hb.ping_interval = std::chrono::milliseconds(500);
+            hb.pong_timeout = std::chrono::milliseconds(500);
+            hb.auto_reply_pong = true;
+            hb.ping_payload = std::move(ping_payload);
+            return hb;
+        };
+
+        bool connect_ok = false;
+        auto connect_join = rt.spawn_io([port]() -> Task<bool> {
+            WsClient client;
+            // Temporary std::string dies at semicolon before Task is awaited.
+            auto connect_task = client.connect(
+                std::string("ws://127.0.0.1:") + std::to_string(port) + "/deferred-r4-02");
+            auto res = co_await connect_task;
+            const bool ok = res.has_value() && res->has_value() &&
+                            client.url().port == port &&
+                            client.url().path == "/deferred-r4-02";
+            if (res.has_value() && res->has_value()) {
+                (void)co_await client.close();
+            }
+            co_return ok;
+        }());
+        if (connect_join) {
+            auto j = connect_join->join();
+            connect_ok = j.has_value() && *j;
+        }
+        check(connect_ok, "R4-02 deferred WsClient::connect with temporary URL failed");
+
+#ifdef GALAY_SSL_FEATURE_ENABLED
+        bool wss_deferred_ok = false;
+        auto wss_join = rt.spawn_io([]() -> Task<bool> {
+            WssClient client;
+            auto connect_task = client.connect(std::string("ws://127.0.0.1:1/bad-scheme-r4-02"));
+            auto res = co_await connect_task;
+            co_return res.has_value() && !res->has_value() &&
+                      res->error().code() == kWsConnectionError;
+        }());
+        if (wss_join) {
+            auto j = wss_join->join();
+            wss_deferred_ok = j.has_value() && *j;
+        }
+        check(wss_deferred_ok, "R4-02 deferred WssClient::connect with temporary URL failed");
+#endif
+
+        // Deferred WsConn::read_message_with_heartbeat with temporary WsHeartbeatConfig & default WsReaderSetting
+        {
+            int fds[2]{-1, -1};
+            check(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0, "R4-02 conn socketpair failed");
+            std::thread peer([fd = fds[1]]() {
+                const std::string wire = encode_masked(WsOpcode::Text, "r4-02-conn-hb", true);
+                size_t sent = 0;
+                while (sent < wire.size()) {
+                    const ssize_t n = ::send(fd, wire.data() + sent, wire.size() - sent, 0);
+                    if (n <= 0) {
+                        break;
+                    }
+                    sent += static_cast<size_t>(n);
+                }
+            });
+
+            bool conn_hb_ok = false;
+            auto hb_join = rt.spawn_io([fd = fds[0], &make_hb]() -> Task<bool> {
+                AsyncTcpSocket sock(GHandle{fd});
+                (void)sock.option().handle_non_block();
+                WsConn conn(std::move(sock), true);
+                std::string msg;
+                WsOpcode op = WsOpcode::Close;
+                // Both WsHeartbeatConfig and default WsReaderSetting() temporaries die before co_await.
+                auto hb_task = conn.read_message_with_heartbeat(msg, op, make_hb("r4-02-ping"));
+                auto res = co_await hb_task;
+                (void)co_await conn.close();
+                co_return res.has_value() && res->has_value() && **res &&
+                          op == WsOpcode::Text && msg == "r4-02-conn-hb";
+            }());
+            if (hb_join) {
+                auto j = hb_join->join();
+                conn_hb_ok = j.has_value() && *j;
+            }
+            peer.join();
+            ::close(fds[1]);
+            check(conn_hb_ok, "R4-02 deferred WsConn::read_message_with_heartbeat failed");
+        }
+
+        // Deferred WsSession::read_message_with_heartbeat with temporary WsHeartbeatConfig
+        {
+            int fds[2]{-1, -1};
+            check(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0, "R4-02 session socketpair failed");
+            std::thread peer([fd = fds[1]]() {
+                WsFrame frame(WsOpcode::Text, "r4-02-session-hb", true);
+                std::string wire;
+                WsFrameParser::encode_into(wire, frame, false);
+                size_t sent = 0;
+                while (sent < wire.size()) {
+                    const ssize_t n = ::send(fd, wire.data() + sent, wire.size() - sent, 0);
+                    if (n <= 0) {
+                        break;
+                    }
+                    sent += static_cast<size_t>(n);
+                }
+            });
+
+            bool session_hb_ok = false;
+            auto hb_join = rt.spawn_io([fd = fds[0], &make_hb]() -> Task<bool> {
+                auto sock = std::make_shared<AsyncTcpSocket>(GHandle{fd});
+                (void)sock->option().handle_non_block();
+                WsUrl url{};
+                url.host = "127.0.0.1";
+                url.port = 80;
+                url.path = "/";
+                WsSession session(sock, url, WsWriterSetting::by_client(), 4096, WsReaderSetting());
+                std::string msg;
+                WsOpcode op = WsOpcode::Close;
+                auto hb_task = session.read_message_with_heartbeat(msg, op, make_hb("r4-02-session-ping"));
+                auto res = co_await hb_task;
+                (void)co_await sock->close();
+                co_return res.has_value() && res->has_value() && **res &&
+                          op == WsOpcode::Text && msg == "r4-02-session-hb";
+            }());
+            if (hb_join) {
+                auto j = hb_join->join();
+                session_hb_ok = j.has_value() && *j;
+            }
+            peer.join();
+            ::close(fds[1]);
+            check(session_hb_ok, "R4-02 deferred WsSession::read_message_with_heartbeat failed");
+        }
+
+        rt.stop();
+        acceptor.join();
+    }
+
+    // 2. R4-06: WsTcpWritevMachine::on_write(0) must terminate with kWsSendError and poison after partial write
+    {
+        AsyncTcpSocket dummy_sock(GHandle{-1});
+        // Case A: zero bytes written with no prior progress -> kWsSendError, not poisoned, pending state cleared
+        {
+            WsWriterImpl<AsyncTcpSocket> writer(WsWriterSetting::by_server(), dummy_sock);
+            writer.prepare_writev_buffers(WsFrame(WsOpcode::Text, "r4-06-zero-write", true));
+            check(writer.get_remaining_bytes() > 0, "R4-06 expected pending bytes");
+            galay::websocket::detail::WsTcpWritevMachine<AsyncTcpSocket> machine(&writer);
+            auto act0 = machine.advance();
+            check(act0.signal == galay::kernel::MachineSignal::kWaitWritev,
+                  "R4-06 expected initial kWaitWritev");
+            machine.on_write(size_t{0});
+            auto act1 = machine.advance();
+            check(act1.signal == galay::kernel::MachineSignal::kComplete &&
+                      act1.result.has_value() && !act1.result->has_value() &&
+                      act1.result->error().code() == kWsSendError,
+                  "R4-06 on_write(0) must complete with kWsSendError");
+            check(!writer.is_write_poisoned(),
+                  "R4-06 on_write(0) with zero prior bytes must not poison writer");
+            check(writer.get_remaining_bytes() == 0,
+                  "R4-06 on_write(0) must reset pending state");
+        }
+
+        // Case B: partial write followed by zero bytes written -> kWsSendError + poisoned + pending state cleared
+        {
+            WsWriterImpl<AsyncTcpSocket> writer(WsWriterSetting::by_server(), dummy_sock);
+            writer.prepare_writev_buffers(WsFrame(WsOpcode::Text, "r4-06-partial-then-zero", true));
+            const size_t total = writer.get_remaining_bytes();
+            check(total > 4, "R4-06 expected >4 pending bytes");
+            galay::websocket::detail::WsTcpWritevMachine<AsyncTcpSocket> machine(&writer);
+            (void)machine.advance();
+            machine.on_write(size_t{3});
+            check(writer.sent_bytes() == 3 && writer.get_remaining_bytes() == total - 3,
+                  "R4-06 partial write tracking mismatch");
+            auto mid = machine.advance();
+            check(mid.signal == galay::kernel::MachineSignal::kWaitWritev,
+                  "R4-06 expected kWaitWritev after partial write");
+            machine.on_write(size_t{0});
+            auto done = machine.advance();
+            check(done.signal == galay::kernel::MachineSignal::kComplete &&
+                      done.result.has_value() && !done.result->has_value() &&
+                      done.result->error().code() == kWsSendError,
+                  "R4-06 partial+zero must complete with kWsSendError");
+            check(writer.is_write_poisoned(),
+                  "R4-06 partial+zero must mark writer poisoned");
+            check(writer.get_remaining_bytes() == 0,
+                  "R4-06 partial+zero must reset pending state");
+        }
+    }
+
+    // 3. R4-08: Streaming Close frame over small RingBuffer must validate close code and UTF-8 reason
+    {
+        auto run_streaming_close = [](std::string close_payload) -> std::optional<WsError> {
+            RingBuffer<RingBufferBackendStrategy::Vector, std::dynamic_extent> ring(16);
+            WsReaderSetting setting;
+            setting.max_frame_size = 1024;
+            WsFrame out_frame;
+            galay::websocket::detail::WsFrameReadState<RingBufferBackendStrategy::Vector> state(
+                ring, setting, out_frame, true, nullptr);
+
+            const std::string wire = encode_masked(WsOpcode::Close, std::move(close_payload), true);
+            check(wire.size() > ring.capacity(),
+                  "R4-08 test frame must exceed ring capacity to exercise streaming path");
+
+            size_t pos = 0;
+            bool done = false;
+            while (!done) {
+                const size_t space = ring.writable();
+                if (space > 0 && pos < wire.size()) {
+                    const size_t n = std::min(space, wire.size() - pos);
+                    check(ring.try_write_batch(wire.data() + pos, n) == n,
+                          "R4-08 ring write failed");
+                    pos += n;
+                }
+                done = state.parse_from_buffer();
+                check(done || pos < wire.size(), "R4-08 streaming close parser stalled");
+            }
+            return state.m_ws_error;
+        };
+
+        // Invalid close code 1005 (0x03ED) + 20-byte ASCII reason
+        {
+            std::string bad_code_payload;
+            bad_code_payload.push_back(static_cast<char>(0x03));
+            bad_code_payload.push_back(static_cast<char>(0xED));
+            bad_code_payload.append(20, 'x');
+            const auto err = run_streaming_close(std::move(bad_code_payload));
+            check(err.has_value() && err->code() == kWsInvalidCloseCode,
+                  "R4-08 streaming Close with invalid code 1005 must fail with kWsInvalidCloseCode");
+        }
+
+        // Valid close code 1000 (0x03E8) + invalid UTF-8 reason
+        {
+            std::string bad_utf8_payload;
+            bad_utf8_payload.push_back(static_cast<char>(0x03));
+            bad_utf8_payload.push_back(static_cast<char>(0xE8));
+            bad_utf8_payload.append(18, 'a');
+            bad_utf8_payload.push_back(static_cast<char>(0xFF));
+            bad_utf8_payload.push_back(static_cast<char>(0xFE));
+            const auto err = run_streaming_close(std::move(bad_utf8_payload));
+            check(err.has_value() && err->code() == kWsInvalidUtf8,
+                  "R4-08 streaming Close with invalid UTF-8 reason must fail with kWsInvalidUtf8");
+        }
+
+        // Valid close code 1000 (0x03E8) + valid UTF-8 reason
+        {
+            std::string ok_payload;
+            ok_payload.push_back(static_cast<char>(0x03));
+            ok_payload.push_back(static_cast<char>(0xE8));
+            ok_payload.append("normal-shutdown-reason-ok");
+            const auto err = run_streaming_close(std::move(ok_payload));
+            check(!err.has_value(),
+                  "R4-08 streaming Close with valid code and UTF-8 reason must succeed");
+        }
+    }
+
+    // 4. R4-10: Non-streaming FIN=1 single-pass Text UTF-8 & FIN=0 fragmented UTF-8 DFA
+    {
+        RingBuffer<RingBufferBackendStrategy::Vector, std::dynamic_extent> ring(256);
+        WsReaderSetting setting;
+        auto progress = std::make_shared<galay::websocket::detail::WsFragmentProgress>();
+
+        // Valid FIN=1 Text frame
+        {
+            const std::string wire = encode_masked(WsOpcode::Text, "hello-\xE4\xB8\xAD\xE6\x96\x87", true);
+            check(ring.try_write_batch(wire.data(), wire.size()) == wire.size(), "R4-10 write failed");
+            WsFrame frame;
+            galay::websocket::detail::WsFrameReadState<RingBufferBackendStrategy::Vector> state(
+                ring, setting, frame, true, progress);
+            check(state.parse_from_buffer() && !state.m_ws_error.has_value() &&
+                      frame.payload == "hello-\xE4\xB8\xAD\xE6\x96\x87",
+                  "R4-10 valid FIN=1 Text frame failed");
+            check(!progress->frame_fragmenting, "R4-10 FIN=1 must not leave frame_fragmenting set");
+        }
+
+        // Invalid FIN=1 Text frame (rejected in single pass by from_io_vec)
+        {
+            const std::string wire = encode_masked(WsOpcode::Text, std::string("bad-\xC3\x28", 6), true);
+            check(ring.try_write_batch(wire.data(), wire.size()) == wire.size(), "R4-10 write failed");
+            WsFrame frame;
+            galay::websocket::detail::WsFrameReadState<RingBufferBackendStrategy::Vector> state(
+                ring, setting, frame, true, progress);
+            check(state.parse_from_buffer() && state.m_ws_error.has_value() &&
+                      state.m_ws_error->code() == kWsInvalidUtf8,
+                  "R4-10 invalid FIN=1 Text frame must fail with kWsInvalidUtf8");
+            ring.clear();
+        }
+
+        // Fragmented Text (FIN=0 split mid-UTF-8) + Continuation (FIN=1 completes codepoint)
+        {
+            const std::string frag1 = encode_masked(WsOpcode::Text, std::string("\xE4\xB8", 2), false);
+            const std::string frag2 = encode_masked(WsOpcode::Continuation, std::string("\xAD", 1), true);
+            check(ring.try_write_batch(frag1.data(), frag1.size()) == frag1.size(), "R4-10 frag1 write failed");
+            WsFrame f1;
+            galay::websocket::detail::WsFrameReadState<RingBufferBackendStrategy::Vector> s1(
+                ring, setting, f1, true, progress);
+            check(s1.parse_from_buffer() && !s1.m_ws_error.has_value() && progress->frame_fragmenting,
+                  "R4-10 FIN=0 split UTF-8 Text fragment must succeed and save DFA state");
+
+            check(ring.try_write_batch(frag2.data(), frag2.size()) == frag2.size(), "R4-10 frag2 write failed");
+            WsFrame f2;
+            galay::websocket::detail::WsFrameReadState<RingBufferBackendStrategy::Vector> s2(
+                ring, setting, f2, true, progress);
+            check(s2.parse_from_buffer() && !s2.m_ws_error.has_value() && !progress->frame_fragmenting,
+                  "R4-10 FIN=1 UTF-8 Continuation must succeed and clear fragment state");
+        }
+    }
+}
+
 } // namespace
 
 int main()
@@ -664,6 +998,7 @@ int main()
     test_incremental_utf8_close_codes_and_outbound_control_validation();
     test_handshake_url_wss_defaults_and_zero_task_timed_send();
     test_p1_ws_streaming_timeout_resume_manual_fragments_and_short_write_upgrade();
+    test_round4_batch2_ws_regressions();
     std::cout << "T11-WsStreamingAndHandshakeRegressions PASS\n";
     return 0;
 }

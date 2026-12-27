@@ -1184,6 +1184,44 @@ public:
         SequenceAwaitableBase::bind_timeout_timer(timer);
     }
 
+    void bind_inline_timeout_timer(galay::kernel::InlineIoTimeoutTimer* timer) noexcept {
+        if (m_inner_operation.has_value()) {
+            m_inner_operation->bind_inline_timeout_timer(timer);
+        } else {
+            SequenceAwaitableBase::bind_inline_timeout_timer(timer);
+        }
+    }
+
+    void cancel_bound_timeout_timer() noexcept {
+        if (m_inner_operation.has_value()) {
+            m_inner_operation->cancel_bound_timeout_timer();
+        }
+        SequenceAwaitableBase::cancel_bound_timeout_timer();
+    }
+
+    bool owns_io_registration() noexcept {
+        return m_inner_operation.has_value() &&
+               galay::kernel::detail::awaitable_still_owns_io_registration(*m_inner_operation);
+    }
+
+    uint8_t owned_io_slot_mask() noexcept {
+        return m_inner_operation.has_value()
+            ? galay::kernel::detail::owned_io_slot_mask(*m_inner_operation)
+            : uint8_t{0};
+    }
+
+    IOController* io_registration_controller() noexcept {
+        return m_inner_operation.has_value()
+            ? galay::kernel::detail::io_registration_controller(*m_inner_operation)
+            : m_controller;
+    }
+
+    void mark_timeout() {
+        if (m_inner_operation.has_value()) {
+            m_inner_operation->mark_timeout();
+        }
+    }
+
     ResultT await_resume() {
         if (m_ready_result.has_value()) {
             return std::move(*m_ready_result);
@@ -1774,18 +1812,6 @@ public:
         m_streams.for_each(std::forward<Func>(func));
     }
 
-    // 获取下一个本地流 ID（服务器使用偶数）
-    uint32_t next_local_stream_id() {
-        if (m_last_local_stream_id == 0) {
-            m_last_local_stream_id = 2;
-        } else if (m_last_local_stream_id <= kMaxStreamId - 2u) {
-            m_last_local_stream_id += 2;
-        } else {
-            m_last_local_stream_id = kMaxStreamId + 1u;
-        }
-        return m_last_local_stream_id;
-    }
-    
     // 连接级流量控制
     int32_t conn_send_window() const { return m_conn_send_window; }
     int32_t conn_recv_window() const { return m_conn_recv_window; }

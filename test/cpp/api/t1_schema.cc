@@ -455,6 +455,42 @@ int main(int argc, char** argv) {
                          schema_json(*raw_vec_schema).has_value(),
                          "P2-17 raw vector retains description and item bounds");
     }
+    // R4-07: raw std::optional<std::vector<...>> nullable matches serde input/output contract
+    {
+        using OptRawVec = std::optional<std::vector<std::string>>;
+        struct RawOptVecDesc {
+            std::string_view name = "raw_opt_items";
+            OptRawVec fixture::Box<OptRawVec>::*pointer = &fixture::Box<OptRawVec>::value;
+            reflect::field_options<OptRawVec> options{};
+            json::FieldPolicy wire_policy;
+        };
+
+        const RawOptVecDesc plain{.wire_policy = json::FieldPolicy{.raw = true}};
+        const auto plain_in = schema_for_field(plain, SchemaUse::input);
+        const auto plain_out = schema_for_field(plain, SchemaUse::output);
+        passed &= expect(plain_in && !plain_in->nullable,
+                         "R4-07 raw optional vector input is non-nullable (serde rejects null)");
+        passed &= expect(plain_out && plain_out->nullable,
+                         "R4-07 raw optional vector output is nullable when unrestricted");
+
+        const RawOptVecDesc reject_null{.wire_policy = json::FieldPolicy{.raw = true, .reject_null = true}};
+        const auto rn_in = schema_for_field(reject_null, SchemaUse::input);
+        const auto rn_out = schema_for_field(reject_null, SchemaUse::output);
+        passed &= expect(rn_in && !rn_in->nullable && rn_out && !rn_out->nullable,
+                         "R4-07 raw optional vector with reject_null is non-nullable");
+
+        const RawOptVecDesc obj_only{.wire_policy = json::FieldPolicy{.raw = true, .object_only = true}};
+        const auto oo_in = schema_for_field(obj_only, SchemaUse::input);
+        const auto oo_out = schema_for_field(obj_only, SchemaUse::output);
+        passed &= expect(oo_in && !oo_in->nullable && oo_out && !oo_out->nullable,
+                         "R4-07 raw optional vector with object_only is non-nullable on input and output");
+
+        const RawOptVecDesc arr_only{.wire_policy = json::FieldPolicy{.raw = true, .array_only = true}};
+        const auto ao_in = schema_for_field(arr_only, SchemaUse::input);
+        const auto ao_out = schema_for_field(arr_only, SchemaUse::output);
+        passed &= expect(ao_in && !ao_in->nullable && ao_out && !ao_out->nullable,
+                         "R4-07 raw optional vector with array_only is non-nullable on input and output");
+    }
     if (passed) std::cout << "api schema contract passed\n";
     return passed ? 0 : 1;
 }

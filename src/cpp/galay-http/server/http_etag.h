@@ -257,51 +257,6 @@ public:
     }
 
     /**
-     * @brief 解析 If-None-Match 或 If-Match 头
-     * @param header_value HTTP 条件请求头的值
-     * @return 解析出的实体标签列表
-     * @details 提取所有 ETag 值（不包含引号）
-     */
-    static std::vector<std::string> parse_if_match(std::string_view header_value)
-    {
-        std::vector<std::string> etags;
-        std::string current;
-        bool in_etag = false;
-
-        for (size_t i = 0; i < header_value.size(); ++i) {
-            char c = header_value[i];
-            if (c == '"') {
-                if (in_etag) {
-                    if (!current.empty()) {
-                        etags.push_back(current);
-                        current.clear();
-                    }
-                    in_etag = false;
-                } else {
-                    in_etag = true;
-                }
-            } else if (in_etag) {
-                current += c;
-            }
-        }
-        return etags;
-    }
-
-    /**
-     * @brief 检查是否匹配任何一个 ETag
-     * @param etag 实体标签
-     * @param etags 实体标签列表
-     * @return 列表中存在匹配的实体标签时返回 true，否则返回 false
-     */
-    static bool match_any(std::string_view etag, const std::vector<std::string>& etags) noexcept
-    {
-        for (const auto& e : etags) {
-            if (match(etag, e)) return true;
-        }
-        return false;
-    }
-
-    /**
      * @brief 格式化 HTTP 日期
      * @param time 时间
      * @return RFC 7231 格式的 GMT 日期字符串

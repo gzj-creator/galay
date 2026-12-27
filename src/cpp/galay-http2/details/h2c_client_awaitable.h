@@ -43,6 +43,12 @@ public:
      * @return 无返回值
      */
     void bind_timeout_timer(TimeoutTimer* timer) noexcept;
+    void bind_inline_timeout_timer(galay::kernel::InlineIoTimeoutTimer* timer) noexcept;
+    void cancel_bound_timeout_timer() noexcept;
+
+    bool owns_io_registration() noexcept;
+    uint8_t owned_io_slot_mask() noexcept;
+    IOController* io_registration_controller() noexcept;
 
     ResultType await_resume();
     void mark_timeout();

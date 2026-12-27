@@ -6,6 +6,7 @@
 #include "http_range.h"
 #include "static_file_reader.h"
 #include "../protoc/http_response.h"
+#include "../protoc/parse_utils.h"
 #include "../builder/http_builder.h"
 #include <algorithm>
 #include <array>
@@ -230,19 +231,6 @@ std::string get_header_value_loose(const HeaderPair& headers, std::string_view k
     return headers.get_value(key);
 }
 
-bool ascii_iequals_token(std::string_view lhs, std::string_view rhs) noexcept {
-    if (lhs.size() != rhs.size()) {
-        return false;
-    }
-    for (size_t i = 0; i < lhs.size(); ++i) {
-        if (std::tolower(static_cast<unsigned char>(lhs[i])) !=
-            std::tolower(static_cast<unsigned char>(rhs[i]))) {
-            return false;
-        }
-    }
-    return true;
-}
-
 bool ascii_icontains(std::string_view haystack, std::string_view needle) noexcept {
     if (needle.empty()) {
         return true;
@@ -252,7 +240,7 @@ bool ascii_icontains(std::string_view haystack, std::string_view needle) noexcep
     }
     const size_t limit = haystack.size() - needle.size();
     for (size_t i = 0; i <= limit; ++i) {
-        if (ascii_iequals_token(haystack.substr(i, needle.size()), needle)) {
+        if (detail::equals_ignore_case_ascii(haystack.substr(i, needle.size()), needle)) {
             return true;
         }
     }
@@ -260,13 +248,13 @@ bool ascii_icontains(std::string_view haystack, std::string_view needle) noexcep
 }
 
 bool is_standard_hop_by_hop_header(std::string_view token) noexcept {
-    return ascii_iequals_token(token, "connection") ||
-           ascii_iequals_token(token, "proxy-connection") ||
-           ascii_iequals_token(token, "keep-alive") ||
-           ascii_iequals_token(token, "te") ||
-           ascii_iequals_token(token, "trailer") ||
-           ascii_iequals_token(token, "transfer-encoding") ||
-           ascii_iequals_token(token, "upgrade");
+    return detail::equals_ignore_case_ascii(token, "connection") ||
+           detail::equals_ignore_case_ascii(token, "proxy-connection") ||
+           detail::equals_ignore_case_ascii(token, "keep-alive") ||
+           detail::equals_ignore_case_ascii(token, "te") ||
+           detail::equals_ignore_case_ascii(token, "trailer") ||
+           detail::equals_ignore_case_ascii(token, "transfer-encoding") ||
+           detail::equals_ignore_case_ascii(token, "upgrade");
 }
 
 template <typename Fn>
@@ -470,18 +458,6 @@ std::string rewrite_proxy_target(const std::string& routePrefix, const HttpReque
 
     return rewrite_proxy_uri(routePrefix, decoded_uri);
 }
-bool ascii_iequals(std::string_view lhs, std::string_view rhs) noexcept {
-    if (lhs.size() != rhs.size()) {
-        return false;
-    }
-    for (size_t i = 0; i < lhs.size(); ++i) {
-        if (std::tolower(static_cast<unsigned char>(lhs[i])) !=
-            std::tolower(static_cast<unsigned char>(rhs[i]))) {
-            return false;
-        }
-    }
-    return true;
-}
 
 bool has_exact_stream_uri_hint(std::string_view uri) noexcept {
     const size_t qpos = uri.find('?');
@@ -500,7 +476,7 @@ bool has_exact_stream_uri_hint(std::string_view uri) noexcept {
         const size_t seg_end = path.find('/', pos);
         const std::string_view segment =
             (seg_end == std::string_view::npos) ? path.substr(pos) : path.substr(pos, seg_end - pos);
-        if (ascii_iequals(segment, "stream")) {
+        if (detail::equals_ignore_case_ascii(segment, "stream")) {
             return true;
         }
         if (seg_end == std::string_view::npos) {
@@ -515,7 +491,8 @@ bool has_exact_stream_uri_hint(std::string_view uri) noexcept {
         const std::string_view param =
             (amp == std::string_view::npos) ? query.substr(q_offset)
                                             : query.substr(q_offset, amp - q_offset);
-        if (ascii_iequals(param, "stream=true") || ascii_iequals(param, "stream=1")) {
+        if (detail::equals_ignore_case_ascii(param, "stream=true") ||
+            detail::equals_ignore_case_ascii(param, "stream=1")) {
             return true;
         }
         if (amp == std::string_view::npos) {
@@ -570,9 +547,9 @@ bool is_likely_streaming_request(std::string_view uri, const HeaderPair& headers
 
     if (const std::string* proxy_stream = headers.get_value_ptr("X-Proxy-Stream");
         proxy_stream != nullptr &&
-        (ascii_iequals(*proxy_stream, "1") ||
-         ascii_iequals(*proxy_stream, "true") ||
-         ascii_iequals(*proxy_stream, "yes"))) {
+        (detail::equals_ignore_case_ascii(*proxy_stream, "1") ||
+         detail::equals_ignore_case_ascii(*proxy_stream, "true") ||
+         detail::equals_ignore_case_ascii(*proxy_stream, "yes"))) {
         return true;
     }
 
@@ -3064,46 +3041,22 @@ Task<void> HttpRouter::send_multiple_ranges(HttpConn& conn,
 
     // 发送每个范围（响应头已发出，后续任何失败必须立即关闭连接，防止 Content-Length 帧长不匹配）
     for (const auto& range : rangeResult.ranges) {
-        // 发送边界
-        auto boundaryResult = co_await writer.send(std::string(boundary_line));
-        if (!boundaryResult) {
-            HTTP_LOG_ERROR("[send] [boundary-fail]",
-                           "error={}",
-                           boundaryResult.error().message());
-            co_await close_downstream_on_failure(conn, "range-multi-boundary-fail");
-            co_return;
-        }
+        const auto content_range = HttpRangeParser::make_content_range(range, fileSize);
+        std::string part_header;
+        part_header.reserve(boundary_line.size() + content_type_line.size() +
+                            range_prefix.size() + content_range.size() + 4);
+        part_header.append(boundary_line);
+        part_header.append(content_type_line);
+        part_header.append(range_prefix);
+        part_header.append(content_range);
+        part_header.append("\r\n\r\n");
 
-        // 发送 Content-Type 头
-        auto ctResult = co_await writer.send(std::string(content_type_line));
-        if (!ctResult) {
-            HTTP_LOG_ERROR("[send] [ctype-fail]",
+        auto partHeaderResult = co_await writer.send(std::move(part_header));
+        if (!partHeaderResult) {
+            HTTP_LOG_ERROR("[send] [part-header-fail]",
                            "error={}",
-                           ctResult.error().message());
-            co_await close_downstream_on_failure(conn, "range-multi-ctype-fail");
-            co_return;
-        }
-
-        // 发送 Content-Range 头
-        std::string contentRangeHeader = std::string(range_prefix) +
-            HttpRangeParser::make_content_range(range, fileSize) + "\r\n";
-        auto crResult = co_await writer.send(std::move(contentRangeHeader));
-        if (!crResult) {
-            HTTP_LOG_ERROR("[send] [crange-fail]",
-                           "error={}",
-                           crResult.error().message());
-            co_await close_downstream_on_failure(conn, "range-multi-crange-fail");
-            co_return;
-        }
-
-        // 发送空行
-        std::string emptyLine = "\r\n";
-        auto emptyLineResult = co_await writer.send(std::move(emptyLine));
-        if (!emptyLineResult) {
-            HTTP_LOG_ERROR("[send] [emptyline-fail]",
-                           "error={}",
-                           emptyLineResult.error().message());
-            co_await close_downstream_on_failure(conn, "range-multi-emptyline-fail");
+                           partHeaderResult.error().message());
+            co_await close_downstream_on_failure(conn, "range-multi-part-header-fail");
             co_return;
         }
 

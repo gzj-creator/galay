@@ -260,6 +260,7 @@ AsyncPostgresClient::connect(PostgresConfig config)
         !config.username.empty() &&
         config.port != 0;
     if (!has_in_flight_io() && config_syntactically_valid) {
+        clear_tls();
         std::expected<galay::kernel::Host, galay::kernel::IOError> fast_host{
             std::unexpected(galay::kernel::IOError(galay::kernel::kNotReady, 0))};
         if (galay::kernel::detail::try_resolve_host_fast(

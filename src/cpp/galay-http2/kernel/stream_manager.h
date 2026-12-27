@@ -449,43 +449,41 @@ private:
 
 class SslLoopWakeGate {
 public:
-    void arm(const TimeoutTimer::ptr& timer) noexcept {
-        while (m_lock.test_and_set(std::memory_order_acquire)) {}
-        m_armed = timer;
-        m_has_armed.store(timer != nullptr, std::memory_order_release);
-        m_lock.clear(std::memory_order_release);
+    SslLoopWakeGate() = default;
+    ~SslLoopWakeGate() {
+        delete m_armed.exchange(nullptr, std::memory_order_acq_rel);
     }
 
-    void disarm(const TimeoutTimer::ptr& timer) noexcept {
-        if (!m_has_armed.load(std::memory_order_acquire)) {
+    SslLoopWakeGate(const SslLoopWakeGate&) = delete;
+    SslLoopWakeGate& operator=(const SslLoopWakeGate&) = delete;
+
+    void arm(const TimeoutTimer::ptr& timer) noexcept {
+        TimeoutTimer::ptr* next = timer ? new (std::nothrow) TimeoutTimer::ptr(timer) : nullptr;
+        delete m_armed.exchange(next, std::memory_order_acq_rel);
+    }
+
+    void disarm(const TimeoutTimer::ptr&) noexcept {
+        if (m_armed.load(std::memory_order_acquire) == nullptr) {
             return;
         }
-        while (m_lock.test_and_set(std::memory_order_acquire)) {}
-        if (m_armed == timer) {
-            m_armed.reset();
-            m_has_armed.store(false, std::memory_order_release);
-        }
-        m_lock.clear(std::memory_order_release);
+        delete m_armed.exchange(nullptr, std::memory_order_acq_rel);
     }
 
     void trigger() noexcept {
-        if (!m_has_armed.load(std::memory_order_acquire)) {
+        if (m_armed.load(std::memory_order_acquire) == nullptr) {
             return;
         }
-        TimeoutTimer::ptr timer;
-        while (m_lock.test_and_set(std::memory_order_acquire)) {}
-        timer = std::move(m_armed);
-        m_has_armed.store(false, std::memory_order_release);
-        m_lock.clear(std::memory_order_release);
-        if (timer) {
-            timer->timeout_now();
+        if (auto* armed = m_armed.exchange(nullptr, std::memory_order_acq_rel); armed != nullptr) {
+            TimeoutTimer::ptr timer = std::move(*armed);
+            delete armed;
+            if (timer) {
+                timer->timeout_now();
+            }
         }
     }
 
 private:
-    std::atomic_flag m_lock = ATOMIC_FLAG_INIT;
-    std::atomic<bool> m_has_armed{false};
-    TimeoutTimer::ptr m_armed;
+    std::atomic<TimeoutTimer::ptr*> m_armed{nullptr};
 };
 
 template<typename RecvAwaitable, typename ConnType>
@@ -1313,9 +1311,11 @@ private:
     }
 
     bool process_server_frame_view_batch(std::vector<Http2RawFrameView>& frame_views) {
+        if (!frame_views.empty()) {
+            m_last_frame_recv_at = std::chrono::steady_clock::now();
+        }
         for (auto& frame_view : frame_views) {
             const uint32_t stream_id = frame_view.stream_id();
-            m_last_frame_recv_at = std::chrono::steady_clock::now();
 
             if (conn().is_expecting_continuation()) {
                 if (!frame_view.is_continuation() ||
@@ -1374,9 +1374,11 @@ private:
     }
 
     bool process_parsed_frame_batch(std::vector<Http2Frame::uptr>& frames) {
+        if (!frames.empty()) {
+            m_last_frame_recv_at = std::chrono::steady_clock::now();
+        }
         for (auto& frame : frames) {
             const uint32_t stream_id = frame->stream_id();
-            m_last_frame_recv_at = std::chrono::steady_clock::now();
 
             if (conn().is_expecting_continuation()) {
                 if (!frame->is_continuation() || stream_id != conn().continuation_stream_id()) {
@@ -2305,10 +2307,6 @@ private:
         return conn().runtime_config().find_static_route(path);
     }
 
-    const H2StaticRoute* find_static_route(const Http2Request& request) const {
-        return find_static_route(request.path);
-    }
-
     const H2StaticRoute* find_static_response_route(std::string_view method,
                                                  std::string_view path) const {
         const bool is_get = method == "GET";
@@ -2896,16 +2894,6 @@ private:
         return send_static_file_lookup(stream_id, method, lookup, existing_stream);
     }
 
-    bool try_send_static_file(uint32_t stream_id,
-                           const std::vector<Http2HeaderField>& fields) {
-        const auto target = extract_request_target_view(fields);
-        if (target.method.empty() || target.path.empty()) {
-            return false;
-        }
-        return try_send_static_file(
-            stream_id, target.method, target.path, target.if_none_match, target.range, target.if_range);
-    }
-
     bool try_send_static_file(const Http2Stream::ptr& stream) {
         if (conn().is_client() || !stream || !stream->is_request_completed()) {
             return false;
@@ -2914,9 +2902,9 @@ private:
         return try_send_static_file(stream->stream_id(),
                                  request.method,
                                  request.path,
-                                 request.get_header("if-none-match"),
-                                 request.get_header("range"),
-                                 request.get_header("if-range"),
+                                 request.get_header_view("if-none-match"),
+                                 request.get_header_view("range"),
+                                 request.get_header_view("if-range"),
                                  stream);
     }
 
@@ -2995,15 +2983,6 @@ private:
             append_static_file_shared_data_frames(stream_id, body);
         }
         return true;
-    }
-
-    bool try_send_static_response(uint32_t stream_id,
-                               const std::vector<Http2HeaderField>& fields) {
-        const auto target = extract_request_target_view(fields);
-        if (target.method.empty() || target.path.empty()) {
-            return false;
-        }
-        return try_send_static_response(stream_id, target.method, target.path);
     }
 
     bool try_send_static_target(uint32_t stream_id,
@@ -4019,19 +3998,8 @@ private:
             return false;
         }
 
-        const auto content_length = stream->request().get_header("content-length");
-        if (content_length.empty()) {
-            return false;
-        }
-
-        size_t parsed = 0;
-        const auto* begin = content_length.data();
-        const auto* end = begin + content_length.size();
-        const auto [ptr, ec] = std::from_chars(begin, end, parsed);
-        if (ec != std::errc{} || ptr != end) {
-            return false;
-        }
-        return parsed > 0;
+        const auto expected = stream->expected_request_content_length();
+        return expected.has_value() && *expected > 0;
     }
 
     void close_active_stream_queue() {

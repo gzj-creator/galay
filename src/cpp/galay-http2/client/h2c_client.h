@@ -236,7 +236,6 @@ private:
     Http2Stream::ptr m_upgrade_stream;
     std::optional<Http2SettingsFrame> m_pending_peer_settings;
     bool m_upgraded;
-    std::expected<bool, Http2Error> m_shutdown_result{true};
 };
 
 /**
@@ -685,7 +684,7 @@ inline Task<std::expected<bool, Http2Error>> H2cClient::shutdown() {
         co_return std::unexpected(Http2Error(Http2ErrorCode::kInternalError, "shutdown in progress"));
     }
     m_upgraded = false;
-    m_shutdown_result = true;
+    std::expected<bool, Http2Error> shutdown_result{true};
 
     if (m_conn && m_conn->stream_manager()) {
         auto closed = co_await m_conn->stream_manager()->shutdown(Http2ErrorCode::kNoError);
@@ -696,7 +695,7 @@ inline Task<std::expected<bool, Http2Error>> H2cClient::shutdown() {
     } else if (m_socket) {
         auto close_result = co_await m_socket->close();
         if (!close_result) {
-            m_shutdown_result = std::unexpected(
+            shutdown_result = std::unexpected(
                 Http2Error(Http2ErrorCode::kInternalError, close_result.error().message()));
         }
     }
@@ -707,12 +706,7 @@ inline Task<std::expected<bool, Http2Error>> H2cClient::shutdown() {
     m_ring_buffer.reset();
     m_scheduler = nullptr;
 
-    if (!m_shutdown_result) {
-        co_return m_shutdown_result;
-    }
-
-    m_shutdown_result = true;
-    co_return m_shutdown_result;
+    co_return shutdown_result;
 }
 
 } // namespace galay::http2

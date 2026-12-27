@@ -366,7 +366,11 @@ ApiResult<Schema> build_field(const Descriptor& descriptor, SchemaUse use) {
                     }
                     Schema built;
                     built.type = "array";
-                    built.nullable = reflect::is_optional_v<Member> && !policy.reject_null;
+                    built.nullable = (use == SchemaUse::output) &&
+                                     reflect::is_optional_v<Member> &&
+                                     !policy.reject_null &&
+                                     !policy.object_only &&
+                                     !policy.array_only;
                     auto item = std::make_shared<Schema>();
                     if (policy.object_only) {
                         item->type = "object";

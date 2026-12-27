@@ -171,7 +171,6 @@ private:
     bool m_ssl_context_ready = false;
     std::unique_ptr<galay::ssl::SslSocket> m_socket;
     std::unique_ptr<Http2ConnImpl<galay::ssl::SslSocket>> m_conn;
-    std::expected<bool, Http2ErrorCode> m_close_result{true};
 
     bool ensure_active_stream_manager();
 };
@@ -423,7 +422,6 @@ inline H2Client::ConnectAwaitable H2Client::connect(
     m_next_stream_id = 1;
     m_alpn_protocol.clear();
     m_scheduler = nullptr;
-    m_close_result = true;
     m_conn.reset();
     m_socket.reset();
     if (!m_ssl_context_ready) {
@@ -637,7 +635,7 @@ inline Task<std::expected<bool, Http2ErrorCode>> H2Client::close() {
         co_return std::unexpected(Http2ErrorCode::kConnectError);
     }
     m_connected = false;
-    m_close_result = true;
+    std::expected<bool, Http2ErrorCode> result{true};
 
     if (m_conn) {
         if (auto* manager = m_conn->stream_manager()) {
@@ -649,20 +647,20 @@ inline Task<std::expected<bool, Http2ErrorCode>> H2Client::close() {
         } else {
             auto close_result = co_await m_conn->close();
             if (!close_result) {
-                m_close_result = std::unexpected(Http2ErrorCode::kConnectError);
+                result = std::unexpected(Http2ErrorCode::kConnectError);
             }
         }
     } else if (m_socket) {
         auto close_result = co_await m_socket->close();
         if (!close_result) {
-            m_close_result = std::unexpected(Http2ErrorCode::kConnectError);
+            result = std::unexpected(Http2ErrorCode::kConnectError);
         }
     }
 
     m_conn.reset();
     m_socket.reset();
     m_scheduler = nullptr;
-    co_return m_close_result;
+    co_return result;
 }
 
 inline H2Client H2ClientBuilder::build() const {

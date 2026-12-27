@@ -488,9 +488,15 @@ WsFrameParser::from_io_vec(const struct iovec* iovecs, size_t iovec_count, WsFra
     }
 
     frame.payload.clear();
-    frame.payload.resize(payload_size);
-    if (payload_size > 0 && !cursor.read_bytes(frame.payload.data(), payload_size)) {
-        return std::unexpected(WsError(kWsInvalidFrame));
+    if (payload_size > 0) {
+        bool read_ok = false;
+        frame.payload.resize_and_overwrite(payload_size, [&](char* dst, size_t n) noexcept -> size_t {
+            read_ok = cursor.read_bytes(dst, n);
+            return read_ok ? n : 0;
+        });
+        if (!read_ok) {
+            return std::unexpected(WsError(kWsInvalidFrame));
+        }
     }
 
     if (frame.header.mask) {
@@ -679,11 +685,6 @@ bool WsFrameParser::is_valid_utf8_masked_bytes(const char* data,
 bool WsFrameParser::is_valid_utf8(const std::string& data)
 {
     return is_valid_utf8_bytes(data.data(), data.size());
-}
-
-size_t WsFrameParser::get_total_length(const std::vector<iovec>& iovecs)
-{
-    return get_total_length(iovecs.data(), iovecs.size());
 }
 
 size_t WsFrameParser::get_total_length(const struct iovec* iovecs, size_t iovec_count)

@@ -89,7 +89,7 @@ inline bool prepare_client_read_window(AsyncMysqlClient& client,
                                        MysqlError& error)
 {
 #if defined(GALAY_SSL_FEATURE_ENABLED)
-    if (auto* tls = client.tls_state(); tls != nullptr) {
+    if (auto* tls = client.tls_state(); tls != nullptr && (tls->active || !tls->peer_closed)) {
         if (tls->active) {
             if (tls->peer_closed) {
                 error = MysqlError(MysqlErrorType::kConnectionClosed,

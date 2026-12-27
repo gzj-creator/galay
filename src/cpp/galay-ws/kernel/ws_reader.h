@@ -178,10 +178,6 @@ inline void ws_apply_mask32_inline(char* data, size_t len, uint32_t mask32) noex
     }
 }
 
-inline bool ws_is_valid_utf8_span(const char* data, size_t len) noexcept {
-    return WsFrameParser::is_valid_utf8_bytes(data, len);
-}
-
 inline bool ws_is_valid_utf8_masked_span(const char* data,
                                     size_t len,
                                     const uint8_t masking_key[4]) noexcept {
@@ -808,7 +804,8 @@ struct WsFrameReadState : WsRingBufferReadBase<Strategy> {
         }
     }
 
-    bool validate_completed_frame_utf8(bool payload_already_fed) {
+    bool validate_completed_frame_utf8(bool payload_already_fed,
+                                       bool text_already_validated = false) {
         const WsOpcode op = m_frame->header.opcode;
         const bool fin = m_frame->header.fin;
         if (is_control_frame(op)) {
@@ -820,7 +817,7 @@ struct WsFrameReadState : WsRingBufferReadBase<Strategy> {
                 set_parse_error(WsError(kWsProtocolError, "Unexpected continuation frame"));
                 return false;
             }
-            if (op == WsOpcode::Text) {
+            if (op == WsOpcode::Text && !text_already_validated) {
                 WsUtf8Validator validator = payload_already_fed ? m_streaming_utf8 : WsUtf8Validator{};
                 if (!payload_already_fed &&
                     !validator.feed(m_frame->payload.data(), m_frame->payload.size())) {
@@ -842,6 +839,12 @@ struct WsFrameReadState : WsRingBufferReadBase<Strategy> {
                 m_fragment_progress->frame_utf8_validator.reset();
                 set_parse_error(WsError(kWsProtocolError, "Expected continuation frame"));
                 return false;
+            }
+            if (fin && text_already_validated) {
+                m_fragment_progress->frame_fragmenting = false;
+                m_fragment_progress->frame_text_fragmenting = false;
+                m_fragment_progress->frame_utf8_validator.reset();
+                return true;
             }
             WsUtf8Validator validator = payload_already_fed ? m_streaming_utf8 : WsUtf8Validator{};
             if (!payload_already_fed &&
@@ -953,6 +956,12 @@ struct WsFrameReadState : WsRingBufferReadBase<Strategy> {
                 m_frame->header = m_streaming_frame.header;
                 m_frame->payload = std::move(m_streaming_payload);
                 m_streaming_frame.reset();
+                if (m_frame->header.opcode == WsOpcode::Close) {
+                    if (auto valid = WsFrameParser::validate_close_payload(m_frame->payload); !valid) {
+                        set_parse_error(std::move(valid.error()));
+                        return true;
+                    }
+                }
                 (void)validate_completed_frame_utf8(m_streaming_utf8_check);
                 return true;
             }
@@ -1033,7 +1042,7 @@ struct WsFrameReadState : WsRingBufferReadBase<Strategy> {
                 set_parse_error(WsError(kWsMessageTooLarge, "Frame payload too large"));
                 return true;
             }
-            if (!validate_completed_frame_utf8(false)) {
+            if (!validate_completed_frame_utf8(false, true)) {
                 m_ring_buffer->consume(parse_result.value());
                 return true;
             }
