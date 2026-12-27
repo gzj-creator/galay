@@ -160,7 +160,6 @@ public:
         std::filesystem::path file_path;
         std::string etag;
         std::string content_type;
-        std::shared_ptr<const std::string> body;
         std::shared_ptr<const std::string> encoded_headers;
         std::shared_ptr<const std::string> encoded_headers_304;
         std::shared_ptr<H2StaticFileBodyCacheSlot> body_cache_slot;
@@ -171,7 +170,6 @@ public:
         long mtime_nsec = 0;
         mutable std::atomic<int64_t> validated_at_ns{0};
         mutable std::atomic<bool> invalidated{false};
-        bool body_cached = false;
         bool body_cacheable = false;
     };
 
@@ -243,13 +241,6 @@ public:
     };
 
 private:
-    struct TransparentStringHash {
-        using is_transparent = void;
-        size_t operator()(std::string_view sv) const noexcept {
-            return std::hash<std::string_view>{}(sv);
-        }
-    };
-
     class AtomicSpinLock {
     public:
         void lock() noexcept {

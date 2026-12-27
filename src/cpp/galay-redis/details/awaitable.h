@@ -358,32 +358,34 @@
         };
 
         /**
-         * @brief 支持 AsyncRedisConfig 分阶段 send/recv 超时与零分配 InlineIoTimeoutTimer 的交换等待体
+         * @brief 支持 AsyncRedisConfig 分阶段 send/recv 超时与零分配 InlineIoTimeoutTimer 的通用交换等待体
          */
-        template<typename ResultT = RedisExchangeResult>
-        class RedisExchangeOperation
+        template<typename Traits>
+        class BasicRedisExchangeOperation
         {
         public:
-            using StateMachineOp =
-                galay::kernel::StateMachineAwaitable<RedisExchangeMachine<ResultT>>;
-            using result_type = ResultT;
+            using StateMachineOp = typename Traits::StateMachineOp;
+            using result_type = typename Traits::result_type;
+            using HookState = typename Traits::HookState;
             static constexpr bool kSupportsPostSuspendTimeoutBind = true;
 
-            RedisExchangeOperation(StateMachineOp op,
-                                   std::chrono::milliseconds send_timeout = std::chrono::milliseconds(-1),
-                                   std::chrono::milliseconds recv_timeout = std::chrono::milliseconds(-1)) noexcept;
+            BasicRedisExchangeOperation(
+                StateMachineOp op,
+                std::chrono::milliseconds send_timeout = std::chrono::milliseconds(-1),
+                std::chrono::milliseconds recv_timeout = std::chrono::milliseconds(-1),
+                HookState hook_state = {}) noexcept;
 
-            RedisExchangeOperation(const RedisExchangeOperation&) = delete;
-            RedisExchangeOperation& operator=(const RedisExchangeOperation&) = delete;
-            RedisExchangeOperation(RedisExchangeOperation&& other) noexcept;
-            RedisExchangeOperation& operator=(RedisExchangeOperation&& other) noexcept;
-            ~RedisExchangeOperation() noexcept;
+            BasicRedisExchangeOperation(const BasicRedisExchangeOperation&) = delete;
+            BasicRedisExchangeOperation& operator=(const BasicRedisExchangeOperation&) = delete;
+            BasicRedisExchangeOperation(BasicRedisExchangeOperation&& other) noexcept;
+            BasicRedisExchangeOperation& operator=(BasicRedisExchangeOperation&& other) noexcept;
+            ~BasicRedisExchangeOperation() noexcept;
 
             [[nodiscard("timeout() moves the awaitable into a returned WithTimeout wrapper")]]
             auto timeout(std::chrono::milliseconds t) &&
             {
                 m_use_config_timeout = false;
-                return galay::kernel::WithTimeout<RedisExchangeOperation<ResultT>>{
+                return galay::kernel::WithTimeout<BasicRedisExchangeOperation<Traits>>{
                     std::move(*this), t};
             }
 
@@ -391,7 +393,7 @@
             auto timeout(std::chrono::milliseconds t) &
             {
                 m_use_config_timeout = false;
-                return galay::kernel::WithTimeout<RedisExchangeOperation<ResultT>>{
+                return galay::kernel::WithTimeout<BasicRedisExchangeOperation<Traits>>{
                     *this, t};
             }
 
@@ -460,6 +462,7 @@
             void cancel_config_timer() noexcept;
 
             StateMachineOp m_op;
+            [[no_unique_address]] HookState m_hook_state{};
             galay::kernel::InlineIoTimeoutTimer m_config_inline_timer{};
             galay::kernel::TimeoutTimer::ptr m_config_fallback_timer{};
             galay::kernel::Scheduler* m_config_scheduler = nullptr;
@@ -470,35 +473,68 @@
             bool m_using_config_inline_timer = false;
         };
 
+        template<typename ResultT = RedisExchangeResult>
+        struct RedisExchangeTraits
+        {
+            using result_type = ResultT;
+            using StateMachineOp =
+                galay::kernel::StateMachineAwaitable<RedisExchangeMachine<ResultT>>;
+            struct HookState {};
+
+            static bool is_send_phase(StateMachineOp& op, const HookState&) noexcept
+            {
+                return op.machine().is_send_phase();
+            }
+
+            static void set_phase_hook(StateMachineOp& op,
+                                       HookState&,
+                                       ExchangePhaseTimerHook hook) noexcept
+            {
+                op.machine().set_phase_timer_hook(hook);
+            }
+
+            static void rebind_phase_hook(StateMachineOp& op,
+                                          HookState&,
+                                          const void* old_ctx,
+                                          void* new_ctx) noexcept
+            {
+                op.machine().rebind_phase_timer_hook(old_ctx, new_ctx);
+            }
+
+            static void detach_phase_hook(StateMachineOp& op,
+                                          HookState&,
+                                          const void*) noexcept
+            {
+                op.machine().set_phase_timer_hook({});
+            }
+        };
+
+        template<typename ResultT = RedisExchangeResult>
+        using RedisExchangeOperation = BasicRedisExchangeOperation<RedisExchangeTraits<ResultT>>;
+
         /**
-         * @brief 支持零分配快路径与非阻塞异步 DNS 回退的连接建立等待体
+         * @brief 支持零分配快路径与非阻塞异步 DNS 回退的通用连接建立等待体
          */
-        class RedisConnectOperation : public galay::kernel::TimeoutTimerBinding,
-                                      public galay::kernel::TimeoutMethods<RedisConnectOperation>
+        template<typename Traits>
+        class BasicRedisConnectOperation
+            : public galay::kernel::TimeoutTimerBinding
+            , public galay::kernel::TimeoutMethods<BasicRedisConnectOperation<Traits>>
         {
         public:
-            using StateMachineOp =
-                galay::kernel::StateMachineAwaitable<RedisConnectMachine>;
+            using StateMachineOp = typename Traits::StateMachineOp;
             using result_type = RedisVoidResult;
+            using ColdDnsParams = typename Traits::ColdDnsParams;
             static constexpr bool kSupportsPostSuspendTimeoutBind = true;
 
-            struct ColdDnsParams
-            {
-                RedisClient* client = nullptr;
-                std::string host;
-                int32_t port = 0;
-                RedisConnectOptions options;
-            };
+            explicit BasicRedisConnectOperation(StateMachineOp op) noexcept;
+            explicit BasicRedisConnectOperation(RedisVoidResult ready_result) noexcept;
+            explicit BasicRedisConnectOperation(std::unique_ptr<ColdDnsParams> cold_params) noexcept;
 
-            explicit RedisConnectOperation(StateMachineOp op) noexcept;
-            explicit RedisConnectOperation(RedisVoidResult ready_result) noexcept;
-            explicit RedisConnectOperation(std::unique_ptr<ColdDnsParams> cold_params) noexcept;
-
-            RedisConnectOperation(const RedisConnectOperation&) = delete;
-            RedisConnectOperation& operator=(const RedisConnectOperation&) = delete;
-            RedisConnectOperation(RedisConnectOperation&& other) noexcept;
-            RedisConnectOperation& operator=(RedisConnectOperation&& other) noexcept;
-            ~RedisConnectOperation();
+            BasicRedisConnectOperation(const BasicRedisConnectOperation&) = delete;
+            BasicRedisConnectOperation& operator=(const BasicRedisConnectOperation&) = delete;
+            BasicRedisConnectOperation(BasicRedisConnectOperation&& other) noexcept;
+            BasicRedisConnectOperation& operator=(BasicRedisConnectOperation&& other) noexcept;
+            ~BasicRedisConnectOperation();
 
             bool await_ready();
 
@@ -547,6 +583,36 @@
             galay::kernel::InlineIoTimeoutTimer* m_observed_inline_timer = nullptr;
             galay::kernel::TimeoutTimer* m_observed_raw_timer = nullptr;
         };
+
+        struct RedisConnectTraits
+        {
+            using StateMachineOp =
+                galay::kernel::StateMachineAwaitable<RedisConnectMachine>;
+
+            struct ColdDnsParams
+            {
+                RedisClient* client = nullptr;
+                std::string host;
+                int32_t port = 0;
+                RedisConnectOptions options;
+            };
+
+            static constexpr const char* kInvalidColdDnsMessage = "Invalid cold DNS connect state";
+            static constexpr const char* kRequireIoSchedulerMessage = "Redis connect requires an IOScheduler";
+            static constexpr const char* kTimeoutMessage = "Redis connect timed out";
+            static constexpr const char* kMissingResultMessage = "Redis connect completed without result";
+
+            static bool has_target(const ColdDnsParams& params) noexcept
+            {
+                return params.client != nullptr;
+            }
+
+            static void on_cold_dns_error(ColdDnsParams& params) noexcept;
+            static StateMachineOp build_resolved_sm(ColdDnsParams& params,
+                                                    const galay::kernel::Host& resolved_host);
+        };
+
+        using RedisConnectOperation = BasicRedisConnectOperation<RedisConnectTraits>;
     } // namespace detail
 
     using RedisBufferResult = detail::RedisBufferExchangeResult;
@@ -691,124 +757,90 @@
             bool m_ssl_active = false;
         };
 
-        template<typename ResultT = RedissCommandResult>
-        class RedissExchangeOperationT
+        struct RedissExchangeHookState
         {
-        public:
-            using StateMachineOp =
-                galay::ssl::SslStateMachineAwaitable<RedissExchangeMachineT<ResultT>>;
-            using result_type = ResultT;
-            static constexpr bool kSupportsPostSuspendTimeoutBind = true;
+            RedissClientImpl* impl = nullptr;
+            bool has_send_payload = false;
 
-            RedissExchangeOperationT(StateMachineOp op,
-                                     RedissClientImpl* impl = nullptr,
-                                     std::chrono::milliseconds send_timeout = std::chrono::milliseconds(-1),
-                                     std::chrono::milliseconds recv_timeout = std::chrono::milliseconds(-1),
-                                     bool has_send_payload = false) noexcept;
-
-            RedissExchangeOperationT(const RedissExchangeOperationT&) = delete;
-            RedissExchangeOperationT& operator=(const RedissExchangeOperationT&) = delete;
-            RedissExchangeOperationT(RedissExchangeOperationT&& other) noexcept;
-            RedissExchangeOperationT& operator=(RedissExchangeOperationT&& other) noexcept;
-            ~RedissExchangeOperationT() noexcept;
-
-            [[nodiscard("timeout() moves the awaitable into a returned WithTimeout wrapper")]]
-            auto timeout(std::chrono::milliseconds t) &&
+            RedissExchangeHookState() = default;
+            RedissExchangeHookState(RedissClientImpl* impl_in, bool has_send_payload_in) noexcept
+                : impl(impl_in)
+                , has_send_payload(has_send_payload_in)
             {
-                m_use_config_timeout = false;
-                return galay::kernel::WithTimeout<RedissExchangeOperationT<ResultT>>{std::move(*this), t};
             }
-
-            [[nodiscard("timeout() moves the awaitable into a returned WithTimeout wrapper")]]
-            auto timeout(std::chrono::milliseconds t) &
+            RedissExchangeHookState(const RedissExchangeHookState&) = delete;
+            RedissExchangeHookState& operator=(const RedissExchangeHookState&) = delete;
+            RedissExchangeHookState(RedissExchangeHookState&& other) noexcept
+                : impl(std::exchange(other.impl, nullptr))
+                , has_send_payload(other.has_send_payload)
             {
-                m_use_config_timeout = false;
-                return galay::kernel::WithTimeout<RedissExchangeOperationT<ResultT>>{*this, t};
             }
-
-            bool await_ready() { return m_op.await_ready(); }
-
-            template<typename Promise>
-            bool await_suspend(std::coroutine_handle<Promise> handle)
+            RedissExchangeHookState& operator=(RedissExchangeHookState&& other) noexcept
             {
-                const bool suspended = m_op.await_suspend(handle);
-                if (!suspended) {
-                    return false;
+                if (this != &other) {
+                    impl = std::exchange(other.impl, nullptr);
+                    has_send_payload = other.has_send_payload;
                 }
-                if (m_use_config_timeout) {
-                    auto* waiter_state = handle.promise().task_ref_view().state();
-                    galay::kernel::Scheduler* scheduler =
-                        waiter_state != nullptr ? waiter_state->m_scheduler : nullptr;
-                    return arm_initial_config_timeout(
-                        scheduler,
-                        waiter_state,
-                        galay::kernel::Waker(handle));
-                }
-                return true;
+                return *this;
             }
-
-            result_type await_resume();
-
-            void mark_timeout() { m_op.mark_timeout(); }
-            bool owns_io_registration() noexcept
-            {
-                return galay::kernel::detail::awaitable_still_owns_io_registration(m_op);
-            }
-            galay::kernel::IOController* io_registration_controller() noexcept
-            {
-                return m_op.io_registration_controller();
-            }
-            uint8_t owned_io_slot_mask() noexcept
-            {
-                return m_op.owned_io_slot_mask();
-            }
-            void bind_timeout_timer(galay::kernel::TimeoutTimer* timer) noexcept
-            {
-                m_op.bind_timeout_timer(timer);
-            }
-            void bind_inline_timeout_timer(galay::kernel::InlineIoTimeoutTimer* timer) noexcept
-            {
-                m_op.bind_inline_timeout_timer(timer);
-            }
-            void cancel_bound_timeout_timer() noexcept
-            {
-                m_op.cancel_bound_timeout_timer();
-            }
-
-        private:
-            static void on_enter_recv_trampoline(void* ctx) noexcept;
-            void on_enter_recv_phase() noexcept;
-            bool arm_initial_config_timeout(galay::kernel::Scheduler* scheduler,
-                                            galay::kernel::TaskState* waiter_state,
-                                            galay::kernel::Waker fallback_waker);
-            bool arm_phase_timeout_on_owner(std::chrono::milliseconds duration);
-            void cancel_config_timer() noexcept;
-            void detach_impl_hook() noexcept;
-
-            StateMachineOp m_op;
-            RedissClientImpl* m_impl = nullptr;
-            galay::kernel::InlineIoTimeoutTimer m_config_inline_timer{};
-            galay::kernel::TimeoutTimer::ptr m_config_fallback_timer{};
-            galay::kernel::Scheduler* m_config_scheduler = nullptr;
-            galay::kernel::TaskState* m_config_waiter_state = nullptr;
-            std::chrono::milliseconds m_send_timeout{-1};
-            std::chrono::milliseconds m_recv_timeout{-1};
-            bool m_has_send_payload = false;
-            bool m_use_config_timeout = false;
-            bool m_using_config_inline_timer = false;
         };
 
+        struct RedissExchangeTraitsBase
+        {
+            using HookState = RedissExchangeHookState;
+
+            static bool is_send_phase_impl(const HookState& state) noexcept;
+            static void set_phase_hook_impl(HookState& state, ExchangePhaseTimerHook hook) noexcept;
+            static void rebind_phase_hook_impl(HookState& state,
+                                               const void* old_ctx,
+                                               void* new_ctx) noexcept;
+            static void detach_phase_hook_impl(HookState& state, const void* self) noexcept;
+        };
+
+        template<typename ResultT = RedissCommandResult>
+        struct RedissExchangeTraits : RedissExchangeTraitsBase
+        {
+            using result_type = ResultT;
+            using StateMachineOp =
+                galay::ssl::SslStateMachineAwaitable<RedissExchangeMachineT<ResultT>>;
+
+            static bool is_send_phase(StateMachineOp&, const HookState& state) noexcept
+            {
+                return is_send_phase_impl(state);
+            }
+
+            static void set_phase_hook(StateMachineOp&,
+                                       HookState& state,
+                                       ExchangePhaseTimerHook hook) noexcept
+            {
+                set_phase_hook_impl(state, hook);
+            }
+
+            static void rebind_phase_hook(StateMachineOp&,
+                                          HookState& state,
+                                          const void* old_ctx,
+                                          void* new_ctx) noexcept
+            {
+                rebind_phase_hook_impl(state, old_ctx, new_ctx);
+            }
+
+            static void detach_phase_hook(StateMachineOp&,
+                                          HookState& state,
+                                          const void* self) noexcept
+            {
+                detach_phase_hook_impl(state, self);
+            }
+        };
+
+        template<typename ResultT = RedissCommandResult>
+        using RedissExchangeOperationT = BasicRedisExchangeOperation<RedissExchangeTraits<ResultT>>;
         using RedissExchangeOperation = RedissExchangeOperationT<RedissCommandResult>;
         using RedissBufferExchangeOperation = RedissExchangeOperationT<RedisBufferExchangeResult>;
 
-        class RedissConnectOperation : public galay::kernel::TimeoutTimerBinding,
-                                       public galay::kernel::TimeoutMethods<RedissConnectOperation>
+        struct RedissConnectTraits
         {
-        public:
             using StateMachineOp =
                 galay::kernel::StateMachineAwaitable<RedissConnectMachine>;
-            using result_type = RedisVoidResult;
-            static constexpr bool kSupportsPostSuspendTimeoutBind = true;
 
             struct ColdDnsParams
             {
@@ -819,63 +851,22 @@
                 RedisConnectOptions options;
             };
 
-            explicit RedissConnectOperation(StateMachineOp op) noexcept;
-            explicit RedissConnectOperation(RedisVoidResult ready_result) noexcept;
-            explicit RedissConnectOperation(std::unique_ptr<ColdDnsParams> cold_params) noexcept;
+            static constexpr const char* kInvalidColdDnsMessage = "Invalid cold DNS TLS connect state";
+            static constexpr const char* kRequireIoSchedulerMessage = "Rediss connect requires an IOScheduler";
+            static constexpr const char* kTimeoutMessage = "Rediss connect timed out";
+            static constexpr const char* kMissingResultMessage = "Rediss connect completed without result";
 
-            RedissConnectOperation(const RedissConnectOperation&) = delete;
-            RedissConnectOperation& operator=(const RedissConnectOperation&) = delete;
-            RedissConnectOperation(RedissConnectOperation&& other) noexcept;
-            RedissConnectOperation& operator=(RedissConnectOperation&& other) noexcept;
-            ~RedissConnectOperation();
-
-            bool await_ready();
-
-            template<typename Promise>
-            bool await_suspend(std::coroutine_handle<Promise> handle)
+            static bool has_target(const ColdDnsParams& params) noexcept
             {
-                if (m_op.has_value()) {
-                    return m_op->await_suspend(handle);
-                }
-                if (m_ready_result.has_value()) {
-                    return false;
-                }
-                auto suspend_fn = +[](StateMachineOp& op, void* raw_addr) -> bool {
-                    return op.await_suspend(std::coroutine_handle<Promise>::from_address(raw_addr));
-                };
-                return start_cold_dns(galay::kernel::Waker(handle), handle.address(), suspend_fn);
+                return params.impl != nullptr;
             }
 
-            result_type await_resume();
-
-            void mark_timeout();
-            bool owns_io_registration() noexcept;
-            galay::kernel::IOController* io_registration_controller() noexcept;
-            uint8_t owned_io_slot_mask() noexcept;
-            void bind_timeout_timer(galay::kernel::TimeoutTimer* timer) noexcept;
-            void bind_inline_timeout_timer(galay::kernel::InlineIoTimeoutTimer* timer) noexcept;
-            void cancel_bound_timeout_timer() noexcept;
-
-            void on_cold_dns_resolved(std::expected<galay::kernel::Host, IOError> resolved) noexcept;
-
-        private:
-            using SuspendOpFn = bool (*)(StateMachineOp&, void*);
-
-            bool start_cold_dns(galay::kernel::Waker waker,
-                                void* handle_addr,
-                                SuspendOpFn suspend_fn);
-            void cancel_cold_dns_token() noexcept;
-
-            std::optional<StateMachineOp> m_op;
-            std::optional<RedisVoidResult> m_ready_result;
-            std::unique_ptr<ColdDnsParams> m_cold_params;
-            std::shared_ptr<std::atomic<bool>> m_cold_live_token;
-            galay::kernel::Waker m_cold_waker;
-            void* m_caller_handle_addr = nullptr;
-            SuspendOpFn m_suspend_op_fn = nullptr;
-            galay::kernel::InlineIoTimeoutTimer* m_observed_inline_timer = nullptr;
-            galay::kernel::TimeoutTimer* m_observed_raw_timer = nullptr;
+            static void on_cold_dns_error(ColdDnsParams& params) noexcept;
+            static StateMachineOp build_resolved_sm(ColdDnsParams& params,
+                                                    const galay::kernel::Host& resolved_host);
         };
+
+        using RedissConnectOperation = BasicRedisConnectOperation<RedissConnectTraits>;
     } // namespace detail
 #endif
 

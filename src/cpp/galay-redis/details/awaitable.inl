@@ -758,14 +758,16 @@
         }
     }
 
-    // ==================== RedisExchangeOperation ====================
+    // ==================== BasicRedisExchangeOperation ====================
 
-    template<typename ResultT>
-    detail::RedisExchangeOperation<ResultT>::RedisExchangeOperation(
+    template<typename Traits>
+    detail::BasicRedisExchangeOperation<Traits>::BasicRedisExchangeOperation(
         StateMachineOp op,
         std::chrono::milliseconds send_timeout,
-        std::chrono::milliseconds recv_timeout) noexcept
+        std::chrono::milliseconds recv_timeout,
+        HookState hook_state) noexcept
         : m_op(std::move(op))
+        , m_hook_state(std::move(hook_state))
         , m_send_timeout(send_timeout)
         , m_recv_timeout(recv_timeout)
         , m_use_config_timeout(send_timeout >= std::chrono::milliseconds(0) ||
@@ -773,9 +775,9 @@
     {
     }
 
-    template<typename ResultT>
-    detail::RedisExchangeOperation<ResultT>::RedisExchangeOperation(
-        RedisExchangeOperation&& other) noexcept
+    template<typename Traits>
+    detail::BasicRedisExchangeOperation<Traits>::BasicRedisExchangeOperation(
+        BasicRedisExchangeOperation&& other) noexcept
         : m_op([&other]() noexcept -> StateMachineOp&& {
               if (other.m_using_config_inline_timer) {
                   other.m_op.cancel_bound_timeout_timer();
@@ -784,6 +786,7 @@
               }
               return std::move(other.m_op);
           }())
+        , m_hook_state(std::move(other.m_hook_state))
         , m_config_fallback_timer(std::move(other.m_config_fallback_timer))
         , m_config_scheduler(std::exchange(other.m_config_scheduler, nullptr))
         , m_config_waiter_state(std::exchange(other.m_config_waiter_state, nullptr))
@@ -792,16 +795,16 @@
         , m_use_config_timeout(std::exchange(other.m_use_config_timeout, false))
         , m_using_config_inline_timer(false)
     {
-        m_op.machine().rebind_phase_timer_hook(&other, this);
+        Traits::rebind_phase_hook(m_op, m_hook_state, &other, this);
         if (m_config_fallback_timer != nullptr) {
             m_op.bind_timeout_timer(m_config_fallback_timer.get());
         }
     }
 
-    template<typename ResultT>
-    detail::RedisExchangeOperation<ResultT>&
-    detail::RedisExchangeOperation<ResultT>::operator=(
-        RedisExchangeOperation&& other) noexcept
+    template<typename Traits>
+    detail::BasicRedisExchangeOperation<Traits>&
+    detail::BasicRedisExchangeOperation<Traits>::operator=(
+        BasicRedisExchangeOperation&& other) noexcept
     {
         if (this != &other) {
             cancel_config_timer();
@@ -812,6 +815,7 @@
                 other.m_using_config_inline_timer = false;
             }
             m_op = std::move(other.m_op);
+            m_hook_state = std::move(other.m_hook_state);
             m_config_fallback_timer = std::move(other.m_config_fallback_timer);
             m_config_scheduler = std::exchange(other.m_config_scheduler, nullptr);
             m_config_waiter_state = std::exchange(other.m_config_waiter_state, nullptr);
@@ -819,7 +823,7 @@
             m_recv_timeout = other.m_recv_timeout;
             m_use_config_timeout = std::exchange(other.m_use_config_timeout, false);
             m_using_config_inline_timer = false;
-            m_op.machine().rebind_phase_timer_hook(&other, this);
+            Traits::rebind_phase_hook(m_op, m_hook_state, &other, this);
             if (m_config_fallback_timer != nullptr) {
                 m_op.bind_timeout_timer(m_config_fallback_timer.get());
             }
@@ -827,23 +831,23 @@
         return *this;
     }
 
-    template<typename ResultT>
-    detail::RedisExchangeOperation<ResultT>::~RedisExchangeOperation() noexcept
+    template<typename Traits>
+    detail::BasicRedisExchangeOperation<Traits>::~BasicRedisExchangeOperation() noexcept
     {
         cancel_config_timer();
         m_op.cancel_bound_timeout_timer();
     }
 
-    template<typename ResultT>
-    void detail::RedisExchangeOperation<ResultT>::on_enter_recv_trampoline(void* ctx) noexcept
+    template<typename Traits>
+    void detail::BasicRedisExchangeOperation<Traits>::on_enter_recv_trampoline(void* ctx) noexcept
     {
         if (ctx != nullptr) {
-            static_cast<RedisExchangeOperation<ResultT>*>(ctx)->on_enter_recv_phase();
+            static_cast<BasicRedisExchangeOperation<Traits>*>(ctx)->on_enter_recv_phase();
         }
     }
 
-    template<typename ResultT>
-    bool detail::RedisExchangeOperation<ResultT>::arm_phase_timeout_on_owner(
+    template<typename Traits>
+    bool detail::BasicRedisExchangeOperation<Traits>::arm_phase_timeout_on_owner(
         std::chrono::milliseconds duration)
     {
         const auto effective = duration > std::chrono::milliseconds(0)
@@ -863,8 +867,8 @@
         return true;
     }
 
-    template<typename ResultT>
-    void detail::RedisExchangeOperation<ResultT>::on_enter_recv_phase() noexcept
+    template<typename Traits>
+    void detail::BasicRedisExchangeOperation<Traits>::on_enter_recv_phase() noexcept
     {
         if (!m_use_config_timeout ||
             m_config_scheduler == nullptr ||
@@ -896,8 +900,8 @@
         }
     }
 
-    template<typename ResultT>
-    bool detail::RedisExchangeOperation<ResultT>::arm_initial_config_timeout(
+    template<typename Traits>
+    bool detail::BasicRedisExchangeOperation<Traits>::arm_initial_config_timeout(
         galay::kernel::Scheduler* scheduler,
         galay::kernel::TaskState* waiter_state,
         galay::kernel::Waker fallback_waker)
@@ -912,20 +916,24 @@
         m_config_scheduler = scheduler;
         m_config_waiter_state = waiter_state;
 
-        const bool in_send = m_op.machine().is_send_phase();
+        const bool in_send = Traits::is_send_phase(m_op, m_hook_state);
         const std::chrono::milliseconds initial_duration =
             in_send ? m_send_timeout : m_recv_timeout;
 
         if (scheduler->type() == galay::kernel::kIOScheduler &&
             galay::kernel::detail::current_scheduler() == scheduler) {
             if (in_send) {
-                m_op.machine().set_phase_timer_hook(
+                Traits::set_phase_hook(
+                    m_op,
+                    m_hook_state,
                     ExchangePhaseTimerHook{&on_enter_recv_trampoline, this});
             }
             if (initial_duration < std::chrono::milliseconds(0)) {
                 return true;
             }
-            if (initial_duration == std::chrono::milliseconds(0)) {
+            if (initial_duration == std::chrono::milliseconds(0) ||
+                !arm_phase_timeout_on_owner(initial_duration)) {
+                Traits::detach_phase_hook(m_op, m_hook_state, this);
                 if (owns_io_registration()) {
                     if (auto* ctrl = io_registration_controller(); ctrl != nullptr) {
                         const uint8_t mask = owned_io_slot_mask();
@@ -936,21 +944,6 @@
                     }
                     m_op.mark_timeout();
                 }
-                m_op.machine().set_phase_timer_hook({});
-                return false;
-            }
-            if (!arm_phase_timeout_on_owner(initial_duration)) {
-                if (owns_io_registration()) {
-                    if (auto* ctrl = io_registration_controller(); ctrl != nullptr) {
-                        const uint8_t mask = owned_io_slot_mask();
-                        if (mask != 0) {
-                            (void)galay::kernel::detail::remove_timed_out_io_registration(
-                                scheduler, ctrl, mask);
-                        }
-                    }
-                    m_op.mark_timeout();
-                }
-                m_op.machine().set_phase_timer_hook({});
                 return false;
             }
             return true;
@@ -971,26 +964,26 @@
         return m_config_fallback_timer->arm_waker();
     }
 
-    template<typename ResultT>
-    void detail::RedisExchangeOperation<ResultT>::cancel_config_timer() noexcept
+    template<typename Traits>
+    void detail::BasicRedisExchangeOperation<Traits>::cancel_config_timer() noexcept
     {
-        m_op.machine().set_phase_timer_hook({});
+        Traits::detach_phase_hook(m_op, m_hook_state, this);
         if (m_using_config_inline_timer) {
             m_using_config_inline_timer = false;
             m_config_inline_timer.cancel_on_owner();
         }
-        if (m_config_fallback_timer) {
+        if (m_config_fallback_timer != nullptr) {
             m_config_fallback_timer->clear_waker();
             m_config_fallback_timer->cancel();
             m_config_fallback_timer.reset();
         }
     }
 
-    template<typename ResultT>
-    typename detail::RedisExchangeOperation<ResultT>::result_type
-    detail::RedisExchangeOperation<ResultT>::await_resume()
+    template<typename Traits>
+    typename detail::BasicRedisExchangeOperation<Traits>::result_type
+    detail::BasicRedisExchangeOperation<Traits>::await_resume()
     {
-        m_op.machine().set_phase_timer_hook({});
+        Traits::detach_phase_hook(m_op, m_hook_state, this);
         if (m_using_config_inline_timer) {
             m_using_config_inline_timer = false;
             const bool timed_out = m_config_inline_timer.timed_out();
@@ -1027,26 +1020,51 @@
         return m_op.await_resume();
     }
 
-    // ==================== RedisConnectOperation ====================
+    // ==================== BasicRedisConnectOperation ====================
 
-    detail::RedisConnectOperation::RedisConnectOperation(StateMachineOp op) noexcept
+    void detail::RedisConnectTraits::on_cold_dns_error(ColdDnsParams& params) noexcept
+    {
+        if (params.client != nullptr) {
+            params.client->set_closed(true);
+        }
+    }
+
+    detail::RedisConnectTraits::StateMachineOp
+    detail::RedisConnectTraits::build_resolved_sm(
+        ColdDnsParams& params,
+        const galay::kernel::Host& resolved_host)
+    {
+        return params.client->build_resolved_connect_sm(
+            resolved_host,
+            std::move(params.host),
+            params.port,
+            std::move(params.options));
+    }
+
+    template<typename Traits>
+    detail::BasicRedisConnectOperation<Traits>::BasicRedisConnectOperation(
+        StateMachineOp op) noexcept
         : m_op(std::move(op))
     {
     }
 
-    detail::RedisConnectOperation::RedisConnectOperation(RedisVoidResult ready_result) noexcept
+    template<typename Traits>
+    detail::BasicRedisConnectOperation<Traits>::BasicRedisConnectOperation(
+        RedisVoidResult ready_result) noexcept
         : m_ready_result(std::move(ready_result))
     {
     }
 
-    detail::RedisConnectOperation::RedisConnectOperation(
+    template<typename Traits>
+    detail::BasicRedisConnectOperation<Traits>::BasicRedisConnectOperation(
         std::unique_ptr<ColdDnsParams> cold_params) noexcept
         : m_cold_params(std::move(cold_params))
     {
     }
 
-    detail::RedisConnectOperation::RedisConnectOperation(
-        RedisConnectOperation&& other) noexcept
+    template<typename Traits>
+    detail::BasicRedisConnectOperation<Traits>::BasicRedisConnectOperation(
+        BasicRedisConnectOperation&& other) noexcept
         : galay::kernel::TimeoutTimerBinding(std::move(other))
         , m_op(std::move(other.m_op))
         , m_ready_result(std::move(other.m_ready_result))
@@ -1060,8 +1078,10 @@
     {
     }
 
-    detail::RedisConnectOperation&
-    detail::RedisConnectOperation::operator=(RedisConnectOperation&& other) noexcept
+    template<typename Traits>
+    detail::BasicRedisConnectOperation<Traits>&
+    detail::BasicRedisConnectOperation<Traits>::operator=(
+        BasicRedisConnectOperation&& other) noexcept
     {
         if (this != &other) {
             cancel_cold_dns_token();
@@ -1079,12 +1099,14 @@
         return *this;
     }
 
-    detail::RedisConnectOperation::~RedisConnectOperation()
+    template<typename Traits>
+    detail::BasicRedisConnectOperation<Traits>::~BasicRedisConnectOperation()
     {
         cancel_cold_dns_token();
     }
 
-    void detail::RedisConnectOperation::cancel_cold_dns_token() noexcept
+    template<typename Traits>
+    void detail::BasicRedisConnectOperation<Traits>::cancel_cold_dns_token() noexcept
     {
         if (m_cold_live_token) {
             m_cold_live_token->store(false, std::memory_order_release);
@@ -1092,7 +1114,8 @@
         }
     }
 
-    bool detail::RedisConnectOperation::await_ready()
+    template<typename Traits>
+    bool detail::BasicRedisConnectOperation<Traits>::await_ready()
     {
         if (m_op.has_value()) {
             return m_op->await_ready();
@@ -1100,7 +1123,7 @@
         if (m_ready_result.has_value()) {
             return true;
         }
-        if (m_cold_params != nullptr && m_cold_params->client != nullptr) {
+        if (m_cold_params != nullptr && Traits::has_target(*m_cold_params)) {
             std::expected<galay::kernel::Host, IOError> fast_host{
                 std::unexpected(IOError(galay::kernel::kNotReady, 0))};
             if (galay::kernel::detail::try_resolve_host_fast(
@@ -1110,45 +1133,43 @@
                     fast_host)) {
                 auto params = std::move(m_cold_params);
                 if (!fast_host || !fast_host->valid()) {
-                    params->client->set_closed(true);
+                    Traits::on_cold_dns_error(*params);
                     m_ready_result = std::unexpected(
                         RedisError(RedisErrorType::kHostInvalid,
                                    "Failed to resolve redis host: " + params->host));
                     return true;
                 }
-                auto& built = m_op.emplace(params->client->build_resolved_connect_sm(
-                    *fast_host,
-                    std::move(params->host),
-                    params->port,
-                    std::move(params->options)));
+                auto& built = m_op.emplace(Traits::build_resolved_sm(*params, *fast_host));
                 return built.await_ready();
             }
         }
         return false;
     }
 
-    bool detail::RedisConnectOperation::start_cold_dns(
+    template<typename Traits>
+    bool detail::BasicRedisConnectOperation<Traits>::start_cold_dns(
         galay::kernel::Waker waker,
         void* handle_addr,
         SuspendOpFn suspend_fn)
     {
-        if (!m_cold_params || !m_cold_params->client) {
+        if (!m_cold_params || !Traits::has_target(*m_cold_params)) {
             m_ready_result = std::unexpected(
-                RedisError(RedisErrorType::kInternal, "Invalid cold DNS connect state"));
+                RedisError(RedisErrorType::kInternal, Traits::kInvalidColdDnsMessage));
             return false;
         }
 
         auto* scheduler = waker.get_scheduler();
         if (scheduler == nullptr || scheduler->type() != galay::kernel::kIOScheduler) {
-            m_cold_params->client->set_closed(true);
+            Traits::on_cold_dns_error(*m_cold_params);
             m_ready_result = std::unexpected(
-                RedisError(RedisErrorType::kInternal, "Redis connect requires an IOScheduler"));
+                RedisError(RedisErrorType::kInternal, Traits::kRequireIoSchedulerMessage));
             return false;
         }
 
-        auto live_token = std::shared_ptr<std::atomic<bool>>(new (std::nothrow) std::atomic<bool>(true));
+        auto live_token = std::shared_ptr<std::atomic<bool>>(
+            new (std::nothrow) std::atomic<bool>(true));
         if (!live_token) {
-            m_cold_params->client->set_closed(true);
+            Traits::on_cold_dns_error(*m_cold_params);
             m_ready_result = std::unexpected(
                 RedisError(RedisErrorType::kInternal, "Out of memory starting async DNS"));
             return false;
@@ -1165,7 +1186,7 @@
 
         if (!detail::schedule_cold_dns_lookup(io_scheduler, host_copy, port_copy, live_token, this)) {
             cancel_cold_dns_token();
-            m_cold_params->client->set_closed(true);
+            Traits::on_cold_dns_error(*m_cold_params);
             m_ready_result = std::unexpected(
                 RedisError(RedisErrorType::kConnection, "Failed to schedule async DNS resolution"));
             return false;
@@ -1173,25 +1194,26 @@
         return true;
     }
 
-    void detail::RedisConnectOperation::on_cold_dns_resolved(
+    template<typename Traits>
+    void detail::BasicRedisConnectOperation<Traits>::on_cold_dns_resolved(
         std::expected<galay::kernel::Host, IOError> resolved) noexcept
     {
         cancel_cold_dns_token();
         auto params = std::move(m_cold_params);
-        if (!params || !params->client) {
+        if (!params || !Traits::has_target(*params)) {
             return;
         }
 
         if ((m_observed_inline_timer != nullptr && m_observed_inline_timer->timed_out()) ||
             (m_observed_raw_timer != nullptr && m_observed_raw_timer->timeouted())) {
-            params->client->set_closed(true);
+            Traits::on_cold_dns_error(*params);
             m_ready_result = std::unexpected(
-                RedisError(RedisErrorType::kTimeout, "Redis connect timed out"));
+                RedisError(RedisErrorType::kTimeout, Traits::kTimeoutMessage));
             return;
         }
 
         if (!resolved || !resolved->valid()) {
-            params->client->set_closed(true);
+            Traits::on_cold_dns_error(*params);
             m_ready_result = std::unexpected(
                 RedisError(RedisErrorType::kHostInvalid,
                            "Failed to resolve redis host: " + params->host));
@@ -1200,11 +1222,7 @@
             return;
         }
 
-        auto& built = m_op.emplace(params->client->build_resolved_connect_sm(
-            *resolved,
-            std::move(params->host),
-            params->port,
-            std::move(params->options)));
+        auto& built = m_op.emplace(Traits::build_resolved_sm(*params, *resolved));
         this->forward_bound_timeout_timer(built);
         m_observed_inline_timer = nullptr;
         m_observed_raw_timer = nullptr;
@@ -1217,8 +1235,9 @@
         }
     }
 
-    detail::RedisConnectOperation::result_type
-    detail::RedisConnectOperation::await_resume()
+    template<typename Traits>
+    typename detail::BasicRedisConnectOperation<Traits>::result_type
+    detail::BasicRedisConnectOperation<Traits>::await_resume()
     {
         cancel_cold_dns_token();
         cancel_bound_timeout_timer();
@@ -1229,25 +1248,27 @@
             return std::move(*m_ready_result);
         }
         return std::unexpected(
-            RedisError(RedisErrorType::kInternal, "Redis connect completed without result"));
+            RedisError(RedisErrorType::kInternal, Traits::kMissingResultMessage));
     }
 
-    void detail::RedisConnectOperation::mark_timeout()
+    template<typename Traits>
+    void detail::BasicRedisConnectOperation<Traits>::mark_timeout()
     {
         cancel_cold_dns_token();
         if (m_op.has_value()) {
             m_op->mark_timeout();
             return;
         }
-        if (m_cold_params && m_cold_params->client) {
-            m_cold_params->client->set_closed(true);
+        if (m_cold_params && Traits::has_target(*m_cold_params)) {
+            Traits::on_cold_dns_error(*m_cold_params);
             m_cold_params.reset();
         }
         m_ready_result = std::unexpected(
-            RedisError(RedisErrorType::kTimeout, "Redis connect timed out"));
+            RedisError(RedisErrorType::kTimeout, Traits::kTimeoutMessage));
     }
 
-    bool detail::RedisConnectOperation::owns_io_registration() noexcept
+    template<typename Traits>
+    bool detail::BasicRedisConnectOperation<Traits>::owns_io_registration() noexcept
     {
         if (m_op.has_value()) {
             return galay::kernel::detail::awaitable_still_owns_io_registration(*m_op);
@@ -1255,18 +1276,21 @@
         return !m_ready_result.has_value();
     }
 
+    template<typename Traits>
     galay::kernel::IOController*
-    detail::RedisConnectOperation::io_registration_controller() noexcept
+    detail::BasicRedisConnectOperation<Traits>::io_registration_controller() noexcept
     {
         return m_op.has_value() ? m_op->io_registration_controller() : nullptr;
     }
 
-    uint8_t detail::RedisConnectOperation::owned_io_slot_mask() noexcept
+    template<typename Traits>
+    uint8_t detail::BasicRedisConnectOperation<Traits>::owned_io_slot_mask() noexcept
     {
         return m_op.has_value() ? m_op->owned_io_slot_mask() : uint8_t{0};
     }
 
-    void detail::RedisConnectOperation::bind_timeout_timer(
+    template<typename Traits>
+    void detail::BasicRedisConnectOperation<Traits>::bind_timeout_timer(
         galay::kernel::TimeoutTimer* timer) noexcept
     {
         if (m_op.has_value()) {
@@ -1278,7 +1302,8 @@
         galay::kernel::TimeoutTimerBinding::bind_timeout_timer(timer);
     }
 
-    void detail::RedisConnectOperation::bind_inline_timeout_timer(
+    template<typename Traits>
+    void detail::BasicRedisConnectOperation<Traits>::bind_inline_timeout_timer(
         galay::kernel::InlineIoTimeoutTimer* timer) noexcept
     {
         if (m_op.has_value()) {
@@ -1290,7 +1315,8 @@
         galay::kernel::TimeoutTimerBinding::bind_inline_timeout_timer(timer);
     }
 
-    void detail::RedisConnectOperation::cancel_bound_timeout_timer() noexcept
+    template<typename Traits>
+    void detail::BasicRedisConnectOperation<Traits>::cancel_bound_timeout_timer() noexcept
     {
         m_observed_inline_timer = nullptr;
         m_observed_raw_timer = nullptr;

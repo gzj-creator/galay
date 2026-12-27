@@ -1514,7 +1514,7 @@ struct AsyncSlotPoolAwaitableTraitsBase
                     PoolWaiterPhase::kWaiting,
                     std::memory_order_acq_rel,
                     std::memory_order_acquire)) {
-                clear_waiter_waker(waiter);
+                waiter.waker.clear_waker();
                 return false;
             }
         }

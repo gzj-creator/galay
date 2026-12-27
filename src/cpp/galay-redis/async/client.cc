@@ -1002,10 +1002,11 @@ namespace galay::redis
     template struct detail::RedisExchangeProtocolCore<detail::RedisBufferExchangeResult>;
     template struct detail::RedisExchangeSharedState<detail::RedisExchangeResult>;
     template struct detail::RedisExchangeMachine<detail::RedisExchangeResult>;
-    template class detail::RedisExchangeOperation<detail::RedisExchangeResult>;
+    template class detail::BasicRedisExchangeOperation<detail::RedisExchangeTraits<detail::RedisExchangeResult>>;
     template struct detail::RedisExchangeSharedState<detail::RedisBufferExchangeResult>;
     template struct detail::RedisExchangeMachine<detail::RedisBufferExchangeResult>;
-    template class detail::RedisExchangeOperation<detail::RedisBufferExchangeResult>;
+    template class detail::BasicRedisExchangeOperation<detail::RedisExchangeTraits<detail::RedisBufferExchangeResult>>;
+    template class detail::BasicRedisConnectOperation<detail::RedisConnectTraits>;
 
 #ifdef GALAY_SSL_FEATURE_ENABLED
     namespace detail
@@ -1598,280 +1599,43 @@ namespace galay::redis
             }
         }
 
-        // ==================== RedissExchangeOperationT ====================
+        // ==================== RedissExchangeTraitsBase ====================
 
-        template<typename ResultT>
-        RedissExchangeOperationT<ResultT>::RedissExchangeOperationT(
-            StateMachineOp op,
-            RedissClientImpl* impl,
-            std::chrono::milliseconds send_timeout,
-            std::chrono::milliseconds recv_timeout,
-            bool has_send_payload) noexcept
-            : m_op(std::move(op))
-            , m_impl(impl)
-            , m_send_timeout(send_timeout)
-            , m_recv_timeout(recv_timeout)
-            , m_has_send_payload(has_send_payload)
-            , m_use_config_timeout(send_timeout >= std::chrono::milliseconds(0) ||
-                                   recv_timeout >= std::chrono::milliseconds(0))
+        bool RedissExchangeTraitsBase::is_send_phase_impl(const HookState& state) noexcept
         {
+            return state.has_send_payload &&
+                   (state.impl == nullptr || state.impl->active_exchange_in_send);
         }
 
-        template<typename ResultT>
-        RedissExchangeOperationT<ResultT>::RedissExchangeOperationT(
-            RedissExchangeOperationT&& other) noexcept
-            : m_op([&other]() noexcept -> StateMachineOp&& {
-                  if (other.m_using_config_inline_timer) {
-                      other.m_op.cancel_bound_timeout_timer();
-                      other.m_config_inline_timer.cancel_on_owner();
-                      other.m_using_config_inline_timer = false;
-                  }
-                  return std::move(other.m_op);
-              }())
-            , m_impl(std::exchange(other.m_impl, nullptr))
-            , m_config_fallback_timer(std::move(other.m_config_fallback_timer))
-            , m_config_scheduler(std::exchange(other.m_config_scheduler, nullptr))
-            , m_config_waiter_state(std::exchange(other.m_config_waiter_state, nullptr))
-            , m_send_timeout(other.m_send_timeout)
-            , m_recv_timeout(other.m_recv_timeout)
-            , m_has_send_payload(other.m_has_send_payload)
-            , m_use_config_timeout(std::exchange(other.m_use_config_timeout, false))
-            , m_using_config_inline_timer(false)
+        void RedissExchangeTraitsBase::set_phase_hook_impl(
+            HookState& state,
+            ExchangePhaseTimerHook hook) noexcept
         {
-            if (m_impl != nullptr && m_impl->active_phase_timer_hook.ctx == &other) {
-                m_impl->active_phase_timer_hook.ctx = this;
-            }
-            if (m_config_fallback_timer != nullptr) {
-                m_op.bind_timeout_timer(m_config_fallback_timer.get());
+            if (state.impl != nullptr) {
+                state.impl->active_phase_timer_hook = hook;
             }
         }
 
-        template<typename ResultT>
-        RedissExchangeOperationT<ResultT>& RedissExchangeOperationT<ResultT>::operator=(
-            RedissExchangeOperationT&& other) noexcept
+        void RedissExchangeTraitsBase::rebind_phase_hook_impl(
+            HookState& state,
+            const void* old_ctx,
+            void* new_ctx) noexcept
         {
-            if (this != &other) {
-                cancel_config_timer();
-                m_op.cancel_bound_timeout_timer();
-                if (other.m_using_config_inline_timer) {
-                    other.m_op.cancel_bound_timeout_timer();
-                    other.m_config_inline_timer.cancel_on_owner();
-                    other.m_using_config_inline_timer = false;
-                }
-                m_op = std::move(other.m_op);
-                m_impl = std::exchange(other.m_impl, nullptr);
-                m_config_fallback_timer = std::move(other.m_config_fallback_timer);
-                m_config_scheduler = std::exchange(other.m_config_scheduler, nullptr);
-                m_config_waiter_state = std::exchange(other.m_config_waiter_state, nullptr);
-                m_send_timeout = other.m_send_timeout;
-                m_recv_timeout = other.m_recv_timeout;
-                m_has_send_payload = other.m_has_send_payload;
-                m_use_config_timeout = std::exchange(other.m_use_config_timeout, false);
-                m_using_config_inline_timer = false;
-                if (m_impl != nullptr && m_impl->active_phase_timer_hook.ctx == &other) {
-                    m_impl->active_phase_timer_hook.ctx = this;
-                }
-                if (m_config_fallback_timer != nullptr) {
-                    m_op.bind_timeout_timer(m_config_fallback_timer.get());
-                }
-            }
-            return *this;
-        }
-
-        template<typename ResultT>
-        RedissExchangeOperationT<ResultT>::~RedissExchangeOperationT() noexcept
-        {
-            cancel_config_timer();
-            m_op.cancel_bound_timeout_timer();
-        }
-
-        template<typename ResultT>
-        void RedissExchangeOperationT<ResultT>::cancel_config_timer() noexcept
-        {
-            detach_impl_hook();
-            if (m_using_config_inline_timer) {
-                m_using_config_inline_timer = false;
-                m_config_inline_timer.cancel_on_owner();
-            }
-            if (m_config_fallback_timer != nullptr) {
-                m_config_fallback_timer->clear_waker();
-                m_config_fallback_timer->cancel();
-                m_config_fallback_timer.reset();
+            if (state.impl != nullptr && state.impl->active_phase_timer_hook.ctx == old_ctx) {
+                state.impl->active_phase_timer_hook.ctx = new_ctx;
             }
         }
 
-        template<typename ResultT>
-        void RedissExchangeOperationT<ResultT>::detach_impl_hook() noexcept
+        void RedissExchangeTraitsBase::detach_phase_hook_impl(
+            HookState& state,
+            const void* self) noexcept
         {
-            if (m_impl != nullptr && m_impl->active_phase_timer_hook.ctx == this) {
-                m_impl->active_phase_timer_hook = {};
+            if (state.impl != nullptr && state.impl->active_phase_timer_hook.ctx == self) {
+                state.impl->active_phase_timer_hook = {};
             }
         }
 
-        template<typename ResultT>
-        void RedissExchangeOperationT<ResultT>::on_enter_recv_trampoline(void* ctx) noexcept
-        {
-            if (ctx != nullptr) {
-                static_cast<RedissExchangeOperationT<ResultT>*>(ctx)->on_enter_recv_phase();
-            }
-        }
-
-        template<typename ResultT>
-        bool RedissExchangeOperationT<ResultT>::arm_phase_timeout_on_owner(std::chrono::milliseconds duration)
-        {
-            const auto effective = duration > std::chrono::milliseconds(0)
-                ? duration
-                : std::chrono::milliseconds(1);
-            m_config_inline_timer.arm_on_owner(effective, m_config_waiter_state);
-            m_op.bind_inline_timeout_timer(&m_config_inline_timer);
-            const bool added = m_config_scheduler->add_raw_timer(&m_config_inline_timer);
-            m_config_inline_timer.finish_arming();
-            if (!added || m_config_inline_timer.timed_out()) {
-                m_op.cancel_bound_timeout_timer();
-                m_config_inline_timer.cancel_on_owner();
-                m_using_config_inline_timer = false;
-                return false;
-            }
-            m_using_config_inline_timer = true;
-            return true;
-        }
-
-        template<typename ResultT>
-        void RedissExchangeOperationT<ResultT>::on_enter_recv_phase() noexcept
-        {
-            if (!m_use_config_timeout ||
-                m_config_scheduler == nullptr ||
-                m_config_scheduler->type() != galay::kernel::kIOScheduler ||
-                galay::kernel::detail::current_scheduler() != m_config_scheduler) {
-                return;
-            }
-
-            if (m_using_config_inline_timer) {
-                m_op.cancel_bound_timeout_timer();
-                m_config_inline_timer.cancel_on_owner();
-                m_using_config_inline_timer = false;
-            }
-
-            if (m_recv_timeout >= std::chrono::milliseconds(0)) {
-                const auto effective = m_recv_timeout > std::chrono::milliseconds(0)
-                    ? m_recv_timeout
-                    : std::chrono::milliseconds(1);
-                m_config_inline_timer.arm_on_owner(effective, m_config_waiter_state);
-                m_op.bind_inline_timeout_timer(&m_config_inline_timer);
-                const bool added = m_config_scheduler->add_raw_timer(&m_config_inline_timer);
-                m_config_inline_timer.finish_arming();
-                if (added) {
-                    m_using_config_inline_timer = true;
-                } else {
-                    m_op.cancel_bound_timeout_timer();
-                    m_config_inline_timer.cancel_on_owner();
-                }
-            }
-        }
-
-        template<typename ResultT>
-        bool RedissExchangeOperationT<ResultT>::arm_initial_config_timeout(
-            galay::kernel::Scheduler* scheduler,
-            galay::kernel::TaskState* waiter_state,
-            galay::kernel::Waker fallback_waker)
-        {
-            if (scheduler == nullptr) {
-                if (owns_io_registration()) {
-                    m_op.mark_timeout();
-                }
-                return false;
-            }
-
-            m_config_scheduler = scheduler;
-            m_config_waiter_state = waiter_state;
-            const bool in_send =
-                m_has_send_payload && (m_impl == nullptr || m_impl->active_exchange_in_send);
-            const std::chrono::milliseconds initial_duration =
-                in_send ? m_send_timeout : m_recv_timeout;
-
-            if (scheduler->type() == galay::kernel::kIOScheduler &&
-                galay::kernel::detail::current_scheduler() == scheduler) {
-                if (in_send && m_impl != nullptr) {
-                    m_impl->active_phase_timer_hook =
-                        ExchangePhaseTimerHook{&on_enter_recv_trampoline, this};
-                }
-                if (initial_duration < std::chrono::milliseconds(0)) {
-                    return true;
-                }
-                if (initial_duration == std::chrono::milliseconds(0) ||
-                    !arm_phase_timeout_on_owner(initial_duration)) {
-                    detach_impl_hook();
-                    if (owns_io_registration()) {
-                        if (auto* ctrl = io_registration_controller(); ctrl != nullptr) {
-                            const uint8_t mask = owned_io_slot_mask();
-                            if (mask != 0) {
-                                (void)galay::kernel::detail::remove_timed_out_io_registration(
-                                    scheduler, ctrl, mask);
-                            }
-                        }
-                        m_op.mark_timeout();
-                    }
-                    return false;
-                }
-                return true;
-            }
-
-            const std::chrono::milliseconds fallback_duration =
-                initial_duration >= std::chrono::milliseconds(0) ? initial_duration : m_recv_timeout;
-            if (fallback_duration < std::chrono::milliseconds(0)) {
-                return true;
-            }
-            m_config_fallback_timer = galay::kernel::TimeoutTimer::create(fallback_duration);
-            m_config_fallback_timer->set_waker(std::move(fallback_waker));
-            m_op.bind_timeout_timer(m_config_fallback_timer.get());
-            if (!scheduler->add_timer(m_config_fallback_timer)) {
-                m_config_fallback_timer->timeout_now();
-            }
-            return m_config_fallback_timer->arm_waker();
-        }
-
-        template<typename ResultT>
-        typename RedissExchangeOperationT<ResultT>::result_type
-        RedissExchangeOperationT<ResultT>::await_resume()
-        {
-            detach_impl_hook();
-            if (m_using_config_inline_timer) {
-                m_using_config_inline_timer = false;
-                const bool timed_out = m_config_inline_timer.timed_out();
-                m_config_inline_timer.cancel_on_owner();
-                if (timed_out && owns_io_registration()) {
-                    if (auto* ctrl = io_registration_controller(); ctrl != nullptr) {
-                        const uint8_t mask = owned_io_slot_mask();
-                        if (mask != 0) {
-                            (void)galay::kernel::detail::remove_timed_out_io_registration(
-                                m_config_scheduler, ctrl, mask);
-                        }
-                    }
-                    m_op.mark_timeout();
-                }
-                return m_op.await_resume();
-            }
-
-            if (auto timer = std::move(m_config_fallback_timer)) {
-                const bool timed_out = timer->timeouted();
-                timer->clear_waker();
-                if (timed_out && owns_io_registration()) {
-                    if (auto* ctrl = io_registration_controller(); ctrl != nullptr) {
-                        const uint8_t mask = owned_io_slot_mask();
-                        if (mask != 0) {
-                            (void)galay::kernel::detail::remove_timed_out_io_registration(
-                                m_config_scheduler, ctrl, mask);
-                        }
-                    }
-                    m_op.mark_timeout();
-                }
-                timer->cancel();
-            }
-
-            return m_op.await_resume();
-        }
-
-        // ==================== RedissConnectOperation ====================
+        // ==================== RedissConnectTraits ====================
 
         RedissConnectOperation::StateMachineOp build_resolved_rediss_connect_sm(
             RedissClientImpl* impl,
@@ -1899,279 +1663,25 @@ namespace galay::redis
                 .build();
         }
 
-        RedissConnectOperation::RedissConnectOperation(StateMachineOp op) noexcept
-            : m_op(std::move(op))
+        void RedissConnectTraits::on_cold_dns_error(ColdDnsParams& params) noexcept
         {
-        }
-
-        RedissConnectOperation::RedissConnectOperation(RedisVoidResult ready_result) noexcept
-            : m_ready_result(std::move(ready_result))
-        {
-        }
-
-        RedissConnectOperation::RedissConnectOperation(
-            std::unique_ptr<ColdDnsParams> cold_params) noexcept
-            : m_cold_params(std::move(cold_params))
-        {
-        }
-
-        RedissConnectOperation::RedissConnectOperation(RedissConnectOperation&& other) noexcept
-            : galay::kernel::TimeoutTimerBinding(std::move(other))
-            , m_op(std::move(other.m_op))
-            , m_ready_result(std::move(other.m_ready_result))
-            , m_cold_params(std::move(other.m_cold_params))
-            , m_cold_live_token(std::move(other.m_cold_live_token))
-            , m_cold_waker(std::move(other.m_cold_waker))
-            , m_caller_handle_addr(std::exchange(other.m_caller_handle_addr, nullptr))
-            , m_suspend_op_fn(std::exchange(other.m_suspend_op_fn, nullptr))
-            , m_observed_inline_timer(std::exchange(other.m_observed_inline_timer, nullptr))
-            , m_observed_raw_timer(std::exchange(other.m_observed_raw_timer, nullptr))
-        {
-        }
-
-        RedissConnectOperation&
-        RedissConnectOperation::operator=(RedissConnectOperation&& other) noexcept
-        {
-            if (this != &other) {
-                cancel_cold_dns_token();
-                galay::kernel::TimeoutTimerBinding::operator=(std::move(other));
-                m_op = std::move(other.m_op);
-                m_ready_result = std::move(other.m_ready_result);
-                m_cold_params = std::move(other.m_cold_params);
-                m_cold_live_token = std::move(other.m_cold_live_token);
-                m_cold_waker = std::move(other.m_cold_waker);
-                m_caller_handle_addr = std::exchange(other.m_caller_handle_addr, nullptr);
-                m_suspend_op_fn = std::exchange(other.m_suspend_op_fn, nullptr);
-                m_observed_inline_timer = std::exchange(other.m_observed_inline_timer, nullptr);
-                m_observed_raw_timer = std::exchange(other.m_observed_raw_timer, nullptr);
-            }
-            return *this;
-        }
-
-        RedissConnectOperation::~RedissConnectOperation()
-        {
-            cancel_cold_dns_token();
-        }
-
-        void RedissConnectOperation::cancel_cold_dns_token() noexcept
-        {
-            if (m_cold_live_token) {
-                m_cold_live_token->store(false, std::memory_order_release);
-                m_cold_live_token.reset();
+            if (params.impl != nullptr) {
+                params.impl->is_closed = true;
+                params.impl->reset_protocol_state();
             }
         }
 
-        bool RedissConnectOperation::await_ready()
+        RedissConnectTraits::StateMachineOp RedissConnectTraits::build_resolved_sm(
+            ColdDnsParams& params,
+            const galay::kernel::Host& resolved_host)
         {
-            if (m_op.has_value()) {
-                return m_op->await_ready();
-            }
-            if (m_ready_result.has_value()) {
-                return true;
-            }
-            if (m_cold_params != nullptr && m_cold_params->impl != nullptr) {
-                std::expected<galay::kernel::Host, IOError> fast_host{
-                    std::unexpected(IOError(galay::kernel::kNotReady, 0))};
-                if (galay::kernel::detail::try_resolve_host_fast(
-                        m_cold_params->host,
-                        static_cast<uint16_t>(m_cold_params->port),
-                        IPType::AUTO,
-                        fast_host)) {
-                    auto params = std::move(m_cold_params);
-                    if (!fast_host || !fast_host->valid()) {
-                        params->impl->is_closed = true;
-                        params->impl->reset_protocol_state();
-                        m_ready_result = std::unexpected(
-                            RedisError(RedisErrorType::kHostInvalid,
-                                       "Failed to resolve redis host: " + params->host));
-                        return true;
-                    }
-                    auto& built = m_op.emplace(build_resolved_rediss_connect_sm(
-                        params->impl,
-                        *fast_host,
-                        std::move(params->host),
-                        params->port,
-                        std::move(params->options),
-                        params->server_name));
-                    return built.await_ready();
-                }
-            }
-            return false;
-        }
-
-        bool RedissConnectOperation::start_cold_dns(galay::kernel::Waker waker,
-                                                    void* handle_addr,
-                                                    SuspendOpFn suspend_fn)
-        {
-            if (!m_cold_params || !m_cold_params->impl) {
-                m_ready_result = std::unexpected(
-                    RedisError(RedisErrorType::kInternal, "Invalid cold DNS TLS connect state"));
-                return false;
-            }
-
-            auto* scheduler = waker.get_scheduler();
-            if (scheduler == nullptr || scheduler->type() != galay::kernel::kIOScheduler) {
-                m_cold_params->impl->is_closed = true;
-                m_ready_result = std::unexpected(
-                    RedisError(RedisErrorType::kInternal, "Rediss connect requires an IOScheduler"));
-                return false;
-            }
-
-            auto live_token = std::shared_ptr<std::atomic<bool>>(
-                new (std::nothrow) std::atomic<bool>(true));
-            if (!live_token) {
-                m_cold_params->impl->is_closed = true;
-                m_ready_result = std::unexpected(
-                    RedisError(RedisErrorType::kInternal, "Out of memory starting async DNS"));
-                return false;
-            }
-
-            m_cold_live_token = live_token;
-            m_cold_waker = std::move(waker);
-            m_caller_handle_addr = handle_addr;
-            m_suspend_op_fn = suspend_fn;
-
-            auto* io_scheduler = static_cast<IOScheduler*>(scheduler);
-            const std::string host_copy = m_cold_params->host;
-            const uint16_t port_copy = static_cast<uint16_t>(m_cold_params->port);
-
-            if (!schedule_cold_dns_lookup(io_scheduler, host_copy, port_copy, live_token, this)) {
-                cancel_cold_dns_token();
-                m_cold_params->impl->is_closed = true;
-                m_ready_result = std::unexpected(
-                    RedisError(RedisErrorType::kConnection, "Failed to schedule async DNS resolution"));
-                return false;
-            }
-            return true;
-        }
-
-        void RedissConnectOperation::on_cold_dns_resolved(
-            std::expected<galay::kernel::Host, IOError> resolved) noexcept
-        {
-            cancel_cold_dns_token();
-            auto params = std::move(m_cold_params);
-            if (!params || !params->impl) {
-                return;
-            }
-
-            if ((m_observed_inline_timer != nullptr && m_observed_inline_timer->timed_out()) ||
-                (m_observed_raw_timer != nullptr && m_observed_raw_timer->timeouted())) {
-                params->impl->is_closed = true;
-                params->impl->reset_protocol_state();
-                m_ready_result = std::unexpected(
-                    RedisError(RedisErrorType::kTimeout, "Rediss connect timed out"));
-                return;
-            }
-
-            if (!resolved || !resolved->valid()) {
-                params->impl->is_closed = true;
-                params->impl->reset_protocol_state();
-                m_ready_result = std::unexpected(
-                    RedisError(RedisErrorType::kHostInvalid,
-                               "Failed to resolve redis host: " + params->host));
-                cancel_bound_timeout_timer();
-                m_cold_waker.wake_up();
-                return;
-            }
-
-            auto& built = m_op.emplace(build_resolved_rediss_connect_sm(
-                params->impl,
-                *resolved,
-                std::move(params->host),
-                params->port,
-                std::move(params->options),
-                params->server_name));
-            this->forward_bound_timeout_timer(built);
-            m_observed_inline_timer = nullptr;
-            m_observed_raw_timer = nullptr;
-
-            const bool suspended = m_suspend_op_fn != nullptr &&
-                                   m_suspend_op_fn(built, m_caller_handle_addr);
-            if (!suspended) {
-                built.cancel_bound_timeout_timer();
-                m_cold_waker.wake_up();
-            }
-        }
-
-        RedissConnectOperation::result_type RedissConnectOperation::await_resume()
-        {
-            cancel_cold_dns_token();
-            cancel_bound_timeout_timer();
-            if (m_op.has_value()) {
-                return m_op->await_resume();
-            }
-            if (m_ready_result.has_value()) {
-                return std::move(*m_ready_result);
-            }
-            return std::unexpected(
-                RedisError(RedisErrorType::kInternal, "Rediss connect completed without result"));
-        }
-
-        void RedissConnectOperation::mark_timeout()
-        {
-            cancel_cold_dns_token();
-            if (m_op.has_value()) {
-                m_op->mark_timeout();
-                return;
-            }
-            if (m_cold_params && m_cold_params->impl) {
-                m_cold_params->impl->is_closed = true;
-                m_cold_params->impl->reset_protocol_state();
-                m_cold_params.reset();
-            }
-            m_ready_result = std::unexpected(
-                RedisError(RedisErrorType::kTimeout, "Rediss connect timed out"));
-        }
-
-        bool RedissConnectOperation::owns_io_registration() noexcept
-        {
-            if (m_op.has_value()) {
-                return galay::kernel::detail::awaitable_still_owns_io_registration(*m_op);
-            }
-            return !m_ready_result.has_value();
-        }
-
-        galay::kernel::IOController* RedissConnectOperation::io_registration_controller() noexcept
-        {
-            return m_op.has_value() ? m_op->io_registration_controller() : nullptr;
-        }
-
-        uint8_t RedissConnectOperation::owned_io_slot_mask() noexcept
-        {
-            return m_op.has_value() ? m_op->owned_io_slot_mask() : uint8_t{0};
-        }
-
-        void RedissConnectOperation::bind_timeout_timer(galay::kernel::TimeoutTimer* timer) noexcept
-        {
-            if (m_op.has_value()) {
-                m_op->bind_timeout_timer(timer);
-                return;
-            }
-            m_observed_raw_timer = timer;
-            m_observed_inline_timer = nullptr;
-            galay::kernel::TimeoutTimerBinding::bind_timeout_timer(timer);
-        }
-
-        void RedissConnectOperation::bind_inline_timeout_timer(
-            galay::kernel::InlineIoTimeoutTimer* timer) noexcept
-        {
-            if (m_op.has_value()) {
-                m_op->bind_inline_timeout_timer(timer);
-                return;
-            }
-            m_observed_inline_timer = timer;
-            m_observed_raw_timer = nullptr;
-            galay::kernel::TimeoutTimerBinding::bind_inline_timeout_timer(timer);
-        }
-
-        void RedissConnectOperation::cancel_bound_timeout_timer() noexcept
-        {
-            m_observed_inline_timer = nullptr;
-            m_observed_raw_timer = nullptr;
-            if (m_op.has_value()) {
-                m_op->cancel_bound_timeout_timer();
-            }
-            galay::kernel::TimeoutTimerBinding::cancel_bound_timeout_timer();
+            return build_resolved_rediss_connect_sm(
+                params.impl,
+                resolved_host,
+                std::move(params.host),
+                params.port,
+                std::move(params.options),
+                params.server_name);
         }
 
         template<typename ResultT>
@@ -2220,10 +1730,9 @@ namespace galay::redis
                           .build();
             return RedissExchangeOperationT<ResultT>(
                 std::move(sm),
-                impl,
                 recv_only ? std::chrono::milliseconds(-1) : impl->config.send_timeout,
                 impl->config.recv_timeout,
-                has_send_payload);
+                RedissExchangeHookState{impl, has_send_payload});
         }
 
         RedissConnectOperation build_rediss_connect(RedissClientImpl* impl,
@@ -2515,10 +2024,11 @@ namespace galay::redis
 
     template struct detail::RedissExchangeSharedStateT<detail::RedissCommandResult>;
     template struct detail::RedissExchangeMachineT<detail::RedissCommandResult>;
-    template class detail::RedissExchangeOperationT<detail::RedissCommandResult>;
+    template class detail::BasicRedisExchangeOperation<detail::RedissExchangeTraits<detail::RedissCommandResult>>;
     template struct detail::RedissExchangeSharedStateT<detail::RedisBufferExchangeResult>;
     template struct detail::RedissExchangeMachineT<detail::RedisBufferExchangeResult>;
-    template class detail::RedissExchangeOperationT<detail::RedisBufferExchangeResult>;
+    template class detail::BasicRedisExchangeOperation<detail::RedissExchangeTraits<detail::RedisBufferExchangeResult>>;
+    template class detail::BasicRedisConnectOperation<detail::RedissConnectTraits>;
 
     void RedissClient::set_push_handler(std::function<void(RedisValue)> handler)
     {

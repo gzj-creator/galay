@@ -441,7 +441,7 @@ namespace galay::redis
         ~RedisClient() = default;
 
     private:
-        friend class detail::RedisConnectOperation;
+        friend struct detail::RedisConnectTraits;
         friend class galay::kernel::detail::CrossSchedulerCloseAwaitable<RedisClient>;
 
         enum class ConnectionState : uint8_t { kIdle, kConnected, kClosed };

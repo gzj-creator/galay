@@ -49,13 +49,6 @@ inline int64_t add_ns_saturated(int64_t base, int64_t delta) noexcept
     return base + delta;
 }
 
-struct TransparentStringHash {
-    using is_transparent = void;
-    size_t operator()(std::string_view sv) const noexcept {
-        return std::hash<std::string_view>{}(sv);
-    }
-};
-
 struct WorkerStaticCacheBucket {
     std::weak_ptr<std::atomic<bool>> alive_token;
     H2StaticFileCache::BoundedLruMap<std::shared_ptr<const H2StaticFileCache::Entry>> request_path_cache;
