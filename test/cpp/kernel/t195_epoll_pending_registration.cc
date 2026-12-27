@@ -12,9 +12,15 @@
 
 #ifdef USE_EPOLL
 #include <galay/cpp/galay-kernel/core/awaitable.h>
+#include <galay/cpp/galay-kernel/core/epoll_scheduler.h>
+#include <galay/cpp/galay-kernel/core/task.h>
+#include <chrono>
 #include <fcntl.h>
+#include <memory>
 #include <sys/socket.h>
+#include <thread>
 #include <unistd.h>
+#include <vector>
 
 using namespace galay::kernel;
 
@@ -251,6 +257,142 @@ void failed_epollet_pending_change_is_erased_and_does_not_block_following_fds(Ep
     require(::close(reg_fd) == 0, "close regular file fd");
 }
 
+struct BatchRecvSlot {
+    explicit BatchRecvSlot(int fd)
+        : controller(GHandle{.fd = fd}) {}
+
+    IOController controller;
+    std::atomic<int> resume_count{0};
+    std::atomic<bool> done{false};
+    std::atomic<bool> is_error{false};
+    std::atomic<int> value{0};
+    std::atomic<char> received_byte{0};
+};
+
+Task<void> batch_recv_task(BatchRecvSlot* slot, bool skip_optimistic)
+{
+    char byte = 0;
+    RecvAwaitable awaitable(&slot->controller, &byte, 1);
+    if (skip_optimistic) {
+        awaitable.m_optimistic_tried = true;
+    }
+    auto result = co_await awaitable;
+    slot->resume_count.fetch_add(1, std::memory_order_acq_rel);
+    if (result) {
+        slot->received_byte.store(byte, std::memory_order_release);
+        slot->value.store(static_cast<int>(result.value()), std::memory_order_release);
+    } else {
+        slot->is_error.store(true, std::memory_order_release);
+    }
+    slot->done.store(true, std::memory_order_release);
+}
+
+Task<void> launch_batch_recvs(EpollScheduler* scheduler,
+                              std::vector<std::unique_ptr<BatchRecvSlot>>* slots,
+                              size_t bad_index,
+                              std::atomic<bool>* launched)
+{
+    for (size_t i = 0; i < slots->size(); ++i) {
+        require(schedule_task(*scheduler, batch_recv_task((*slots)[i].get(), i == bad_index)),
+                "schedule batch recv task");
+    }
+    launched->store(true, std::memory_order_release);
+    co_return;
+}
+
+bool wait_until_predicate(auto&& predicate,
+                          std::chrono::milliseconds timeout = std::chrono::milliseconds(1000))
+{
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (predicate()) {
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    return predicate();
+}
+
+void batch_threshold_flush_error_is_isolated(size_t bad_index)
+{
+    // R5-01 回归：单轮内连续挂起 32 个 recv 触发 BATCH_THRESHOLD 内联 flush，
+    // 第 32 条自身失败（EBADF）时不得空指针解引用或双重恢复；
+    // 第 1 条失败时不得连带误杀健康的第 32 条。
+    constexpr size_t kBatchCount = 32;
+    struct Pair {
+        int fds[2] = {-1, -1};
+        bool closed = false;
+    };
+    std::vector<Pair> pairs(kBatchCount);
+    for (size_t i = 0; i < kBatchCount; ++i) {
+        require(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, pairs[i].fds) == 0,
+                "create batch socket pair");
+    }
+
+    EpollScheduler scheduler;
+    require(scheduler.start().has_value(), "start epoll scheduler for batch threshold test");
+
+    // 在 scheduler.start() 分配完内部 epoll/eventfd 且创建完所有 socketpair 后再关闭目标槽位，
+    // 防止内核把刚释放的 bad_fd 复用给 epoll/eventfd。
+    const int bad_fd = pairs[bad_index].fds[0];
+    require(::close(pairs[bad_index].fds[0]) == 0 && ::close(pairs[bad_index].fds[1]) == 0,
+            "close bad slot socket pair");
+    pairs[bad_index].closed = true;
+
+    std::vector<std::unique_ptr<BatchRecvSlot>> slots;
+    slots.reserve(kBatchCount);
+    for (size_t i = 0; i < kBatchCount; ++i) {
+        slots.push_back(std::make_unique<BatchRecvSlot>(i == bad_index ? bad_fd : pairs[i].fds[0]));
+    }
+
+    std::atomic<bool> launched{false};
+    require(schedule_task(scheduler, launch_batch_recvs(&scheduler, &slots, bad_index, &launched)),
+            "schedule batch launcher");
+    require(wait_until_predicate([&]() {
+                return launched.load(std::memory_order_acquire) &&
+                       slots[bad_index]->done.load(std::memory_order_acquire);
+            }),
+            "bad slot converges after batch threshold flush");
+    require(slots[bad_index]->is_error.load(std::memory_order_acquire) &&
+                slots[bad_index]->resume_count.load(std::memory_order_acquire) == 1,
+            "bad slot receives IOError and resumes exactly once");
+
+    for (size_t i = 0; i < kBatchCount; ++i) {
+        if (i == bad_index) {
+            continue;
+        }
+        require(!slots[i]->done.load(std::memory_order_acquire),
+                "healthy slot stays parked after batch flush");
+        const char marker = static_cast<char>('a' + (i % 26));
+        require(::send(pairs[i].fds[1], &marker, 1, 0) == 1, "send marker to healthy slot");
+    }
+
+    for (size_t i = 0; i < kBatchCount; ++i) {
+        if (i == bad_index) {
+            continue;
+        }
+        require(wait_until_predicate([&]() {
+                    return slots[i]->done.load(std::memory_order_acquire);
+                }),
+                "healthy slot completes recv after peer send");
+        const char expected = static_cast<char>('a' + (i % 26));
+        require(!slots[i]->is_error.load(std::memory_order_acquire) &&
+                    slots[i]->resume_count.load(std::memory_order_acquire) == 1 &&
+                    slots[i]->value.load(std::memory_order_acquire) == 1 &&
+                    slots[i]->received_byte.load(std::memory_order_acquire) == expected,
+                "healthy slot receives expected peer data");
+    }
+
+    scheduler.stop();
+    for (auto& pair : pairs) {
+        if (!pair.closed) {
+            require(::close(pair.fds[0]) == 0 && ::close(pair.fds[1]) == 0,
+                    "close healthy batch socket pair");
+            pair.closed = true;
+        }
+    }
+}
+
 } // namespace
 #endif
 
@@ -268,6 +410,8 @@ int main()
     require(last_error.load() == 0, "reactor reports no backend errors");
     failed_epollet_pending_change_is_erased_and_does_not_block_following_fds(reactor);
     require(last_error.load() != 0, "failed epoll_ctl records backend error");
+    batch_threshold_flush_error_is_isolated(31);
+    batch_threshold_flush_error_is_isolated(0);
     require(std::puts("epoll pending registration PASS") >= 0, "print test result");
 #else
     if (std::puts("epoll pending registration SKIP (requires epoll)") < 0) {

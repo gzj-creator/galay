@@ -417,20 +417,6 @@ using TransportClock = std::chrono::steady_clock;
     return std::chrono::ceil<std::chrono::milliseconds>(deadline - now);
 }
 
-template <typename Res>
-[[nodiscard]] std::optional<std::string> unwrap_void_expected_error(const Res& res) {
-    if (!res.has_value()) {
-        return std::string(res.error().message());
-    }
-    using ValueType = typename std::remove_cvref_t<Res>::value_type;
-    if constexpr (!std::is_void_v<ValueType>) {
-        if (!res.value().has_value()) {
-            return std::string(res.value().error().message());
-        }
-    }
-    return std::nullopt;
-}
-
 struct ParsedOtlpEndpoint {
     std::string host;
     std::string path;
@@ -664,19 +650,6 @@ private:
                               "close tcp socket on {} failed: {}",
                               stage,
                               close_res.error().message());
-        }
-        co_return;
-    }
-
-    template <typename ClientT>
-    static galay::kernel::Task<void>
-    close_http_client_logged(ClientT& client, std::string_view stage) {
-        auto close_res = co_await client.close();
-        if (auto err = unwrap_void_expected_error(close_res); err.has_value()) {
-            TRACING_LOG_DEBUG("[otlp_http]",
-                              "close http client on {} skipped: {}",
-                              stage,
-                              *err);
         }
         co_return;
     }

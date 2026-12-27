@@ -46,10 +46,6 @@ public:
         return last_owner;
     }
 
-    bool is_active() const noexcept {
-        return (m_owner_and_inflight.load(std::memory_order_acquire) >> 32) > 0;
-    }
-
     bool has_pending() const noexcept {
         return m_enqueue_pos.load(std::memory_order_acquire) !=
                m_dequeue_pos_hint.load(std::memory_order_acquire);

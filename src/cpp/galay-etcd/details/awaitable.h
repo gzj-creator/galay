@@ -223,7 +223,6 @@ public:
         if (m_already_closed) {
             return false;
         }
-        m_initiated = true;
         m_client->reset_last_operation();
         m_client->disable_watch_callbacks();
 
@@ -263,7 +262,6 @@ private:
     std::shared_ptr<EtcdWatchDrainState> m_drain_state;
     std::optional<DrainWaitAwaitable> m_drain_await;
     bool m_already_closed = false;
-    bool m_initiated = false;
 };
 
 /**

@@ -13,9 +13,11 @@
 #include <chrono>
 #include <fcntl.h>
 #include <iostream>
+#include <memory>
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
+#include <vector>
 
 #ifdef USE_KQUEUE
 #include <galay/cpp/galay-kernel/core/kqueue_scheduler.h>
@@ -134,6 +136,200 @@ bool close_fd(int fd) {
     }
     std::cerr << "[T146] close failed for fd=" << fd << ", errno=" << errno << '\n';
     return false;
+}
+
+struct BatchRecvSlot {
+    explicit BatchRecvSlot(int fd)
+        : controller(GHandle{.fd = fd}) {}
+
+    IOController controller;
+    std::atomic<int> resume_count{0};
+    std::atomic<bool> done{false};
+    std::atomic<bool> is_error{false};
+    std::atomic<int> value{0};
+    std::atomic<uint32_t> sys_error{0};
+    std::atomic<char> received_byte{0};
+};
+
+Task<void> batch_recv_task(BatchRecvSlot* slot, bool skip_optimistic) {
+    char byte = 0;
+    RecvAwaitable awaitable(&slot->controller, &byte, 1);
+    if (skip_optimistic) {
+        awaitable.m_optimistic_tried = true;
+    }
+    auto result = co_await awaitable;
+    slot->resume_count.fetch_add(1, std::memory_order_acq_rel);
+    if (result) {
+        slot->received_byte.store(byte, std::memory_order_release);
+        slot->value.store(static_cast<int>(result.value()), std::memory_order_release);
+    } else {
+        slot->is_error.store(true, std::memory_order_release);
+        slot->sys_error.store(static_cast<uint32_t>(result.error().code() >> 32),
+                              std::memory_order_release);
+    }
+    slot->done.store(true, std::memory_order_release);
+}
+
+Task<void> launch_batch_recvs(KqueueScheduler* scheduler,
+                              std::vector<std::unique_ptr<BatchRecvSlot>>* slots,
+                              size_t bad_index,
+                              std::atomic<bool>* launched) {
+    for (size_t i = 0; i < slots->size(); ++i) {
+        if (!schedule_task(*scheduler, batch_recv_task((*slots)[i].get(), i == bad_index))) {
+            co_return;
+        }
+    }
+    launched->store(true, std::memory_order_release);
+    co_return;
+}
+
+bool verify_batch_threshold_flush_error(size_t bad_index, const char* case_name) {
+    constexpr size_t kBatchCount = 32;
+    struct Pair {
+        int fds[2] = {-1, -1};
+        bool closed = false;
+    };
+    std::vector<Pair> pairs(kBatchCount);
+    bool setup_ok = true;
+    for (size_t i = 0; i < kBatchCount; ++i) {
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, pairs[i].fds) != 0 ||
+            !set_non_blocking(pairs[i].fds[0]) ||
+            !set_non_blocking(pairs[i].fds[1])) {
+            std::cerr << "[T146] " << case_name << ": socketpair setup failed at " << i << '\n';
+            setup_ok = false;
+            break;
+        }
+    }
+
+    const auto cleanup_pairs = [&]() {
+        bool ok = true;
+        for (auto& pair : pairs) {
+            if (pair.closed) {
+                continue;
+            }
+            if (pair.fds[0] >= 0 && !close_fd(pair.fds[0])) {
+                ok = false;
+            }
+            if (pair.fds[1] >= 0 && !close_fd(pair.fds[1])) {
+                ok = false;
+            }
+            pair.closed = true;
+        }
+        return ok;
+    };
+
+    if (!setup_ok) {
+        (void)cleanup_pairs();
+        return false;
+    }
+
+    KqueueScheduler scheduler;
+    auto started = scheduler.start();
+    if (!started) {
+        std::cerr << "[T146] " << case_name << ": scheduler start failed: "
+                  << started.error().message() << '\n';
+        (void)cleanup_pairs();
+        return false;
+    }
+
+    // 在 scheduler.start() 分配完内部 fd 且创建完所有 socketpair 后再关闭目标槽位，
+    // 防止内核把刚释放的 bad_fd 复用给 kqueue fd 或其他 socket。
+    const int bad_fd = pairs[bad_index].fds[0];
+    if (!close_fd(pairs[bad_index].fds[0]) || !close_fd(pairs[bad_index].fds[1])) {
+        pairs[bad_index].closed = true;
+        scheduler.stop();
+        (void)cleanup_pairs();
+        return false;
+    }
+    pairs[bad_index].closed = true;
+
+    std::vector<std::unique_ptr<BatchRecvSlot>> slots;
+    slots.reserve(kBatchCount);
+    for (size_t i = 0; i < kBatchCount; ++i) {
+        slots.push_back(std::make_unique<BatchRecvSlot>(i == bad_index ? bad_fd : pairs[i].fds[0]));
+    }
+
+    bool ok = true;
+    std::atomic<bool> launched{false};
+    if (!schedule_task(scheduler, launch_batch_recvs(&scheduler, &slots, bad_index, &launched))) {
+        std::cerr << "[T146] " << case_name << ": failed to schedule launcher\n";
+        ok = false;
+    }
+    if (ok && !wait_until([&]() {
+            return launched.load(std::memory_order_acquire) &&
+                   slots[bad_index]->done.load(std::memory_order_acquire);
+        })) {
+        std::cerr << "[T146] " << case_name << ": bad slot did not complete\n";
+        ok = false;
+    }
+    if (ok && (!slots[bad_index]->is_error.load(std::memory_order_acquire) ||
+               slots[bad_index]->resume_count.load(std::memory_order_acquire) != 1 ||
+               slots[bad_index]->sys_error.load(std::memory_order_acquire) !=
+                   static_cast<uint32_t>(EBADF))) {
+        std::cerr << "[T146] " << case_name << ": bad slot mismatch: is_error="
+                  << slots[bad_index]->is_error.load()
+                  << " resumes=" << slots[bad_index]->resume_count.load()
+                  << " sys_err=" << slots[bad_index]->sys_error.load() << '\n';
+        ok = false;
+    }
+
+    // 确认健康槽位未被错误唤醒，且在写入对端数据后全部正常完成 recv。
+    if (ok) {
+        for (size_t i = 0; i < kBatchCount; ++i) {
+            if (i == bad_index) {
+                continue;
+            }
+            if (slots[i]->done.load(std::memory_order_acquire)) {
+                std::cerr << "[T146] " << case_name << ": healthy slot " << i
+                          << " completed prematurely with is_error=" << slots[i]->is_error.load()
+                          << '\n';
+                ok = false;
+                break;
+            }
+        }
+    }
+    if (ok) {
+        for (size_t i = 0; i < kBatchCount; ++i) {
+            if (i == bad_index) {
+                continue;
+            }
+            const char marker = static_cast<char>('A' + (i % 26));
+            if (!send_byte(pairs[i].fds[1], marker)) {
+                std::cerr << "[T146] " << case_name << ": send_byte failed for slot " << i << '\n';
+                ok = false;
+                break;
+            }
+        }
+    }
+    if (ok) {
+        for (size_t i = 0; i < kBatchCount; ++i) {
+            if (i == bad_index) {
+                continue;
+            }
+            if (!wait_until([&]() { return slots[i]->done.load(std::memory_order_acquire); })) {
+                std::cerr << "[T146] " << case_name << ": healthy slot " << i
+                          << " timed out waiting for data\n";
+                ok = false;
+                break;
+            }
+            const char expected = static_cast<char>('A' + (i % 26));
+            if (slots[i]->is_error.load(std::memory_order_acquire) ||
+                slots[i]->resume_count.load(std::memory_order_acquire) != 1 ||
+                slots[i]->value.load(std::memory_order_acquire) != 1 ||
+                slots[i]->received_byte.load(std::memory_order_acquire) != expected) {
+                std::cerr << "[T146] " << case_name << ": healthy slot " << i
+                          << " recv result mismatch\n";
+                ok = false;
+                break;
+            }
+        }
+    }
+
+    scheduler.stop();
+    if (!cleanup_pairs()) {
+        ok = false;
+    }
+    return ok;
 }
 
 }  // namespace
@@ -300,6 +496,14 @@ int main() {
     const bool third_closed = close_fd(repeat_fds[0]);
     const bool fourth_closed = close_fd(repeat_fds[1]);
     if (!first_closed || !second_closed || !third_closed || !fourth_closed) {
+        passed = false;
+    }
+
+    // R5-02 回归：第 32 条触发 BATCH_THRESHOLD 内联 flush 时，自身失败与前序失败均不得破坏单个调用方。
+    if (passed && !verify_batch_threshold_flush_error(31, "batch_32nd_self_fail")) {
+        passed = false;
+    }
+    if (passed && !verify_batch_threshold_flush_error(0, "batch_1st_fail_32nd_healthy")) {
         passed = false;
     }
 

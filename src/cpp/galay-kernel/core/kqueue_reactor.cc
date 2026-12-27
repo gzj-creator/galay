@@ -335,7 +335,9 @@ int KqueueReactor::update_simple_interest(IOController* controller,
     controller->m_simple_armed_mask = new_simple;
 
     if (m_pending_changes.size() >= BATCH_THRESHOLD) {
-        return flush_pending_changes();
+        // flush_pending_changes() 已逐条处理每个失败槽位的错误结果、解绑与唤醒；
+        // 不得把整批错误码返回给当前单个调用方的 await_suspend / process_event。
+        (void)flush_pending_changes();
     }
     return 0;
 }
@@ -1369,7 +1371,9 @@ int KqueueReactor::apply_sequence_interest(IOController* controller, uint8_t des
 
     controller->m_sequence_armed_mask = effective_desired;
     if (m_pending_changes.size() >= BATCH_THRESHOLD) {
-        return flush_pending_changes();
+        // flush_pending_changes() 已逐条处理每个失败槽位的错误结果、解绑与唤醒；
+        // 不得把整批错误码返回给当前单个调用方的 await_suspend / process_event。
+        (void)flush_pending_changes();
     }
     return 0;
 }

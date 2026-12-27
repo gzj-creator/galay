@@ -247,20 +247,6 @@ public:
             error_code.store(static_cast<uint8_t>(galay::tcp::TcpErrorCode::kNone), std::memory_order_relaxed);
         }
 
-        std::optional<galay::tcp::TcpPayload> take_next_rx() noexcept {
-            RxHeadLock lock(rx_head_busy);
-            if (closed.load(std::memory_order_acquire)) {
-                return std::nullopt;
-            }
-            if (rx_current.has_value()) {
-                auto out = std::move(rx_current);
-                rx_current.reset();
-                return out;
-            }
-            galay::tcp::TcpPayload next;
-            return rx_queue.try_dequeue(next) ? std::optional<galay::tcp::TcpPayload>(std::move(next)) : std::nullopt;
-        }
-
         bool try_consume_rx(char* dst, size_t max_len, size_t& out_total, bool& out_notify_consume) noexcept {
             static constexpr size_t kDetachBatch = 16;
             size_t total = 0;

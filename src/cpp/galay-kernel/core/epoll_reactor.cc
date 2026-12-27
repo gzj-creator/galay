@@ -325,7 +325,10 @@ int EpollReactor::apply_events(IOController* controller, uint32_t events, bool f
     }
 
     if (flush_at_threshold && m_pending_changes.size() >= BATCH_THRESHOLD) {
-        return flush_pending_changes();
+        // flush_pending_changes() 已逐条处理每个失败控制器的错误结果、解绑与唤醒；
+        // 返回整批 first_error 会导致自身失败时 m_controller 空指针解引用/双重恢复，
+        // 或前序失败连带误杀当前已成功注册的健康控制器。
+        (void)flush_pending_changes();
     }
     return 0;
 }
