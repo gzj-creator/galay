@@ -3692,6 +3692,7 @@ private:
         }
 
         push_stream_frame_if_needed(stream, std::move(frame));
+        try_retire_client_stream(stream);
     }
 
     void handle_data_frame(Http2Frame::uptr frame, uint32_t stream_id) {

@@ -991,7 +991,10 @@ int IOUringReactor::submit_multishot_accept(IOController* controller) {
 
 void IOUringReactor::stop_accepts() {
     m_accept_stopping = true;
-    // PERF: O(n) 优化 - 使用 unordered_map 迭代
+    std::vector<ResumeCapability> accept_resumes;
+    accept_resumes.reserve(m_accept_registrations.size());
+    std::vector<Waker> non_accept_wakers;
+    // 先全量解绑并清空登记表，再统一执行恢复，避免内联回调销毁同 reactor 上尚未遍历的其他监听器。
     for (auto& [state_key, registration] : m_accept_registrations) {
         auto* state = registration.state;
         if (state == nullptr) {
@@ -1002,16 +1005,23 @@ void IOUringReactor::stop_accepts() {
             (static_cast<uint32_t>(controller->m_type) & ACCEPT) == 0) {
             continue;
         }
-        // add_close() is the owner-side logical completion boundary. It
+        // close_controller_detached() is the owner-side logical completion boundary. It
         // invalidates generation before waking the task; late accept CQEs
         // close undelivered fds and retain the handle until terminal. Ring
         // cancellation/drain remain a separate physical-shutdown gate.
-        const int closed = add_close(controller);
+        const int closed = close_controller_detached(controller, accept_resumes, non_accept_wakers);
         if (closed < 0) {
             detail::store_backend_error(m_last_error_code, kDisconnectError, negative_ret_or_errno(closed));
         }
     }
     m_accept_registrations.clear();
+
+    for (auto& resume : accept_resumes) {
+        std::move(resume).resume();
+    }
+    for (auto& waker : non_accept_wakers) {
+        waker.wake_up();
+    }
 }
 
 void IOUringReactor::stop_non_accepts() {
@@ -1277,27 +1287,27 @@ void IOUringReactor::discard_pending_send(IOController* controller) noexcept {
     }
 }
 
-int IOUringReactor::add_close(IOController* controller) {
+int IOUringReactor::close_controller_detached(IOController* controller,
+                                              std::vector<ResumeCapability>& accept_resumes,
+                                              std::vector<Waker>& non_accept_wakers) {
     if (controller == nullptr || controller->m_handle == GHandle::invalid()) {
         return 0;
     }
 
     const int fd = controller->m_handle.fd;
 
-    std::optional<ResumeCapability> accept_resume;
     if ((static_cast<uint32_t>(controller->m_type) & ACCEPT) != 0) {
         if (auto* awaitable = controller->get_awaitable<AcceptAwaitable>();
             awaitable && awaitable->select_error(m_accept_stopping
                 ? CompletionReason::kRuntimeStopped : CompletionReason::kResourceClosed,
                 IOError(kClosed, 0))) {
             auto resume = detach_accept(*awaitable);
-            // 不使用 emplace 的可写别名；仅在资源记账完成后消费局部恢复权。
-            if (resume) { accept_resume.emplace(std::move(*resume)); }
+            // 仅在资源记账完成后由调用方统一消费恢复权。
+            if (resume) { accept_resumes.push_back(std::move(*resume)); }
             else { detail::store_backend_error(m_last_error_code, kNotReady, EINVAL); }
         }
     }
 
-    std::vector<Waker> non_accept_wakers;
     discard_pending_send(controller);
     detail::fail_parked_controller_awaitables(controller, non_accept_wakers);
 
@@ -1349,9 +1359,15 @@ int IOUringReactor::add_close(IOController* controller) {
     detail::clear_sequence_interest_mask(controller);
     controller->invalidate_sqe_requests();
     controller->m_handle = GHandle::invalid();
+    return result;
+}
 
-    if (accept_resume) {
-        std::move(*accept_resume).resume();
+int IOUringReactor::add_close(IOController* controller) {
+    std::vector<ResumeCapability> accept_resumes;
+    std::vector<Waker> non_accept_wakers;
+    const int result = close_controller_detached(controller, accept_resumes, non_accept_wakers);
+    for (auto& resume : accept_resumes) {
+        std::move(resume).resume();
     }
     for (auto& waker : non_accept_wakers) {
         waker.wake_up();

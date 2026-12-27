@@ -197,6 +197,16 @@ private:
      */
     std::expected<ResumeCapability, OperationError> detach_accept(AcceptAwaitable& awaitable);
     /**
+     * @brief 解绑并关闭控制器，将待恢复的 accept/非 accept 唤醒器收集给调用方统一派发
+     * @param controller IO 控制器
+     * @param accept_resumes 收集到的 accept 恢复权列表
+     * @param non_accept_wakers 收集到的非 accept 唤醒器列表
+     * @return int 操作结果
+     */
+    int close_controller_detached(IOController* controller,
+                                  std::vector<ResumeCapability>& accept_resumes,
+                                  std::vector<Waker>& non_accept_wakers);
+    /**
      * @brief 为 listener 提交持久 multishot accept SQE
      * @param controller IO 控制器
      * @return int 操作结果

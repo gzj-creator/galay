@@ -483,6 +483,59 @@ void real_kernel_close(bool acknowledgements_first) {
     std::cout << "T190 real_kernel acknowledgements_first=" << acknowledgements_first
               << " failures=" << failures - before << '\n';
 }
+
+void stop_accepts_detaches_all_before_inline_resume() {
+    std::atomic<uint64_t> error{0};
+    TestFd listener0(::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
+    TestFd listener1(::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
+    IOUringReactor reactor(32, error);
+    if (!check(listener0.get() >= 0 && listener1.get() >= 0 && reactor.start().has_value(),
+               "stop_accepts multi-listener setup")) { return; }
+
+    auto ctrl0 = std::make_unique<IOController>(GHandle{listener0.get()});
+    auto ctrl1 = std::make_unique<IOController>(GHandle{listener1.get()});
+    auto op0 = std::make_unique<AcceptAwaitable>(ctrl0.get(), nullptr);
+    auto op1 = std::make_unique<AcceptAwaitable>(ctrl1.get(), nullptr);
+    Probe probe0{};
+    Probe probe1{};
+
+    struct SiblingDestroyContext {
+        std::unique_ptr<AcceptAwaitable>& other_op;
+        std::unique_ptr<IOController>& other_ctrl;
+        bool& destroyed;
+    };
+    bool destroyed = false;
+    SiblingDestroyContext ctx0{op1, ctrl1, destroyed};
+    SiblingDestroyContext ctx1{op0, ctrl0, destroyed};
+    const auto destroy_other = [](void* raw) noexcept {
+        auto& ctx = *static_cast<SiblingDestroyContext*>(raw);
+        if (!ctx.destroyed) {
+            ctx.destroyed = true;
+            ctx.other_op.reset();
+            ctx.other_ctrl.reset();
+        }
+    };
+    probe0.context = &ctx0;
+    probe0.on_wake = destroy_other;
+    probe1.context = &ctx1;
+    probe1.on_wake = destroy_other;
+
+    if (!check(bind(reactor, *op0, probe0) && bind(reactor, *op1, probe1),
+               "stop_accepts bind two listeners")) { return; }
+
+    reactor.stop_accepts();
+
+    check(destroyed, "stop_accepts inline callback destroyed sibling listener");
+    check(probe0.wakes == 1 && probe1.wakes == 1,
+          "stop_accepts wakes all detached listeners once");
+    auto* surviving = op0 ? op0.get() : op1.get();
+    if (check(surviving != nullptr, "stop_accepts keeps first resumed awaitable alive")) {
+        const auto res = surviving->await_resume();
+        check(!res && IOError::contains(res.error().code(), kClosed),
+              "stop_accepts reports kClosed on surviving awaitable");
+    }
+    check(error.load() == 0, "stop_accepts multi-listener has no backend error");
+}
 }
 #endif
 
@@ -500,6 +553,7 @@ int main(int argc, char** argv) {
     close_ordering(true);
     inline_owner_destruction(false);
     inline_owner_destruction(true);
+    stop_accepts_detaches_all_before_inline_resume();
     nonblocking_accept_progress();
     real_kernel_close(false);
     real_kernel_close(true);

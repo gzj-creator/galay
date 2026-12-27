@@ -1003,6 +1003,58 @@ void test_r1_29_shutdown_rst_waiter_flush_and_r1_31_stream_table_bounds()
     }
 }
 
+void test_client_continuation_end_headers_retires_closed_stream()
+{
+    Http2Conn conn{AsyncTcpSocket(GHandle::invalid())};
+    conn.set_is_client(true);
+    Http2StreamManager manager(conn);
+
+    auto stream = manager.allocate_stream();
+    require(stream != nullptr && stream->stream_id() == 1 && conn.stream_count() == 1,
+            "R8-02 client stream allocation failed");
+    stream->set_state(Http2StreamState::HalfClosedLocal);
+
+    HpackEncoder peer;
+    const auto block = peer.encode({{":status", "200"}, {"x-test", "continuation"}});
+    require(block.size() >= 2, "R8-02 encoded response header block must be splittable");
+    const size_t split = block.size() / 2;
+
+    auto headers = std::make_unique<Http2HeadersFrame>();
+    headers->header().stream_id = 1;
+    headers->set_end_stream(true);
+    headers->set_end_headers(false);
+    headers->set_header_block(block.substr(0, split));
+    manager.dispatch_stream_frame(std::move(headers));
+
+    require(conn.is_expecting_continuation() && conn.continuation_stream_id() == 1,
+            "R8-02 HEADERS(END_HEADERS=0) must enter continuation state");
+    require(!stream->is_response_completed(),
+            "R8-02 response must not be completed before final CONTINUATION");
+    require(stream->state() == Http2StreamState::Closed,
+            "R8-02 HEADERS(END_STREAM=1) on HalfClosedLocal must transition stream to Closed");
+    require(conn.stream_count() == 1,
+            "R8-02 stream must remain tracked until final CONTINUATION completes headers");
+
+    auto continuation = std::make_unique<Http2ContinuationFrame>();
+    continuation->header().stream_id = 1;
+    continuation->set_end_headers(true);
+    continuation->set_header_block(block.substr(split));
+    manager.dispatch_stream_frame(std::move(continuation));
+
+    require(!conn.is_expecting_continuation(),
+            "R8-02 CONTINUATION(END_HEADERS=1) must clear continuation state");
+    require(stream->is_response_completed(),
+            "R8-02 CONTINUATION(END_HEADERS=1) must complete response");
+    require(stream->state() == Http2StreamState::Closed,
+            "R8-02 completed client stream must remain Closed");
+    require(stream->response().status == 200,
+            "R8-02 decoded response status must be 200");
+    require(conn.stream_count() == 0,
+            "R8-02 CONTINUATION(END_HEADERS=1) must retire completed Closed client stream");
+    require(manager.m_pending_actions.empty(),
+            "R8-02 valid HEADERS+CONTINUATION sequence must not enqueue error actions");
+}
+
 } // namespace
 
 int main()
@@ -1043,6 +1095,7 @@ int main()
     test_h2c_server_ipv6_listener();
     test_r1_28_async_static_mid_read_rst_and_settings_window_reduction();
     test_r1_29_shutdown_rst_waiter_flush_and_r1_31_stream_table_bounds();
+    test_client_continuation_end_headers_retires_closed_stream();
 
     std::cout << "t27_protocol_correctness PASS\n";
     return 0;
