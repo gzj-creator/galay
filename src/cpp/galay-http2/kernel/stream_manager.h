@@ -771,7 +771,7 @@ public:
      * @details 由一个协程启动并等待 reader、writer 和 monitor。
      *          可从目标 I/O 调度器上的普通函数调用。
      */
-    bool start_with_scheduler(galay::kernel::Scheduler* scheduler, Http2StreamHandler handler) {
+    bool start_with_scheduler(galay::kernel::Scheduler* scheduler, Http2StreamHandler handler = {}) {
         if (scheduler == nullptr) {
             mark_detached_startup_failed(true, true);
             return false;
@@ -1434,6 +1434,12 @@ private:
     }
 
     void spawn_pending_handlers(const Http2StreamHandler& handler) {
+        if (!handler) {
+            while (!m_pending_spawns.empty()) {
+                m_pending_spawns.pop();
+            }
+            return;
+        }
         while (!m_pending_spawns.empty()) {
             auto stream = m_pending_spawns.top();
             m_pending_spawns.pop();

@@ -2,6 +2,7 @@
 #include "../../common/mcp_log.h"
 
 #include "../../../galay-http/builder/http_builder.h"
+#include "../../../galay-http/client/http_client.h"
 #include "../../../galay-kernel/core/runtime.h"
 
 #include <array>
@@ -719,6 +720,22 @@ std::expected<std::string, McpError> McpStdioClient::get_prompt(std::string name
     return request(Methods::PROMPTS_GET, std::move(*finished));
 }
 
+struct McpHttpClient::Transport {
+    explicit Transport(bool tcp_no_delay)
+        : client(http::HttpClientBuilder().tcp_no_delay(tcp_no_delay).build())
+    {
+    }
+
+    http::HttpClient client;
+    std::unique_ptr<http::HttpSession> session;
+#ifdef GALAY_SSL_FEATURE_ENABLED
+    std::unique_ptr<http::HttpsClient> https_client;
+    std::unique_ptr<http::HttpsSession> https_session;
+#endif
+};
+
+McpHttpClient::~McpHttpClient() = default;
+
 McpHttpClient::McpHttpClient(kernel::Runtime& runtime,
                              std::string url,
                              ClientConfig config)
@@ -729,7 +746,7 @@ McpHttpClient::McpHttpClient(kernel::Runtime& runtime,
 McpHttpClient::McpHttpClient(kernel::Scheduler* owner,
                              std::string url,
                              ClientConfig config)
-    : m_client(http::HttpClientBuilder().tcp_no_delay(config.tcpNoDelay).build())
+    : m_transport(std::make_unique<Transport>(config.tcpNoDelay))
     , m_config(std::move(config))
     , m_url(std::move(url))
     , m_owner(owner)
@@ -737,7 +754,7 @@ McpHttpClient::McpHttpClient(kernel::Scheduler* owner,
 {
 #ifdef GALAY_SSL_FEATURE_ENABLED
     if (m_isSecure) {
-        m_httpsClient = std::make_unique<http::HttpsClient>(
+        m_transport->https_client = std::make_unique<http::HttpsClient>(
             http::HttpsClientBuilder()
                 .ca_path(m_config.caPath)
                 .verify_peer(m_config.verifyPeer)
@@ -766,20 +783,20 @@ std::string McpHttpClient::effective_authorization() const
 #ifdef GALAY_SSL_FEATURE_ENABLED
 McpHttpClient::ConnectAwaitable McpHttpClient::connect_https()
 {
-    if (!m_httpsClient) {
+    if (!m_transport->https_client) {
         co_return std::unexpected(kernel::IOError{kernel::kParamInvalid, 0});
     }
-    auto tcp_connected = co_await m_httpsClient->connect(m_url);
+    auto tcp_connected = co_await m_transport->https_client->connect(m_url);
     if (!tcp_connected) {
         co_return std::unexpected(kernel::IOError{kernel::kConnectFailed, 0});
     }
     if (!*tcp_connected) {
         co_return std::unexpected(tcp_connected->error());
     }
-    auto hs = co_await m_httpsClient->handshake();
+    auto hs = co_await m_transport->https_client->handshake();
     if (!hs || !*hs) {
-        (void)co_await m_httpsClient->close();
-        (void)m_httpsClient->release_socket();
+        (void)co_await m_transport->https_client->close();
+        (void)m_transport->https_client->release_socket();
         co_return std::unexpected(kernel::IOError{kernel::kConnectFailed, 0});
     }
     co_return std::expected<void, kernel::IOError>{};
@@ -790,9 +807,9 @@ std::expected<McpHttpClient::ConnectAwaitable, McpError> McpHttpClient::connect(
 {
     if (!on_owner()) return std::unexpected(McpError::invalid_params("HTTP client requires its owner scheduler"));
     if (m_requestActive) return std::unexpected(McpError::overload("HTTP request already active"));
-    m_session.reset();
+    m_transport->session.reset();
 #ifdef GALAY_SSL_FEATURE_ENABLED
-    m_httpsSession.reset();
+    m_transport->https_session.reset();
 #endif
     m_tool_annotations.clear();
     if (m_isSecure) {
@@ -802,27 +819,27 @@ std::expected<McpHttpClient::ConnectAwaitable, McpError> McpHttpClient::connect(
         return std::unexpected(McpError::invalid_params("HTTPS requires GALAY_SSL_FEATURE_ENABLED"));
 #endif
     }
-    return m_client.connect(m_url);
+    return m_transport->client.connect(m_url);
 }
 
 std::expected<McpHttpClient::CloseAwaitable, McpError> McpHttpClient::close()
 {
     if (!on_owner()) return std::unexpected(McpError::invalid_params("HTTP client requires its owner scheduler"));
     if (m_requestActive) return std::unexpected(McpError::overload("HTTP request already active"));
-    m_session.reset();
+    m_transport->session.reset();
     m_tool_annotations.clear();
     if (m_isSecure) {
 #ifdef GALAY_SSL_FEATURE_ENABLED
-        m_httpsSession.reset();
-        if (!m_httpsClient) {
-            return m_client.close();
+        m_transport->https_session.reset();
+        if (!m_transport->https_client) {
+            return m_transport->client.close();
         }
-        return m_httpsClient->close();
+        return m_transport->https_client->close();
 #else
         return std::unexpected(McpError::invalid_params("HTTPS requires GALAY_SSL_FEATURE_ENABLED"));
 #endif
     }
-    return m_client.close();
+    return m_transport->client.close();
 }
 
 RequestMeta McpHttpClient::meta() const
@@ -868,14 +885,14 @@ kernel::Task<void> McpHttpClient::request(std::string method,
     bool needs_connect = false;
     if (m_isSecure) {
 #ifdef GALAY_SSL_FEATURE_ENABLED
-        auto socket = m_httpsClient ? m_httpsClient->socket()
+        auto socket = m_transport->https_client ? m_transport->https_client->socket()
             : std::expected<std::reference_wrapper<galay::ssl::SslSocket>, http::HttpError>(
                   std::unexpected(http::HttpError{http::kTcpConnectError, "Client not connected"}));
         needs_connect = !socket || socket->get().handle() == GHandle::invalid() ||
-                        !m_httpsClient->is_handshake_completed();
+                        !m_transport->https_client->is_handshake_completed();
 #endif
     } else {
-        auto socket = m_client.socket();
+        auto socket = m_transport->client.socket();
         needs_connect = !socket || socket->get().handle() == GHandle::invalid();
     }
 
@@ -899,7 +916,7 @@ kernel::Task<void> McpHttpClient::request(std::string method,
     if (needs_connect) {
         if (m_isSecure) {
 #ifdef GALAY_SSL_FEATURE_ENABLED
-            m_httpsSession.reset();
+            m_transport->https_session.reset();
             auto connected = co_await connect_https();
             if (!connected) {
                 result = std::unexpected(McpError::connection_error(std::string(connected.error().message())));
@@ -911,8 +928,8 @@ kernel::Task<void> McpHttpClient::request(std::string method,
             }
 #endif
         } else {
-            m_session.reset();
-            auto connected = co_await m_client.connect(m_url);
+            m_transport->session.reset();
+            auto connected = co_await m_transport->client.connect(m_url);
             if (!connected) {
                 result = std::unexpected(McpError::connection_error(std::string(connected.error().message())));
                 co_return;
@@ -926,11 +943,11 @@ kernel::Task<void> McpHttpClient::request(std::string method,
 
     const http::HttpUrl& active_url = [&]() -> const http::HttpUrl& {
 #ifdef GALAY_SSL_FEATURE_ENABLED
-        if (m_isSecure && m_httpsClient) {
-            return m_httpsClient->url();
+        if (m_isSecure && m_transport->https_client) {
+            return m_transport->https_client->url();
         }
 #endif
-        return m_client.url();
+        return m_transport->client.url();
     }();
 
     std::map<std::string, std::string> headers{
@@ -1010,7 +1027,7 @@ kernel::Task<void> McpHttpClient::request(std::string method,
 #ifdef GALAY_SSL_FEATURE_ENABLED
     if (m_isSecure) {
         auto post_status = co_await post_json_rpc_http<http::HttpsClient, http::HttpsSession>(
-            *m_httpsClient, m_httpsSession, active_url.path, body, headers, id, result);
+            *m_transport->https_client, m_transport->https_session, active_url.path, body, headers, id, result);
         if (!post_status) {
             result = std::unexpected(McpError::internal_error(std::string(post_status.error().message())));
         }
@@ -1018,7 +1035,7 @@ kernel::Task<void> McpHttpClient::request(std::string method,
     }
 #endif
     auto post_status = co_await post_json_rpc_http<http::HttpClient, http::HttpSession>(
-        m_client, m_session, active_url.path, body, headers, id, result);
+        m_transport->client, m_transport->session, active_url.path, body, headers, id, result);
     if (!post_status) {
         result = std::unexpected(McpError::internal_error(std::string(post_status.error().message())));
     }

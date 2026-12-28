@@ -213,9 +213,7 @@ inline bool H2cUpgradeAwaitable::finalize_transport(
     upgrade_stream->set_end_stream_sent();
     client.m_upgrade_stream = std::move(upgrade_stream);
 
-    if (!manager->start_with_scheduler(
-            scheduler,
-            [](Http2Stream::ptr) -> Task<void> { co_return; })) {
+    if (!manager->start_with_scheduler(scheduler)) {
         client.m_upgrade_stream.reset();
         return false;
     }

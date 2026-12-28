@@ -369,8 +369,7 @@ public:
         m_router->apply_server_policy_if_unset(m_config.policy);
         m_use_fast_route_loop = true;
         m_handler = [this](HttpConnImpl<SocketType> conn) -> Task<void> {
-            co_await handle_route_connection(std::move(conn.m_socket), std::nullopt);
-            co_return;
+            return handle_route_connection(std::move(conn.m_socket), std::nullopt);
         };
 
         if (!start_internal()) HTTP_LOG_ERROR("[server] [start-fail]", "error={}", m_start_error);

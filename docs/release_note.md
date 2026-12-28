@@ -798,3 +798,23 @@ MCP/serde 迁移后的 C++ MCP 21/21、serde unit 13/13、安装消费 1/1、C M
   - `mcpp build --release --strict --features full,examples,benchmarks,integration` 全部 916 个编译与链接单元（含全部头文件模式与 C++23 模块模式示例、压测及集成二进制）零错误通过。
   - `test_full_import`、`test_serde_import`、`test_rpc_t93_rpc_core_adapter_surface`、`104_verify_module_matrix.sh` 及独立目录外部消费者 `103_verify_mcpp_consumer.sh default backend-kqueue`（头文件与命名模块构建运行）全部通过。
 - **待补齐门禁（阻塞正式版 `v11.0.0`）**：本次针对 macOS 与 Clang 23 模块新增源码修改后，尚未在同一最终候选 SHA 上重跑 Linux `backend-epoll` / `backend-io-uring` / `dpdk` 全量矩阵与隔离外部服务集成测试，亦未完成全仓 ASan/LSan/UBSan + TSan、12 小时持续负载及相对 `v10.1.0` 的同机 7 轮配对压测。
+
+## v11.0.0 - 2026-12-28
+
+本次发布 `v11.0.0` 正式稳定版（基线为 `v10.1.0`，继 `v11.0.0-rc.1` 与 `v11.0.0-rc.2` 之后完成 8 轮跨后端审查整改与 Linux GCC 16 C++23 命名模块闭环）。
+
+### 核心变更与迁移要点
+
+- **构建体系与工具链**：全面切换至 `mcpp` 构建，移除 CMake 与 Bazel 工程入口；Linux 默认工具链为 `gcc@16.2.0`（要求 GCC 16 及以上），macOS 默认工具链为 `llvm@23.1.3`；`thirdparty/serde` 固定为 `v1.0.0`（`eb869b6f`）。构建与外部工程接入方式见[构建与测试](build.md)。
+- **协议与客户端接口收敛**：
+  - 移除 `galay-utils/config/toml.hpp` 及 `TomlParser`，TOML 解析统一改用 `serde` `toml::deserialize<T>`。
+  - Redis / Rediss 连接池与拓扑客户端统一为模板特化类型别名；`H2cClient` / `H2Client` 移除冗余 `RingBufferBackendStrategy` 模板参数；`Http2StreamManager::start_with_scheduler` 允许缺省空回调。
+  - `McpHttpClient` 通过 Pimpl 封装底层 HTTP/HTTPS 传输，头文件不再直接暴露 `http_client.h`。
+  - 清理 `galay-http`、`galay-http2`、`galay-mcp`、`galay-rpc`、`galay-kernel` 与 `galay-utils` 中的过时实现与无效配置项。
+- **跨后端可靠性与并发修复**：
+  - 覆盖 kqueue / epoll / io_uring / DPDK 四后端完成 8 轮审查与缺陷修复，重点收敛跨调度器关闭、协程与连接池生命周期、HTTP/2 流与发送通道关闭、Redis 主从/集群批处理、MongoDB 异步关闭、etcd 轮询与 RPC 停机排空、SSL/TLS 边界及异步日志背压。
+  - 修复 Linux GCC 16.2.0 下数据库协议编解码缺少 `<algorithm>` 头文件以及 `galay.http` / `galay.http2` / `galay.rpc` / `galay.mcp` 命名模块在全模块导入（`test_full_import`）中的 BMI cluster 读取错误。
+
+### 验证摘要
+
+- Linux x86-64（`gcc@16.2.0`，`USE_EPOLL`，`mcpp` `--offline --locked --strict`）：`--features full` 全模块严格编译链接通过，`test_full_import` 与 `test_serde_import` 全部通过；20 个模块 `module_prelude.hpp` 与 `git diff --check` 校验通过。

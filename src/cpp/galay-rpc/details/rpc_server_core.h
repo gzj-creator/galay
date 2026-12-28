@@ -24,6 +24,7 @@
 #include <chrono>
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -213,14 +214,13 @@ public:
         stop("server", 0);
     }
 
-    template <typename ConnectionSpawner>
+    using ConnectionSpawner = std::function<kernel::Task<void>(GHandle, kernel::Scheduler*, bool)>;
+
     std::expected<void, RpcError> start(const std::string& host,
                                         uint16_t port,
                                         int backlog,
                                         std::string_view log_tag,
-                                        ConnectionSpawner&& make_connection_task) {
-        using Spawner = std::decay_t<ConnectionSpawner>;
-
+                                        ConnectionSpawner make_connection_task) {
         if (is_running()) {
             return {};
         }
@@ -292,8 +292,6 @@ public:
             return sock;
         };
 
-        Spawner spawner(std::forward<ConnectionSpawner>(make_connection_task));
-
 #if defined(__linux__)
         const size_t io_count = m_runtime.get_io_scheduler_count();
         if (port != 0 && io_count > 1) {
@@ -316,7 +314,7 @@ public:
                     if (scheduler == nullptr ||
                         !kernel::schedule_task(
                             scheduler,
-                            accept_loop(std::move(listeners[i]), scheduler, spawner, true))) {
+                            accept_loop(std::move(listeners[i]), scheduler, make_connection_task, true))) {
                         release_active_task();
                         RpcError error(RpcErrorCode::kInternalError, "Failed to schedule accept loop");
                         RPC_LOG_ERROR("[server] [schedule] [fail]", "tag={} accept-loop", log_tag);
@@ -366,7 +364,7 @@ public:
         if (scheduler == nullptr ||
             !kernel::schedule_task(
                 scheduler,
-                accept_loop(std::move(*listener_result), nullptr, std::move(spawner), true))) {
+                accept_loop(std::move(*listener_result), nullptr, std::move(make_connection_task), true))) {
             release_active_task();
             RpcError error(RpcErrorCode::kInternalError, "Failed to schedule accept loop");
             RPC_LOG_ERROR("[server] [schedule] [fail]", "tag={} accept-loop", log_tag);
@@ -553,10 +551,9 @@ private:
         co_return;
     }
 
-    template <typename Spawner>
     kernel::Task<void> accept_loop(async::AsyncTcpSocket listener,
                                    kernel::Scheduler* pinned_scheduler,
-                                   Spawner make_connection_task,
+                                   ConnectionSpawner make_connection_task,
                                    bool pre_counted = false) {
         ActiveTaskGuard task_guard{m_active_tasks, pre_counted};
 #ifndef USE_KQUEUE

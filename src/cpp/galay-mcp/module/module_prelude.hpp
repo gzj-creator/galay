@@ -15,9 +15,6 @@
 #if __has_include("../../galay-http/builder/http_builder.h")
 #include "../../galay-http/builder/http_builder.h"
 #endif
-#if __has_include("../../galay-http/client/http_client.h")
-#include "../../galay-http/client/http_client.h"
-#endif
 #if __has_include("../../galay-http/common/http_log.h")
 #include "../../galay-http/common/http_log.h"
 #endif
@@ -32,9 +29,6 @@
 #endif
 #if __has_include("../../galay-http/kernel/http_reader.h")
 #include "../../galay-http/kernel/http_reader.h"
-#endif
-#if __has_include("../../galay-http/kernel/http_session.h")
-#include "../../galay-http/kernel/http_session.h"
 #endif
 #if __has_include("../../galay-http/kernel/http_writer.h")
 #include "../../galay-http/kernel/http_writer.h"
@@ -119,9 +113,6 @@
 #endif
 #if __has_include("../../galay-kernel/async/async_byte_stream.h")
 #include "../../galay-kernel/async/async_byte_stream.h"
-#endif
-#if __has_include("../../galay-kernel/async/async_dns.h")
-#include "../../galay-kernel/async/async_dns.h"
 #endif
 #if __has_include("../../galay-kernel/async/async_tcp.h")
 #include "../../galay-kernel/async/async_tcp.h"
@@ -356,9 +347,6 @@
 #endif
 #if __has_include(<bitset>)
 #include <bitset>
-#endif
-#if __has_include(<cctype>)
-#include <cctype>
 #endif
 #if __has_include(<cerrno>)
 #include <cerrno>

@@ -1,5 +1,6 @@
 #include "builder.h"
 
+#include <algorithm>
 #include <limits>
 
 namespace galay::mysql::protocol

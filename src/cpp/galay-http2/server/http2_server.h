@@ -932,6 +932,19 @@ private:
         co_return;
     }
 
+    static Task<void> send_raw_error_response(Http2ConnImpl<AsyncTcpSocket>& conn,
+                                              const char* resp,
+                                              size_t len) {
+        size_t sent_err = 0;
+        while (sent_err < len) {
+            auto send_res = co_await conn.socket().send(resp + sent_err, len - sent_err);
+            if (!send_res || send_res.value() == 0) {
+                break;
+            }
+            sent_err += send_res.value();
+        }
+    }
+
     Task<void> read_at_least(Http2ConnImpl<AsyncTcpSocket>& conn, size_t n) {
         auto& rb = conn.ring_buffer();
         while (rb.readable() < n) {
@@ -1025,24 +1038,13 @@ private:
                 "Connection: close\r\n"
                 "\r\n";
 
-            auto send_raw_error = [&conn](const char* resp, size_t len) -> Task<void> {
-                size_t sent_err = 0;
-                while (sent_err < len) {
-                    auto send_res = co_await conn.socket().send(resp + sent_err, len - sent_err);
-                    if (!send_res || send_res.value() == 0) {
-                        break;
-                    }
-                    sent_err += send_res.value();
-                }
-            };
-
             auto parse_result = upgrade_request.from_string(
                 std::string_view(header_data.data(), header_end + 4));
             if (parse_result.first != galay::http::kNoError || parse_result.second <= 0) {
                 HTTP_LOG_ERROR("[header] [parse-fail]",
                                "code={}",
                                static_cast<int>(parse_result.first));
-                if (const auto err_sent = co_await send_raw_error(kBadRequestResp, sizeof(kBadRequestResp) - 1); !err_sent) {
+                if (const auto err_sent = co_await send_raw_error_response(conn, kBadRequestResp, sizeof(kBadRequestResp) - 1); !err_sent) {
                     HTTP_LOG_DEBUG("[header] [send-400-fail]", "error={}", err_sent.error().message());
                 }
                 co_return;
@@ -1054,7 +1056,7 @@ private:
             if ((has_transfer_encoding && headers.has_key("Content-Length")) ||
                 headers.get_values("Content-Length").size() > 1) {
                 HTTP_LOG_ERROR("[header] [smuggling-reject]", "conflicting TE/Content-Length");
-                if (const auto err_sent = co_await send_raw_error(kBadRequestResp, sizeof(kBadRequestResp) - 1); !err_sent) {
+                if (const auto err_sent = co_await send_raw_error_response(conn, kBadRequestResp, sizeof(kBadRequestResp) - 1); !err_sent) {
                     HTTP_LOG_DEBUG("[header] [send-400-fail]", "error={}", err_sent.error().message());
                 }
                 co_return;
@@ -1090,7 +1092,7 @@ private:
                 if (!cl_val.empty()) {
                     const auto parsed_cl = detail::parse_strict_http2_content_length(cl_val);
                     if (!parsed_cl.has_value()) {
-                        if (const auto err_sent = co_await send_raw_error(kBadRequestResp, sizeof(kBadRequestResp) - 1); !err_sent) {
+                        if (const auto err_sent = co_await send_raw_error_response(conn, kBadRequestResp, sizeof(kBadRequestResp) - 1); !err_sent) {
                             HTTP_LOG_DEBUG("[header] [send-400-fail]", "error={}", err_sent.error().message());
                         }
                         co_return;
@@ -1107,7 +1109,7 @@ private:
                         "Content-Length: 0\r\n"
                         "Connection: close\r\n"
                         "\r\n";
-                    if (const auto err_sent = co_await send_raw_error(kTooLargeResp, sizeof(kTooLargeResp) - 1); !err_sent) {
+                    if (const auto err_sent = co_await send_raw_error_response(conn, kTooLargeResp, sizeof(kTooLargeResp) - 1); !err_sent) {
                         HTTP_LOG_DEBUG("[upgrade] [send-413-fail]", "error={}", err_sent.error().message());
                     }
                     co_return;

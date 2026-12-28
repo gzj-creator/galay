@@ -1,5 +1,6 @@
 #include "postgres_protocol.h"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <charconv>

@@ -9,7 +9,9 @@
 #include "../common/protocol.h"
 #include "../common/http_headers.h"
 #include "../../common/mcp_error.h"
-#include "../../../galay-http/client/http_client.h"
+#include "../../../galay-kernel/common/error.h"
+#include "../../../galay-kernel/core/scheduler.hpp"
+#include "../../../galay-kernel/core/task.h"
 
 #include <atomic>
 #include <cstddef>
@@ -22,6 +24,10 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+namespace galay::kernel {
+class Runtime;
+}
 
 namespace galay::mcp::v2 {
 
@@ -74,12 +80,12 @@ private:
 class McpHttpClient {
 public:
     using SubscriptionCallback = std::function<bool(std::string)>;
-    using ConnectAwaitable = decltype(std::declval<http::HttpClient&>().connect(
-        std::declval<const std::string&>()));
-    using CloseAwaitable = decltype(std::declval<http::HttpClient&>().close());
+    using ConnectAwaitable = kernel::Task<std::expected<void, kernel::IOError>>;
+    using CloseAwaitable = kernel::Task<std::expected<void, kernel::IOError>>;
 
     McpHttpClient(kernel::Runtime& runtime, std::string url, ClientConfig config = {});
     McpHttpClient(kernel::Scheduler* owner, std::string url, ClientConfig config = {});
+    ~McpHttpClient();
     McpHttpClient(const McpHttpClient&) = delete;
     McpHttpClient& operator=(const McpHttpClient&) = delete;
     McpHttpClient(McpHttpClient&&) = delete;
@@ -118,12 +124,8 @@ private:
     std::int64_t next_id() noexcept;
     bool on_owner() const noexcept;
 
-    http::HttpClient m_client;
-    std::unique_ptr<http::HttpSession> m_session;
-#ifdef GALAY_SSL_FEATURE_ENABLED
-    std::unique_ptr<http::HttpsClient> m_httpsClient;
-    std::unique_ptr<http::HttpsSession> m_httpsSession;
-#endif
+    struct Transport;
+    std::unique_ptr<Transport> m_transport;
     ClientConfig m_config;
     ToolHeaderAnnotations m_tool_annotations;
     std::string m_url;

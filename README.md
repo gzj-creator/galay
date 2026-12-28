@@ -2,7 +2,7 @@
 
 galay 是一个基于 C++23 协程的高性能异步网络与协议框架，提供从运行时内核到各类协议客户端/服务端的一站式异步能力。
 
-当前开发分支仅使用 **mcpp** 构建。以下命令适用于当前源码。已发布的 v11.0.0-rc.2 候选版及其升级说明见[发布记录](docs/release_note.md#v1100-rc2---2026-12-19)。
+当前版本（`v11.0.0`）仅使用 **mcpp** 构建。以下命令适用于当前源码。发布与升级说明见[发布记录](docs/release_note.md#v1100---2026-12-28)。
 
 ```bash
 git clone --recurse-submodules https://github.com/gzj-creator/galay.git

@@ -197,9 +197,7 @@ public:
         manager->enqueue_send_bytes(std::move(preface_and_settings));
         m_conn->mark_settings_sent();
 
-        if (!manager->start_with_scheduler(
-                m_scheduler,
-                [](Http2Stream::ptr) -> Task<void> { co_return; })) {
+        if (!manager->start_with_scheduler(m_scheduler)) {
             m_conn.reset();
             return false;
         }

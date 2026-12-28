@@ -559,9 +559,7 @@ inline bool H2Client::ensure_active_stream_manager() {
     }
     manager->set_next_local_stream_id(m_next_stream_id == 0 ? 1u : m_next_stream_id);
 
-    if (!manager->start_with_scheduler(
-            m_scheduler,
-            [](Http2Stream::ptr) -> galay::kernel::Task<void> { co_return; })) {
+    if (!manager->start_with_scheduler(m_scheduler)) {
         HTTP_LOG_ERROR("[h2] [stream-manager]", "schedule failed");
         return false;
     }

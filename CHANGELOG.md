@@ -11,6 +11,25 @@
 
 ## [Unreleased]
 
+## [v11.0.0] - 2026-12-28
+
+v11.0.0 正式版发布：在 `v11.0.0-rc.1` / `v11.0.0-rc.2` 统一 mcpp 构建体系与跨平台 C++23 命名模块适配的基础上，完成全仓多轮审查整改（kqueue / epoll / io_uring / DPDK）与 GCC 16 模块序列化修复。升级与迁移说明见[发布记录](docs/release_note.md#v1100---2026-12-28)。
+
+### Changed
+
+- **全仓统一 mcpp 构建与 C++23 命名模块**：收敛至 `mcpp` 单一构建入口（Linux 默认 `gcc@16.2.0`，macOS 默认 `llvm@23.1.3`），移除历史 CMake / Bazel 工程及残留构建脚本。
+- **跨调度器与核心协议收敛**：新增共享 `CrossSchedulerCloseAwaitable`、`configured_io_timeout`、`RpcServerCore`、`EtcdSlotPool`、`ResultArena`、`SnapshotCell` 与 `scram_sha256` 等共享原语；`H2cClient` / `H2Client` 去除冗余 `RingBufferBackendStrategy` 模板参数，`Http2StreamManager::start_with_scheduler` 支持缺省空流回调；`McpHttpClient` 通过 Pimpl 解耦底层 HTTP/HTTPS 传输头文件依赖。
+- **性能与内存优化**：一致哈希快照读路径隔离优化，HTTP/1.1 与 HTTP/2、MySQL、PostgreSQL、MongoDB 协议缓冲增长策略改进，消除 `HttpServer::start(HttpRouter&&)` 与客户端关闭路径的多余协程帧与原子引用计数开销。
+
+### Removed
+
+- 清理 `galay-http`（`http_body`、旧 `.inl`）、`galay-http2`（未接线的 `flow_control` / `frame_dispacher` / `h2_core` / `out_scheduler`）、`galay-mcp`（v1 残留公共编解码与旧基类）、`galay-rpc`（旧 `rpc_discovery.h` 与 `client_awaitable`）、`galay-kernel`（旧 `balancer.hpp`）和 `galay-utils`（旧 `config/parser.hpp`）等过时文件与无效配置字段。
+
+### Fixed
+
+- 完成 8 轮跨后端（kqueue / epoll / io_uring / DPDK）代码审查与缺陷闭环：修复 HTTP/2 发送通道关闭、动态表编码顺序与流池跨线程释放，SPSC 无界通道等待世代，定时器唤醒令牌，Redis 主从/集群批处理串行化，MongoDB 跨调度器异步关闭，DPDK 通道池回收，日志 `ConsoleSink` 背压，`co_yield true` 发布时点，`Task` 混合等待，etcd 服务注册轮询锁，RPC 停机排空，HTTPS/SSL 套接字销毁与部分密文输入，以及 `Trie`/滑动窗口/连接槽调度失败边界问题。
+- 修复 Linux GCC 16.2.0 下 `mongo_protocol.cc`、`mysql/protoc/builder.cc`、`postgres_protocol.cc` 缺少 `<algorithm>` 导致的编译错误，以及 `galay.http` / `galay.http2` / `galay.rpc` / `galay.mcp` 在 GCC 16 C++23 命名模块构建时的跨模块 BMI cluster 读取与递归懒加载错误。
+
 ## [v11.0.0-rc.2] - 2026-12-19
 
 这是 v11 的第二个候选版，移除 CMake 与 Bazel 构建入口并完成 macOS `llvm@23.1.3`（kqueue）全模块适配与回归验证。升级与构建迁移说明见[发布记录](docs/release_note.md#v1100-rc2---2026-12-19)，发版验收状态与正式版剩余门禁见[验收记录](docs/release-acceptance-v11.0.0-rc.2.md)。

@@ -240,7 +240,7 @@ public:
         }
     }
 
-    ~HttpClientImpl() = default;
+    virtual ~HttpClientImpl() = default;
 
     HttpClientImpl(const HttpClientImpl&) = delete;
     HttpClientImpl& operator=(const HttpClientImpl&) = delete;
@@ -278,15 +278,7 @@ public:
             parsed_url.reset();
         }
 
-        return connect_common(
-            std::move(parsed_url),
-            connect_timeout,
-            [](IPType ip_type) {
-                return std::unique_ptr<SocketType>(::galay::utils::make_raw_nothrow<SocketType>(ip_type));
-            },
-            [](SocketType&) -> std::expected<void, IOError> {
-                return {};
-            });
+        return connect_common(std::move(parsed_url), connect_timeout);
     }
 
     /**
@@ -339,7 +331,7 @@ public:
         }
 
         AsyncWaiter<std::expected<void, IOError>> waiter;
-        auto state = std::make_shared<CrossSchedulerCloseState>();
+        auto state = std::make_unique<CrossSchedulerCloseState>();
         state->sock = std::move(sock);
         state->waiter = &waiter;
         if (!schedule_task(owner, close_on_owner_task(std::move(state)))) {
@@ -371,12 +363,23 @@ public:
     }
 
 protected:
-    template <typename SocketFactory, typename PreConnectHook>
+    virtual std::unique_ptr<SocketType> create_socket(IPType ip_type)
+    {
+        if constexpr (std::is_constructible_v<SocketType, IPType>) {
+            return std::unique_ptr<SocketType>(::galay::utils::make_raw_nothrow<SocketType>(ip_type));
+        } else {
+            return nullptr;
+        }
+    }
+
+    virtual std::expected<void, IOError> prepare_socket(SocketType&)
+    {
+        return {};
+    }
+
     Task<std::expected<void, IOError>> connect_common(
         std::optional<HttpUrl> parsed_url,
-        std::optional<std::chrono::milliseconds> connect_timeout,
-        SocketFactory make_socket,
-        PreConnectHook pre_connect)
+        std::optional<std::chrono::milliseconds> connect_timeout)
     {
         if (!parsed_url) {
             co_return std::unexpected(IOError(kParamInvalid, 0));
@@ -396,7 +399,7 @@ protected:
 
         const IPType ip_type = resolved->is_ipv6() ? IPType::IPV6 : IPType::IPV4;
         errno = 0;
-        std::unique_ptr<SocketType> sock = make_socket(ip_type);
+        std::unique_ptr<SocketType> sock = create_socket(ip_type);
         if (!sock || sock->handle().fd < 0) {
             const int saved_errno = !sock ? ENOMEM : errno;
             sock.reset();
@@ -424,7 +427,7 @@ protected:
             }
         }
 
-        auto pre_result = pre_connect(*m_socket);
+        auto pre_result = prepare_socket(*m_socket);
         if (!pre_result) {
             (void)co_await close();
             co_return std::unexpected(pre_result.error());
@@ -482,7 +485,7 @@ private:
         }
     };
 
-    static Task<void> close_on_owner_task(std::shared_ptr<CrossSchedulerCloseState> state)
+    static Task<void> close_on_owner_task(std::unique_ptr<CrossSchedulerCloseState> state)
     {
         auto close_res = co_await state->sock->close();
         state->sock.reset();
@@ -582,25 +585,7 @@ public:
             HTTP_LOG_WARN("[connect] [scheme]", "non-secure URL used with HttpsClient");
         }
 
-        return this->connect_common(
-            std::move(parsed_url),
-            connect_timeout,
-            [this](IPType ip_type) {
-                return std::unique_ptr<galay::ssl::SslSocket>(
-                    new (std::nothrow) galay::ssl::SslSocket(&m_ssl_ctx, ip_type));
-            },
-            [this](galay::ssl::SslSocket& sock) -> std::expected<void, IOError> {
-                // 统一对域名与 IP 字面量配置证书身份校验（SslEngine::set_hostname 内部对 IP 仅设置 IP SAN 校验而不发 SNI）
-                auto hostname_result = sock.set_hostname(this->m_url.host);
-                if (!hostname_result) {
-                    if (m_https_config.verify_peer) {
-                        HTTP_LOG_ERROR("[connect] [hostname-verify] [fail]", "host={}", this->m_url.host);
-                        return std::unexpected(IOError(kConnectFailed, EINVAL));
-                    }
-                    HTTP_LOG_WARN("[connect] [sni] [fail]", "host={}", this->m_url.host);
-                }
-                return {};
-            });
+        return this->connect_common(std::move(parsed_url), connect_timeout);
     }
 
     /**
@@ -620,6 +605,25 @@ public:
      */
     bool is_handshake_completed() const {
         return m_socket && m_socket->is_handshake_completed();
+    }
+
+protected:
+    std::unique_ptr<galay::ssl::SslSocket> create_socket(IPType ip_type) override {
+        return std::unique_ptr<galay::ssl::SslSocket>(
+            new (std::nothrow) galay::ssl::SslSocket(&m_ssl_ctx, ip_type));
+    }
+
+    std::expected<void, IOError> prepare_socket(galay::ssl::SslSocket& sock) override {
+        // 统一对域名与 IP 字面量配置证书身份校验（SslEngine::set_hostname 内部对 IP 仅设置 IP SAN 校验而不发 SNI）
+        auto hostname_result = sock.set_hostname(this->m_url.host);
+        if (!hostname_result) {
+            if (m_https_config.verify_peer) {
+                HTTP_LOG_ERROR("[connect] [hostname-verify] [fail]", "host={}", this->m_url.host);
+                return std::unexpected(IOError(kConnectFailed, EINVAL));
+            }
+            HTTP_LOG_WARN("[connect] [sni] [fail]", "host={}", this->m_url.host);
+        }
+        return {};
     }
 
 private:

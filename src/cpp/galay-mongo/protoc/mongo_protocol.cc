@@ -1,6 +1,7 @@
 #include "mongo_protocol.h"
 #include "crc32c.h"
 
+#include <algorithm>
 #include <cstring>
 #include <limits>
 #include <utility>
