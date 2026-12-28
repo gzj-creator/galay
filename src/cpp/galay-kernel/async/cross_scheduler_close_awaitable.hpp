@@ -111,16 +111,7 @@ public:
             return false;
         }
 
-        auto close_on_owner_task =
-            [](std::shared_ptr<Payload> detached_payload,
-               galay::kernel::IOScheduler* target,
-               std::shared_ptr<Waiter> waiter) -> galay::kernel::Task<void> {
-            auto res = ClientT::close_detached_on_owner(*detached_payload, target);
-            (void)waiter->notify(std::move(res));
-            co_return;
-        };
-
-        auto task = close_on_owner_task(payload, owner, m_waiter);
+        auto task = run_close_on_owner(payload, owner, m_waiter);
         if (!task.is_valid()) {
             m_client->restore_close_payload(std::move(*payload));
             m_waiter.reset();
@@ -187,6 +178,16 @@ private:
     static std::shared_ptr<Waiter> create_waiter() noexcept
     {
         return std::shared_ptr<Waiter>(new (std::nothrow) Waiter());
+    }
+
+    static galay::kernel::Task<void> run_close_on_owner(
+        std::shared_ptr<typename ClientT::DetachedClosePayload> detached_payload,
+        galay::kernel::IOScheduler* target,
+        std::shared_ptr<Waiter> waiter)
+    {
+        auto res = ClientT::close_detached_on_owner(*detached_payload, target);
+        (void)waiter->notify(std::move(res));
+        co_return;
     }
 
     void complete_timeout_timer() noexcept

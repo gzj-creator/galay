@@ -162,6 +162,7 @@ private:
     template<typename Update>
     std::expected<void, McpError> configure(Update update);
     void rebuild_cached_payloads();
+    galay::kernel::Task<void> handle_post_route(http::HttpConn& conn, http::HttpRequest request);
     galay::kernel::Task<void> process(http::HttpConn& conn, http::HttpRequest& request);
     galay::kernel::Task<void> listen(http::HttpConn& conn,
                                      const ParsedRequest& request,

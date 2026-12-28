@@ -399,14 +399,7 @@ struct SlowDnsConnectBridge
                     if (bridge->connected_client != nullptr) {
                         auto orphan = std::move(bridge->connected_client);
                         if (auto* sched = orphan->scheduler(); sched != nullptr) {
-                            auto close_task = [](std::unique_ptr<ClientT> c) -> Task<void> {
-                                if (c != nullptr) {
-                                    auto cl = co_await c->close();
-                                    (void)cl; // Best-effort cleanup of cancelled slow-DNS client
-                                }
-                                co_return;
-                            };
-                            (void)schedule_task(sched, close_task(std::move(orphan)));
+                            (void)schedule_task(sched, close_orphan_client(std::move(orphan)));
                         }
                     }
                     return;
@@ -415,6 +408,14 @@ struct SlowDnsConnectBridge
             }
             return;
         }
+    }
+
+    static Task<void> close_orphan_client(std::unique_ptr<ClientT> client) {
+        if (client != nullptr) {
+            auto cl = co_await client->close();
+            (void)cl; // Best-effort cleanup of cancelled slow-DNS client
+        }
+        co_return;
     }
 
     static ResultT consume_on_resume(std::shared_ptr<SlowDnsConnectBridge>& bridge_slot,

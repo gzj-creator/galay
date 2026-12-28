@@ -32,7 +32,7 @@ galay 是一个基于 **C++23 协程** 的高性能异步网络与协议框架�
 1. **Runtime 是入口。** 创建 `Runtime`（或 `RuntimeBuilder`），把 IO 根协程用 `block_on_io` / `spawn_io` 提交，把纯计算根协程用 `block_on_cpu` / `spawn_cpu` 提交。Runtime 管理 IO 调度器、compute 调度器、阻塞线程池。
 2. **业务逻辑写成 `Task<T>` 协程。** IO 操作返回 awaitable，用 `co_await` 取 `std::expected<...>`；判 `if (!result)` 处理失败，`result.error().message()` 拿原因。
 3. **不抛异常。** 可恢复错误用 `std::expected<T, E>`。所有非 void 返回值必须处理（见仓库 `CLAUDE.md` 准则 5、6）。
-4. **禁止把协程逻辑拆成返回 `Task`/`Task<T>` 的 helper**（会产生额外协程帧/调度点）；关键控制流留在调用点附近（准则 7）。
+4. **禁止把协程逻辑拆成多余的返回 `Task`/`Task<T>` 的短 helper**（会产生额外协程帧/调度点）；关键控制流留在调用点附近。**严禁编写协程 lambda**（含 `co_await`/`co_return`/`co_yield` 的 lambda 会因闭包对象提前析构引发 UAF，也会破坏 GCC C++23 模块序列化）；回调绑定上下文时只能用普通非协程 lambda 直接 `return` 命名协程并将上下文按值传入命名协程参数。
 5. **客户端模块常见形态**：`XxxClientBuilder().scheduler(sched).build()` → `co_await client.connect(...)` → `co_await client.<op>(...)` → `co_await client.close()`。数据类客户端多为异步 + 连接池，部分提供 `sync/` 同步变体。
 6. **服务端模块常见形态**：`XxxServerBuilder().host().port()...build()` → 注册 handler/router → `server.start(...)`。HTTP handler 签名 `Task<void>(HttpConn&, HttpRequest)`。
 

@@ -14,6 +14,118 @@ static void finish_client_run(int code, int& exit_code, ClientRunState* state) {
     state->done.store(true, std::memory_order_release);
 }
 
+static galay::kernel::Task<void> handle_calculate_tool(
+    const json::Json& args,
+    std::expected<std::string, McpError>& result)
+{
+    if (!args.is_object()) {
+        result = std::unexpected(McpError(McpErrorCode::kInvalidParams, "Invalid arguments"));
+        co_return;
+    }
+    auto op = args.at("operation").as_string();
+    auto a_num = args.at("a").as_double();
+    auto b_num = args.at("b").as_double();
+    if (!op || !a_num || !b_num) {
+        result = std::unexpected(McpError(McpErrorCode::kInvalidParams, "Invalid or missing parameters"));
+        co_return;
+    }
+    const double a = *a_num;
+    const double b = *b_num;
+    const std::string operation(*op);
+    double answer = 0.0;
+    if (operation == "add") {
+        answer = a + b;
+    } else if (operation == "subtract") {
+        answer = a - b;
+    } else if (operation == "multiply") {
+        answer = a * b;
+    } else if (operation == "divide") {
+        if (b == 0.0) {
+            result = std::unexpected(McpError(McpErrorCode::kInvalidParams, "Division by zero"));
+            co_return;
+        }
+        answer = a / b;
+    } else {
+        result = std::unexpected(McpError(McpErrorCode::kInvalidParams, "Invalid operation"));
+        co_return;
+    }
+
+    std::string result_json;
+    auto res_writer = json::stream::StreamWriter{[&result_json](std::string_view chunk) -> json::result<void> {
+        result_json.append(chunk);
+        return {};
+    }};
+    // StreamWriter 失败粘滞：中间结果统一丢弃，由 finish() 统一检查
+    (void)res_writer.start_object();
+    (void)res_writer.key("result");
+    (void)res_writer.number(answer);
+    (void)res_writer.key("operation");
+    (void)res_writer.string(operation);
+    (void)res_writer.end_object();
+    if (!res_writer.finish()) {
+        result = std::unexpected(McpError(McpErrorCode::kInternalError, "Failed to encode result"));
+        co_return;
+    }
+    result = std::move(result_json);
+    co_return;
+}
+
+static galay::kernel::Task<void> handle_current_time_resource(
+    const std::string&,
+    std::expected<std::string, McpError>& result)
+{
+    auto now = std::chrono::system_clock::now();
+    auto now_time_t = std::chrono::system_clock::to_time_t(now);
+    result = std::ctime(&now_time_t);
+    co_return;
+}
+
+static galay::kernel::Task<void> handle_code_review_prompt(
+    const std::string&,
+    const json::Json& args,
+    std::expected<std::string, McpError>& result)
+{
+    if (!args.is_object()) {
+        result = std::unexpected(McpError(McpErrorCode::kInvalidParams, "Invalid arguments"));
+        co_return;
+    }
+    auto lang = args.at("language").as_string();
+    if (!lang) {
+        result = std::unexpected(McpError(McpErrorCode::kInvalidParams, "Missing 'language' parameter"));
+        co_return;
+    }
+    std::string result_json;
+    auto res_writer = json::stream::StreamWriter{[&result_json](std::string_view chunk) -> json::result<void> {
+        result_json.append(chunk);
+        return {};
+    }};
+    // StreamWriter 失败粘滞：中间结果统一丢弃，由 finish() 统一检查
+    (void)res_writer.start_object();
+    (void)res_writer.key("description");
+    (void)res_writer.string("Code review prompt for " + std::string(*lang));
+    (void)res_writer.key("messages");
+    (void)res_writer.start_array();
+    (void)res_writer.start_object();
+    (void)res_writer.key("role");
+    (void)res_writer.string("user");
+    (void)res_writer.key("content");
+    (void)res_writer.start_object();
+    (void)res_writer.key("type");
+    (void)res_writer.string("text");
+    (void)res_writer.key("text");
+    (void)res_writer.string("Please review this " + std::string(*lang) + " code for best practices and potential issues.");
+    (void)res_writer.end_object();
+    (void)res_writer.end_object();
+    (void)res_writer.end_array();
+    (void)res_writer.end_object();
+    if (!res_writer.finish()) {
+        result = std::unexpected(McpError(McpErrorCode::kInternalError, "Failed to encode result"));
+        co_return;
+    }
+    result = std::move(result_json);
+    co_return;
+}
+
 void run_http_server() {
     v2::McpHttpServer server("0.0.0.0", 8080);
     if (!server.set_server_info("example-http-server", "2.0.0")) {
@@ -26,63 +138,7 @@ void run_http_server() {
         .add_number("a", "第一个操作数", true)
         .add_number("b", "第二个操作数", true)
         .build();
-    if (!server.add_tool(
-        "calculate",
-        "执行基本的数学计算",
-        calc_schema,
-        [](const json::Json& args, std::expected<std::string, McpError>& result) -> galay::kernel::Task<void> {
-            if (!args.is_object()) {
-                result = std::unexpected(McpError(McpErrorCode::kInvalidParams, "Invalid arguments"));
-                co_return;
-            }
-            auto op = args.at("operation").as_string();
-            auto a_num = args.at("a").as_double();
-            auto b_num = args.at("b").as_double();
-            if (!op || !a_num || !b_num) {
-                result = std::unexpected(McpError(McpErrorCode::kInvalidParams, "Invalid or missing parameters"));
-                co_return;
-            }
-            const double a = *a_num;
-            const double b = *b_num;
-            const std::string operation(*op);
-            double answer = 0.0;
-            if (operation == "add") {
-                answer = a + b;
-            } else if (operation == "subtract") {
-                answer = a - b;
-            } else if (operation == "multiply") {
-                answer = a * b;
-            } else if (operation == "divide") {
-                if (b == 0.0) {
-                    result = std::unexpected(McpError(McpErrorCode::kInvalidParams, "Division by zero"));
-                    co_return;
-                }
-                answer = a / b;
-            } else {
-                result = std::unexpected(McpError(McpErrorCode::kInvalidParams, "Invalid operation"));
-                co_return;
-            }
-
-            std::string result_json;
-            auto res_writer = json::stream::StreamWriter{[&result_json](std::string_view chunk) -> json::result<void> {
-                result_json.append(chunk);
-                return {};
-            }};
-            // StreamWriter 失败粘滞：中间结果统一丢弃，由 finish() 统一检查
-            (void)res_writer.start_object();
-            (void)res_writer.key("result");
-            (void)res_writer.number(answer);
-            (void)res_writer.key("operation");
-            (void)res_writer.string(operation);
-            (void)res_writer.end_object();
-            if (!res_writer.finish()) {
-                result = std::unexpected(McpError(McpErrorCode::kInternalError, "Failed to encode result"));
-                co_return;
-            }
-            result = std::move(result_json);
-            co_return;
-        }
-    )) {
+    if (!server.add_tool("calculate", "执行基本的数学计算", calc_schema, &handle_calculate_tool)) {
         std::cerr << "HTTP server configuration failed\n";
         return;
     }
@@ -92,12 +148,7 @@ void run_http_server() {
         "current-time",
         "获取当前时间",
         "text/plain",
-        [](const std::string&, std::expected<std::string, McpError>& result) -> galay::kernel::Task<void> {
-            auto now = std::chrono::system_clock::now();
-            auto now_time_t = std::chrono::system_clock::to_time_t(now);
-            result = std::ctime(&now_time_t);
-            co_return;
-        }
+        &handle_current_time_resource
     )) {
         std::cerr << "HTTP server configuration failed\n";
         return;
@@ -110,47 +161,7 @@ void run_http_server() {
         "code_review",
         "生成代码审查提示",
         std::move(prompt_args),
-        [](const std::string&, const json::Json& args, std::expected<std::string, McpError>& result) -> galay::kernel::Task<void> {
-            if (!args.is_object()) {
-                result = std::unexpected(McpError(McpErrorCode::kInvalidParams, "Invalid arguments"));
-                co_return;
-            }
-            auto lang = args.at("language").as_string();
-            if (!lang) {
-                result = std::unexpected(McpError(McpErrorCode::kInvalidParams, "Missing 'language' parameter"));
-                co_return;
-            }
-            std::string result_json;
-            auto res_writer = json::stream::StreamWriter{[&result_json](std::string_view chunk) -> json::result<void> {
-                result_json.append(chunk);
-                return {};
-            }};
-            // StreamWriter 失败粘滞：中间结果统一丢弃，由 finish() 统一检查
-            (void)res_writer.start_object();
-            (void)res_writer.key("description");
-            (void)res_writer.string("Code review prompt for " + std::string(*lang));
-            (void)res_writer.key("messages");
-            (void)res_writer.start_array();
-            (void)res_writer.start_object();
-            (void)res_writer.key("role");
-            (void)res_writer.string("user");
-            (void)res_writer.key("content");
-            (void)res_writer.start_object();
-            (void)res_writer.key("type");
-            (void)res_writer.string("text");
-            (void)res_writer.key("text");
-            (void)res_writer.string("Please review this " + std::string(*lang) + " code for best practices and potential issues.");
-            (void)res_writer.end_object();
-            (void)res_writer.end_object();
-            (void)res_writer.end_array();
-            (void)res_writer.end_object();
-            if (!res_writer.finish()) {
-                result = std::unexpected(McpError(McpErrorCode::kInternalError, "Failed to encode result"));
-                co_return;
-            }
-            result = std::move(result_json);
-            co_return;
-        }
+        &handle_code_review_prompt
     )) {
         std::cerr << "HTTP server configuration failed\n";
         return;

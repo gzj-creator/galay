@@ -500,6 +500,21 @@ galay::kernel::Task<PostgresVoidResult> AsyncPostgresClient::close()
     return close_off_owner(owner);
 }
 
+galay::kernel::Task<void> AsyncPostgresClient::run_close_on_owner(
+    AsyncPostgresClient* self,
+    std::shared_ptr<galay::kernel::AsyncWaiter<PostgresVoidResult>> waiter)
+{
+    auto res = co_await self->close_impl();
+    if (res.has_value()) {
+        (void)waiter->notify(std::move(*res));
+    } else {
+        (void)waiter->notify(std::unexpected(PostgresError(
+            PostgresErrorType::kConnectionClosed,
+            "PostgreSQL owner close task failed")));
+    }
+    co_return;
+}
+
 galay::kernel::Task<PostgresVoidResult>
 AsyncPostgresClient::close_off_owner(galay::kernel::IOScheduler* owner)
 {
@@ -511,20 +526,7 @@ AsyncPostgresClient::close_off_owner(galay::kernel::IOScheduler* owner)
             "Failed to allocate waiter for off-owner PostgreSQL close"));
     }
 
-    auto run_on_owner = [](AsyncPostgresClient* self,
-                           std::shared_ptr<Waiter> w) -> galay::kernel::Task<void> {
-        auto res = co_await self->close_impl();
-        if (res.has_value()) {
-            (void)w->notify(std::move(*res));
-        } else {
-            (void)w->notify(std::unexpected(PostgresError(
-                PostgresErrorType::kConnectionClosed,
-                "PostgreSQL owner close task failed")));
-        }
-        co_return;
-    };
-
-    auto task = run_on_owner(this, waiter);
+    auto task = run_close_on_owner(this, waiter);
     if (!task.is_valid()) {
         co_return std::unexpected(PostgresError(
             PostgresErrorType::kInternal,
@@ -547,6 +549,26 @@ AsyncPostgresClient::close_off_owner(galay::kernel::IOScheduler* owner)
     co_return std::move(*waited);
 }
 
+galay::kernel::Task<PostgresVoidResult> AsyncPostgresClient::close_socket_handle()
+{
+    if (m_socket.handle() == GHandle::invalid()) {
+        co_return PostgresVoidResult{};
+    }
+    auto* cur = galay::kernel::detail::current_scheduler();
+    if (cur == nullptr || cur->type() != galay::kernel::kIOScheduler) {
+        if (resolve_owner_scheduler() == nullptr && !has_in_flight_io()) {
+            galay::async::AsyncTcpSocket released(std::move(m_socket));
+            co_return PostgresVoidResult{};
+        }
+    }
+    auto close_result = co_await m_socket.close();
+    if (!close_result) {
+        co_return std::unexpected(details::detail::map_io_error(
+            close_result.error(), PostgresErrorType::kConnection));
+    }
+    co_return PostgresVoidResult{};
+}
+
 galay::kernel::Task<PostgresVoidResult> AsyncPostgresClient::close_impl()
 {
     if (has_in_flight_io()) {
@@ -554,25 +576,6 @@ galay::kernel::Task<PostgresVoidResult> AsyncPostgresClient::close_impl()
             PostgresErrorType::kInternal,
             "PostgreSQL close conflicts with an in-flight operation"));
     }
-
-    auto close_socket_handle = [this]() -> galay::kernel::Task<PostgresVoidResult> {
-        if (m_socket.handle() == GHandle::invalid()) {
-            co_return PostgresVoidResult{};
-        }
-        auto* cur = galay::kernel::detail::current_scheduler();
-        if (cur == nullptr || cur->type() != galay::kernel::kIOScheduler) {
-            if (resolve_owner_scheduler() == nullptr && !has_in_flight_io()) {
-                galay::async::AsyncTcpSocket released(std::move(m_socket));
-                co_return PostgresVoidResult{};
-            }
-        }
-        auto close_result = co_await m_socket.close();
-        if (!close_result) {
-            co_return std::unexpected(details::detail::map_io_error(
-                close_result.error(), PostgresErrorType::kConnection));
-        }
-        co_return PostgresVoidResult{};
-    };
 
     if (m_is_closed.load(std::memory_order_acquire)) {
         auto sock_closed = co_await close_socket_handle();

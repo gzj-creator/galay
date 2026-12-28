@@ -1299,6 +1299,107 @@ bool HttpRouter::validate_path(const std::string& path, std::string& error)
 
 // ==================== 静态文件服务实现 ====================
 
+namespace
+{
+
+Task<void> send_static_status_response(HttpConn& conn,
+                                       HttpStatusCode status,
+                                       std::string_view body,
+                                       const char* fail_context)
+{
+    auto response = Http1_1ResponseBuilder()
+        .status(status)
+        .body(std::string(body))
+        .build_move();
+    auto writer = conn.get_writer();
+    while (true) {
+        auto send_result = co_await writer.send_response(response);
+        if (!send_result) {
+            co_await close_downstream_on_failure(conn, fail_context);
+            break;
+        }
+        if (send_result.value()) {
+            break;
+        }
+    }
+    co_return;
+}
+
+template <typename WriterT>
+Task<void> send_file_open_error(HttpConn& conn,
+                                WriterT& writer,
+                                int err_no,
+                                const char* context,
+                                bool is_range)
+{
+    const HttpStatusCode status = (err_no == ENOENT)
+        ? HttpStatusCode::NotFound_404
+        : HttpStatusCode::InternalServerError_500;
+    const std::string_view text = (err_no == ENOENT)
+        ? std::string_view("404 Not Found")
+        : std::string_view("500 Internal Server Error");
+    auto error_response = Http1_1ResponseBuilder()
+        .status(status)
+        .body(std::string(text))
+        .build_move();
+    auto send_result = co_await writer.send(error_response.to_string());
+    if (!send_result) {
+        if (is_range) {
+            HTTP_LOG_ERROR("[send] [range-open-error-fail]",
+                           "context={} error={}",
+                           context,
+                           send_result.error().message());
+        } else {
+            HTTP_LOG_ERROR("[send] [static-open-error-fail]",
+                           "context={} error={}",
+                           context,
+                           send_result.error().message());
+        }
+        co_await close_downstream_on_failure(conn, context);
+    }
+    co_return;
+}
+
+Task<void> handle_mount_fallback(
+    std::shared_ptr<std::optional<HttpRouteHandler>> fallback_state,
+    HttpConn& conn,
+    HttpRequest req)
+{
+    if (fallback_state && fallback_state->has_value()) {
+        co_await (*fallback_state).value()(conn, std::move(req));
+        co_return;
+    }
+    co_await send_static_status_response(
+        conn, HttpStatusCode::NotFound_404, "404 Not Found", "mount-fallback-404-send-fail");
+    co_return;
+}
+
+} // namespace
+
+struct HttpRouter::StaticMountRouteContext {
+    std::string route_prefix;
+    std::filesystem::path canonical_dir;
+    std::filesystem::path lexical_root;
+    StaticFileSetting config;
+    HttpRouteHandler fallback_handler;
+};
+
+struct HttpRouter::SingleFileRouteContext {
+    std::string lookup_path;
+    std::string precomputed_canonical_file;
+    std::filesystem::path canonical_root_path;
+    std::string precomputed_mime_type;
+    StaticFileSetting config;
+};
+
+struct HttpRouter::ProxyRouteContext {
+    std::string route_prefix;
+    std::string upstream_host;
+    ProxyMode mode = ProxyMode::Http;
+    uint16_t upstream_port = 0;
+    std::shared_ptr<ProxyRuntimeState> proxy_state;
+};
+
 void HttpRouter::mount(const std::string& routePrefix, const std::string& dirPath,
                        const StaticFileSetting& config)
 {
@@ -1316,27 +1417,7 @@ void HttpRouter::mount(const std::string& routePrefix, const std::string& dirPat
     // 创建动态文件处理器。文件未命中时，优先走 fallback proxy（如已配置）
     auto fallback_state = m_fallbackProxyHandlerState;
     HttpRouteHandler fallback = [fallback_state](HttpConn& conn, HttpRequest req) -> Task<void> {
-        if (fallback_state && fallback_state->has_value()) {
-            co_await fallback_state->value()(conn, std::move(req));
-            co_return;
-        }
-
-        auto response = Http1_1ResponseBuilder()
-            .status(HttpStatusCode::NotFound_404)
-            .body("404 Not Found")
-            .build_move();
-        auto writer = conn.get_writer();
-        while (true) {
-            auto send_result = co_await writer.send_response(response);
-            if (!send_result) {
-                co_await close_downstream_on_failure(conn, "mount-fallback-404-send-fail");
-                break;
-            }
-            if (send_result.value()) {
-                break;
-            }
-        }
-        co_return;
+        return handle_mount_fallback(fallback_state, conn, std::move(req));
     };
 
     auto handler = create_static_file_handler(normalizedPrefix, dirPath, config, std::move(fallback));
@@ -1507,174 +1588,166 @@ HttpRouteHandler HttpRouter::create_static_file_handler(const std::string& route
         lexicalRoot = lexicalRoot.parent_path();
     }
 
-    // 捕获 routePrefix、dirPath 和 config，返回一个协程处理器
-    return [routePrefix, dirPath, canonicalDir, lexicalRoot, config, fallback_handler](HttpConn& conn, HttpRequest req) -> Task<void> {
-        namespace fs = std::filesystem;
-
-        auto send_forbidden = [&]() -> Task<void> {
-            auto response = Http1_1ResponseBuilder()
-                .status(HttpStatusCode::Forbidden_403)
-                .body("403 Forbidden")
-                .build_move();
-            auto writer = conn.get_writer();
-            while (true) {
-                auto send_result = co_await writer.send_response(response);
-                if (!send_result) {
-                    co_await close_downstream_on_failure(conn, "static-403-send-fail");
-                    break;
-                }
-                if (send_result.value()) {
-                    break;
-                }
-            }
-        };
-
-        // 获取请求的路径参数（通配符匹配的部分）
-        std::string requestPath = req.header().uri();
-        if (requestPath.find('\0') != std::string::npos) {
-            co_await send_forbidden();
-            co_return;
-        }
-
-        // 从 URI 中按路径段剥离挂载前缀（兼容 //static//app.js 等连续斜杠），防止下标错位与绝对路径覆盖
-        std::string relativePath;
-        {
-            const std::string normalizedMount = normalize_route_prefix(routePrefix);
-            size_t reqIdx = 0;
-            size_t pfxIdx = 0;
-            bool matchedPrefix = true;
-            while (pfxIdx < normalizedMount.size()) {
-                while (pfxIdx < normalizedMount.size() && normalizedMount[pfxIdx] == '/') {
-                    ++pfxIdx;
-                }
-                if (pfxIdx >= normalizedMount.size()) {
-                    break;
-                }
-                const size_t pfxSegBegin = pfxIdx;
-                while (pfxIdx < normalizedMount.size() && normalizedMount[pfxIdx] != '/') {
-                    ++pfxIdx;
-                }
-                const std::string_view pfxSeg(normalizedMount.data() + pfxSegBegin, pfxIdx - pfxSegBegin);
-
-                while (reqIdx < requestPath.size() &&
-                       (requestPath[reqIdx] == '/' || requestPath[reqIdx] == '\\')) {
-                    ++reqIdx;
-                }
-                const size_t reqSegBegin = reqIdx;
-                while (reqIdx < requestPath.size() &&
-                       requestPath[reqIdx] != '/' && requestPath[reqIdx] != '\\') {
-                    ++reqIdx;
-                }
-                if (std::string_view(requestPath.data() + reqSegBegin, reqIdx - reqSegBegin) != pfxSeg) {
-                    matchedPrefix = false;
-                    break;
-                }
-            }
-            if (matchedPrefix) {
-                while (reqIdx < requestPath.size() &&
-                       (requestPath[reqIdx] == '/' || requestPath[reqIdx] == '\\')) {
-                    ++reqIdx;
-                }
-                if (reqIdx < requestPath.size()) {
-                    relativePath = requestPath.substr(reqIdx);
-                }
-            }
-        }
-        std::replace(relativePath.begin(), relativePath.end(), '\\', '/');
-        while (!relativePath.empty() && relativePath.front() == '/') {
-            relativePath.erase(relativePath.begin());
-        }
-
-        // 在调用 inspect() 之前先做词法根目录包含性校验，阻断越界路径存在性探测
-        fs::path relFsPath(relativePath);
-        if (relFsPath.is_absolute()) {
-            HTTP_LOG_WARN("[path] [traversal]", "request={}", requestPath);
-            co_await send_forbidden();
-            co_return;
-        }
-        for (const auto& comp : relFsPath.lexically_normal()) {
-            if (comp == "..") {
-                HTTP_LOG_WARN("[path] [traversal]", "request={}", requestPath);
-                co_await send_forbidden();
-                co_return;
-            }
-        }
-        fs::path fullPath = (lexicalRoot / relFsPath).lexically_normal();
-        {
-            auto [rootIt, fullIt] = std::mismatch(
-                lexicalRoot.begin(), lexicalRoot.end(), fullPath.begin(), fullPath.end());
-            (void)fullIt;
-            if (rootIt != lexicalRoot.end()) {
-                HTTP_LOG_WARN("[path] [traversal]", "request={}", requestPath);
-                co_await send_forbidden();
-                co_return;
-            }
-        }
-
-        auto inspected = co_await StaticFileReader::inspect(fullPath.string());
-        if (!inspected.has_value() || !inspected.value().has_value()) {
-            if (fallback_handler) {
-                co_await fallback_handler(conn, std::move(req));
-                co_return;
-            }
-            // 文件不存在
-            auto response = Http1_1ResponseBuilder()
-                .status(HttpStatusCode::NotFound_404)
-                .body("404 Not Found")
-                .build_move();
-            auto writer = conn.get_writer();
-            while (true) {
-                auto send_result = co_await writer.send_response(response);
-                if (!send_result) {
-                    co_await close_downstream_on_failure(conn, "static-404-send-fail");
-                    break;
-                }
-                if (send_result.value()) {
-                    break;
-                }
-            }
-            co_return;
-        }
-
-        StaticFileMetadata metadata = std::move(inspected.value().value());
-        fs::path canonicalFile = fs::path(metadata.canonical_path).lexically_normal();
-
-        // 4 迭代器检查解析符号链接后的真实路径仍在允许的目录内
-        auto [dirIt, fileIt] = std::mismatch(canonicalDir.begin(), canonicalDir.end(),
-                                              canonicalFile.begin(), canonicalFile.end());
-        (void)fileIt;
-        if (dirIt != canonicalDir.end()) {
-            // 路径遍历攻击
-            HTTP_LOG_WARN("[path] [traversal]", "request={}", requestPath);
-            co_await send_forbidden();
-            co_return;
-        }
-
-        const size_t fileSize = metadata.file_size;
-
-        // 设置 Content-Type
-        std::string extension = canonicalFile.extension().string();
-        std::string ext = extension.empty() ? "" : extension.substr(1);
-        std::string mimeType = MimeType::convert_to_mime_type(ext);
-        HTTP_LOG_DEBUG("[static]",
-                       "request={} file={} size={} mime={}",
-                       requestPath,
-                       canonicalFile.string(),
-                       fileSize,
-                       mimeType);
-        co_await send_file_content(conn,
-                                 req,
-                                 canonicalFile.string(),
-                                 fileSize,
-                                 mimeType,
-                                 config,
-                                 metadata.last_modified,
-                                 metadata.inode,
-                                 metadata.last_modified_nsec,
-                                 metadata.status_changed,
-                                 metadata.status_changed_nsec);
-        co_return;
+    auto ctx = std::make_shared<StaticMountRouteContext>(StaticMountRouteContext{
+        .route_prefix = routePrefix,
+        .canonical_dir = std::move(canonicalDir),
+        .lexical_root = std::move(lexicalRoot),
+        .config = config,
+        .fallback_handler = std::move(fallback_handler),
+    });
+    return [ctx](HttpConn& conn, HttpRequest req) -> Task<void> {
+        return serve_mounted_static_route(ctx, conn, std::move(req));
     };
+}
+
+Task<void> HttpRouter::serve_mounted_static_route(
+    std::shared_ptr<const StaticMountRouteContext> ctx,
+    HttpConn& conn,
+    HttpRequest req)
+{
+    namespace fs = std::filesystem;
+    const auto& routePrefix = ctx->route_prefix;
+    const auto& canonicalDir = ctx->canonical_dir;
+    const auto& lexicalRoot = ctx->lexical_root;
+    const auto& config = ctx->config;
+    const auto& fallback_handler = ctx->fallback_handler;
+
+    // 获取请求的路径参数（通配符匹配的部分）
+    std::string requestPath = req.header().uri();
+    if (requestPath.find('\0') != std::string::npos) {
+        co_await send_static_status_response(
+            conn, HttpStatusCode::Forbidden_403, "403 Forbidden", "static-403-send-fail");
+        co_return;
+    }
+
+    // 从 URI 中按路径段剥离挂载前缀（兼容 //static//app.js 等连续斜杠），防止下标错位与绝对路径覆盖
+    std::string relativePath;
+    {
+        const std::string normalizedMount = normalize_route_prefix(routePrefix);
+        size_t reqIdx = 0;
+        size_t pfxIdx = 0;
+        bool matchedPrefix = true;
+        while (pfxIdx < normalizedMount.size()) {
+            while (pfxIdx < normalizedMount.size() && normalizedMount[pfxIdx] == '/') {
+                ++pfxIdx;
+            }
+            if (pfxIdx >= normalizedMount.size()) {
+                break;
+            }
+            const size_t pfxSegBegin = pfxIdx;
+            while (pfxIdx < normalizedMount.size() && normalizedMount[pfxIdx] != '/') {
+                ++pfxIdx;
+            }
+            const std::string_view pfxSeg(normalizedMount.data() + pfxSegBegin, pfxIdx - pfxSegBegin);
+
+            while (reqIdx < requestPath.size() &&
+                   (requestPath[reqIdx] == '/' || requestPath[reqIdx] == '\\')) {
+                ++reqIdx;
+            }
+            const size_t reqSegBegin = reqIdx;
+            while (reqIdx < requestPath.size() &&
+                   requestPath[reqIdx] != '/' && requestPath[reqIdx] != '\\') {
+                ++reqIdx;
+            }
+            if (std::string_view(requestPath.data() + reqSegBegin, reqIdx - reqSegBegin) != pfxSeg) {
+                matchedPrefix = false;
+                break;
+            }
+        }
+        if (matchedPrefix) {
+            while (reqIdx < requestPath.size() &&
+                   (requestPath[reqIdx] == '/' || requestPath[reqIdx] == '\\')) {
+                ++reqIdx;
+            }
+            if (reqIdx < requestPath.size()) {
+                relativePath = requestPath.substr(reqIdx);
+            }
+        }
+    }
+    std::replace(relativePath.begin(), relativePath.end(), '\\', '/');
+    while (!relativePath.empty() && relativePath.front() == '/') {
+        relativePath.erase(relativePath.begin());
+    }
+
+    // 在调用 inspect() 之前先做词法根目录包含性校验，阻断越界路径存在性探测
+    fs::path relFsPath(relativePath);
+    if (relFsPath.is_absolute()) {
+        HTTP_LOG_WARN("[path] [traversal]", "request={}", requestPath);
+        co_await send_static_status_response(
+            conn, HttpStatusCode::Forbidden_403, "403 Forbidden", "static-403-send-fail");
+        co_return;
+    }
+    for (const auto& comp : relFsPath.lexically_normal()) {
+        if (comp == "..") {
+            HTTP_LOG_WARN("[path] [traversal]", "request={}", requestPath);
+            co_await send_static_status_response(
+                conn, HttpStatusCode::Forbidden_403, "403 Forbidden", "static-403-send-fail");
+            co_return;
+        }
+    }
+    fs::path fullPath = (lexicalRoot / relFsPath).lexically_normal();
+    {
+        auto [rootIt, fullIt] = std::mismatch(
+            lexicalRoot.begin(), lexicalRoot.end(), fullPath.begin(), fullPath.end());
+        (void)fullIt;
+        if (rootIt != lexicalRoot.end()) {
+            HTTP_LOG_WARN("[path] [traversal]", "request={}", requestPath);
+            co_await send_static_status_response(
+                conn, HttpStatusCode::Forbidden_403, "403 Forbidden", "static-403-send-fail");
+            co_return;
+        }
+    }
+
+    auto inspected = co_await StaticFileReader::inspect(fullPath.string());
+    if (!inspected.has_value() || !inspected.value().has_value()) {
+        if (fallback_handler) {
+            co_await fallback_handler(conn, std::move(req));
+            co_return;
+        }
+        co_await send_static_status_response(
+            conn, HttpStatusCode::NotFound_404, "404 Not Found", "static-404-send-fail");
+        co_return;
+    }
+
+    StaticFileMetadata metadata = std::move(inspected.value().value());
+    fs::path canonicalFile = fs::path(metadata.canonical_path).lexically_normal();
+
+    // 4 迭代器检查解析符号链接后的真实路径仍在允许的目录内
+    auto [dirIt, fileIt] = std::mismatch(canonicalDir.begin(), canonicalDir.end(),
+                                          canonicalFile.begin(), canonicalFile.end());
+    (void)fileIt;
+    if (dirIt != canonicalDir.end()) {
+        // 路径遍历攻击
+        HTTP_LOG_WARN("[path] [traversal]", "request={}", requestPath);
+        co_await send_static_status_response(
+            conn, HttpStatusCode::Forbidden_403, "403 Forbidden", "static-403-send-fail");
+        co_return;
+    }
+
+    const size_t fileSize = metadata.file_size;
+
+    // 设置 Content-Type
+    std::string extension = canonicalFile.extension().string();
+    std::string ext = extension.empty() ? "" : extension.substr(1);
+    std::string mimeType = MimeType::convert_to_mime_type(ext);
+    HTTP_LOG_DEBUG("[static]",
+                   "request={} file={} size={} mime={}",
+                   requestPath,
+                   canonicalFile.string(),
+                   fileSize,
+                   mimeType);
+    co_await send_file_content(conn,
+                             req,
+                             canonicalFile.string(),
+                             fileSize,
+                             mimeType,
+                             config,
+                             metadata.last_modified,
+                             metadata.inode,
+                             metadata.last_modified_nsec,
+                             metadata.status_changed,
+                             metadata.status_changed_nsec);
+    co_return;
 }
 
 void HttpRouter::register_files_recursively(const std::string& routePrefix,
@@ -1814,74 +1887,65 @@ HttpRouteHandler HttpRouter::create_single_file_handler(const std::string& looku
                                                      const std::string& precomputedMimeType,
                                                      const StaticFileSetting& config)
 {
-    const std::filesystem::path canonicalRootPath =
-        normalize_canonical_dir_path(std::filesystem::path(canonicalRoot));
+    auto ctx = std::make_shared<SingleFileRouteContext>(SingleFileRouteContext{
+        .lookup_path = lookupPath,
+        .precomputed_canonical_file = precomputedCanonicalFile,
+        .canonical_root_path = normalize_canonical_dir_path(std::filesystem::path(canonicalRoot)),
+        .precomputed_mime_type = precomputedMimeType,
+        .config = config,
+    });
+    return [ctx](HttpConn& conn, HttpRequest req) -> Task<void> {
+        return serve_single_file_route(ctx, conn, std::move(req));
+    };
+}
 
-    return [lookupPath, precomputedCanonicalFile, canonicalRootPath, precomputedMimeType, config](
-               HttpConn& conn, HttpRequest req) -> Task<void> {
-        auto inspected = co_await StaticFileReader::inspect_canonical(lookupPath);
-        if (!inspected.has_value() || !inspected.value().has_value()) {
-            auto response = Http1_1ResponseBuilder()
-                .status(HttpStatusCode::NotFound_404)
-                .body("404 Not Found")
-                .build_move();
-            auto writer = conn.get_writer();
-            while (true) {
-                auto send_result = co_await writer.send_response(response);
-                if (!send_result) {
-                    co_await close_downstream_on_failure(conn, "single-static-404-send-fail");
-                    break;
-                }
-                if (send_result.value()) {
-                    break;
-                }
-            }
+Task<void> HttpRouter::serve_single_file_route(
+    std::shared_ptr<const SingleFileRouteContext> ctx,
+    HttpConn& conn,
+    HttpRequest req)
+{
+    const auto& lookupPath = ctx->lookup_path;
+    const auto& precomputedCanonicalFile = ctx->precomputed_canonical_file;
+    const auto& canonicalRootPath = ctx->canonical_root_path;
+    const auto& precomputedMimeType = ctx->precomputed_mime_type;
+    const auto& config = ctx->config;
+
+    auto inspected = co_await StaticFileReader::inspect_canonical(lookupPath);
+    if (!inspected.has_value() || !inspected.value().has_value()) {
+        co_await send_static_status_response(
+            conn, HttpStatusCode::NotFound_404, "404 Not Found", "single-static-404-send-fail");
+        co_return;
+    }
+
+    StaticFileMetadata metadata = std::move(inspected.value().value());
+    std::string resolvedMime;
+    const std::string* mimePtr = &precomputedMimeType;
+    if (metadata.canonical_path != precomputedCanonicalFile) {
+        std::filesystem::path canonicalFile(metadata.canonical_path);
+        if (!is_canonical_path_within_root(canonicalRootPath, canonicalFile)) {
+            HTTP_LOG_WARN("[path] [traversal]", "file={}", lookupPath);
+            co_await send_static_status_response(
+                conn, HttpStatusCode::Forbidden_403, "403 Forbidden", "single-static-403-send-fail");
             co_return;
         }
+        const std::string extension = canonicalFile.extension().string();
+        const std::string ext = extension.empty() ? "" : extension.substr(1);
+        resolvedMime = MimeType::convert_to_mime_type(ext);
+        mimePtr = &resolvedMime;
+    }
 
-        StaticFileMetadata metadata = std::move(inspected.value().value());
-        std::string resolvedMime;
-        const std::string* mimePtr = &precomputedMimeType;
-        if (metadata.canonical_path != precomputedCanonicalFile) {
-            std::filesystem::path canonicalFile(metadata.canonical_path);
-            if (!is_canonical_path_within_root(canonicalRootPath, canonicalFile)) {
-                HTTP_LOG_WARN("[path] [traversal]", "file={}", lookupPath);
-                auto response = Http1_1ResponseBuilder()
-                    .status(HttpStatusCode::Forbidden_403)
-                    .body("403 Forbidden")
-                    .build_move();
-                auto writer = conn.get_writer();
-                while (true) {
-                    auto send_result = co_await writer.send_response(response);
-                    if (!send_result) {
-                        co_await close_downstream_on_failure(conn, "single-static-403-send-fail");
-                        break;
-                    }
-                    if (send_result.value()) {
-                        break;
-                    }
-                }
-                co_return;
-            }
-            const std::string extension = canonicalFile.extension().string();
-            const std::string ext = extension.empty() ? "" : extension.substr(1);
-            resolvedMime = MimeType::convert_to_mime_type(ext);
-            mimePtr = &resolvedMime;
-        }
-
-        co_await send_file_content(conn,
-                                 req,
-                                 metadata.canonical_path,
-                                 metadata.file_size,
-                                 *mimePtr,
-                                 config,
-                                 metadata.last_modified,
-                                 metadata.inode,
-                                 metadata.last_modified_nsec,
-                                 metadata.status_changed,
-                                 metadata.status_changed_nsec);
-        co_return;
-    };
+    co_await send_file_content(conn,
+                             req,
+                             metadata.canonical_path,
+                             metadata.file_size,
+                             *mimePtr,
+                             config,
+                             metadata.last_modified,
+                             metadata.inode,
+                             metadata.last_modified_nsec,
+                             metadata.status_changed,
+                             metadata.status_changed_nsec);
+    co_return;
 }
 
 HttpRouteHandler HttpRouter::create_proxy_handler(const std::string& routePrefix,
@@ -1889,8 +1953,28 @@ HttpRouteHandler HttpRouter::create_proxy_handler(const std::string& routePrefix
                                                 uint16_t upstreamPort,
                                                 ProxyMode mode)
 {
-    auto proxy_state = m_proxyRuntimeState;
-    return [routePrefix, upstreamHost, mode, upstreamPort, proxy_state](HttpConn& conn, HttpRequest req) -> Task<void> {
+    auto ctx = std::make_shared<ProxyRouteContext>(ProxyRouteContext{
+        .route_prefix = routePrefix,
+        .upstream_host = upstreamHost,
+        .mode = mode,
+        .upstream_port = upstreamPort,
+        .proxy_state = m_proxyRuntimeState,
+    });
+    return [ctx](HttpConn& conn, HttpRequest req) -> Task<void> {
+        return serve_proxy_route(ctx, conn, std::move(req));
+    };
+}
+
+Task<void> HttpRouter::serve_proxy_route(
+    std::shared_ptr<const ProxyRouteContext> ctx,
+    HttpConn& conn,
+    HttpRequest req)
+{
+    const auto& routePrefix = ctx->route_prefix;
+    const auto& upstreamHost = ctx->upstream_host;
+    const ProxyMode mode = ctx->mode;
+    const uint16_t upstreamPort = ctx->upstream_port;
+    const auto& proxy_state = ctx->proxy_state;
         const HttpProxyPolicy proxy_policy = proxy_state ? proxy_state->load_policy() : HttpProxyPolicy{};
         const uint64_t pool_owner_id = proxy_state ? proxy_state->owner_id : 0;
         const bool idempotent_method = is_idempotent_proxy_method(req.header().method());
@@ -2243,7 +2327,6 @@ HttpRouteHandler HttpRouter::create_proxy_handler(const std::string& routePrefix
         }
 
         co_return;
-    };
 }
 
 // ==================== 文件传输实现 ====================
@@ -2431,27 +2514,6 @@ Task<void> HttpRouter::send_file_content(HttpConn& conn,
         co_return;
     }
 
-    auto send_static_open_error = [&](int err_no, const char* context) -> Task<void> {
-        const HttpStatusCode status = (err_no == ENOENT)
-            ? HttpStatusCode::NotFound_404
-            : HttpStatusCode::InternalServerError_500;
-        const std::string_view text = (err_no == ENOENT)
-            ? std::string_view("404 Not Found")
-            : std::string_view("500 Internal Server Error");
-        auto error_response = Http1_1ResponseBuilder()
-            .status(status)
-            .body(std::string(text))
-            .build_move();
-        auto send_result = co_await writer.send(error_response.to_string());
-        if (!send_result) {
-            HTTP_LOG_ERROR("[send] [static-open-error-fail]",
-                           "context={} error={}",
-                           context,
-                           send_result.error().message());
-            co_await close_downstream_on_failure(conn, context);
-        }
-    };
-
     switch (mode) {
         case FileTransferMode::MEMORY: {
             auto awaited_read = co_await StaticFileReader::read_all(filePath,
@@ -2466,7 +2528,7 @@ Task<void> HttpRouter::send_file_content(HttpConn& conn,
                                "path={} error={}",
                                filePath,
                                awaited_read.error().message());
-                co_await send_static_open_error(EIO, "static-memory-await-fail");
+                co_await send_file_open_error(conn, writer, EIO, "static-memory-await-fail", false);
                 co_return;
             }
 
@@ -2481,7 +2543,7 @@ Task<void> HttpRouter::send_file_content(HttpConn& conn,
                                read_error.close_error_number,
                                read_error.expected_bytes,
                                read_error.actual_bytes);
-                co_await send_static_open_error(read_error.error_number, "static-memory-read-fail");
+                co_await send_file_open_error(conn, writer, read_error.error_number, "static-memory-read-fail", false);
                 co_return;
             }
 
@@ -2511,7 +2573,7 @@ Task<void> HttpRouter::send_file_content(HttpConn& conn,
                                "path={} error={}",
                                filePath,
                                opened.error().message());
-                co_await send_static_open_error(EIO, "static-chunk-open-await-fail");
+                co_await send_file_open_error(conn, writer, EIO, "static-chunk-open-await-fail", false);
                 co_return;
             }
             StaticFileSessionResult session_result = std::move(opened.value());
@@ -2522,7 +2584,7 @@ Task<void> HttpRouter::send_file_content(HttpConn& conn,
                                filePath,
                                static_file_read_error_name(open_error.code),
                                open_error.error_number);
-                co_await send_static_open_error(open_error.error_number, "static-chunk-open-fail");
+                co_await send_file_open_error(conn, writer, open_error.error_number, "static-chunk-open-fail", false);
                 co_return;
             }
             StaticFileSession session = std::move(session_result.value());
@@ -2616,7 +2678,7 @@ Task<void> HttpRouter::send_file_content(HttpConn& conn,
                                "file={} size={}",
                                filePath,
                                fileSize);
-                co_await send_static_open_error(EOVERFLOW, "static-sendfile-offset-overflow");
+                co_await send_file_open_error(conn, writer, EOVERFLOW, "static-sendfile-offset-overflow", false);
                 co_return;
             }
             auto opened = co_await StaticFileReader::open_for_sendfile(filePath);
@@ -2625,7 +2687,7 @@ Task<void> HttpRouter::send_file_content(HttpConn& conn,
                                "path={} error={}",
                                filePath,
                                opened.error().message());
-                co_await send_static_open_error(EIO, "static-sendfile-open-await-fail");
+                co_await send_file_open_error(conn, writer, EIO, "static-sendfile-open-await-fail", false);
                 co_return;
             }
             StaticFileDescriptorResult descriptor_result = std::move(opened.value());
@@ -2635,7 +2697,7 @@ Task<void> HttpRouter::send_file_content(HttpConn& conn,
                                filePath,
                                static_file_read_error_name(descriptor_result.error().code),
                                descriptor_result.error().error_number);
-                co_await send_static_open_error(descriptor_result.error().error_number, "static-sendfile-open-fail");
+                co_await send_file_open_error(conn, writer, descriptor_result.error().error_number, "static-sendfile-open-fail", false);
                 co_return;
             }
             FileDescriptor fd = std::move(descriptor_result.value());
@@ -2693,7 +2755,7 @@ Task<void> HttpRouter::send_file_content(HttpConn& conn,
         case FileTransferMode::AUTO:
             // AUTO 模式应该在 decide_transfer_mode 中已经被转换为具体模式
             HTTP_LOG_ERROR("[mode] [auto] [invalid]", "file={}", filePath);
-            co_await send_static_open_error(EINVAL, "static-auto-mode-invalid");
+            co_await send_file_open_error(conn, writer, EINVAL, "static-auto-mode-invalid", false);
             break;
     }
 
@@ -2716,27 +2778,6 @@ Task<void> HttpRouter::send_single_range(HttpConn& conn,
     const bool is_head = (req.header().method() == HttpMethod::HEAD);
     const FileTransferMode mode = config.decide_transfer_mode(range.length);
 
-    auto send_range_open_error = [&](int err_no, const char* context) -> Task<void> {
-        const HttpStatusCode status = (err_no == ENOENT)
-            ? HttpStatusCode::NotFound_404
-            : HttpStatusCode::InternalServerError_500;
-        const std::string_view text = (err_no == ENOENT)
-            ? std::string_view("404 Not Found")
-            : std::string_view("500 Internal Server Error");
-        auto error_response = Http1_1ResponseBuilder()
-            .status(status)
-            .body(std::string(text))
-            .build_move();
-        auto send_result = co_await writer.send(error_response.to_string());
-        if (!send_result) {
-            HTTP_LOG_ERROR("[send] [range-open-error-fail]",
-                           "context={} error={}",
-                           context,
-                           send_result.error().message());
-            co_await close_downstream_on_failure(conn, context);
-        }
-    };
-
     constexpr uint64_t kMaxOffT = static_cast<uint64_t>(std::numeric_limits<off_t>::max());
     constexpr uint64_t kMaxSizeT = static_cast<uint64_t>(std::numeric_limits<size_t>::max());
     if (range.start > kMaxOffT || range.length > kMaxOffT ||
@@ -2748,7 +2789,7 @@ Task<void> HttpRouter::send_single_range(HttpConn& conn,
                        filePath,
                        range.start,
                        range.length);
-        co_await send_range_open_error(EOVERFLOW, "range-offset-overflow");
+        co_await send_file_open_error(conn, writer, EOVERFLOW, "range-offset-overflow", true);
         co_return;
     }
 
@@ -2762,7 +2803,7 @@ Task<void> HttpRouter::send_single_range(HttpConn& conn,
                                "path={} error={}",
                                filePath,
                                opened.error().message());
-                co_await send_range_open_error(EIO, "range-sendfile-open-await-fail");
+                co_await send_file_open_error(conn, writer, EIO, "range-sendfile-open-await-fail", true);
                 co_return;
             }
             StaticFileDescriptorResult descriptor_result = std::move(opened.value());
@@ -2772,7 +2813,7 @@ Task<void> HttpRouter::send_single_range(HttpConn& conn,
                                filePath,
                                static_file_read_error_name(descriptor_result.error().code),
                                descriptor_result.error().error_number);
-                co_await send_range_open_error(descriptor_result.error().error_number, "range-sendfile-open-fail");
+                co_await send_file_open_error(conn, writer, descriptor_result.error().error_number, "range-sendfile-open-fail", true);
                 co_return;
             }
             sendfile_fd.emplace(std::move(descriptor_result.value()));
@@ -2783,7 +2824,7 @@ Task<void> HttpRouter::send_single_range(HttpConn& conn,
                                "path={} error={}",
                                filePath,
                                opened.error().message());
-                co_await send_range_open_error(EIO, "range-read-open-await-fail");
+                co_await send_file_open_error(conn, writer, EIO, "range-read-open-await-fail", true);
                 co_return;
             }
             StaticFileSessionResult session_result = std::move(opened.value());
@@ -2794,7 +2835,7 @@ Task<void> HttpRouter::send_single_range(HttpConn& conn,
                                filePath,
                                static_file_read_error_name(open_error.code),
                                open_error.error_number);
-                co_await send_range_open_error(open_error.error_number, "range-read-open-fail");
+                co_await send_file_open_error(conn, writer, open_error.error_number, "range-read-open-fail", true);
                 co_return;
             }
             read_session.emplace(std::move(session_result.value()));

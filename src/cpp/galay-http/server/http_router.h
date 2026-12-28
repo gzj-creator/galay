@@ -461,6 +461,23 @@ private:
                                         uint16_t upstreamPort,
                                         ProxyMode mode);
 
+    struct StaticMountRouteContext;
+    struct SingleFileRouteContext;
+    struct ProxyRouteContext;
+
+    static Task<void> serve_mounted_static_route(
+        std::shared_ptr<const StaticMountRouteContext> ctx,
+        HttpConn& conn,
+        HttpRequest req);
+    static Task<void> serve_single_file_route(
+        std::shared_ptr<const SingleFileRouteContext> ctx,
+        HttpConn& conn,
+        HttpRequest req);
+    static Task<void> serve_proxy_route(
+        std::shared_ptr<const ProxyRouteContext> ctx,
+        HttpConn& conn,
+        HttpRequest req);
+
     /**
      * @brief 发送文件内容（根据配置选择传输方式）
      * @param conn HTTP连接

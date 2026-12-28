@@ -216,14 +216,6 @@ protected:
                 WsError(galay::kernel::IOError(galay::kernel::kOpenFailed, saved_errno)));
         }
 
-        const auto close_failed_socket = [this]() -> galay::kernel::Task<void> {
-            auto failed = std::move(m_socket);
-            if (failed && failed->handle().fd >= 0) {
-                // Failed setup/connect cleanup: deregister and close fd before reporting error.
-                (void)co_await failed->close();
-            }
-        };
-
 #ifdef GALAY_SSL_FEATURE_ENABLED
         if constexpr (requires { m_socket->is_valid(); }) {
             if (!m_socket->is_valid()) {
@@ -262,6 +254,15 @@ protected:
             co_return std::unexpected(WsError(connect_result.error()));
         }
         co_return std::expected<void, WsError>{};
+    }
+
+    galay::kernel::Task<void> close_failed_socket() {
+        auto failed = std::move(m_socket);
+        if (failed && failed->handle().fd >= 0) {
+            // Failed setup/connect cleanup: deregister and close fd before reporting error.
+            (void)co_await failed->close();
+        }
+        co_return;
     }
 
     std::shared_ptr<SocketType> m_socket;

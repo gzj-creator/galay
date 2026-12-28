@@ -984,9 +984,7 @@ galay::kernel::Task<void> McpHttpServer::process(http::HttpConn& conn,
 
     auto finish_and_send = [&](const HttpResult& res) -> galay::kernel::Task<void> {
         m_connections.finish_request(lease, keep_alive);
-        detail::log_task_status(
-            co_await send_response(conn, res, keep_alive, close_after_send, &lease),
-            "send_response");
+        return send_response(conn, res, keep_alive, close_after_send, &lease);
     };
 
     if (!detail::is_valid_local_origin(request)) {
@@ -1091,6 +1089,17 @@ galay::kernel::Task<void> McpHttpServer::process(http::HttpConn& conn,
     detail::log_task_status(co_await finish_and_send(result), "finish_and_send");
 }
 
+galay::kernel::Task<void> McpHttpServer::handle_post_route(http::HttpConn& conn,
+                                                           http::HttpRequest request)
+{
+    auto proc_status = co_await process(conn, request);
+    if (!proc_status) {
+        MCP_LOG_ERROR("[v2_http_server]", "POST /mcp handler task failed error={}",
+                      proc_status.error().message());
+    }
+    co_return;
+}
+
 void McpHttpServer::start()
 {
     auto expected = LifecycleState::kStopped;
@@ -1107,11 +1116,7 @@ void McpHttpServer::start()
     auto* server = this;
     router.add_handler<http::HttpMethod::POST>("/mcp",
         [server](http::HttpConn& conn, http::HttpRequest request) -> galay::kernel::Task<void> {
-            auto proc_status = co_await server->process(conn, request);
-            if (!proc_status) {
-                MCP_LOG_ERROR("[v2_http_server]", "POST /mcp handler task failed error={}",
-                              proc_status.error().message());
-            }
+            return server->handle_post_route(conn, std::move(request));
         });
     m_httpServer.start(std::move(router));
     if (!m_httpServer.is_running()) {

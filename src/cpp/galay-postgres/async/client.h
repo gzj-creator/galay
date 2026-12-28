@@ -29,6 +29,12 @@
 #include <utility>
 #include <vector>
 
+namespace galay::kernel
+{
+template <typename T>
+class AsyncWaiter;
+}
+
 namespace galay::postgres
 {
 
@@ -224,8 +230,12 @@ private:
 
     void ensure_socket_for_ip_type(galay::kernel::IPType ip_type, bool force_recreate);
     [[nodiscard]] galay::kernel::IOScheduler* resolve_owner_scheduler() noexcept;
+    galay::kernel::Task<PostgresVoidResult> close_socket_handle();
     galay::kernel::Task<PostgresVoidResult> close_impl();
     galay::kernel::Task<PostgresVoidResult> close_off_owner(galay::kernel::IOScheduler* owner);
+    static galay::kernel::Task<void> run_close_on_owner(
+        AsyncPostgresClient* self,
+        std::shared_ptr<galay::kernel::AsyncWaiter<PostgresVoidResult>> waiter);
 
     friend class details::PostgresConnectAwaitable;
     friend class details::PostgresQueryAwaitable;

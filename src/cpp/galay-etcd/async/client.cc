@@ -896,6 +896,235 @@ bool AsyncEtcdClient::register_watch_worker(std::shared_ptr<WatchWorkerState> wo
 
 #include "../details/awaitable.inl"
 
+namespace
+{
+
+bool is_connect_aborted(const details::AsyncConnectWaitState& state) noexcept
+{
+    return state.worker.stop.load(std::memory_order_acquire) ||
+           state.cancelled.load(std::memory_order_acquire);
+}
+
+void cleanup_connect_local(
+    const details::EtcdClientSharedConfig& cfg,
+    details::EtcdWatchWorkerState& worker,
+    std::unique_ptr<galay::async::AsyncTcpSocket>& local_socket,
+    std::unique_ptr<galay::http::HttpSession>& local_session) noexcept
+{
+    clear_worker_shutdown_fd(worker);
+    local_session.reset();
+    if (local_socket != nullptr) {
+        retire_etcd_socket_safely(cfg.scheduler, std::move(local_socket));
+    }
+}
+
+galay::kernel::Task<EtcdBoolResult> open_connect_session(
+    const details::EtcdClientSharedConfig& cfg,
+    details::AsyncConnectWaitState& state,
+    const galay::kernel::Host& local_host,
+    galay::kernel::IPType local_ip_type,
+    std::chrono::milliseconds timeout_ms,
+    std::unique_ptr<galay::async::AsyncTcpSocket>& local_socket,
+    std::unique_ptr<galay::http::HttpSession>& local_session)
+{
+    cleanup_connect_local(cfg, state.worker, local_socket, local_session);
+    if (is_connect_aborted(state)) {
+        co_return std::unexpected(
+            EtcdError(EtcdErrorType::kConnection, "async connect aborted"));
+    }
+    local_socket.reset(new (std::nothrow) galay::async::AsyncTcpSocket(local_ip_type));
+    if (!local_socket || local_socket->handle().fd < 0) {
+        cleanup_connect_local(cfg, state.worker, local_socket, local_session);
+        co_return std::unexpected(EtcdError(EtcdErrorType::kConnection, "Failed to create TCP socket"));
+    }
+    if (auto nb = local_socket->option().handle_non_block(); !nb.has_value()) {
+        cleanup_connect_local(cfg, state.worker, local_socket, local_session);
+        co_return std::unexpected(map_kernel_io_error(nb.error()));
+    }
+    if (cfg.network_config.tcp_no_delay) {
+        if (auto nd = local_socket->option().handle_tcp_no_delay(); !nd.has_value()) {
+            cleanup_connect_local(cfg, state.worker, local_socket, local_session);
+            co_return std::unexpected(map_kernel_io_error(nd.error()));
+        }
+    }
+    bind_worker_shutdown_fd(state.worker, local_socket->handle().fd);
+    if (is_connect_aborted(state)) {
+        cleanup_connect_local(cfg, state.worker, local_socket, local_session);
+        co_return std::unexpected(
+            EtcdError(EtcdErrorType::kConnection, "async connect aborted"));
+    }
+    auto conn_res = co_await local_socket->connect(local_host).timeout(timeout_ms);
+    if (is_connect_aborted(state)) {
+        cleanup_connect_local(cfg, state.worker, local_socket, local_session);
+        co_return std::unexpected(
+            EtcdError(EtcdErrorType::kConnection, "async connect aborted"));
+    }
+    if (!conn_res.has_value()) {
+        cleanup_connect_local(cfg, state.worker, local_socket, local_session);
+        co_return std::unexpected(map_kernel_io_error(conn_res.error()));
+    }
+    local_session.reset(
+        new (std::nothrow) galay::http::HttpSession(
+            *local_socket,
+            cfg.network_config.buffer_size));
+    if (!local_session) {
+        cleanup_connect_local(cfg, state.worker, local_socket, local_session);
+        co_return std::unexpected(EtcdError(EtcdErrorType::kInternal, "create http session failed"));
+    }
+    co_return true;
+}
+
+galay::kernel::Task<void> run_async_connect_coro(
+    std::shared_ptr<const details::EtcdClientSharedConfig> cfg,
+    std::chrono::milliseconds timeout_ms,
+    std::shared_ptr<details::AsyncConnectWaitState> state,
+    AsyncWaiterNotifyFallback<details::AsyncConnectWaitState, EtcdBoolResult> fallback,
+    details::EtcdDrainToken drain_token)
+{
+    (void)drain_token;
+    std::unique_ptr<galay::async::AsyncTcpSocket> local_socket;
+    std::unique_ptr<galay::http::HttpSession> local_session;
+    std::optional<galay::kernel::Host> local_host;
+    galay::kernel::IPType local_ip_type = galay::kernel::IPType::IPV4;
+    {
+        SpinFlagGuard guard(state->state_lock);
+        local_host = state->resolved_host;
+        local_ip_type = state->ip_type;
+    }
+
+    auto finish = [&](EtcdBoolResult res) {
+        clear_worker_shutdown_fd(state->worker);
+        {
+            SpinFlagGuard guard(state->state_lock);
+            if (local_host.has_value()) {
+                state->resolved_host = local_host;
+                state->ip_type = local_ip_type;
+            }
+            if (res.has_value() && *res && !is_connect_aborted(*state)) {
+                state->socket = std::move(local_socket);
+                state->http_session = std::move(local_session);
+            } else if (!res.has_value()) {
+                state->error = res.error();
+            }
+        }
+        cleanup_connect_local(*cfg, state->worker, local_socket, local_session);
+        (void)state->waiter.notify(std::move(res));
+        fallback.disarm();
+    };
+
+    if (is_connect_aborted(*state)) {
+        finish(std::unexpected(EtcdError(EtcdErrorType::kConnection, "async connect aborted")));
+        co_return;
+    }
+
+    if (!local_host.has_value()) {
+        const auto hint = cfg->endpoint_ipv6
+            ? galay::kernel::IPType::IPV6
+            : galay::kernel::IPType::AUTO;
+        auto resolved = co_await galay::kernel::async_resolve_host(
+            cfg->endpoint_host, cfg->endpoint_port, hint)
+            .timeout(timeout_ms);
+        if (is_connect_aborted(*state)) {
+            finish(std::unexpected(EtcdError(EtcdErrorType::kConnection, "async connect aborted")));
+            co_return;
+        }
+        if (!resolved.has_value()) {
+            finish(std::unexpected(map_kernel_io_error(resolved.error())));
+            co_return;
+        }
+        local_host = *resolved;
+        local_ip_type = resolved->is_ipv6()
+            ? galay::kernel::IPType::IPV6
+            : galay::kernel::IPType::IPV4;
+    }
+
+    auto opened = co_await open_connect_session(
+        *cfg, *state, *local_host, local_ip_type, timeout_ms, local_socket, local_session);
+    if (!opened.has_value()) {
+        finish(std::unexpected(EtcdError(EtcdErrorType::kInternal, std::string(opened.error().message()))));
+        co_return;
+    }
+    if (!opened->has_value()) {
+        finish(std::unexpected(opened->error()));
+        co_return;
+    }
+
+    if (cfg->password_auth_flow) {
+        auto auth_body = build_authenticate_request_body(
+            cfg->credentials.username,
+            cfg->credentials.password);
+        if (!auth_body.has_value()) {
+            finish(std::unexpected(auth_body.error()));
+            co_return;
+        }
+        std::string auth_req;
+        serialize_post_raw_body(
+            auth_req,
+            cfg->api_prefix,
+            "auth/authenticate",
+            cfg->host_header,
+            cfg->network_config.keepalive,
+            std::string_view{},
+            *auth_body);
+        auto http_res = co_await local_session->send_serialized_request(std::move(auth_req))
+            .timeout(timeout_ms);
+        if (is_connect_aborted(*state)) {
+            finish(std::unexpected(EtcdError(EtcdErrorType::kConnection, "async connect aborted")));
+            co_return;
+        }
+        if (!http_res.has_value()) {
+            finish(std::unexpected(map_http_error(http_res.error())));
+            co_return;
+        }
+        if (!http_res->has_value()) {
+            finish(std::unexpected(EtcdError(EtcdErrorType::kInternal, "empty auth response")));
+            co_return;
+        }
+        auto resp = std::move(http_res->value());
+        const int code = static_cast<int>(resp.header().code());
+        const std::string body_str = resp.get_body_str();
+        const bool keep_alive =
+            cfg->network_config.keepalive &&
+            resp.header().is_keep_alive() &&
+            !resp.header().is_connection_close();
+        if (!keep_alive) {
+            cleanup_connect_local(*cfg, state->worker, local_socket, local_session);
+        }
+        if (code < 200 || code >= 300) {
+            finish(std::unexpected(EtcdError(
+                EtcdErrorType::kServer,
+                "HTTP status=" + std::to_string(code) + ", body=" + body_str)));
+            co_return;
+        }
+        auto token = parse_authenticate_response_token(body_str);
+        if (!token.has_value()) {
+            finish(std::unexpected(token.error()));
+            co_return;
+        }
+        if (cfg->auth_state != nullptr) {
+            cfg->auth_state->store(std::move(*token));
+        }
+        if (local_socket == nullptr || local_session == nullptr) {
+            auto reopened = co_await open_connect_session(
+                *cfg, *state, *local_host, local_ip_type, timeout_ms, local_socket, local_session);
+            if (!reopened.has_value()) {
+                finish(std::unexpected(EtcdError(
+                    EtcdErrorType::kInternal, std::string(reopened.error().message()))));
+                co_return;
+            }
+            if (!reopened->has_value()) {
+                finish(std::unexpected(reopened->error()));
+                co_return;
+            }
+        }
+    }
+
+    finish(true);
+    co_return;
+}
+
+} // namespace
+
 bool AsyncEtcdClient::start_async_connect_task(
     std::shared_ptr<details::AsyncConnectWaitState>& out_state)
 {
@@ -919,217 +1148,10 @@ bool AsyncEtcdClient::start_async_connect_task(
         ? m_network_config.request_timeout
         : std::chrono::milliseconds(5000);
 
-    auto connect_coro = [](std::shared_ptr<const details::EtcdClientSharedConfig> cfg,
-                           std::chrono::milliseconds timeout_ms,
-                           std::shared_ptr<details::AsyncConnectWaitState> state,
-                           AsyncWaiterNotifyFallback<details::AsyncConnectWaitState, EtcdBoolResult> fallback,
-                           DrainToken drain_token)
-        -> galay::kernel::Task<void> {
-        (void)drain_token;
-        std::unique_ptr<galay::async::AsyncTcpSocket> local_socket;
-        std::unique_ptr<galay::http::HttpSession> local_session;
-        std::optional<galay::kernel::Host> local_host;
-        galay::kernel::IPType local_ip_type = galay::kernel::IPType::IPV4;
-        {
-            SpinFlagGuard guard(state->state_lock);
-            local_host = state->resolved_host;
-            local_ip_type = state->ip_type;
-        }
-
-        auto is_aborted = [&]() noexcept {
-            return state->worker.stop.load(std::memory_order_acquire) ||
-                   state->cancelled.load(std::memory_order_acquire);
-        };
-
-        auto cleanup_local = [&]() noexcept {
-            clear_worker_shutdown_fd(state->worker);
-            local_session.reset();
-            if (local_socket != nullptr) {
-                retire_etcd_socket_safely(cfg->scheduler, std::move(local_socket));
-            }
-        };
-
-        auto finish = [&](EtcdBoolResult res) {
-            clear_worker_shutdown_fd(state->worker);
-            {
-                SpinFlagGuard guard(state->state_lock);
-                if (local_host.has_value()) {
-                    state->resolved_host = local_host;
-                    state->ip_type = local_ip_type;
-                }
-                if (res.has_value() && *res && !is_aborted()) {
-                    state->socket = std::move(local_socket);
-                    state->http_session = std::move(local_session);
-                } else if (!res.has_value()) {
-                    state->error = res.error();
-                }
-            }
-            cleanup_local();
-            (void)state->waiter.notify(std::move(res));
-            fallback.disarm();
-        };
-
-        if (is_aborted()) {
-            finish(std::unexpected(EtcdError(EtcdErrorType::kConnection, "async connect aborted")));
-            co_return;
-        }
-
-        if (!local_host.has_value()) {
-            const auto hint = cfg->endpoint_ipv6
-                ? galay::kernel::IPType::IPV6
-                : galay::kernel::IPType::AUTO;
-            auto resolved = co_await galay::kernel::async_resolve_host(
-                cfg->endpoint_host, cfg->endpoint_port, hint)
-                .timeout(timeout_ms);
-            if (is_aborted()) {
-                finish(std::unexpected(EtcdError(EtcdErrorType::kConnection, "async connect aborted")));
-                co_return;
-            }
-            if (!resolved.has_value()) {
-                finish(std::unexpected(map_kernel_io_error(resolved.error())));
-                co_return;
-            }
-            local_host = *resolved;
-            local_ip_type = resolved->is_ipv6()
-                ? galay::kernel::IPType::IPV6
-                : galay::kernel::IPType::IPV4;
-        }
-
-        auto open_session = [&]() -> galay::kernel::Task<EtcdBoolResult> {
-            cleanup_local();
-            if (is_aborted()) {
-                co_return std::unexpected(
-                    EtcdError(EtcdErrorType::kConnection, "async connect aborted"));
-            }
-            local_socket.reset(new (std::nothrow) galay::async::AsyncTcpSocket(local_ip_type));
-            if (!local_socket || local_socket->handle().fd < 0) {
-                cleanup_local();
-                co_return std::unexpected(EtcdError(EtcdErrorType::kConnection, "Failed to create TCP socket"));
-            }
-            if (auto nb = local_socket->option().handle_non_block(); !nb.has_value()) {
-                cleanup_local();
-                co_return std::unexpected(map_kernel_io_error(nb.error()));
-            }
-            if (cfg->network_config.tcp_no_delay) {
-                if (auto nd = local_socket->option().handle_tcp_no_delay(); !nd.has_value()) {
-                    cleanup_local();
-                    co_return std::unexpected(map_kernel_io_error(nd.error()));
-                }
-            }
-            bind_worker_shutdown_fd(state->worker, local_socket->handle().fd);
-            if (is_aborted()) {
-                cleanup_local();
-                co_return std::unexpected(
-                    EtcdError(EtcdErrorType::kConnection, "async connect aborted"));
-            }
-            auto conn_res = co_await local_socket->connect(*local_host).timeout(timeout_ms);
-            if (is_aborted()) {
-                cleanup_local();
-                co_return std::unexpected(
-                    EtcdError(EtcdErrorType::kConnection, "async connect aborted"));
-            }
-            if (!conn_res.has_value()) {
-                cleanup_local();
-                co_return std::unexpected(map_kernel_io_error(conn_res.error()));
-            }
-            local_session.reset(
-                new (std::nothrow) galay::http::HttpSession(
-                    *local_socket,
-                    cfg->network_config.buffer_size));
-            if (!local_session) {
-                cleanup_local();
-                co_return std::unexpected(EtcdError(EtcdErrorType::kInternal, "create http session failed"));
-            }
-            co_return true;
-        };
-
-        auto opened = co_await open_session();
-        if (!opened.has_value()) {
-            finish(std::unexpected(EtcdError(EtcdErrorType::kInternal, std::string(opened.error().message()))));
-            co_return;
-        }
-        if (!opened->has_value()) {
-            finish(std::unexpected(opened->error()));
-            co_return;
-        }
-
-        if (cfg->password_auth_flow) {
-            auto auth_body = build_authenticate_request_body(
-                cfg->credentials.username,
-                cfg->credentials.password);
-            if (!auth_body.has_value()) {
-                finish(std::unexpected(auth_body.error()));
-                co_return;
-            }
-            std::string auth_req;
-            serialize_post_raw_body(
-                auth_req,
-                cfg->api_prefix,
-                "auth/authenticate",
-                cfg->host_header,
-                cfg->network_config.keepalive,
-                std::string_view{},
-                *auth_body);
-            auto http_res = co_await local_session->send_serialized_request(std::move(auth_req))
-                .timeout(timeout_ms);
-            if (is_aborted()) {
-                finish(std::unexpected(EtcdError(EtcdErrorType::kConnection, "async connect aborted")));
-                co_return;
-            }
-            if (!http_res.has_value()) {
-                finish(std::unexpected(map_http_error(http_res.error())));
-                co_return;
-            }
-            if (!http_res->has_value()) {
-                finish(std::unexpected(EtcdError(EtcdErrorType::kInternal, "empty auth response")));
-                co_return;
-            }
-            auto resp = std::move(http_res->value());
-            const int code = static_cast<int>(resp.header().code());
-            const std::string body_str = resp.get_body_str();
-            const bool keep_alive =
-                cfg->network_config.keepalive &&
-                resp.header().is_keep_alive() &&
-                !resp.header().is_connection_close();
-            if (!keep_alive) {
-                cleanup_local();
-            }
-            if (code < 200 || code >= 300) {
-                finish(std::unexpected(EtcdError(
-                    EtcdErrorType::kServer,
-                    "HTTP status=" + std::to_string(code) + ", body=" + body_str)));
-                co_return;
-            }
-            auto token = parse_authenticate_response_token(body_str);
-            if (!token.has_value()) {
-                finish(std::unexpected(token.error()));
-                co_return;
-            }
-            if (cfg->auth_state != nullptr) {
-                cfg->auth_state->store(std::move(*token));
-            }
-            if (local_socket == nullptr || local_session == nullptr) {
-                auto reopened = co_await open_session();
-                if (!reopened.has_value()) {
-                    finish(std::unexpected(EtcdError(
-                        EtcdErrorType::kInternal, std::string(reopened.error().message()))));
-                    co_return;
-                }
-                if (!reopened->has_value()) {
-                    finish(std::unexpected(reopened->error()));
-                    co_return;
-                }
-            }
-        }
-
-        finish(true);
-        co_return;
-    };
-
     AsyncWaiterNotifyFallback<details::AsyncConnectWaitState, EtcdBoolResult> fallback(
         wait_state,
         EtcdBoolResult(std::unexpected(EtcdError(EtcdErrorType::kInternal, "async connect cancelled"))));
-    auto task = connect_coro(
+    auto task = run_async_connect_coro(
         m_shared_config,
         connect_timeout,
         wait_state,
@@ -1147,6 +1169,382 @@ bool AsyncEtcdClient::start_async_connect_task(
     out_state = std::move(wait_state);
     return true;
 }
+
+namespace
+{
+
+struct PostSessionContext {
+    const details::EtcdClientSharedConfig& cfg;
+    details::AsyncPostAuthWaitState& state;
+    std::unique_ptr<galay::async::AsyncTcpSocket>& local_socket;
+    std::unique_ptr<galay::http::HttpSession>& local_session;
+    std::optional<galay::kernel::Host>& local_host;
+    galay::kernel::IPType& local_ip_type;
+    std::optional<std::chrono::milliseconds> req_timeout;
+    std::chrono::milliseconds effective_timeout;
+    uint64_t& refreshes_delta;
+
+    bool is_aborted() const noexcept {
+        return state.worker.stop.load(std::memory_order_acquire) ||
+               state.cancelled.load(std::memory_order_acquire);
+    }
+
+    void cleanup_local() noexcept {
+        clear_worker_shutdown_fd(state.worker);
+        local_session.reset();
+        if (local_socket != nullptr) {
+            retire_etcd_socket_safely(cfg.scheduler, std::move(local_socket));
+        }
+    }
+
+    std::string load_token() const {
+        if (cfg.auth_state != nullptr) {
+            return cfg.auth_state->load();
+        }
+        return std::string(cfg.credentials.effective_static_token());
+    }
+};
+
+galay::kernel::Task<EtcdVoidResult> ensure_post_tcp_connected(PostSessionContext& ctx)
+{
+    if (ctx.is_aborted()) {
+        ctx.cleanup_local();
+        co_return std::unexpected(
+            EtcdError(EtcdErrorType::kConnection, "async request aborted"));
+    }
+    if (ctx.local_socket != nullptr && ctx.local_session != nullptr) {
+        co_return EtcdVoidResult{};
+    }
+    if (!ctx.local_host.has_value()) {
+        const auto hint = ctx.cfg.endpoint_ipv6
+            ? galay::kernel::IPType::IPV6
+            : galay::kernel::IPType::AUTO;
+        auto resolved = co_await galay::kernel::async_resolve_host(
+            ctx.cfg.endpoint_host, ctx.cfg.endpoint_port, hint)
+            .timeout(ctx.effective_timeout);
+        if (ctx.is_aborted()) {
+            co_return std::unexpected(
+                EtcdError(EtcdErrorType::kConnection, "async request aborted"));
+        }
+        if (!resolved.has_value()) {
+            co_return std::unexpected(map_kernel_io_error(resolved.error()));
+        }
+        ctx.local_host = *resolved;
+        ctx.local_ip_type = resolved->is_ipv6()
+            ? galay::kernel::IPType::IPV6
+            : galay::kernel::IPType::IPV4;
+    }
+
+    ctx.cleanup_local();
+    ctx.local_socket.reset(new (std::nothrow) galay::async::AsyncTcpSocket(ctx.local_ip_type));
+    if (!ctx.local_socket || ctx.local_socket->handle().fd < 0) {
+        ctx.cleanup_local();
+        co_return std::unexpected(EtcdError(EtcdErrorType::kConnection, "Failed to create TCP socket"));
+    }
+    if (auto nb = ctx.local_socket->option().handle_non_block(); !nb.has_value()) {
+        ctx.cleanup_local();
+        co_return std::unexpected(map_kernel_io_error(nb.error()));
+    }
+    if (ctx.cfg.network_config.tcp_no_delay) {
+        if (auto nd = ctx.local_socket->option().handle_tcp_no_delay(); !nd.has_value()) {
+            ctx.cleanup_local();
+            co_return std::unexpected(map_kernel_io_error(nd.error()));
+        }
+    }
+    bind_worker_shutdown_fd(ctx.state.worker, ctx.local_socket->handle().fd);
+    if (ctx.is_aborted()) {
+        ctx.cleanup_local();
+        co_return std::unexpected(
+            EtcdError(EtcdErrorType::kConnection, "async request aborted"));
+    }
+    auto conn_res = co_await ctx.local_socket->connect(*ctx.local_host).timeout(ctx.effective_timeout);
+    if (ctx.is_aborted()) {
+        ctx.cleanup_local();
+        co_return std::unexpected(
+            EtcdError(EtcdErrorType::kConnection, "async request aborted"));
+    }
+    if (!conn_res.has_value()) {
+        ctx.cleanup_local();
+        co_return std::unexpected(map_kernel_io_error(conn_res.error()));
+    }
+    ctx.local_session.reset(
+        new (std::nothrow) galay::http::HttpSession(
+            *ctx.local_socket,
+            ctx.cfg.network_config.buffer_size));
+    if (!ctx.local_session) {
+        ctx.cleanup_local();
+        co_return std::unexpected(EtcdError(EtcdErrorType::kInternal, "create http session failed"));
+    }
+    co_return EtcdVoidResult{};
+}
+
+galay::kernel::Task<EtcdVoidResult> authenticate_post_once(PostSessionContext& ctx, bool is_refresh)
+{
+    auto tcp_ok = co_await ensure_post_tcp_connected(ctx);
+    if (!tcp_ok.has_value()) {
+        co_return std::unexpected(EtcdError(
+            EtcdErrorType::kInternal, std::string(tcp_ok.error().message())));
+    }
+    if (!tcp_ok->has_value()) {
+        co_return std::unexpected(tcp_ok->error());
+    }
+
+    auto auth_body = build_authenticate_request_body(
+        ctx.cfg.credentials.username,
+        ctx.cfg.credentials.password);
+    if (!auth_body.has_value()) {
+        co_return std::unexpected(auth_body.error());
+    }
+
+    std::string auth_req;
+    serialize_post_raw_body(
+        auth_req,
+        ctx.cfg.api_prefix,
+        "auth/authenticate",
+        ctx.cfg.host_header,
+        ctx.cfg.network_config.keepalive,
+        std::string_view{},
+        *auth_body);
+    auto http_res = ctx.req_timeout.has_value()
+        ? co_await ctx.local_session->send_serialized_request(std::move(auth_req))
+              .timeout(*ctx.req_timeout)
+        : co_await ctx.local_session->send_serialized_request(std::move(auth_req));
+    if (ctx.is_aborted()) {
+        ctx.cleanup_local();
+        co_return std::unexpected(
+            EtcdError(EtcdErrorType::kConnection, "async request aborted"));
+    }
+    if (!http_res.has_value()) {
+        ctx.cleanup_local();
+        co_return std::unexpected(map_http_error(http_res.error()));
+    }
+    if (!http_res->has_value()) {
+        ctx.cleanup_local();
+        co_return std::unexpected(EtcdError(EtcdErrorType::kInternal, "http response incomplete"));
+    }
+
+    auto resp = std::move(http_res->value());
+    const int status = static_cast<int>(resp.header().code());
+    const std::string auth_resp_body = resp.get_body_str();
+    const bool keep_alive =
+        ctx.cfg.network_config.keepalive &&
+        resp.header().is_keep_alive() &&
+        !resp.header().is_connection_close();
+    if (!keep_alive) {
+        ctx.cleanup_local();
+    }
+    if (status < 200 || status >= 300) {
+        co_return std::unexpected(EtcdError(
+            EtcdErrorType::kServer,
+            "HTTP status=" + std::to_string(status) + ", body=" + auth_resp_body));
+    }
+    auto token = parse_authenticate_response_token(auth_resp_body);
+    if (!token.has_value()) {
+        co_return std::unexpected(token.error());
+    }
+    if (ctx.cfg.auth_state != nullptr) {
+        ctx.cfg.auth_state->store(std::move(*token));
+    }
+    if (is_refresh) {
+        ++ctx.refreshes_delta;
+    }
+    co_return EtcdVoidResult{};
+}
+
+galay::kernel::Task<void> run_async_post_with_auth_coro(
+    std::shared_ptr<const details::EtcdClientSharedConfig> cfg,
+    std::unique_ptr<galay::async::AsyncTcpSocket> local_socket,
+    std::unique_ptr<galay::http::HttpSession> local_session,
+    std::shared_ptr<details::AsyncPostAuthWaitState> state,
+    AsyncWaiterNotifyFallback<
+        details::AsyncPostAuthWaitState,
+        std::expected<std::string, EtcdError>> fallback,
+    details::EtcdDrainToken drain_token)
+{
+    (void)drain_token;
+    std::optional<galay::kernel::Host> local_host;
+    galay::kernel::IPType local_ip_type = galay::kernel::IPType::IPV4;
+    {
+        SpinFlagGuard guard(state->state_lock);
+        local_host = state->resolved_host;
+        local_ip_type = state->ip_type;
+    }
+    uint64_t refreshes_delta = 0;
+    const auto req_timeout = state->req_timeout;
+    const auto effective_timeout = req_timeout.value_or(std::chrono::milliseconds(5000));
+
+    PostSessionContext ctx{
+        .cfg = *cfg,
+        .state = *state,
+        .local_socket = local_socket,
+        .local_session = local_session,
+        .local_host = local_host,
+        .local_ip_type = local_ip_type,
+        .req_timeout = req_timeout,
+        .effective_timeout = effective_timeout,
+        .refreshes_delta = refreshes_delta,
+    };
+
+    if (local_socket != nullptr) {
+        bind_worker_shutdown_fd(state->worker, local_socket->handle().fd);
+    }
+
+    auto finish = [&](std::expected<std::string, EtcdError> res) {
+        clear_worker_shutdown_fd(state->worker);
+        {
+            SpinFlagGuard guard(state->state_lock);
+            state->auth_refreshes_delta = refreshes_delta;
+            if (local_host.has_value()) {
+                state->resolved_host = local_host;
+                state->ip_type = local_ip_type;
+            }
+            if (!ctx.is_aborted() && local_socket != nullptr && local_session != nullptr) {
+                state->socket = std::move(local_socket);
+                state->http_session = std::move(local_session);
+            }
+        }
+        ctx.cleanup_local();
+        (void)state->waiter.notify(std::move(res));
+        fallback.disarm();
+    };
+
+    if (ctx.is_aborted()) {
+        finish(std::unexpected(EtcdError(EtcdErrorType::kConnection, "async request aborted")));
+        co_return;
+    }
+
+    if (ctx.load_token().empty()) {
+        auto lazy_auth = co_await authenticate_post_once(ctx, false);
+        if (!lazy_auth.has_value()) {
+            finish(std::unexpected(EtcdError(
+                EtcdErrorType::kInternal, std::string(lazy_auth.error().message()))));
+            co_return;
+        }
+        if (!lazy_auth->has_value()) {
+            finish(std::unexpected(lazy_auth->error()));
+            co_return;
+        }
+    }
+
+    bool retried_auth = false;
+    while (true) {
+        auto tcp_ok = co_await ensure_post_tcp_connected(ctx);
+        if (!tcp_ok.has_value()) {
+            finish(std::unexpected(EtcdError(
+                EtcdErrorType::kInternal, std::string(tcp_ok.error().message()))));
+            co_return;
+        }
+        if (!tcp_ok->has_value()) {
+            finish(std::unexpected(tcp_ok->error()));
+            co_return;
+        }
+
+        std::string serialized;
+        const std::string token = ctx.load_token();
+        serialize_post_raw_body(
+            serialized,
+            cfg->api_prefix,
+            state->api_path,
+            cfg->host_header,
+            cfg->network_config.keepalive,
+            token,
+            state->req_body);
+
+        auto http_res = req_timeout.has_value()
+            ? co_await local_session->send_serialized_request(std::move(serialized))
+                  .timeout(*req_timeout)
+            : co_await local_session->send_serialized_request(std::move(serialized));
+        if (ctx.is_aborted()) {
+            finish(std::unexpected(EtcdError(EtcdErrorType::kConnection, "async request aborted")));
+            co_return;
+        }
+        if (!http_res.has_value()) {
+            ctx.cleanup_local();
+            finish(std::unexpected(map_http_error(http_res.error())));
+            co_return;
+        }
+        if (!http_res->has_value()) {
+            ctx.cleanup_local();
+            finish(std::unexpected(EtcdError(EtcdErrorType::kInternal, "http response incomplete")));
+            co_return;
+        }
+
+        auto resp = std::move(http_res->value());
+        const int status_code = static_cast<int>(resp.header().code());
+        std::string resp_body = resp.get_body_str();
+        const bool keep_alive =
+            cfg->network_config.keepalive &&
+            resp.header().is_keep_alive() &&
+            !resp.header().is_connection_close();
+        if (!keep_alive) {
+            ctx.cleanup_local();
+        }
+
+        if (!retried_auth && is_unauthenticated_response(status_code, resp_body)) {
+            retried_auth = true;
+            auto refreshed = co_await authenticate_post_once(ctx, true);
+            if (!refreshed.has_value()) {
+                finish(std::unexpected(EtcdError(
+                    EtcdErrorType::kInternal, std::string(refreshed.error().message()))));
+                co_return;
+            }
+            if (!refreshed->has_value()) {
+                finish(std::unexpected(refreshed->error()));
+                co_return;
+            }
+            continue;
+        }
+
+        if (status_code < 200 || status_code >= 300) {
+            finish(std::unexpected(EtcdError(
+                EtcdErrorType::kServer,
+                "HTTP status=" + std::to_string(status_code) + ", body=" + resp_body)));
+            co_return;
+        }
+
+        finish(std::move(resp_body));
+        co_return;
+    }
+}
+
+galay::kernel::Task<void> run_watch_task_handler(
+    std::shared_ptr<std::atomic<bool>> alive,
+    AsyncEtcdClient::WatchTaskHandler cb,
+    EtcdWatchResponse resp,
+    details::EtcdDrainToken drain_token)
+{
+    // drain_token 按值驻留于协程帧：即便在 initial_suspend() 被销毁也会安全递减 remaining。
+    (void)drain_token;
+    if (alive != nullptr && alive->load(std::memory_order_acquire) && cb) {
+        auto user_task = cb(std::move(resp));
+        if (user_task.is_valid()) {
+            auto awaited = co_await std::move(user_task);
+            if (!awaited.has_value()) {
+                ETCD_LOG_WARN("[async] [watch]", "watch task handler completed with error");
+            }
+        }
+    }
+    co_return;
+}
+
+galay::kernel::Task<void> close_etcd_drain_socket_coro(
+    std::shared_ptr<galay::async::AsyncTcpSocket> sock,
+    std::shared_ptr<details::EtcdWatchDrainState> drain,
+    details::EtcdDrainToken drain_token)
+{
+    // drain_token 按值持有，无论正常返回还是在 initial_suspend() 被销毁均安全递减 remaining。
+    (void)drain_token;
+    if (sock != nullptr) {
+        auto cl = co_await sock->close();
+        if (!cl.has_value()) {
+            SpinFlagGuard err_guard(drain->error_lock);
+            drain->close_error.emplace(map_kernel_io_error(cl.error()));
+        }
+    }
+    co_return;
+}
+
+} // namespace
 
 bool AsyncEtcdClient::start_async_post_with_auth_task(
     std::string api_path,
@@ -1180,314 +1578,6 @@ bool AsyncEtcdClient::start_async_post_with_auth_task(
         borrowed_socket = std::move(m_socket);
     }
 
-    auto post_coro = [](std::shared_ptr<const details::EtcdClientSharedConfig> cfg,
-                        std::unique_ptr<galay::async::AsyncTcpSocket> local_socket,
-                        std::unique_ptr<galay::http::HttpSession> local_session,
-                        std::shared_ptr<details::AsyncPostAuthWaitState> state,
-                        AsyncWaiterNotifyFallback<
-                            details::AsyncPostAuthWaitState,
-                            std::expected<std::string, EtcdError>> fallback,
-                        DrainToken drain_token)
-        -> galay::kernel::Task<void> {
-        (void)drain_token;
-        std::optional<galay::kernel::Host> local_host;
-        galay::kernel::IPType local_ip_type = galay::kernel::IPType::IPV4;
-        {
-            SpinFlagGuard guard(state->state_lock);
-            local_host = state->resolved_host;
-            local_ip_type = state->ip_type;
-        }
-        uint64_t refreshes_delta = 0;
-        const auto req_timeout = state->req_timeout;
-
-        auto is_aborted = [&]() noexcept {
-            return state->worker.stop.load(std::memory_order_acquire) ||
-                   state->cancelled.load(std::memory_order_acquire);
-        };
-
-        auto cleanup_local = [&]() noexcept {
-            clear_worker_shutdown_fd(state->worker);
-            local_session.reset();
-            if (local_socket != nullptr) {
-                retire_etcd_socket_safely(cfg->scheduler, std::move(local_socket));
-            }
-        };
-
-        if (local_socket != nullptr) {
-            bind_worker_shutdown_fd(state->worker, local_socket->handle().fd);
-        }
-
-        auto load_token = [&]() -> std::string {
-            if (cfg->auth_state != nullptr) {
-                return cfg->auth_state->load();
-            }
-            return std::string(cfg->credentials.effective_static_token());
-        };
-
-        auto finish = [&](std::expected<std::string, EtcdError> res) {
-            clear_worker_shutdown_fd(state->worker);
-            {
-                SpinFlagGuard guard(state->state_lock);
-                state->auth_refreshes_delta = refreshes_delta;
-                if (local_host.has_value()) {
-                    state->resolved_host = local_host;
-                    state->ip_type = local_ip_type;
-                }
-                if (!is_aborted() && local_socket != nullptr && local_session != nullptr) {
-                    state->socket = std::move(local_socket);
-                    state->http_session = std::move(local_session);
-                }
-            }
-            cleanup_local();
-            (void)state->waiter.notify(std::move(res));
-            fallback.disarm();
-        };
-
-        if (is_aborted()) {
-            finish(std::unexpected(EtcdError(EtcdErrorType::kConnection, "async request aborted")));
-            co_return;
-        }
-
-        const auto effective_timeout = req_timeout.value_or(std::chrono::milliseconds(5000));
-
-        auto ensure_tcp_connected = [&]() -> galay::kernel::Task<EtcdVoidResult> {
-            if (is_aborted()) {
-                cleanup_local();
-                co_return std::unexpected(
-                    EtcdError(EtcdErrorType::kConnection, "async request aborted"));
-            }
-            if (local_socket != nullptr && local_session != nullptr) {
-                co_return EtcdVoidResult{};
-            }
-            if (!local_host.has_value()) {
-                const auto hint = cfg->endpoint_ipv6
-                    ? galay::kernel::IPType::IPV6
-                    : galay::kernel::IPType::AUTO;
-                auto resolved = co_await galay::kernel::async_resolve_host(
-                    cfg->endpoint_host, cfg->endpoint_port, hint)
-                    .timeout(effective_timeout);
-                if (is_aborted()) {
-                    co_return std::unexpected(
-                        EtcdError(EtcdErrorType::kConnection, "async request aborted"));
-                }
-                if (!resolved.has_value()) {
-                    co_return std::unexpected(map_kernel_io_error(resolved.error()));
-                }
-                local_host = *resolved;
-                local_ip_type = resolved->is_ipv6()
-                    ? galay::kernel::IPType::IPV6
-                    : galay::kernel::IPType::IPV4;
-            }
-
-            cleanup_local();
-            local_socket.reset(new (std::nothrow) galay::async::AsyncTcpSocket(local_ip_type));
-            if (!local_socket || local_socket->handle().fd < 0) {
-                cleanup_local();
-                co_return std::unexpected(EtcdError(EtcdErrorType::kConnection, "Failed to create TCP socket"));
-            }
-            if (auto nb = local_socket->option().handle_non_block(); !nb.has_value()) {
-                cleanup_local();
-                co_return std::unexpected(map_kernel_io_error(nb.error()));
-            }
-            if (cfg->network_config.tcp_no_delay) {
-                if (auto nd = local_socket->option().handle_tcp_no_delay(); !nd.has_value()) {
-                    cleanup_local();
-                    co_return std::unexpected(map_kernel_io_error(nd.error()));
-                }
-            }
-            bind_worker_shutdown_fd(state->worker, local_socket->handle().fd);
-            if (is_aborted()) {
-                cleanup_local();
-                co_return std::unexpected(
-                    EtcdError(EtcdErrorType::kConnection, "async request aborted"));
-            }
-            auto conn_res = co_await local_socket->connect(*local_host).timeout(effective_timeout);
-            if (is_aborted()) {
-                cleanup_local();
-                co_return std::unexpected(
-                    EtcdError(EtcdErrorType::kConnection, "async request aborted"));
-            }
-            if (!conn_res.has_value()) {
-                cleanup_local();
-                co_return std::unexpected(map_kernel_io_error(conn_res.error()));
-            }
-            local_session.reset(
-                new (std::nothrow) galay::http::HttpSession(
-                    *local_socket,
-                    cfg->network_config.buffer_size));
-            if (!local_session) {
-                cleanup_local();
-                co_return std::unexpected(EtcdError(EtcdErrorType::kInternal, "create http session failed"));
-            }
-            co_return EtcdVoidResult{};
-        };
-
-        auto authenticate_once = [&](bool is_refresh) -> galay::kernel::Task<EtcdVoidResult> {
-            auto tcp_ok = co_await ensure_tcp_connected();
-            if (!tcp_ok.has_value()) {
-                co_return std::unexpected(EtcdError(
-                    EtcdErrorType::kInternal, std::string(tcp_ok.error().message())));
-            }
-            if (!tcp_ok->has_value()) {
-                co_return std::unexpected(tcp_ok->error());
-            }
-
-            auto auth_body = build_authenticate_request_body(
-                cfg->credentials.username,
-                cfg->credentials.password);
-            if (!auth_body.has_value()) {
-                co_return std::unexpected(auth_body.error());
-            }
-
-            std::string auth_req;
-            serialize_post_raw_body(
-                auth_req,
-                cfg->api_prefix,
-                "auth/authenticate",
-                cfg->host_header,
-                cfg->network_config.keepalive,
-                std::string_view{},
-                *auth_body);
-            auto http_res = req_timeout.has_value()
-                ? co_await local_session->send_serialized_request(std::move(auth_req))
-                      .timeout(*req_timeout)
-                : co_await local_session->send_serialized_request(std::move(auth_req));
-            if (is_aborted()) {
-                cleanup_local();
-                co_return std::unexpected(
-                    EtcdError(EtcdErrorType::kConnection, "async request aborted"));
-            }
-            if (!http_res.has_value()) {
-                cleanup_local();
-                co_return std::unexpected(map_http_error(http_res.error()));
-            }
-            if (!http_res->has_value()) {
-                cleanup_local();
-                co_return std::unexpected(EtcdError(EtcdErrorType::kInternal, "http response incomplete"));
-            }
-
-            auto resp = std::move(http_res->value());
-            const int status = static_cast<int>(resp.header().code());
-            const std::string auth_resp_body = resp.get_body_str();
-            const bool keep_alive =
-                cfg->network_config.keepalive &&
-                resp.header().is_keep_alive() &&
-                !resp.header().is_connection_close();
-            if (!keep_alive) {
-                cleanup_local();
-            }
-            if (status < 200 || status >= 300) {
-                co_return std::unexpected(EtcdError(
-                    EtcdErrorType::kServer,
-                    "HTTP status=" + std::to_string(status) + ", body=" + auth_resp_body));
-            }
-            auto token = parse_authenticate_response_token(auth_resp_body);
-            if (!token.has_value()) {
-                co_return std::unexpected(token.error());
-            }
-            if (cfg->auth_state != nullptr) {
-                cfg->auth_state->store(std::move(*token));
-            }
-            if (is_refresh) {
-                ++refreshes_delta;
-            }
-            co_return EtcdVoidResult{};
-        };
-
-        if (load_token().empty()) {
-            auto lazy_auth = co_await authenticate_once(false);
-            if (!lazy_auth.has_value()) {
-                finish(std::unexpected(EtcdError(
-                    EtcdErrorType::kInternal, std::string(lazy_auth.error().message()))));
-                co_return;
-            }
-            if (!lazy_auth->has_value()) {
-                finish(std::unexpected(lazy_auth->error()));
-                co_return;
-            }
-        }
-
-        bool retried_auth = false;
-        while (true) {
-            auto tcp_ok = co_await ensure_tcp_connected();
-            if (!tcp_ok.has_value()) {
-                finish(std::unexpected(EtcdError(
-                    EtcdErrorType::kInternal, std::string(tcp_ok.error().message()))));
-                co_return;
-            }
-            if (!tcp_ok->has_value()) {
-                finish(std::unexpected(tcp_ok->error()));
-                co_return;
-            }
-
-            std::string serialized;
-            const std::string token = load_token();
-            serialize_post_raw_body(
-                serialized,
-                cfg->api_prefix,
-                state->api_path,
-                cfg->host_header,
-                cfg->network_config.keepalive,
-                token,
-                state->req_body);
-
-            auto http_res = req_timeout.has_value()
-                ? co_await local_session->send_serialized_request(std::move(serialized))
-                      .timeout(*req_timeout)
-                : co_await local_session->send_serialized_request(std::move(serialized));
-            if (is_aborted()) {
-                finish(std::unexpected(EtcdError(EtcdErrorType::kConnection, "async request aborted")));
-                co_return;
-            }
-            if (!http_res.has_value()) {
-                cleanup_local();
-                finish(std::unexpected(map_http_error(http_res.error())));
-                co_return;
-            }
-            if (!http_res->has_value()) {
-                cleanup_local();
-                finish(std::unexpected(EtcdError(EtcdErrorType::kInternal, "http response incomplete")));
-                co_return;
-            }
-
-            auto resp = std::move(http_res->value());
-            const int status_code = static_cast<int>(resp.header().code());
-            std::string resp_body = resp.get_body_str();
-            const bool keep_alive =
-                cfg->network_config.keepalive &&
-                resp.header().is_keep_alive() &&
-                !resp.header().is_connection_close();
-            if (!keep_alive) {
-                cleanup_local();
-            }
-
-            if (!retried_auth && is_unauthenticated_response(status_code, resp_body)) {
-                retried_auth = true;
-                auto refreshed = co_await authenticate_once(true);
-                if (!refreshed.has_value()) {
-                    finish(std::unexpected(EtcdError(
-                        EtcdErrorType::kInternal, std::string(refreshed.error().message()))));
-                    co_return;
-                }
-                if (!refreshed->has_value()) {
-                    finish(std::unexpected(refreshed->error()));
-                    co_return;
-                }
-                continue;
-            }
-
-            if (status_code < 200 || status_code >= 300) {
-                finish(std::unexpected(EtcdError(
-                    EtcdErrorType::kServer,
-                    "HTTP status=" + std::to_string(status_code) + ", body=" + resp_body)));
-                co_return;
-            }
-
-            finish(std::move(resp_body));
-            co_return;
-        }
-    };
-
     AsyncWaiterNotifyFallback<
         details::AsyncPostAuthWaitState,
         std::expected<std::string, EtcdError>>
@@ -1495,7 +1585,7 @@ bool AsyncEtcdClient::start_async_post_with_auth_task(
             wait_state,
             std::expected<std::string, EtcdError>(
                 std::unexpected(EtcdError(EtcdErrorType::kInternal, "async request cancelled"))));
-    auto task = post_coro(
+    auto task = run_async_post_with_auth_coro(
         m_shared_config,
         std::move(borrowed_socket),
         std::move(borrowed_session),
@@ -1624,32 +1714,13 @@ EtcdBoolResult AsyncEtcdClient::watch(const std::string& key,
     }
 
     auto alive_gate = ensure_watch_alive_gate();
-    auto invoke_watch_task_handler = [](std::shared_ptr<std::atomic<bool>> alive,
-                                        WatchTaskHandler cb,
-                                        EtcdWatchResponse resp,
-                                        DrainToken drain_token) -> galay::kernel::Task<void> {
-        // drain_token 按值驻留于协程帧：即便在 initial_suspend() 被销毁也会安全递减 remaining。
-        (void)drain_token;
-        if (alive != nullptr && alive->load(std::memory_order_acquire) && cb) {
-            auto user_task = cb(std::move(resp));
-            if (user_task.is_valid()) {
-                auto awaited = co_await std::move(user_task);
-                if (!awaited.has_value()) {
-                    ETCD_LOG_WARN("[async] [watch]", "watch task handler completed with error");
-                }
-            }
-        }
-        co_return;
-    };
-
     return start_watch_worker(
         key,
         std::move(options),
         [registry = m_watch_registry,
          scheduler = m_scheduler,
          alive = std::move(alive_gate),
-         handler = std::move(handler),
-         invoke_watch_task_handler](EtcdWatchResponse response) mutable {
+         handler = std::move(handler)](EtcdWatchResponse response) mutable {
             if (scheduler == nullptr || !handler || registry == nullptr ||
                 alive == nullptr || !alive->load(std::memory_order_acquire)) {
                 return;
@@ -1658,7 +1729,7 @@ EtcdBoolResult AsyncEtcdClient::watch(const std::string& key,
             if (!registry->try_register_worker(task_worker, alive.get())) {
                 return;
             }
-            auto wrapped = invoke_watch_task_handler(
+            auto wrapped = run_watch_task_handler(
                 alive, handler, std::move(response), DrainToken(task_worker));
             if (!wrapped.is_valid() ||
                 !galay::kernel::schedule_task(scheduler, std::move(wrapped))) {
@@ -1699,6 +1770,621 @@ bool AsyncEtcdClient::connected() const
 {
     return m_connected;
 }
+
+namespace
+{
+
+galay::kernel::Task<std::optional<galay::kernel::Host>> resolve_watch_target_host(
+    const details::EtcdClientSharedConfig& cfg,
+    std::optional<galay::kernel::Host>& initial_host,
+    std::chrono::milliseconds connect_timeout)
+{
+    if (initial_host.has_value()) {
+        co_return initial_host;
+    }
+    const auto hint = cfg.endpoint_ipv6
+        ? galay::kernel::IPType::IPV6
+        : galay::kernel::IPType::AUTO;
+    auto resolved = co_await galay::kernel::async_resolve_host(
+        cfg.endpoint_host, cfg.endpoint_port, hint)
+        .timeout(connect_timeout);
+    if (!resolved.has_value()) {
+        ETCD_LOG_ERROR("[async] [watch]", "async_resolve_host failed host={} port={} error={}",
+                       cfg.endpoint_host, cfg.endpoint_port, resolved.error().message());
+        co_return std::nullopt;
+    }
+    initial_host = *resolved;
+    co_return initial_host;
+}
+
+galay::kernel::Task<bool> refresh_watch_auth_token_once(
+    const details::EtcdClientSharedConfig& cfg,
+    const galay::kernel::Host& target_host,
+    std::chrono::milliseconds connect_timeout)
+{
+    auto auth_body = build_authenticate_request_body(
+        cfg.credentials.username, cfg.credentials.password);
+    if (!auth_body.has_value()) {
+        co_return false;
+    }
+    const auto sock_ip = target_host.is_ipv6()
+        ? galay::kernel::IPType::IPV6
+        : galay::kernel::IPType::IPV4;
+    galay::async::AsyncTcpSocket auth_sock(sock_ip);
+    if (auth_sock.handle().fd < 0) {
+        co_return false;
+    }
+    if (!auth_sock.option().handle_non_block()) {
+        auto cl = co_await auth_sock.close();
+        (void)cl; // 关闭失败在鉴权辅助连接销毁路径忽略。
+        co_return false;
+    }
+    if (cfg.network_config.tcp_no_delay) {
+        (void)auth_sock.option().handle_tcp_no_delay(); // 辅助连接尽力设置 TCP_NODELAY。
+    }
+    auto conn_res = co_await auth_sock.connect(target_host).timeout(connect_timeout);
+    if (!conn_res.has_value()) {
+        auto cl = co_await auth_sock.close();
+        (void)cl; // 建连失败后清理底层句柄。
+        co_return false;
+    }
+    galay::http::HttpSession session(
+        auth_sock, std::max<size_t>(cfg.network_config.buffer_size, 1024));
+    std::string auth_req;
+    serialize_post_raw_body(
+        auth_req, cfg.api_prefix, "auth/authenticate", cfg.host_header, false,
+        std::string_view{}, *auth_body);
+    auto http_res = co_await session.send_serialized_request(std::move(auth_req))
+        .timeout(connect_timeout);
+    auto cl = co_await auth_sock.close();
+    (void)cl; // 请求完成后关闭短连接。
+    if (!http_res.has_value() || !http_res->has_value()) {
+        co_return false;
+    }
+    const int status = static_cast<int>(http_res->value().header().code());
+    if (status < 200 || status >= 300) {
+        co_return false;
+    }
+    auto tok = parse_authenticate_response_token(http_res->value().get_body_str());
+    if (!tok.has_value()) {
+        co_return false;
+    }
+    if (cfg.auth_state != nullptr) {
+        cfg.auth_state->store(std::move(*tok));
+    }
+    co_return true;
+}
+
+galay::kernel::Task<void> sleep_watch_backoff(
+    const details::EtcdClientSharedConfig& cfg,
+    const details::EtcdWatchWorkerState& worker_state,
+    const EtcdWatchOptions& watch_options)
+{
+    auto remaining = watch_options.reconnect_backoff.count() > 0
+        ? watch_options.reconnect_backoff
+        : std::chrono::milliseconds(50);
+    while (remaining.count() > 0 && !worker_state.stop.load(std::memory_order_acquire)) {
+        const auto slice = std::min(remaining, std::chrono::milliseconds(25));
+        co_await galay::kernel::sleep(slice);
+        remaining -= slice;
+    }
+    if (!worker_state.stop.load(std::memory_order_acquire) && cfg.watch_stats != nullptr) {
+        cfg.watch_stats->watch_reconnects.fetch_add(1, std::memory_order_acq_rel);
+    }
+    co_return;
+}
+
+galay::kernel::Task<void> run_watch_worker_coro(
+    std::shared_ptr<const details::EtcdClientSharedConfig> cfg,
+    std::shared_ptr<details::EtcdWatchWorkerState> worker_state,
+    std::shared_ptr<std::atomic<bool>> alive,
+    std::optional<galay::kernel::Host> initial_host,
+    std::string key_name,
+    EtcdWatchOptions watch_options,
+    std::function<void(EtcdWatchResponse)> on_event,
+    details::EtcdDrainToken drain_token)
+{
+    // drain_token 按值持有：即使协程帧在 initial_suspend() 提前销毁，~EtcdDrainToken() 也会通知排空完成。
+    (void)drain_token;
+    const auto& uri_prefix = cfg->api_prefix;
+    const auto& host_hdr = cfg->host_header;
+    const auto& creds = cfg->credentials;
+    const auto& shared_auth = cfg->auth_state;
+    const auto& net_cfg = cfg->network_config;
+
+    struct WatchShutdownFdGuard
+    {
+        std::shared_ptr<details::EtcdWatchWorkerState> state;
+
+        ~WatchShutdownFdGuard() noexcept
+        {
+            release();
+        }
+
+        void release() noexcept
+        {
+            if (!state) {
+                return;
+            }
+            const int owned_fd = state->fd.exchange(-1, std::memory_order_seq_cst);
+            if (owned_fd >= 0) {
+                if (::close(owned_fd) != 0 && errno != EBADF) {
+                    ETCD_LOG_DEBUG("[async] [watch]", "close duplicated watch fd failed errno={}", errno);
+                }
+            }
+        }
+    };
+
+    auto emit_if_alive = [&](EtcdWatchResponse response) {
+        if (worker_state->stop.load(std::memory_order_acquire)) {
+            return;
+        }
+        if (alive != nullptr && !alive->load(std::memory_order_acquire)) {
+            return;
+        }
+        on_event(std::move(response));
+    };
+
+    int64_t next_start_revision = watch_options.start_revision.value_or(0);
+    int64_t last_compact_Floor = 0;
+    bool unrecoverable_cancel = false;
+    auto tracked_on_event = [&](EtcdWatchResponse response) {
+        if (!response.events.empty()) {
+            int64_t max_mod_rev = 0;
+            for (const auto& ev : response.events) {
+                if (ev.kv.mod_revision > max_mod_rev) {
+                    max_mod_rev = ev.kv.mod_revision;
+                }
+            }
+            if (max_mod_rev > 0) {
+                next_start_revision = std::max(next_start_revision, max_mod_rev + 1);
+            }
+        } else if (response.created) {
+            if (next_start_revision == 0 && response.header_revision > 0) {
+                next_start_revision = response.header_revision + 1;
+            }
+        } else if (!response.canceled &&
+                   response.compact_revision == 0 &&
+                   response.header_revision > 0) {
+            next_start_revision = std::max(next_start_revision, response.header_revision + 1);
+        }
+
+        if (response.compact_revision > 0) {
+            if (cfg->watch_stats != nullptr) {
+                cfg->watch_stats->watch_compactions.fetch_add(1, std::memory_order_acq_rel);
+            }
+            if (response.canceled && response.compact_revision <= last_compact_Floor) {
+                // 连续在同一或更低 compact_revision 被取消，停止重连防死循环。
+                unrecoverable_cancel = true;
+            } else {
+                last_compact_Floor = response.compact_revision;
+                next_start_revision = std::max(next_start_revision, response.compact_revision);
+            }
+        }
+        if (response.canceled && response.compact_revision == 0) {
+            unrecoverable_cancel = true;
+        }
+        emit_if_alive(std::move(response));
+    };
+
+    const auto connect_timeout = net_cfg.is_request_timeout_enabled()
+        ? net_cfg.request_timeout
+        : std::chrono::seconds(5);
+
+    auto build_watch_http_request = [&]() -> std::expected<std::string, EtcdError> {
+        EtcdWatchOptions current_opts = watch_options;
+        if (next_start_revision > 0) {
+            current_opts.start_revision = next_start_revision;
+        }
+        std::string dynamic_token;
+        std::string_view token_view = creds.effective_static_token();
+        if (shared_auth != nullptr) {
+            dynamic_token = shared_auth->load();
+            token_view = dynamic_token;
+        }
+        std::string req;
+        auto built = serialize_watch_http_request(
+            req,
+            uri_prefix,
+            host_hdr,
+            net_cfg.keepalive,
+            token_view,
+            key_name,
+            current_opts);
+        if (!built.has_value()) {
+            return std::unexpected(built.error());
+        }
+        return req;
+    };
+
+    bool refreshed_auth_for_cycle = false;
+    while (!worker_state->stop.load(std::memory_order_acquire)) {
+        auto target_opt = co_await resolve_watch_target_host(*cfg, initial_host, connect_timeout);
+        if (!target_opt.has_value() || !target_opt->has_value()) {
+            if (!watch_options.auto_reconnect || worker_state->stop.load(std::memory_order_acquire)) {
+                break;
+            }
+            co_await sleep_watch_backoff(*cfg, *worker_state, watch_options);
+            continue;
+        }
+        const galay::kernel::Host target_host = **target_opt;
+        const auto socket_ip_type = target_host.is_ipv6()
+            ? galay::kernel::IPType::IPV6
+            : galay::kernel::IPType::IPV4;
+
+        if (creds.has_password_credentials() &&
+            creds.effective_static_token().empty() &&
+            shared_auth != nullptr &&
+            shared_auth->load().empty()) {
+            auto acquired = co_await refresh_watch_auth_token_once(*cfg, target_host, connect_timeout);
+            if (!acquired.has_value() || !*acquired) {
+                EtcdWatchResponse err_resp;
+                err_resp.canceled = true;
+                err_resp.cancel_reason = "watch authentication failed";
+                err_resp.error = EtcdError(EtcdErrorType::kServer, "watch authentication failed");
+                emit_if_alive(std::move(err_resp));
+                break;
+            }
+        }
+
+        auto watch_request_res = build_watch_http_request();
+        if (!watch_request_res.has_value()) {
+            ETCD_LOG_ERROR("[async] [watch]", "build watch request failed key={} error={}",
+                           key_name, watch_request_res.error().message());
+            break;
+        }
+        const std::string watch_request = std::move(watch_request_res.value());
+
+        galay::async::AsyncTcpSocket socket(socket_ip_type);
+        if (socket.handle().fd < 0) {
+            ETCD_LOG_ERROR("[async] [watch]", "socket create failed key={}", key_name);
+            if (!watch_options.auto_reconnect || worker_state->stop.load(std::memory_order_acquire)) {
+                break;
+            }
+            co_await sleep_watch_backoff(*cfg, *worker_state, watch_options);
+            continue;
+        }
+        if (auto nb = socket.option().handle_non_block(); !nb) {
+            ETCD_LOG_ERROR("[async] [watch]", "set nonblock failed key={} error={}",
+                           key_name, nb.error().message());
+            auto close_res = co_await socket.close();
+            if (!close_res) {
+                ETCD_LOG_DEBUG("[async] [watch]", "close failed key={}", key_name);
+            }
+            break;
+        }
+        if (net_cfg.tcp_no_delay) {
+            if (auto nd = socket.option().handle_tcp_no_delay(); !nd) {
+                ETCD_LOG_WARN("[async] [watch]", "set TCP_NODELAY failed key={} error={}",
+                              key_name, nd.error().message());
+            }
+        }
+
+        // 在 connect 之前 dup 独立取消句柄，确保取消方 shutdown 永远只作用于受控 fd，绝不命中回收后的 fd。
+        const int watch_shutdown_fd = ::fcntl(socket.handle().fd, F_DUPFD_CLOEXEC, 0);
+        if (watch_shutdown_fd < 0) {
+            ETCD_LOG_ERROR("[async] [watch]", "dup watch fd failed key={} errno={}",
+                           key_name, errno);
+            auto close_res = co_await socket.close();
+            if (!close_res) {
+                ETCD_LOG_DEBUG("[async] [watch]", "close failed key={}", key_name);
+            }
+            if (!watch_options.auto_reconnect || worker_state->stop.load(std::memory_order_acquire)) {
+                break;
+            }
+            co_await sleep_watch_backoff(*cfg, *worker_state, watch_options);
+            continue;
+        }
+
+        WatchShutdownFdGuard dup_fd_guard{worker_state};
+        const int prev_fd = worker_state->fd.exchange(watch_shutdown_fd, std::memory_order_seq_cst);
+        if (prev_fd >= 0) {
+            (void)::close(prev_fd); // 防御性关闭遗留重复 fd。
+        }
+        if (worker_state->stop.load(std::memory_order_seq_cst)) {
+            dup_fd_guard.release();
+            auto close_res = co_await socket.close();
+            if (!close_res) {
+                ETCD_LOG_DEBUG("[async] [watch]", "close failed key={}", key_name);
+            }
+            break;
+        }
+
+        auto conn_res = co_await socket.connect(target_host).timeout(connect_timeout);
+        if (!conn_res) {
+            ETCD_LOG_ERROR("[async] [watch]", "coroutine watch connect failed key={} error={}",
+                           key_name, conn_res.error().message());
+            dup_fd_guard.release();
+            auto close_res = co_await socket.close();
+            if (!close_res) {
+                ETCD_LOG_DEBUG("[async] [watch]", "close failed key={}", key_name);
+            }
+            if (!watch_options.auto_reconnect || worker_state->stop.load(std::memory_order_acquire)) {
+                break;
+            }
+            co_await sleep_watch_backoff(*cfg, *worker_state, watch_options);
+            continue;
+        }
+
+        bool send_ok = true;
+        size_t sent = 0;
+        while (sent < watch_request.size() && !worker_state->stop.load(std::memory_order_acquire)) {
+            auto send_res = co_await socket
+                                .send(watch_request.data() + sent, watch_request.size() - sent)
+                                .timeout(connect_timeout);
+            if (!send_res || send_res.value() == 0) {
+                ETCD_LOG_ERROR("[async] [watch]", "send watch request failed key={}", key_name);
+                send_ok = false;
+                break;
+            }
+            sent += send_res.value();
+        }
+
+        bool retry_after_auth_refresh = false;
+        if (send_ok && !worker_state->stop.load(std::memory_order_acquire)) {
+            std::string raw_header;
+            raw_header.reserve(std::max<size_t>(net_cfg.buffer_size, 1024) * 2);
+            std::vector<char> buffer(std::max<size_t>(net_cfg.buffer_size, 1024));
+            std::optional<ParsedHttpHeaders> headers = std::nullopt;
+            std::string line_buffer;
+            ChunkStreamDecoder chunked_decoder;
+            size_t remaining_content_length = 0;
+            bool body_error = false;
+            bool peer_eof = false;
+            std::optional<EtcdError> stream_envelope_error;
+            std::string failing_line;
+
+            auto handle_dispatch_failure = [&](const EtcdError& err, std::string_view raw_line) {
+                if (!refreshed_auth_for_cycle &&
+                    creds.has_password_credentials() &&
+                    creds.effective_static_token().empty() &&
+                    is_unauthenticated_response(200, raw_line)) {
+                    retry_after_auth_refresh = true;
+                    return;
+                }
+                stream_envelope_error = err;
+                if (err.type() == EtcdErrorType::kServer) {
+                    EtcdWatchResponse err_resp;
+                    err_resp.canceled = true;
+                    err_resp.cancel_reason = err.message();
+                    err_resp.error = err;
+                    emit_if_alive(std::move(err_resp));
+                    unrecoverable_cancel = true;
+                }
+            };
+
+            auto process_body = [&](std::string_view chunk) -> bool {
+                if (!headers.has_value()) {
+                    body_error = true;
+                    return false;
+                }
+
+                if (headers->chunked) {
+                    std::string decoded;
+                    std::string chunk_error;
+                    if (!chunked_decoder.append(chunk, decoded, chunk_error)) {
+                        body_error = true;
+                        return false;
+                    }
+                    if (!decoded.empty()) {
+                        if (decoded.size() > kMaxChunkedBodyBytes - line_buffer.size()) {
+                            body_error = true;
+                            return false;
+                        }
+                        line_buffer.append(decoded);
+                        EtcdError dispatch_error(EtcdErrorType::kSuccess);
+                        failing_line.clear();
+                        size_t dispatched_lines = 0;
+                        if (!dispatch_watch_lines(
+                                line_buffer, tracked_on_event, &dispatch_error, &failing_line,
+                                &dispatched_lines)) {
+                            body_error = true;
+                            handle_dispatch_failure(dispatch_error, failing_line);
+                            return false;
+                        }
+                        if (dispatched_lines > 0) {
+                            chunked_decoder.on_watch_record_dispatched();
+                            refreshed_auth_for_cycle = false;
+                        }
+                    }
+                    return !chunked_decoder.complete() && !unrecoverable_cancel;
+                }
+
+                std::string_view to_append = chunk;
+                if (headers->content_length.has_value()) {
+                    const size_t take = std::min(remaining_content_length, chunk.size());
+                    to_append = chunk.substr(0, take);
+                    remaining_content_length -= take;
+                }
+                if (!to_append.empty()) {
+                    if (to_append.size() > kMaxChunkedBodyBytes - line_buffer.size()) {
+                        body_error = true;
+                        return false;
+                    }
+                    line_buffer.append(to_append.data(), to_append.size());
+                    EtcdError dispatch_error(EtcdErrorType::kSuccess);
+                    failing_line.clear();
+                    size_t dispatched_lines = 0;
+                    if (!dispatch_watch_lines(
+                            line_buffer, tracked_on_event, &dispatch_error, &failing_line,
+                            &dispatched_lines)) {
+                        body_error = true;
+                        handle_dispatch_failure(dispatch_error, failing_line);
+                        return false;
+                    }
+                    if (dispatched_lines > 0) {
+                        refreshed_auth_for_cycle = false;
+                    }
+                }
+                if (unrecoverable_cancel) {
+                    return false;
+                }
+                return !headers->content_length.has_value() || remaining_content_length > 0;
+            };
+
+            while (!worker_state->stop.load(std::memory_order_acquire) && !unrecoverable_cancel) {
+                auto recv_res = co_await socket.recv(buffer.data(), buffer.size());
+                if (!recv_res) {
+                    body_error = true;
+                    if (!worker_state->stop.load(std::memory_order_acquire)) {
+                        ETCD_LOG_ERROR("[async] [watch]", "recv failed key={} error={}",
+                                       key_name, recv_res.error().message());
+                    }
+                    break;
+                }
+                const size_t recv_bytes = recv_res.value();
+                if (recv_bytes == 0) {
+                    peer_eof = true;
+                    ETCD_LOG_INFO("[async] [watch]", "worker peer closed key={}", key_name);
+                    break;
+                }
+
+                std::string_view incoming(buffer.data(), recv_bytes);
+                if (!headers.has_value()) {
+                    raw_header.append(incoming.data(), incoming.size());
+                    const size_t header_end = raw_header.find("\r\n\r\n");
+                    if (header_end == std::string::npos) {
+                        if (raw_header.size() > kMaxWatchHeaderBytes) {
+                            body_error = true;
+                            ETCD_LOG_WARN("[async] [watch]",
+                                          "watch response header too large key={} bytes={}",
+                                          key_name, raw_header.size());
+                            break;
+                        }
+                        continue;
+                    }
+                    if (header_end > kMaxWatchHeaderBytes) {
+                        body_error = true;
+                        ETCD_LOG_WARN("[async] [watch]",
+                                      "watch response header too large key={} bytes={}",
+                                      key_name, header_end);
+                        break;
+                    }
+
+                    auto parsed_headers = parse_http_headers(
+                        std::string_view(raw_header.data(), header_end));
+                    if (!parsed_headers.has_value()) {
+                        body_error = true;
+                        ETCD_LOG_WARN("[async] [watch]",
+                                      "parse response header failed key={} error={}",
+                                      key_name, parsed_headers.error().message());
+                        break;
+                    }
+                    headers = parsed_headers.value();
+                    if (headers->status_code < 200 || headers->status_code >= 300) {
+                        body_error = true;
+                        if (!refreshed_auth_for_cycle &&
+                            headers->status_code == 401 &&
+                            creds.has_password_credentials() &&
+                            creds.effective_static_token().empty()) {
+                            retry_after_auth_refresh = true;
+                            break;
+                        }
+                        if (headers->status_code >= 400 && headers->status_code < 500) {
+                            EtcdError http_err(
+                                EtcdErrorType::kServer,
+                                "watch HTTP status=" + std::to_string(headers->status_code));
+                            EtcdWatchResponse err_resp;
+                            err_resp.canceled = true;
+                            err_resp.cancel_reason = http_err.message();
+                            err_resp.error = http_err;
+                            emit_if_alive(std::move(err_resp));
+                            unrecoverable_cancel = true;
+                        }
+                        ETCD_LOG_WARN("[async] [watch]", "unexpected http status key={} status={}",
+                                      key_name, headers->status_code);
+                        break;
+                    }
+                    if (headers->content_length.has_value()) {
+                        if (headers->content_length.value() > kMaxChunkedBodyBytes) {
+                            body_error = true;
+                            ETCD_LOG_WARN("[async] [watch]",
+                                          "watch content-length too large key={} bytes={}",
+                                          key_name, headers->content_length.value());
+                            break;
+                        }
+                        remaining_content_length = headers->content_length.value();
+                    }
+
+                    const size_t body_offset = header_end + 4;
+                    if (raw_header.size() > body_offset) {
+                        const std::string_view initial_body(
+                            raw_header.data() + body_offset,
+                            raw_header.size() - body_offset);
+                        if (!process_body(initial_body)) {
+                            break;
+                        }
+                    } else if (headers->content_length.has_value() &&
+                               remaining_content_length == 0) {
+                        break;
+                    }
+                    raw_header.clear();
+                    continue;
+                }
+
+                if (!process_body(incoming)) {
+                    ETCD_LOG_WARN("[async] [watch]", "process watch body stopped key={}", key_name);
+                    break;
+                }
+            }
+
+            const bool body_complete =
+                headers.has_value() &&
+                !body_error &&
+                !worker_state->stop.load(std::memory_order_acquire) &&
+                (headers->chunked
+                     ? chunked_decoder.complete()
+                     : (headers->content_length.has_value()
+                            ? remaining_content_length == 0
+                            : peer_eof));
+            if (body_complete && !line_buffer.empty()) {
+                line_buffer.push_back('\n');
+                EtcdError dispatch_error(EtcdErrorType::kSuccess);
+                failing_line.clear();
+                if (!dispatch_watch_lines(
+                        line_buffer, tracked_on_event, &dispatch_error, &failing_line)) {
+                    handle_dispatch_failure(dispatch_error, failing_line);
+                    ETCD_LOG_WARN("[async] [watch]",
+                                  "trailing watch line parse failed key={} error={}",
+                                  key_name,
+                                  dispatch_error.message());
+                }
+            }
+        }
+
+        dup_fd_guard.release();
+        auto close_res = co_await socket.close();
+        if (!close_res) {
+            ETCD_LOG_DEBUG("[async] [watch]", "close failed key={}", key_name);
+        }
+
+        if (retry_after_auth_refresh && !worker_state->stop.load(std::memory_order_acquire)) {
+            refreshed_auth_for_cycle = true;
+            auto refreshed = co_await refresh_watch_auth_token_once(*cfg, target_host, connect_timeout);
+            if (refreshed.has_value() && *refreshed) {
+                continue;
+            }
+            EtcdWatchResponse err_resp;
+            err_resp.canceled = true;
+            err_resp.cancel_reason = "watch re-authentication failed";
+            err_resp.error = EtcdError(EtcdErrorType::kServer, "watch re-authentication failed");
+            emit_if_alive(std::move(err_resp));
+            break;
+        }
+
+        if (unrecoverable_cancel ||
+            !watch_options.auto_reconnect ||
+            worker_state->stop.load(std::memory_order_acquire)) {
+            break;
+        }
+        co_await sleep_watch_backoff(*cfg, *worker_state, watch_options);
+    }
+
+    ETCD_LOG_INFO("[async] [watch]", "coroutine watch stopped key={}", key_name);
+    co_return;
+}
+
+} // namespace
 
 EtcdBoolResult AsyncEtcdClient::start_watch_worker(
     const std::string& key,
@@ -1767,604 +2453,7 @@ EtcdBoolResult AsyncEtcdClient::start_watch_worker(
     const std::optional<galay::kernel::Host> cached_host = m_server_host;
     const std::string watch_key = key;
 
-    auto run_watch = [](std::shared_ptr<const details::EtcdClientSharedConfig> cfg,
-                        std::shared_ptr<WatchWorkerState> worker_state,
-                        std::shared_ptr<std::atomic<bool>> alive,
-                        std::optional<galay::kernel::Host> initial_host,
-                        std::string key_name,
-                        EtcdWatchOptions watch_options,
-                        std::function<void(EtcdWatchResponse)> on_event,
-                        DrainToken drain_token) -> galay::kernel::Task<void> {
-        // drain_token 按值持有：即使协程帧在 initial_suspend() 提前销毁，~EtcdDrainToken() 也会通知排空完成。
-        (void)drain_token;
-        const auto& ep_host = cfg->endpoint_host;
-        const uint16_t ep_port = cfg->endpoint_port;
-        const bool ep_ipv6 = cfg->endpoint_ipv6;
-        const auto& uri_prefix = cfg->api_prefix;
-        const auto& host_hdr = cfg->host_header;
-        const auto& creds = cfg->credentials;
-        const auto& shared_auth = cfg->auth_state;
-        const auto& net_cfg = cfg->network_config;
-
-        struct WatchShutdownFdGuard
-        {
-            std::shared_ptr<WatchWorkerState> state;
-
-            ~WatchShutdownFdGuard() noexcept
-            {
-                release();
-            }
-
-            void release() noexcept
-            {
-                if (!state) {
-                    return;
-                }
-                const int owned_fd = state->fd.exchange(-1, std::memory_order_seq_cst);
-                if (owned_fd >= 0) {
-                    if (::close(owned_fd) != 0 && errno != EBADF) {
-                        ETCD_LOG_DEBUG("[async] [watch]", "close duplicated watch fd failed errno={}", errno);
-                    }
-                }
-            }
-        };
-
-        auto emit_if_alive = [&](EtcdWatchResponse response) {
-            if (worker_state->stop.load(std::memory_order_acquire)) {
-                return;
-            }
-            if (alive != nullptr && !alive->load(std::memory_order_acquire)) {
-                return;
-            }
-            on_event(std::move(response));
-        };
-
-        int64_t next_start_revision = watch_options.start_revision.value_or(0);
-        int64_t last_compact_Floor = 0;
-        bool unrecoverable_cancel = false;
-        auto tracked_on_event = [&](EtcdWatchResponse response) {
-            if (!response.events.empty()) {
-                int64_t max_mod_rev = 0;
-                for (const auto& ev : response.events) {
-                    if (ev.kv.mod_revision > max_mod_rev) {
-                        max_mod_rev = ev.kv.mod_revision;
-                    }
-                }
-                if (max_mod_rev > 0) {
-                    next_start_revision = std::max(next_start_revision, max_mod_rev + 1);
-                }
-            } else if (response.created) {
-                if (next_start_revision == 0 && response.header_revision > 0) {
-                    next_start_revision = response.header_revision + 1;
-                }
-            } else if (!response.canceled &&
-                       response.compact_revision == 0 &&
-                       response.header_revision > 0) {
-                next_start_revision = std::max(next_start_revision, response.header_revision + 1);
-            }
-
-            if (response.compact_revision > 0) {
-                if (cfg->watch_stats != nullptr) {
-                    cfg->watch_stats->watch_compactions.fetch_add(1, std::memory_order_acq_rel);
-                }
-                if (response.canceled && response.compact_revision <= last_compact_Floor) {
-                    // 连续在同一或更低 compact_revision 被取消，停止重连防死循环。
-                    unrecoverable_cancel = true;
-                } else {
-                    last_compact_Floor = response.compact_revision;
-                    next_start_revision = std::max(next_start_revision, response.compact_revision);
-                }
-            }
-            if (response.canceled && response.compact_revision == 0) {
-                unrecoverable_cancel = true;
-            }
-            emit_if_alive(std::move(response));
-        };
-
-        const auto connect_timeout = net_cfg.is_request_timeout_enabled()
-            ? net_cfg.request_timeout
-            : std::chrono::seconds(5);
-
-        auto resolve_watch_target = [&]() -> galay::kernel::Task<std::optional<galay::kernel::Host>> {
-            if (initial_host.has_value()) {
-                co_return initial_host;
-            }
-            const auto hint = ep_ipv6
-                ? galay::kernel::IPType::IPV6
-                : galay::kernel::IPType::AUTO;
-            auto resolved = co_await galay::kernel::async_resolve_host(ep_host, ep_port, hint)
-                .timeout(connect_timeout);
-            if (!resolved.has_value()) {
-                ETCD_LOG_ERROR("[async] [watch]", "async_resolve_host failed host={} port={} error={}",
-                               ep_host, ep_port, resolved.error().message());
-                co_return std::nullopt;
-            }
-            initial_host = *resolved;
-            co_return initial_host;
-        };
-
-        auto refresh_watch_auth_token = [&](const galay::kernel::Host& target_host)
-            -> galay::kernel::Task<bool> {
-            auto auth_body = build_authenticate_request_body(creds.username, creds.password);
-            if (!auth_body.has_value()) {
-                co_return false;
-            }
-            const auto sock_ip = target_host.is_ipv6()
-                ? galay::kernel::IPType::IPV6
-                : galay::kernel::IPType::IPV4;
-            galay::async::AsyncTcpSocket auth_sock(sock_ip);
-            if (auth_sock.handle().fd < 0) {
-                co_return false;
-            }
-            if (!auth_sock.option().handle_non_block()) {
-                auto cl = co_await auth_sock.close();
-                (void)cl; // 关闭失败在鉴权辅助连接销毁路径忽略。
-                co_return false;
-            }
-            if (net_cfg.tcp_no_delay) {
-                (void)auth_sock.option().handle_tcp_no_delay(); // 辅助连接尽力设置 TCP_NODELAY。
-            }
-            auto conn_res = co_await auth_sock.connect(target_host).timeout(connect_timeout);
-            if (!conn_res.has_value()) {
-                auto cl = co_await auth_sock.close();
-                (void)cl; // 建连失败后清理底层句柄。
-                co_return false;
-            }
-            galay::http::HttpSession session(auth_sock, std::max<size_t>(net_cfg.buffer_size, 1024));
-            std::string auth_req;
-            serialize_post_raw_body(
-                auth_req, uri_prefix, "auth/authenticate", host_hdr, false,
-                std::string_view{}, *auth_body);
-            auto http_res = co_await session.send_serialized_request(std::move(auth_req))
-                .timeout(connect_timeout);
-            auto cl = co_await auth_sock.close();
-            (void)cl; // 请求完成后关闭短连接。
-            if (!http_res.has_value() || !http_res->has_value()) {
-                co_return false;
-            }
-            const int status = static_cast<int>(http_res->value().header().code());
-            if (status < 200 || status >= 300) {
-                co_return false;
-            }
-            auto tok = parse_authenticate_response_token(http_res->value().get_body_str());
-            if (!tok.has_value()) {
-                co_return false;
-            }
-            if (shared_auth != nullptr) {
-                shared_auth->store(std::move(*tok));
-            }
-            co_return true;
-        };
-
-        auto build_watch_http_request = [&]() -> std::expected<std::string, EtcdError> {
-            EtcdWatchOptions current_opts = watch_options;
-            if (next_start_revision > 0) {
-                current_opts.start_revision = next_start_revision;
-            }
-            std::string dynamic_token;
-            std::string_view token_view = creds.effective_static_token();
-            if (shared_auth != nullptr) {
-                dynamic_token = shared_auth->load();
-                token_view = dynamic_token;
-            }
-            std::string req;
-            auto built = serialize_watch_http_request(
-                req,
-                uri_prefix,
-                host_hdr,
-                net_cfg.keepalive,
-                token_view,
-                key_name,
-                current_opts);
-            if (!built.has_value()) {
-                return std::unexpected(built.error());
-            }
-            return req;
-        };
-
-        auto sleep_backoff = [&]() -> galay::kernel::Task<void> {
-            auto remaining = watch_options.reconnect_backoff.count() > 0
-                ? watch_options.reconnect_backoff
-                : std::chrono::milliseconds(50);
-            while (remaining.count() > 0 && !worker_state->stop.load(std::memory_order_acquire)) {
-                const auto slice = std::min(remaining, std::chrono::milliseconds(25));
-                co_await galay::kernel::sleep(slice);
-                remaining -= slice;
-            }
-            if (!worker_state->stop.load(std::memory_order_acquire) && cfg->watch_stats != nullptr) {
-                cfg->watch_stats->watch_reconnects.fetch_add(1, std::memory_order_acq_rel);
-            }
-            co_return;
-        };
-
-        bool refreshed_auth_for_cycle = false;
-        while (!worker_state->stop.load(std::memory_order_acquire)) {
-            auto target_opt = co_await resolve_watch_target();
-            if (!target_opt.has_value() || !target_opt->has_value()) {
-                if (!watch_options.auto_reconnect || worker_state->stop.load(std::memory_order_acquire)) {
-                    break;
-                }
-                co_await sleep_backoff();
-                continue;
-            }
-            const galay::kernel::Host target_host = **target_opt;
-            const auto socket_ip_type = target_host.is_ipv6()
-                ? galay::kernel::IPType::IPV6
-                : galay::kernel::IPType::IPV4;
-
-            if (creds.has_password_credentials() &&
-                creds.effective_static_token().empty() &&
-                shared_auth != nullptr &&
-                shared_auth->load().empty()) {
-                auto acquired = co_await refresh_watch_auth_token(target_host);
-                if (!acquired.has_value() || !*acquired) {
-                    EtcdWatchResponse err_resp;
-                    err_resp.canceled = true;
-                    err_resp.cancel_reason = "watch authentication failed";
-                    err_resp.error = EtcdError(EtcdErrorType::kServer, "watch authentication failed");
-                    emit_if_alive(std::move(err_resp));
-                    break;
-                }
-            }
-
-            auto watch_request_res = build_watch_http_request();
-            if (!watch_request_res.has_value()) {
-                ETCD_LOG_ERROR("[async] [watch]", "build watch request failed key={} error={}",
-                               key_name, watch_request_res.error().message());
-                break;
-            }
-            const std::string watch_request = std::move(watch_request_res.value());
-
-            galay::async::AsyncTcpSocket socket(socket_ip_type);
-            if (socket.handle().fd < 0) {
-                ETCD_LOG_ERROR("[async] [watch]", "socket create failed key={}", key_name);
-                if (!watch_options.auto_reconnect || worker_state->stop.load(std::memory_order_acquire)) {
-                    break;
-                }
-                co_await sleep_backoff();
-                continue;
-            }
-            if (auto nb = socket.option().handle_non_block(); !nb) {
-                ETCD_LOG_ERROR("[async] [watch]", "set nonblock failed key={} error={}",
-                               key_name, nb.error().message());
-                auto close_res = co_await socket.close();
-                if (!close_res) {
-                    ETCD_LOG_DEBUG("[async] [watch]", "close failed key={}", key_name);
-                }
-                break;
-            }
-            if (net_cfg.tcp_no_delay) {
-                if (auto nd = socket.option().handle_tcp_no_delay(); !nd) {
-                    ETCD_LOG_WARN("[async] [watch]", "set TCP_NODELAY failed key={} error={}",
-                                  key_name, nd.error().message());
-                }
-            }
-
-            // 在 connect 之前 dup 独立取消句柄，确保取消方 shutdown 永远只作用于受控 fd，绝不命中回收后的 fd。
-            const int watch_shutdown_fd = ::fcntl(socket.handle().fd, F_DUPFD_CLOEXEC, 0);
-            if (watch_shutdown_fd < 0) {
-                ETCD_LOG_ERROR("[async] [watch]", "dup watch fd failed key={} errno={}",
-                               key_name, errno);
-                auto close_res = co_await socket.close();
-                if (!close_res) {
-                    ETCD_LOG_DEBUG("[async] [watch]", "close failed key={}", key_name);
-                }
-                if (!watch_options.auto_reconnect || worker_state->stop.load(std::memory_order_acquire)) {
-                    break;
-                }
-                co_await sleep_backoff();
-                continue;
-            }
-
-            WatchShutdownFdGuard dup_fd_guard{worker_state};
-            const int prev_fd = worker_state->fd.exchange(watch_shutdown_fd, std::memory_order_seq_cst);
-            if (prev_fd >= 0) {
-                (void)::close(prev_fd); // 防御性关闭遗留重复 fd。
-            }
-            if (worker_state->stop.load(std::memory_order_seq_cst)) {
-                dup_fd_guard.release();
-                auto close_res = co_await socket.close();
-                if (!close_res) {
-                    ETCD_LOG_DEBUG("[async] [watch]", "close failed key={}", key_name);
-                }
-                break;
-            }
-
-            auto conn_res = co_await socket.connect(target_host).timeout(connect_timeout);
-            if (!conn_res) {
-                ETCD_LOG_ERROR("[async] [watch]", "coroutine watch connect failed key={} error={}",
-                               key_name, conn_res.error().message());
-                dup_fd_guard.release();
-                auto close_res = co_await socket.close();
-                if (!close_res) {
-                    ETCD_LOG_DEBUG("[async] [watch]", "close failed key={}", key_name);
-                }
-                if (!watch_options.auto_reconnect || worker_state->stop.load(std::memory_order_acquire)) {
-                    break;
-                }
-                co_await sleep_backoff();
-                continue;
-            }
-
-            bool send_ok = true;
-            size_t sent = 0;
-            while (sent < watch_request.size() && !worker_state->stop.load(std::memory_order_acquire)) {
-                auto send_res = co_await socket
-                                    .send(watch_request.data() + sent, watch_request.size() - sent)
-                                    .timeout(connect_timeout);
-                if (!send_res || send_res.value() == 0) {
-                    ETCD_LOG_ERROR("[async] [watch]", "send watch request failed key={}", key_name);
-                    send_ok = false;
-                    break;
-                }
-                sent += send_res.value();
-            }
-
-            bool retry_after_auth_refresh = false;
-            if (send_ok && !worker_state->stop.load(std::memory_order_acquire)) {
-                std::string raw_header;
-                raw_header.reserve(std::max<size_t>(net_cfg.buffer_size, 1024) * 2);
-                std::vector<char> buffer(std::max<size_t>(net_cfg.buffer_size, 1024));
-                std::optional<ParsedHttpHeaders> headers = std::nullopt;
-                std::string line_buffer;
-                ChunkStreamDecoder chunked_decoder;
-                size_t remaining_content_length = 0;
-                bool body_error = false;
-                bool peer_eof = false;
-                std::optional<EtcdError> stream_envelope_error;
-                std::string failing_line;
-
-                auto handle_dispatch_failure = [&](const EtcdError& err, std::string_view raw_line) {
-                    if (!refreshed_auth_for_cycle &&
-                        creds.has_password_credentials() &&
-                        creds.effective_static_token().empty() &&
-                        is_unauthenticated_response(200, raw_line)) {
-                        retry_after_auth_refresh = true;
-                        return;
-                    }
-                    stream_envelope_error = err;
-                    if (err.type() == EtcdErrorType::kServer) {
-                        EtcdWatchResponse err_resp;
-                        err_resp.canceled = true;
-                        err_resp.cancel_reason = err.message();
-                        err_resp.error = err;
-                        emit_if_alive(std::move(err_resp));
-                        unrecoverable_cancel = true;
-                    }
-                };
-
-                auto process_body = [&](std::string_view chunk) -> bool {
-                    if (!headers.has_value()) {
-                        body_error = true;
-                        return false;
-                    }
-
-                    if (headers->chunked) {
-                        std::string decoded;
-                        std::string chunk_error;
-                        if (!chunked_decoder.append(chunk, decoded, chunk_error)) {
-                            body_error = true;
-                            return false;
-                        }
-                        if (!decoded.empty()) {
-                            if (decoded.size() > kMaxChunkedBodyBytes - line_buffer.size()) {
-                                body_error = true;
-                                return false;
-                            }
-                            line_buffer.append(decoded);
-                            EtcdError dispatch_error(EtcdErrorType::kSuccess);
-                            failing_line.clear();
-                            size_t dispatched_lines = 0;
-                            if (!dispatch_watch_lines(
-                                    line_buffer, tracked_on_event, &dispatch_error, &failing_line,
-                                    &dispatched_lines)) {
-                                body_error = true;
-                                handle_dispatch_failure(dispatch_error, failing_line);
-                                return false;
-                            }
-                            if (dispatched_lines > 0) {
-                                chunked_decoder.on_watch_record_dispatched();
-                                refreshed_auth_for_cycle = false;
-                            }
-                        }
-                        return !chunked_decoder.complete() && !unrecoverable_cancel;
-                    }
-
-                    std::string_view to_append = chunk;
-                    if (headers->content_length.has_value()) {
-                        const size_t take = std::min(remaining_content_length, chunk.size());
-                        to_append = chunk.substr(0, take);
-                        remaining_content_length -= take;
-                    }
-                    if (!to_append.empty()) {
-                        if (to_append.size() > kMaxChunkedBodyBytes - line_buffer.size()) {
-                            body_error = true;
-                            return false;
-                        }
-                        line_buffer.append(to_append.data(), to_append.size());
-                        EtcdError dispatch_error(EtcdErrorType::kSuccess);
-                        failing_line.clear();
-                        size_t dispatched_lines = 0;
-                        if (!dispatch_watch_lines(
-                                line_buffer, tracked_on_event, &dispatch_error, &failing_line,
-                                &dispatched_lines)) {
-                            body_error = true;
-                            handle_dispatch_failure(dispatch_error, failing_line);
-                            return false;
-                        }
-                        if (dispatched_lines > 0) {
-                            refreshed_auth_for_cycle = false;
-                        }
-                    }
-                    if (unrecoverable_cancel) {
-                        return false;
-                    }
-                    return !headers->content_length.has_value() || remaining_content_length > 0;
-                };
-
-                while (!worker_state->stop.load(std::memory_order_acquire) && !unrecoverable_cancel) {
-                    auto recv_res = co_await socket.recv(buffer.data(), buffer.size());
-                    if (!recv_res) {
-                        body_error = true;
-                        if (!worker_state->stop.load(std::memory_order_acquire)) {
-                            ETCD_LOG_ERROR("[async] [watch]", "recv failed key={} error={}",
-                                           key_name, recv_res.error().message());
-                        }
-                        break;
-                    }
-                    const size_t recv_bytes = recv_res.value();
-                    if (recv_bytes == 0) {
-                        peer_eof = true;
-                        ETCD_LOG_INFO("[async] [watch]", "worker peer closed key={}", key_name);
-                        break;
-                    }
-
-                    std::string_view incoming(buffer.data(), recv_bytes);
-                    if (!headers.has_value()) {
-                        raw_header.append(incoming.data(), incoming.size());
-                        const size_t header_end = raw_header.find("\r\n\r\n");
-                        if (header_end == std::string::npos) {
-                            if (raw_header.size() > kMaxWatchHeaderBytes) {
-                                body_error = true;
-                                ETCD_LOG_WARN("[async] [watch]",
-                                              "watch response header too large key={} bytes={}",
-                                              key_name, raw_header.size());
-                                break;
-                            }
-                            continue;
-                        }
-                        if (header_end > kMaxWatchHeaderBytes) {
-                            body_error = true;
-                            ETCD_LOG_WARN("[async] [watch]",
-                                          "watch response header too large key={} bytes={}",
-                                          key_name, header_end);
-                            break;
-                        }
-
-                        auto parsed_headers = parse_http_headers(
-                            std::string_view(raw_header.data(), header_end));
-                        if (!parsed_headers.has_value()) {
-                            body_error = true;
-                            ETCD_LOG_WARN("[async] [watch]",
-                                          "parse response header failed key={} error={}",
-                                          key_name, parsed_headers.error().message());
-                            break;
-                        }
-                        headers = parsed_headers.value();
-                        if (headers->status_code < 200 || headers->status_code >= 300) {
-                            body_error = true;
-                            if (!refreshed_auth_for_cycle &&
-                                headers->status_code == 401 &&
-                                creds.has_password_credentials() &&
-                                creds.effective_static_token().empty()) {
-                                retry_after_auth_refresh = true;
-                                break;
-                            }
-                            if (headers->status_code >= 400 && headers->status_code < 500) {
-                                EtcdError http_err(
-                                    EtcdErrorType::kServer,
-                                    "watch HTTP status=" + std::to_string(headers->status_code));
-                                EtcdWatchResponse err_resp;
-                                err_resp.canceled = true;
-                                err_resp.cancel_reason = http_err.message();
-                                err_resp.error = http_err;
-                                emit_if_alive(std::move(err_resp));
-                                unrecoverable_cancel = true;
-                            }
-                            ETCD_LOG_WARN("[async] [watch]", "unexpected http status key={} status={}",
-                                          key_name, headers->status_code);
-                            break;
-                        }
-                        if (headers->content_length.has_value()) {
-                            if (headers->content_length.value() > kMaxChunkedBodyBytes) {
-                                body_error = true;
-                                ETCD_LOG_WARN("[async] [watch]",
-                                              "watch content-length too large key={} bytes={}",
-                                              key_name, headers->content_length.value());
-                                break;
-                            }
-                            remaining_content_length = headers->content_length.value();
-                        }
-
-                        const size_t body_offset = header_end + 4;
-                        if (raw_header.size() > body_offset) {
-                            const std::string_view initial_body(
-                                raw_header.data() + body_offset,
-                                raw_header.size() - body_offset);
-                            if (!process_body(initial_body)) {
-                                break;
-                            }
-                        } else if (headers->content_length.has_value() &&
-                                   remaining_content_length == 0) {
-                            break;
-                        }
-                        raw_header.clear();
-                        continue;
-                    }
-
-                    if (!process_body(incoming)) {
-                        ETCD_LOG_WARN("[async] [watch]", "process watch body stopped key={}", key_name);
-                        break;
-                    }
-                }
-
-                const bool body_complete =
-                    headers.has_value() &&
-                    !body_error &&
-                    !worker_state->stop.load(std::memory_order_acquire) &&
-                    (headers->chunked
-                         ? chunked_decoder.complete()
-                         : (headers->content_length.has_value()
-                                ? remaining_content_length == 0
-                                : peer_eof));
-                if (body_complete && !line_buffer.empty()) {
-                    line_buffer.push_back('\n');
-                    EtcdError dispatch_error(EtcdErrorType::kSuccess);
-                    failing_line.clear();
-                    if (!dispatch_watch_lines(
-                            line_buffer, tracked_on_event, &dispatch_error, &failing_line)) {
-                        handle_dispatch_failure(dispatch_error, failing_line);
-                        ETCD_LOG_WARN("[async] [watch]",
-                                      "trailing watch line parse failed key={} error={}",
-                                      key_name,
-                                      dispatch_error.message());
-                    }
-                }
-            }
-
-            dup_fd_guard.release();
-            auto close_res = co_await socket.close();
-            if (!close_res) {
-                ETCD_LOG_DEBUG("[async] [watch]", "close failed key={}", key_name);
-            }
-
-            if (retry_after_auth_refresh && !worker_state->stop.load(std::memory_order_acquire)) {
-                refreshed_auth_for_cycle = true;
-                auto refreshed = co_await refresh_watch_auth_token(target_host);
-                if (refreshed.has_value() && *refreshed) {
-                    continue;
-                }
-                EtcdWatchResponse err_resp;
-                err_resp.canceled = true;
-                err_resp.cancel_reason = "watch re-authentication failed";
-                err_resp.error = EtcdError(EtcdErrorType::kServer, "watch re-authentication failed");
-                emit_if_alive(std::move(err_resp));
-                break;
-            }
-
-            if (unrecoverable_cancel ||
-                !watch_options.auto_reconnect ||
-                worker_state->stop.load(std::memory_order_acquire)) {
-                break;
-            }
-            co_await sleep_backoff();
-        }
-
-        ETCD_LOG_INFO("[async] [watch]", "coroutine watch stopped key={}", key_name);
-        co_return;
-    };
-
-    auto watch_task = run_watch(
+    auto watch_task = run_watch_worker_coro(
         m_shared_config,
         worker,
         std::move(alive_gate),
@@ -2466,21 +2555,7 @@ std::shared_ptr<AsyncEtcdClient::WatchDrainState> AsyncEtcdClient::begin_close_a
         std::shared_ptr<galay::async::AsyncTcpSocket> sock_holder(m_socket.release());
         if (m_scheduler != nullptr) {
             drain->remaining.fetch_add(1, std::memory_order_acq_rel);
-            auto close_sock_task = [](std::shared_ptr<galay::async::AsyncTcpSocket> s,
-                                      std::shared_ptr<WatchDrainState> d,
-                                      DrainToken drain_token) -> galay::kernel::Task<void> {
-                // drain_token 按值持有，无论正常返回还是在 initial_suspend() 被销毁均安全递减 remaining。
-                (void)drain_token;
-                if (s != nullptr) {
-                    auto cl = co_await s->close();
-                    if (!cl.has_value()) {
-                        SpinFlagGuard err_guard(d->error_lock);
-                        d->close_error.emplace(map_kernel_io_error(cl.error()));
-                    }
-                }
-                co_return;
-            };
-            auto task = close_sock_task(sock_holder, drain, DrainToken(drain));
+            auto task = close_etcd_drain_socket_coro(sock_holder, drain, DrainToken(drain));
             if (!task.is_valid() || !galay::kernel::schedule_task(m_scheduler, std::move(task))) {
                 // 若调度器已停止，~DrainToken() 已递减 remaining，此处在无并发事件循环下安全关闭句柄。
                 auto local_cl = sock_holder->close();

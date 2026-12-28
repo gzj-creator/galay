@@ -116,24 +116,22 @@ Task<void> upstream_stream(HttpConn& conn, HttpRequest req)
     (void)req;
     auto writer = conn.get_writer();
 
-    auto send_blob = [&writer](std::string blob) -> Task<void> {
-        auto result = co_await writer.send(std::move(blob));
-        if (!result) {
-            co_return;
-        }
-        co_return;
-    };
-
-    co_await send_blob(
+    constexpr std::string_view kChunks[] = {
         "HTTP/1.1 200 OK\r\n"
         "Server: E2E-Upstream/1.0\r\n"
         "Content-Type: text/plain\r\n"
         "Transfer-Encoding: chunked\r\n"
         "Connection: close\r\n"
-        "\r\n");
-    co_await send_blob("5\r\nhello\r\n");
-    co_await send_blob("5\r\nworld\r\n");
-    co_await send_blob("0\r\n\r\n");
+        "\r\n",
+        "5\r\nhello\r\n",
+        "5\r\nworld\r\n",
+        "0\r\n\r\n",
+    };
+    for (const auto chunk : kChunks) {
+        if (!co_await writer.send(std::string(chunk))) {
+            co_return;
+        }
+    }
     co_return;
 }
 
