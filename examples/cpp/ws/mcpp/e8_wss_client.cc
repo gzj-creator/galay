@@ -121,7 +121,10 @@ int main(int argc, char* argv[]) {
 
     try {
         Runtime runtime = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
-        runtime.start();
+        if (auto started = runtime.start(); !started) {
+            std::cerr << "Runtime start failed: " << started.error().message() << "\n";
+            return 1;
+        }
         auto join = runtime.spawn_io(run_wss_client(url, message_count));
         bool ok = false;
         if (join) {

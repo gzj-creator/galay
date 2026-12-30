@@ -54,6 +54,8 @@ include_dirs_after = ["/usr/include"]
 
 Galay 的 `build.mcpp` 为自身编译读取 pkg-config。头文件路径需要在应用侧也可见。使用 `scripts/common/103_verify_mcpp_consumer.sh default backend-io-uring`（Linux）或 `scripts/common/103_verify_mcpp_consumer.sh default backend-kqueue`（macOS）可以在临时外部项目中分别验证头文件与命名模块，并启动和停止运行时。
 
+脚本会在依赖声明中分别设置 `linkage = "static"` 和 `linkage = "shared"`。macOS 共享库消费者在根包 `[build]` 下指定 `cxx_runtime = "host-coupled"`，让程序和动态库使用同一个 libc++。Linux GCC 构建共享库时，随包的 `galay-libaio.specs` 仅为共享链接传入 `galay-libaio.map`，声明 libaio 源码使用的两个符号版本节点。请保留 `src/cpp/galay-kernel/linux/` 下的构建输入。
+
 ## 回归测试
 
 ```bash

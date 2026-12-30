@@ -37,6 +37,11 @@ int main()
 {
     const auto page_size = galay::utils::Memory::page_size();
     assert(page_size && *page_size > 0);
+    auto ws = galay::websocket::WsClientBuilder().build();
+    auto wss = galay::websocket::WssClientBuilder().build();
+    assert(ws.get_socket() == nullptr && wss.get_socket() == nullptr);
+    auto pending_wss = wss.connect("wss://localhost/");
+    assert(pending_wss.is_valid());
     galay::http::HttpRequest request;
     auto config = galay::redis::ConnectionPoolConfig::create("127.0.0.1", 1, 0, 1);
     galay::redis::RedisConnectionPool pool(nullptr, config);

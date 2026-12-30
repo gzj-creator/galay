@@ -327,21 +327,7 @@ public:
      * @return 连接任务；失败通过 expected 错误传播
      * @note 该函数不会自动完成 TLS 握手；成功连接后仍应先 `handshake()` 再执行 `session.upgrade()`
      */
-    galay::kernel::Task<std::expected<void, WsError>> connect(std::string url) {
-        std::optional<WsError> preflight_error;
-        if (!m_ssl_context_ready) {
-            preflight_error = m_ssl_init_error.has_value()
-                ? WsError(*m_ssl_init_error)
-                : WsError(kWsConnectionError, "WssClient TLS context initialization failed");
-        }
-        return connect_common(
-            std::move(url),
-            true,
-            [ctx = &m_ssl_ctx](galay::kernel::IPType ip_type) {
-                return new (std::nothrow) galay::ssl::SslSocket(ctx, ip_type);
-            },
-            std::move(preflight_error));
-    }
+    galay::kernel::Task<std::expected<void, WsError>> connect(std::string url);
 
     galay::kernel::Task<std::expected<void, galay::ssl::SslError>> handshake() {
         if (!m_socket) {

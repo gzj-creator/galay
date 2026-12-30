@@ -27,6 +27,7 @@
 
 ### Fixed
 
+- 修复 Linux GCC 16 下 WebSocket 模块客户端读取 TLS 套接字模板失败、共享库缺少 libaio 符号版本节点及 io_uring 消费者请求共享链接时被强制切换到静态库的问题。外部工程脚本覆盖两种链接方式。
 - MySQL、Redis 和 Rediss 将跨调度器关闭交给套接字所属调度器执行，重复提交返回 `kNotReady` 和 `EALREADY`。etcd 拒绝从当前 Watch 回调等待自身退出，并阻止关闭前完成的连接和认证请求在关闭后恢复旧套接字。
 - HTTP/2 客户端按值保存延迟连接的主机名。Tracing 批处理器在每批导出前检查关闭期限，后续关闭调用无法延长已到期的排空操作。
 - 修复 MongoDB 连接池等待者取消与许可归还、PostgreSQL 扩展查询批次缺少 `Sync`、RPC 请求发出后意外跨端点重试等问题。TLS 关闭时报告底层读写失败与提前 EOF。

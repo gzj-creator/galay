@@ -67,6 +67,16 @@ int main() {
     if (linux_target && mcpp::has_feature("kernel") && !uring && !epoll) {
         mcpp::define("USE_EPOLL");
     }
+    // mcpp 把依赖的链接参数也传给最终程序。仅在构建共享库时声明 libaio 的版本节点，
+    // 避免可执行文件与动态库同时定义这些符号。
+    if (linux_target && mcpp::has_feature("kernel") && *mcpp::graph_file() == '\0' &&
+        std::string_view{mcpp::compiler()} == "gcc") {
+        const auto dir = std::string{mcpp::manifest_dir()} + "/src/cpp/galay-kernel/linux/";
+        mcpp::rerun_if_changed("src/cpp/galay-kernel/linux/galay-libaio.map");
+        mcpp::rerun_if_changed("src/cpp/galay-kernel/linux/galay-libaio.specs");
+        mcpp::link_flag(("-B\"" + dir + "\"").c_str());
+        mcpp::link_flag(("-specs=\"" + dir + "galay-libaio.specs\"").c_str());
+    }
     if (mcpp::has_feature("benchmarks")) {
         if (mcpp::has_feature("etcd")) {
             mcpp::source("benchmark/cpp/etcd/bench_support.cc");
@@ -94,9 +104,8 @@ int main() {
             return std::fputs("backend-io-uring requires liburing-dev via pkg-config.\n", stderr) < 0 ? 2 : 1;
         }
         mcpp::include_dir_after(includes.c_str());
-        mcpp::link_search(libraries.c_str());
-        // 仅静态链接 liburing，避免把宿主机的整个系统库目录加入 mcpp 运行时搜索路径。
-        mcpp::link_flag("-l:liburing.a");
+        // 直接声明静态归档。传递 -L 会让 mcpp 强制将 Galay 本身也按静态库链接。
+        mcpp::link_flag(("\"" + libraries + "/liburing.a\"").c_str());
     }
     if (!mcpp::has_feature("dpdk")) {
         return 0;

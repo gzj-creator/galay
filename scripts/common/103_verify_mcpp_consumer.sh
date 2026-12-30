@@ -50,7 +50,8 @@ int main()
 }
 CPP
 
-for backend in "${@:-default}"; do
+check_consumer() {
+    local backend="$1" linkage="$2" extra includes
     case "$backend" in
         default) extra='' ;;
         backend-epoll|backend-io-uring|backend-kqueue) extra=", \"$backend\"" ;;
@@ -67,8 +68,11 @@ standard = "c++23"
 default = "gcc@16.2.0"
 macos = "llvm@23.1.3"
 
+[build]
+cxx_runtime = "host-coupled"
+
 [dependencies]
-gzj-creator.galay = { path = "galay", features = ["http", "ssl"$extra] }
+gzj-creator.galay = { path = "galay", features = ["http", "ssl"$extra], linkage = "$linkage" }
 
 [targets]
 headers = { kind = "bin", main = "src/headers.cc" }
@@ -81,9 +85,14 @@ TOML
         [[ -n "$includes" ]]
         printf '\n[target.linux.build]\ninclude_dirs_after = ["%s"]\n' "$includes" >> mcpp.toml
     fi
-    echo "Checking mcpp consumer ($backend)"
+    echo "Checking mcpp consumer ($backend, $linkage)"
     mcpp build --release --strict -j "${MCPP_JOBS:-4}"
     for bin in headers modules; do
         mcpp run --release --locked --offline "$bin"
     done
+}
+
+for backend in "${@:-default}"; do
+    check_consumer "$backend" static
+    check_consumer "$backend" shared
 done

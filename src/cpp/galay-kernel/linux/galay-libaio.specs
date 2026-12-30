@@ -1,0 +1,2 @@
+*link:
++ %{shared:--version-script galay-libaio.map%s}
