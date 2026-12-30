@@ -99,6 +99,10 @@ bool bounded_receive(IOUringReactor& reactor, AsyncTcpSocket& socket, int peer)
     std::array<char, kPayload.size()> data{};
     auto op = socket.read_exact(data);
     if (!enqueue(reactor, op)) return false;
+    if (!op.front() || op.front()->type != RECV) {
+        std::cerr << "contiguous exact read did not use the scalar receive context\n";
+        return false;
+    }
     const auto* sqe = Access::pending(reactor);
     if (!sqe || sqe->opcode != IORING_OP_RECV || sqe->len != data.size() ||
         (sqe->flags & IOSQE_BUFFER_SELECT) == 0 || (sqe->ioprio & IORING_RECV_MULTISHOT) != 0) {
@@ -122,6 +126,42 @@ bool bounded_receive(IOUringReactor& reactor, AsyncTcpSocket& socket, int peer)
     auto read = op.await_resume();
     return read && *read == data.size() &&
            std::string_view(data.data(), data.size()) == kPayload && receive_frame(socket.handle().fd);
+}
+
+bool replace_pending_reader(IOUringReactor& reactor, AsyncTcpSocket& socket, int peer)
+{
+    std::array<char, kPayload.size()> original{};
+    auto first = socket.read_exact(original);
+    if (!enqueue(reactor, first) || Access::submit(reactor) != 1) return false;
+    // 模拟超时摘除等待者。已提交的读取仍由 socket 持有。
+    first.on_completed();
+    std::array<char, 4> prefix{};
+    auto next = socket.read_exact(prefix);
+    if (!enqueue(reactor, next) || Access::pending(reactor) ||
+        ::send(peer, kPayload.data(), kPayload.size(), MSG_NOSIGNAL) != kPayload.size() ||
+        !Access::dispatch_next(reactor) || !next.m_completed) {
+        return false;
+    }
+    auto read = next.await_resume();
+    if (!read || *read != prefix.size() ||
+        std::string_view(prefix.data(), prefix.size()) != kPayload.substr(0, prefix.size()) ||
+        original != std::array<char, kPayload.size()>{}) {
+        return false;
+    }
+    std::array<char, kPayload.size() - prefix.size()> suffix{};
+    auto last = socket.read_exact(suffix);
+    if (!last.claim_requested_domain() || last.prepare_for_submit() != SequenceProgress::kNeedWait) {
+        return false;
+    }
+    last.m_in_await_suspend = true;
+    const int ready = reactor.add_sequence(socket.controller());
+    last.m_in_await_suspend = false;
+    if (ready != 1 || Access::pending(reactor)) {
+        return false;
+    }
+    auto tail = last.await_resume();
+    return tail && *tail == suffix.size() &&
+           std::string_view(suffix.data(), suffix.size()) == kPayload.substr(prefix.size());
 }
 
 bool backpressure(IOUringReactor& reactor, AsyncTcpSocket& socket, int peer)
@@ -226,6 +266,7 @@ int main()
 #ifdef USE_IOURING
     bool ok = run("direct_send", direct_send);
     ok = run("bounded_receive", bounded_receive) && ok;
+    ok = run("replace_pending_reader", replace_pending_reader) && ok;
     ok = run("backpressure", backpressure) && ok;
     ok = run("cancel_before_submit", cancel_before_submit) && ok;
     ok = run("stop_before_submit", stop_before_submit) && ok;

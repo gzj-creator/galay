@@ -13,6 +13,7 @@
 
 ### Changed
 
+- `io_uring` 对连续的 `read_exact` 使用标量读取上下文，按剩余长度接收短帧。等待者变更时保留未消费的数据。新增跨等待者回归与 [ARM64 配对复测](docs/benchmark/bench.md#colima-arm64-跨版本复测)。
 - **跨调度器与核心协议收敛**：新增共享 `CrossSchedulerCloseAwaitable`、`configured_io_timeout`、`RpcServerCore`、`EtcdSlotPool`、`ResultArena`、`SnapshotCell` 与 `scram_sha256` 等共享原语；`H2cClient` / `H2Client` 去除冗余 `RingBufferBackendStrategy` 模板参数，`Http2StreamManager::start_with_scheduler` 支持缺省空流回调；`McpHttpClient` 通过 Pimpl 解耦底层 HTTP/HTTPS 传输头文件依赖；全仓清除协程 lambda，统一改为命名协程函数。
 - **性能与内存优化**：一致哈希快照读路径隔离优化，HTTP/1.1 与 HTTP/2、MySQL、PostgreSQL、MongoDB 协议缓冲增长策略改进，消除 `HttpServer::start(HttpRouter&&)` 与客户端关闭路径的多余协程帧与原子引用计数开销。
 

@@ -1921,9 +1921,9 @@ inline bool suspend_sequence_awaitable(SequenceAwaitableBase& awaitable,
     if (awaitable.prepare_for_submit(awaitable.m_controller->m_handle) == SequenceProgress::kCompleted) {
         return false;
     }
-#endif
-
+    // 只有就绪通知后端需要读写兴趣掩码，io_uring 直接提交当前操作。
     (void)sync_sequence_interest_mask(awaitable.m_controller);
+#endif
 
     auto* scheduler = awaitable.m_waker.get_scheduler();
     if (scheduler == nullptr || scheduler->type() != kIOScheduler) {
@@ -2383,6 +2383,17 @@ public:
         if (m_controller == nullptr || m_controller->m_handle == GHandle::invalid()) {
             return false;
         }
+#ifdef USE_IOURING
+        // 非空整帧操作只有在读队列已有数据时才可能同步完成。
+        if constexpr (std::same_as<MachineT, detail::ExactStreamMachine<true>> ||
+                      std::same_as<MachineT, detail::ExactStreamMachine<false>>) {
+            if (m_machine.length != 0 &&
+                (m_requested_domain == SequenceOwnerDomain::Write || m_controller->m_ready_recvs.empty())) {
+                m_context_bound = true;
+                return false;
+            }
+        }
+#endif
         auto* scheduler = detail::current_scheduler();
         auto* task_state = detail::current_task_state();
         if (scheduler == nullptr ||
@@ -2519,6 +2530,17 @@ public:
     SequenceProgress on_active_event(struct io_uring_cqe* cqe, GHandle handle) override {
         if (!m_has_active_task) {
             return pump();
+        }
+        if constexpr (std::same_as<MachineT, detail::ExactStreamMachine<true>> ||
+                      std::same_as<MachineT, detail::ExactStreamMachine<false>>) {
+            // 完整收发的正数结果可以直接结束状态机。短读写、EOF 和错误仍由机器处理。
+            if (cqe->res > 0 && static_cast<size_t>(cqe->res) == m_machine.length - m_machine.offset) {
+                m_machine.offset = m_machine.length;
+                m_result.emplace(m_machine.offset);
+                m_result_set = true;
+                clear_active_task();
+                return SequenceProgress::kCompleted;
+            }
         }
         if (m_active_kind == ActiveKind::kRead) {
             auto* ctx = std::get_if<RecvIOContext>(&m_io_context);
@@ -2878,6 +2900,9 @@ private:
                 {
                     auto& ctx = m_io_context.emplace<RecvIOContext>(
                         action.read_buffer, action.read_length);
+#ifdef USE_IOURING
+                    ctx.m_exact_stream = std::same_as<MachineT, detail::ExactStreamMachine<false>>;
+#endif
                     m_active_task = IOTask{nullptr, &ctx, RECV};
                 }
                 m_has_active_task = true;
@@ -2896,9 +2921,6 @@ private:
                 {
                     auto& ctx = m_io_context.emplace<ReadvIOContext>(
                         std::span<const struct iovec>(action.iovecs, action.iov_count));
-#ifdef USE_IOURING
-                    ctx.m_exact_stream = std::same_as<MachineT, detail::ExactStreamMachine<false>>;
-#endif
                     m_active_task = IOTask{nullptr, &ctx, READV};
                 }
                 m_has_active_task = true;
@@ -4078,9 +4100,6 @@ struct ExactStreamMachine {
     size_t length = 0;
     size_t offset = 0;
     std::optional<IOError> error;
-#ifdef USE_IOURING
-    struct iovec read_iov{};
-#endif
 
     MachineAction<result_type> advance() {
         if (error.has_value()) {
@@ -4093,14 +4112,8 @@ struct ExactStreamMachine {
             return MachineAction<result_type>::wait_write(
                 write_buffer + offset, length - offset);
         } else {
-#ifdef USE_IOURING
-            read_iov.iov_base = read_buffer + offset;
-            read_iov.iov_len = length - offset;
-            return MachineAction<result_type>::wait_readv(&read_iov, 1);
-#else
             return MachineAction<result_type>::wait_read(
                 read_buffer + offset, length - offset);
-#endif
         }
     }
 

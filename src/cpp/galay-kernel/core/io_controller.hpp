@@ -500,7 +500,7 @@ private:
 };
 
 inline void SqeRequestHandle::recycle() noexcept {
-    auto keep_alive = arena;
+    auto keep_alive = std::move(arena);
     if (keep_alive) {
         keep_alive->recycle(this);
     }

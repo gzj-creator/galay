@@ -1158,6 +1158,8 @@ int IOUringReactor::submit_buffer_recv(IOController* controller, size_t length) 
 
     if (length != 0) {
         io_uring_prep_recv(sqe, controller->m_handle.fd, nullptr, length, 0);
+        // 请求刚发出时对端通常尚未回复，先等可读再取 provided buffer。
+        sqe->ioprio |= IORING_RECVSEND_POLL_FIRST;
     } else {
         io_uring_prep_recv_multishot(sqe, controller->m_handle.fd, nullptr, 0, 0);
     }
@@ -1656,6 +1658,10 @@ int IOUringReactor::submit_sequence_sqe(IOController::Index slot,
             return 0;
         } else if (type == RECV) {
             auto* recv_ctx = static_cast<RecvIOContext*>(ctx);
+            if (ctx->m_exact_stream && m_recv_buffer_pool && !controller->m_recv_buffer_exhausted &&
+                recv_ctx->m_length <= kRecvBufferSize) {
+                break;
+            }
             int immediate_res = 0;
             if (std::exchange(recv_ctx->m_optimistic_tried, false) ||
                 !try_immediate_recv(controller->m_handle.fd, recv_ctx, immediate_res)) {
@@ -1668,11 +1674,6 @@ int IOUringReactor::submit_sequence_sqe(IOController::Index slot,
             }
         } else {
             auto* readv_ctx = static_cast<ReadvIOContext*>(ctx);
-            if (ctx->m_exact_stream && m_recv_buffer_pool && !controller->m_recv_buffer_exhausted &&
-                readv_ctx->m_iovecs.front().iov_len <= kRecvBufferSize) {
-                // 短帧交给同批 SQE 处理，避免每轮先做一次通常返回 EAGAIN 的 recv。
-                break;
-            }
             int immediate_res = 0;
             if (std::exchange(readv_ctx->m_optimistic_tried, false) ||
                 !try_immediate_readv(controller->m_handle.fd, readv_ctx, immediate_res)) {
@@ -1705,19 +1706,23 @@ int IOUringReactor::submit_sequence_sqe(IOController::Index slot,
         }
     }
 
-    // Sequence RECV 用于 TLS 等需要外部 BIO 直接 ::recv 套接字缓冲的场景（超时不得预抽空密文），
-    // 因此仅对 READV 使用 provided buffer。短帧读到帧尾即止，长流仍用 multishot。
-    if (slot == IOController::READ && type == READV && m_recv_buffer_pool &&
+    // 普通 RECV（如 TLS BIO）须保留套接字原始字节。只有 read_exact 和 READV 使用缓冲池。
+    const bool exact_read = type == RECV && ctx->m_exact_stream;
+    if (slot == IOController::READ && (exact_read || type == READV) && m_recv_buffer_pool &&
         !controller->m_recv_buffer_exhausted) {
         size_t wanted = 0;
-        for (const auto& iov : static_cast<ReadvIOContext*>(ctx)->m_iovecs) {
-            wanted += iov.iov_len;
+        if (exact_read) {
+            wanted = static_cast<RecvIOContext*>(ctx)->m_length;
+        } else {
+            for (const auto& iov : static_cast<ReadvIOContext*>(ctx)->m_iovecs) {
+                wanted += iov.iov_len;
+            }
         }
         if (wanted > 0) {
             owner->m_sqe_type = SEQUENCE;
             controller->m_awaitable[IOController::READ] = owner;
             controller->m_recv_result_assigned = false;
-            const auto limit = ctx->m_exact_stream && wanted <= kRecvBufferSize ? wanted : 0;
+            const auto limit = exact_read && wanted <= kRecvBufferSize ? wanted : 0;
             const int ret = submit_buffer_recv(controller, limit);
             if (ret == 0) {
                 return 0;
@@ -1726,7 +1731,7 @@ int IOUringReactor::submit_sequence_sqe(IOController::Index slot,
             return ret;
         }
     }
-    if (slot == IOController::READ && type == READV) {
+    if (slot == IOController::READ && (exact_read || type == READV)) {
         controller->m_recv_buffer_exhausted = false;
     }
 
@@ -2509,6 +2514,23 @@ void IOUringReactor::process_accept_completion(IOController* controller,
     }
 }
 
+// 等待者可能在提交后被替换。仅当当前读能接收整块且没有更早的数据时直接交付。
+static bool copy_to_exact_reader(AwaitableBase* base, const char* data, size_t length) noexcept {
+    if (base == nullptr || base->m_sqe_type != SEQUENCE || data == nullptr) {
+        return false;
+    }
+    auto* task = static_cast<SequenceAwaitableBase*>(base)->front();
+    if (!task || task->type != RECV || !task->context || !task->context->m_exact_stream) {
+        return false;
+    }
+    auto* recv = static_cast<RecvIOContext*>(task->context);
+    if (length > recv->m_length) {
+        return false;
+    }
+    std::memcpy(recv->m_buffer, data, length);
+    return true;
+}
+
 void IOUringReactor::process_recv_completion(IOController* controller,
                                            AwaitableBase* base,
                                            struct io_uring_cqe* cqe) {
@@ -2522,6 +2544,7 @@ void IOUringReactor::process_recv_completion(IOController* controller,
     const bool transient =
         (-cqe->res == EAGAIN || -cqe->res == EWOULDBLOCK || -cqe->res == EINTR);
 
+    bool copied = false;
     if (cqe->res > 0) {
         controller->m_recv_buffer_exhausted = false;
         if ((cqe->flags & IORING_CQE_F_BUFFER) == 0) {
@@ -2532,19 +2555,27 @@ void IOUringReactor::process_recv_completion(IOController* controller,
         } else {
             const uint16_t bid = cqe_buffer_id(cqe);
             auto* pool = recv_buffer_pool(m_recv_buffer_pool);
-            ReadyRecvChunk chunk;
-            chunk.owner = m_recv_buffer_pool;
-            chunk.data = pool != nullptr ? pool->data(bid) : nullptr;
-            chunk.bid = bid;
-            chunk.length = static_cast<size_t>(cqe->res);
-            chunk.kind = ReadyRecvChunk::Kind::Buffer;
-            chunk.recycle = recycle_recv_buffer;
-            if (chunk.data == nullptr) {
-                chunk.release();
-                chunk.kind = ReadyRecvChunk::Kind::Error;
-                chunk.result = std::unexpected(IOError(kRecvFailed, static_cast<uint32_t>(EINVAL)));
+            auto* data = pool != nullptr ? pool->data(bid) : nullptr;
+            const auto length = static_cast<size_t>(cqe->res);
+            copied = !controller->m_recv_result_assigned && controller->m_ready_recvs.empty() &&
+                     copy_to_exact_reader(base, data, length);
+            if (copied) {
+                pool->recycle(bid);
+            } else {
+                ReadyRecvChunk chunk;
+                chunk.owner = m_recv_buffer_pool;
+                chunk.data = data;
+                chunk.bid = bid;
+                chunk.length = length;
+                chunk.kind = ReadyRecvChunk::Kind::Buffer;
+                chunk.recycle = recycle_recv_buffer;
+                if (chunk.data == nullptr) {
+                    chunk.release();
+                    chunk.kind = ReadyRecvChunk::Kind::Error;
+                    chunk.result = std::unexpected(IOError(kRecvFailed, static_cast<uint32_t>(EINVAL)));
+                }
+                controller->enqueue_ready_recv(std::move(chunk));
             }
-            controller->enqueue_ready_recv(std::move(chunk));
         }
     } else {
         if ((cqe->flags & IORING_CQE_F_BUFFER) != 0) {
@@ -2596,10 +2627,10 @@ void IOUringReactor::process_recv_completion(IOController* controller,
             auto* sequence = static_cast<SequenceAwaitableBase*>(base);
             auto* task = sequence->front();
             const auto event_type = sequence->active_event_type();
-            int ready_res = 0;
+            int ready_res = cqe->res;
             if (task != nullptr && task->context != nullptr &&
                 (event_type == RECV || event_type == READV) &&
-                consume_ready_for_sequence(controller, event_type, task->context, ready_res)) {
+                (copied || consume_ready_for_sequence(controller, event_type, task->context, ready_res))) {
                 controller->m_awaitable[IOController::READ] = nullptr;
                 io_uring_cqe ready_cqe{};
                 ready_cqe.res = ready_res;
