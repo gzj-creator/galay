@@ -2,6 +2,8 @@
 
 所有命令从主仓根目录执行。需要 mcpp、Python 3.11 或更高版本（仓库脚本使用 `tomllib`）。[清单](../mcpp.toml) 固定语言标准为 C++23，Linux 默认工具链为 `gcc@16.2.0`（需 GCC 16 或更高版本），macOS 默认工具链为 `llvm@23.1.3`。
 
+在 Linux ARM64 上先核对构建日志中的目标三元组为 `aarch64-linux-gnu`。若 mcpp 选中了 musl，请用 `MCPP_TOOLCHAIN=path:/实际的工具链目录` 指向带有 GCC 16、glibc 头文件和匹配 binutils 的 GNU 工具链。使用独立 sysroot 时，应让 `pkg-config --variable=includedir liburing` 指向该工具链配套的 liburing 头文件目录，避免把宿主机的整套 C 库头文件放到 sysroot 之前。
+
 ```bash
 git submodule update --init --recursive
 mcpp build --release --strict --features full

@@ -11,6 +11,10 @@
 
 ## [Unreleased]
 
+## [v11.0.0] - 2026-12-31
+
+计划于 2026-12-31 完成稳定版验收。构建系统、客户端类型和配置接口有破坏性变更，升级时请重编全部消费者，参见[迁移说明](docs/release_note.md#v1100)和[验收记录](docs/release-acceptance-v11.0.0.md)。
+
 ### Changed
 
 - `io_uring` 对连续的 `read_exact` 使用标量读取上下文，按剩余长度接收短帧。等待者变更时保留未消费的数据。新增跨等待者回归与 [ARM64 配对复测](docs/benchmark/bench.md#colima-arm64-跨版本复测)。

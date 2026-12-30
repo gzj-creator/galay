@@ -798,3 +798,17 @@ MCP/serde 迁移后的 C++ MCP 21/21、serde unit 13/13、安装消费 1/1、C M
   - `mcpp build --release --strict --features full,examples,benchmarks,integration` 全部 916 个编译与链接单元（含全部头文件模式与 C++23 模块模式示例、压测及集成二进制）零错误通过。
   - `test_full_import`、`test_serde_import`、`test_rpc_t93_rpc_core_adapter_surface`、`104_verify_module_matrix.sh` 及独立目录外部消费者 `103_verify_mcpp_consumer.sh default backend-kqueue`（头文件与命名模块构建运行）全部通过。
 - **待补齐门禁（阻塞正式版 `v11.0.0`）**：本次针对 macOS 与 Clang 23 模块新增源码修改后，尚未在同一最终候选 SHA 上重跑 Linux `backend-epoll` / `backend-io-uring` / `dpdk` 全量矩阵与隔离外部服务集成测试，亦未完成全仓 ASan/LSan/UBSan + TSan、12 小时持续负载及相对 `v10.1.0` 的同机 7 轮配对压测。
+
+## v11.0.0
+
+本次主版本升级覆盖 `v10.1.0` 以来的构建、配置和运行时接口变更。使用远端同名标签及其递归子模块重建应用和全部依赖该版本的 C++ 翻译单元，清除旧的 BMI 和静态库。验收范围与证据见[稳定版验收记录](release-acceptance-v11.0.0.md)。
+
+### 从 v10 和 v11 候选版升级
+
+- **构建与包依赖**　构建入口统一为 `mcpp.toml`。外部项目按组件声明 `gzj-creator.galay` 的 features，沿用 `<galay/cpp/...>` 或 `import galay.kernel;` 等模块入口。Linux 要求 glibc、GCC 16 及以上，默认 epoll，io_uring 需显式选择 `backend-io-uring`。macOS 使用 LLVM 23 和 kqueue。[构建与测试](build.md)
+- **配置和序列化**　TOML 改用 serde 的 `toml::deserialize<T>(text)`。原 `TomlParser` 和通用配置管理器的 TOML 分支已移除。RPC 配置会拒绝未知表、重复键和越界值。
+- **类型与所有权**　HTTP/2 客户端直接使用 `galay::http2::H2Client` 和 `galay::http2::H2cClient`，移除原来的缓冲策略模板实参。Redis 和 Rediss 的连接池、拓扑客户端采用模板特化别名，请包含声明头。使用借用视图时，调用方须保持底层缓冲有效，跨越下一次读写或复用缓冲区前应复制所需数据。
+- **异步关闭**　MySQL、Redis 和 Rediss 的 `close()` 应执行 `co_await` 并检查结果。重复发起的关闭报告 `kNotReady` 和 `EALREADY`。etcd Watch 回调及其结构化等待的子任务内关闭同一客户端会返回 `kInvalidParam`，应让回调退出后由独立任务关闭。TLS 提前 EOF 或关闭期间读写失败会报告 `kShutdownFailed`。
+- **协议与重试**　PostgreSQL 在扩展协议批次后追加 `append_sync()` 再发送普通查询。RPC 发出请求后由重试策略决定能否重试，调用方须按业务语义声明幂等性。WebSocket 手动分片的长度限制按整条消息累计。DPDK 对无下一跳的目的地址返回 `DpdkErrorCode::kNetworkUnreachable`。
+
+完整变更见 [CHANGELOG](../CHANGELOG.md)。性能对比、原始数据及失败样本说明见[压测汇总](benchmark/bench.md)。
