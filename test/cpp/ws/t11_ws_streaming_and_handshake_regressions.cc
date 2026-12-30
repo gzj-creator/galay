@@ -12,7 +12,6 @@
 #include <sys/uio.h>
 #include <unistd.h>
 
-#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -242,6 +241,63 @@ void test_incremental_utf8_close_codes_and_outbound_control_validation()
     }
 }
 
+Task<void> serve_echo(HttpConn conn)
+{
+    auto reader = conn.get_reader();
+    HttpRequest req;
+    auto got = co_await reader.get_request(req);
+    if (!got || !*got) co_return;
+    auto up = WsUpgrade::handle_upgrade(req);
+    auto writer = conn.get_writer();
+    auto response = co_await writer.send_response(up.response);
+    if (!response || !*response || !up.success) co_return;
+    auto ws_conn = WsConn::from(std::move(conn), true);
+    std::string msg;
+    WsOpcode op = WsOpcode::Continuation;
+    auto rd = ws_conn.get_reader();
+    auto r = co_await rd.get_message(msg, op);
+    if (r && *r) {
+        auto wr = ws_conn.get_writer(WsWriterSetting::by_server());
+        auto sent = co_await wr.send_text("echo:" + msg);
+        check(sent && *sent, "echo send failed");
+    }
+    check((co_await ws_conn.close()).has_value(), "echo close failed");
+}
+
+Task<bool> run_echo_client(uint16_t port)
+{
+    WsClient client = WsClientBuilder().build();
+    auto connected = co_await client.connect("ws://localhost:" + std::to_string(port) + "/ws");
+    if (!connected || !*connected) co_return false;
+    auto session_res = client.get_session(WsWriterSetting::by_client());
+    if (!session_res) co_return false;
+    auto& session = **session_res;
+    // P0-34 regression: destroy temporary WsSessionUpgrader before co_awaiting the returned flow!
+    std::optional<decltype(session.upgrade()())> upgrade_flow;
+    {
+        auto temp_upgrader = session.upgrade();
+        upgrade_flow.emplace(temp_upgrader());
+    }
+    auto up = co_await std::move(*upgrade_flow);
+    if (!up || !*up) co_return false;
+
+    // WS-BUG-3 & WS-PERF-1: >125B Ping and uncontended .timeout(...) send allocate 0 Task frames!
+    galay::kernel::detail::set_frame_allocation_failure_for_testing(true);
+    auto bad_ping = co_await session.send_ping(std::string(126, 'p')).timeout(std::chrono::milliseconds(500));
+    auto good_send = co_await session.send_text("fast-timed").timeout(std::chrono::milliseconds(1000));
+    galay::kernel::detail::set_frame_allocation_failure_for_testing(false);
+
+    if (bad_ping.has_value() || bad_ping.error().code() != kWsControlFrameTooLarge ||
+        !good_send.has_value() || !*good_send) {
+        co_return false;
+    }
+    std::string reply;
+    WsOpcode op = WsOpcode::Continuation;
+    auto recv_res = co_await session.get_message(reply, op);
+    auto closed = co_await client.close();
+    co_return recv_res && *recv_res && reply == "echo:fast-timed" && closed && *closed;
+}
+
 void test_handshake_url_wss_defaults_and_zero_task_timed_send()
 {
     // WS-BUG-5: Unsupported Sec-WebSocket-Version returns 426 + Sec-WebSocket-Version: 13
@@ -321,70 +377,18 @@ void test_handshake_url_wss_defaults_and_zero_task_timed_send()
         .port(port)
         .io_scheduler_count(1)
         .build_config());
-    server.start([](HttpConn conn) -> Task<void> {
-        auto reader = conn.get_reader();
-        HttpRequest req;
-        auto got = co_await reader.get_request(req);
-        if (!got || !*got) co_return;
-        auto up = WsUpgrade::handle_upgrade(req);
-        auto writer = conn.get_writer();
-        (void)co_await writer.send_response(up.response);
-        if (!up.success) co_return;
-        auto ws_conn = WsConn::from(std::move(conn), true);
-        std::string msg;
-        WsOpcode op = WsOpcode::Continuation;
-        auto rd = ws_conn.get_reader();
-        auto r = co_await rd.get_message(msg, op);
-        if (r && *r) {
-            auto wr = ws_conn.get_writer(WsWriterSetting::by_server());
-            (void)co_await wr.send_text("echo:" + msg);
-        }
-        (void)co_await ws_conn.close();
-    });
+    server.start(serve_echo);
 
     Runtime rt = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
     check(rt.start().has_value(), "runtime start failed");
 
-    std::atomic<bool> e2e_ok{false};
-    auto join = rt.spawn_io([](uint16_t p, std::atomic<bool>* ok_flag) -> Task<void> {
-        WsClient client = WsClientBuilder().build();
-        auto connected = co_await client.connect("ws://localhost:" + std::to_string(p) + "/ws");
-        if (!connected) co_return;
-        auto session_res = client.get_session(WsWriterSetting::by_client());
-        if (!session_res) co_return;
-        auto& session = **session_res;
-        // P0-34 regression: destroy temporary WsSessionUpgrader before co_awaiting the returned flow!
-        std::optional<decltype(session.upgrade()())> upgrade_flow;
-        {
-            auto temp_upgrader = session.upgrade();
-            upgrade_flow.emplace(temp_upgrader());
-        }
-        auto up = co_await std::move(*upgrade_flow);
-        if (!up || !*up) co_return;
-
-        // WS-BUG-3 & WS-PERF-1: >125B Ping and uncontended .timeout(...) send allocate 0 Task frames!
-        galay::kernel::detail::set_frame_allocation_failure_for_testing(true);
-        auto bad_ping = co_await session.send_ping(std::string(126, 'p')).timeout(std::chrono::milliseconds(500));
-        auto good_send = co_await session.send_text("fast-timed").timeout(std::chrono::milliseconds(1000));
-        galay::kernel::detail::set_frame_allocation_failure_for_testing(false);
-
-        if (bad_ping.has_value() || bad_ping.error().code() != kWsControlFrameTooLarge ||
-            !good_send.has_value() || !*good_send) {
-            co_return;
-        }
-        std::string reply;
-        WsOpcode op = WsOpcode::Continuation;
-        auto recv_res = co_await session.get_message(reply, op);
-        if (recv_res && *recv_res && reply == "echo:fast-timed") {
-            ok_flag->store(true, std::memory_order_release);
-        }
-        (void)co_await client.close();
-    }(port, &e2e_ok));
-    if (join) (void)join->join();
+    auto join = rt.spawn_io(run_echo_client(port));
+    check(join.has_value(), "spawn echo client failed");
+    auto e2e_ok = join->join();
     rt.stop();
     server.stop();
 
-    check(e2e_ok.load(std::memory_order_acquire),
+    check(e2e_ok && *e2e_ok,
           "WsClient localhost upgrade + 0-Task timed send + oversized Ping rejection failed");
 }
 
@@ -512,6 +516,20 @@ void test_p1_ws_streaming_timeout_resume_manual_fragments_and_short_write_upgrad
             check(s3.parse_from_buffer() && s3.take_result().value_or(false), "f3 final continuation parse failed");
         }
         check(op3 == WsOpcode::Continuation && m3 == "-end", "f3 final continuation mismatch");
+
+        setting.max_message_size = 5;
+        const auto oversized = encode_masked(WsOpcode::Text, "abc", false) +
+                               encode_masked(WsOpcode::Continuation, "def", true);
+        check(ring.try_write_batch(oversized) == oversized.size(), "write oversized fragments failed");
+        {
+            galay::websocket::detail::WsMessageReadState first(ring, setting, m1, op1, true, true, progress);
+            check(first.parse_from_buffer() && first.take_result().value_or(false), "first fragment failed");
+        }
+        galay::websocket::detail::WsMessageReadState last(ring, setting, m2, op2, true, true, progress);
+        check(last.parse_from_buffer(), "oversized continuation should finish with error");
+        auto result = last.take_result();
+        check(!result && result.error().code() == kWsMessageTooLarge,
+              "manual fragments must obey the whole message limit");
     }
 
     // 3. P1-46: WsSessionTcpUpgradeFlow handles multiple TCP short writes before reading 101 response
@@ -656,6 +674,77 @@ void test_p1_ws_streaming_timeout_resume_manual_fragments_and_short_write_upgrad
     }
 }
 
+WsHeartbeatConfig make_heartbeat(std::string ping_payload)
+{
+    WsHeartbeatConfig hb;
+    hb.ping_interval = std::chrono::milliseconds(500);
+    hb.pong_timeout = std::chrono::milliseconds(500);
+    hb.auto_reply_pong = true;
+    hb.ping_payload = std::move(ping_payload);
+    return hb;
+}
+
+Task<bool> check_deferred_connect(uint16_t port)
+{
+    WsClient client;
+    // Temporary std::string dies at semicolon before Task is awaited.
+    auto connect_task = client.connect(
+        std::string("ws://127.0.0.1:") + std::to_string(port) + "/deferred-r4-02");
+    auto res = co_await connect_task;
+    const bool ok = res.has_value() && res->has_value() &&
+                    client.url().port == port &&
+                    client.url().path == "/deferred-r4-02";
+    if (res.has_value() && res->has_value()) {
+        auto closed = co_await client.close();
+        check(closed && *closed, "deferred client close failed");
+    }
+    co_return ok;
+}
+
+#ifdef GALAY_SSL_FEATURE_ENABLED
+Task<bool> check_deferred_secure_connect()
+{
+    WssClient client;
+    auto connect_task = client.connect(std::string("ws://127.0.0.1:1/bad-scheme-r4-02"));
+    auto res = co_await connect_task;
+    co_return res.has_value() && !res->has_value() &&
+              res->error().code() == kWsConnectionError;
+}
+#endif
+
+Task<bool> check_deferred_connection_heartbeat(int fd)
+{
+    AsyncTcpSocket sock(GHandle{fd});
+    check(sock.option().handle_non_block().has_value(), "heartbeat nonblocking setup failed");
+    WsConn conn(std::move(sock), true);
+    std::string msg;
+    WsOpcode op = WsOpcode::Close;
+    // Both WsHeartbeatConfig and default WsReaderSetting() temporaries die before co_await.
+    auto hb_task = conn.read_message_with_heartbeat(msg, op, make_heartbeat("r4-02-ping"));
+    auto res = co_await hb_task;
+    check((co_await conn.close()).has_value(), "heartbeat close failed");
+    co_return res.has_value() && res->has_value() && **res &&
+              op == WsOpcode::Text && msg == "r4-02-conn-hb";
+}
+
+Task<bool> check_deferred_session_heartbeat(int fd)
+{
+    auto sock = std::make_shared<AsyncTcpSocket>(GHandle{fd});
+    check(sock->option().handle_non_block().has_value(), "heartbeat nonblocking setup failed");
+    WsUrl url{};
+    url.host = "127.0.0.1";
+    url.port = 80;
+    url.path = "/";
+    WsSession session(sock, url, WsWriterSetting::by_client(), 4096, WsReaderSetting());
+    std::string msg;
+    WsOpcode op = WsOpcode::Close;
+    auto hb_task = session.read_message_with_heartbeat(msg, op, make_heartbeat("r4-02-session-ping"));
+    auto res = co_await hb_task;
+    check((co_await sock->close()).has_value(), "heartbeat close failed");
+    co_return res.has_value() && res->has_value() && **res &&
+              op == WsOpcode::Text && msg == "r4-02-session-hb";
+}
+
 void test_round4_batch2_ws_regressions()
 {
     // 1. R4-02: Deferred Task resume with temporary URL / heartbeat / default reader_setting arguments
@@ -687,30 +776,8 @@ void test_round4_batch2_ws_regressions()
         Runtime rt = RuntimeBuilder().io_scheduler_count(1).build();
         rt.start();
 
-        auto make_hb = [](std::string ping_payload) {
-            WsHeartbeatConfig hb;
-            hb.ping_interval = std::chrono::milliseconds(500);
-            hb.pong_timeout = std::chrono::milliseconds(500);
-            hb.auto_reply_pong = true;
-            hb.ping_payload = std::move(ping_payload);
-            return hb;
-        };
-
         bool connect_ok = false;
-        auto connect_join = rt.spawn_io([port]() -> Task<bool> {
-            WsClient client;
-            // Temporary std::string dies at semicolon before Task is awaited.
-            auto connect_task = client.connect(
-                std::string("ws://127.0.0.1:") + std::to_string(port) + "/deferred-r4-02");
-            auto res = co_await connect_task;
-            const bool ok = res.has_value() && res->has_value() &&
-                            client.url().port == port &&
-                            client.url().path == "/deferred-r4-02";
-            if (res.has_value() && res->has_value()) {
-                (void)co_await client.close();
-            }
-            co_return ok;
-        }());
+        auto connect_join = rt.spawn_io(check_deferred_connect(port));
         if (connect_join) {
             auto j = connect_join->join();
             connect_ok = j.has_value() && *j;
@@ -719,13 +786,7 @@ void test_round4_batch2_ws_regressions()
 
 #ifdef GALAY_SSL_FEATURE_ENABLED
         bool wss_deferred_ok = false;
-        auto wss_join = rt.spawn_io([]() -> Task<bool> {
-            WssClient client;
-            auto connect_task = client.connect(std::string("ws://127.0.0.1:1/bad-scheme-r4-02"));
-            auto res = co_await connect_task;
-            co_return res.has_value() && !res->has_value() &&
-                      res->error().code() == kWsConnectionError;
-        }());
+        auto wss_join = rt.spawn_io(check_deferred_secure_connect());
         if (wss_join) {
             auto j = wss_join->join();
             wss_deferred_ok = j.has_value() && *j;
@@ -750,19 +811,7 @@ void test_round4_batch2_ws_regressions()
             });
 
             bool conn_hb_ok = false;
-            auto hb_join = rt.spawn_io([fd = fds[0], &make_hb]() -> Task<bool> {
-                AsyncTcpSocket sock(GHandle{fd});
-                (void)sock.option().handle_non_block();
-                WsConn conn(std::move(sock), true);
-                std::string msg;
-                WsOpcode op = WsOpcode::Close;
-                // Both WsHeartbeatConfig and default WsReaderSetting() temporaries die before co_await.
-                auto hb_task = conn.read_message_with_heartbeat(msg, op, make_hb("r4-02-ping"));
-                auto res = co_await hb_task;
-                (void)co_await conn.close();
-                co_return res.has_value() && res->has_value() && **res &&
-                          op == WsOpcode::Text && msg == "r4-02-conn-hb";
-            }());
+            auto hb_join = rt.spawn_io(check_deferred_connection_heartbeat(fds[0]));
             if (hb_join) {
                 auto j = hb_join->join();
                 conn_hb_ok = j.has_value() && *j;
@@ -791,22 +840,7 @@ void test_round4_batch2_ws_regressions()
             });
 
             bool session_hb_ok = false;
-            auto hb_join = rt.spawn_io([fd = fds[0], &make_hb]() -> Task<bool> {
-                auto sock = std::make_shared<AsyncTcpSocket>(GHandle{fd});
-                (void)sock->option().handle_non_block();
-                WsUrl url{};
-                url.host = "127.0.0.1";
-                url.port = 80;
-                url.path = "/";
-                WsSession session(sock, url, WsWriterSetting::by_client(), 4096, WsReaderSetting());
-                std::string msg;
-                WsOpcode op = WsOpcode::Close;
-                auto hb_task = session.read_message_with_heartbeat(msg, op, make_hb("r4-02-session-ping"));
-                auto res = co_await hb_task;
-                (void)co_await sock->close();
-                co_return res.has_value() && res->has_value() && **res &&
-                          op == WsOpcode::Text && msg == "r4-02-session-hb";
-            }());
+            auto hb_join = rt.spawn_io(check_deferred_session_heartbeat(fds[0]));
             if (hb_join) {
                 auto j = hb_join->join();
                 session_hb_ok = j.has_value() && *j;

@@ -99,6 +99,10 @@ bool AsyncMysqlClient::is_closed() const noexcept
 
 IOScheduler* AsyncMysqlClient::resolve_owner_scheduler() noexcept
 {
+    // The DNS caller owns adoption, including replacement of m_socket.
+    if (auto* owner = m_dns_owner.load(std::memory_order_acquire)) {
+        return owner;
+    }
     if (auto* ctrl = m_socket.controller(); ctrl != nullptr) {
         if (auto* tracked = ctrl->m_owner_scheduler.load(std::memory_order_acquire);
             tracked != nullptr && tracked->type() == galay::kernel::kIOScheduler) {
@@ -108,59 +112,26 @@ IOScheduler* AsyncMysqlClient::resolve_owner_scheduler() noexcept
     return m_scheduler;
 }
 
-AsyncMysqlClient::DetachedClosePayload::DetachedClosePayload(
-    AsyncTcpSocket sock,
-    std::unique_ptr<TlsState> tls_state,
-    bool used,
-    bool closed) noexcept
-    : socket(std::move(sock))
-    , tls(std::move(tls_state))
-    , socket_used(used)
-    , was_closed(closed)
-{
-}
-
-AsyncMysqlClient::DetachedClosePayload::DetachedClosePayload(
-    DetachedClosePayload&&) noexcept = default;
-
-AsyncMysqlClient::DetachedClosePayload&
-AsyncMysqlClient::DetachedClosePayload::operator=(
-    DetachedClosePayload&&) noexcept = default;
-
-AsyncMysqlClient::DetachedClosePayload::~DetachedClosePayload() noexcept = default;
-
-AsyncMysqlClient::DetachedClosePayload AsyncMysqlClient::detach_close_payload() noexcept
-{
-    const bool prev_used = m_socket_used;
-    const bool prev_closed = m_is_closed.load(std::memory_order_acquire);
-    DetachedClosePayload payload(
-        std::move(m_socket), std::move(m_tls), prev_used, prev_closed);
-    m_socket_used = false;
-    set_closed(true);
-    m_ring_buffer.clear();
-    return payload;
-}
-
-void AsyncMysqlClient::restore_close_payload(DetachedClosePayload&& payload) noexcept
-{
-    m_socket = std::move(payload.socket);
-    m_tls = std::move(payload.tls);
-    m_socket_used = payload.socket_used;
-    m_is_closed.store(payload.was_closed, std::memory_order_release);
-}
-
 std::expected<void, IOError>
-AsyncMysqlClient::close_detached_on_owner(DetachedClosePayload& payload,
-                                          IOScheduler* owner) noexcept
+AsyncMysqlClient::close_on_owner(IOScheduler* owner) noexcept
 {
-    auto* ctrl = payload.socket.controller();
-    if (ctrl == nullptr || ctrl->m_handle == GHandle::invalid()) {
-        AsyncTcpSocket released(std::move(payload.socket));
-        payload.tls.reset();
-        return std::unexpected(IOError(galay::kernel::kClosed, 0));
-    }
+    ++m_close_generation;
+    auto* ctrl = m_socket.controller();
     std::expected<void, IOError> result{};
-    if (owner != nullptr && payload.socket.get_shared_count() <= 1) {
+    if (auto bridge = m_dns_bridge.lock(); bridge && bridge->is_pending()) {
+        if (bridge->connecting_client) {
+            result = bridge->connecting_client->close_on_owner(owner);
+        }
+        // Finish the caller even if DNS is still pending. A timeout may already own the wake.
+        std::unique_ptr<AsyncMysqlClient> empty;
+        if (!bridge->try_publish(empty, std::unexpected(MysqlError(
+                MysqlErrorType::kConnectionClosed, "MySQL connection closed during DNS connect")))) {
+            MYSQL_LOG_DEBUG("[client]", "DNS connect already completed or timed out");
+        }
+    }
+    if (ctrl == nullptr || ctrl->m_handle == GHandle::invalid()) {
+        result = std::unexpected(IOError(galay::kernel::kClosed, 0));
+    } else if (owner != nullptr && m_socket.get_shared_count() <= 1) {
         const int rc = galay::kernel::detail::register_io_scheduler_close(owner, ctrl);
         if (rc != 0) {
             result = std::unexpected(IOError(
@@ -168,16 +139,14 @@ AsyncMysqlClient::close_detached_on_owner(DetachedClosePayload& payload,
                 galay::kernel::detail::normalize_awaitable_errno(rc)));
         }
     }
-    AsyncTcpSocket released(std::move(payload.socket));
-    payload.tls.reset();
+    AsyncTcpSocket released(std::move(m_socket));
+    m_socket_used = false;
+    m_tls.reset();
+    set_closed(true);
+    m_ring_buffer.clear();
+    m_dns_bridge.reset();
+    m_dns_owner.store(nullptr, std::memory_order_release);
     return result;
-}
-
-std::expected<void, IOError>
-AsyncMysqlClient::close_on_owner(IOScheduler* owner) noexcept
-{
-    auto payload = detach_close_payload();
-    return close_detached_on_owner(payload, owner);
 }
 
 bool AsyncMysqlClient::is_tls_active() const noexcept

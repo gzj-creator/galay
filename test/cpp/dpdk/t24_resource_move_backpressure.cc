@@ -6,6 +6,7 @@
 #include "examples/cpp/dpdk/ring_fixture.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <vector>
 
@@ -156,7 +157,15 @@ int main() {
     CHECK(resolver.resolve_next_hop({192, 0, 2, 55}) == net::Ipv4Address{192, 0, 2, 55});
     bundle->local_ctx.set_now_tsc(1000);
     auto frame = bundle->local_ctx.allocate(0, 60);
-    CHECK(frame && resolver.transmit(bundle->local_ctx, remote_ip, std::move(*frame)));
+    CHECK(frame);
+    stack::ArpResolver direct{local_ip, local_mac, hz};
+    const auto* raw = frame->raw();
+    const auto unreachable = direct.transmit(bundle->local_ctx, remote_ip, std::move(*frame));
+    CHECK(!unreachable && unreachable.error().code() == dpdk::DpdkErrorCode::kNetworkUnreachable &&
+          unreachable.error().rte_errno_value() == ENETUNREACH);
+    CHECK(direct.resolve_next_hop(remote_ip) == net::Ipv4Address{});
+    CHECK(frame->raw() == raw && !direct.has_pending() && bundle->local_ctx.flush().sent == 0);
+    CHECK(resolver.transmit(bundle->local_ctx, remote_ip, std::move(*frame)) && !*frame);
     CHECK(bundle->local_ctx.flush().sent == 1); // 发出首个针对 gw_ip 的 ARP 请求
     {
         std::array<dpdk::Mbuf, 1> req{};

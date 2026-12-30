@@ -22,9 +22,18 @@
 
 ### Fixed
 
+- MySQL、Redis 和 Rediss 将跨调度器关闭交给套接字所属调度器执行，重复提交返回 `kNotReady` 和 `EALREADY`。etcd 拒绝从当前 Watch 回调等待自身退出，并阻止关闭前完成的连接和认证请求在关闭后恢复旧套接字。
+- HTTP/2 客户端按值保存延迟连接的主机名。Tracing 批处理器在每批导出前检查关闭期限，后续关闭调用无法延长已到期的排空操作。
+- 修复 MongoDB 连接池等待者取消与许可归还、PostgreSQL 扩展查询批次缺少 `Sync`、RPC 请求发出后意外跨端点重试等问题。TLS 关闭时报告底层读写失败与提前 EOF。
+- 修复 HTTP 会话移动后的缓冲区引用、HEAD 错误响应、WebSocket 分片累计长度、MCP SSE 事件边界和 API 字段默认值校验。补齐 `Buffer` 尾零、LRU 滑动过期、MVCC 清空时事务失效及追踪上下文恢复的回归用例。
+- 修正 TCP 丢包恢复时的发送额度、跨队列 ARP 应答学习与缺少网关时的错误返回。混合建连测试在收到连接确认后关闭服务端，检查每轮收发和关闭结果。
 - 完成 8 轮跨后端（kqueue / epoll / io_uring / DPDK）代码审查与缺陷闭环：修复 HTTP/2 发送通道关闭、动态表编码顺序与流池跨线程释放，SPSC 无界通道等待世代，定时器唤醒令牌，Redis 主从/集群批处理串行化，MongoDB 跨调度器异步关闭，DPDK 通道池回收，日志 `ConsoleSink` 背压，`co_yield true` 发布时点，`Task` 混合等待，etcd 服务注册轮询锁，RPC 停机排空，HTTPS/SSL 套接字销毁与部分密文输入，以及 `Trie`/滑动窗口/连接槽调度失败边界问题。
 - 修复 Linux GCC 16.2.0 下 `mongo_protocol.cc`、`mysql/protoc/builder.cc`、`postgres_protocol.cc` 缺少 `<algorithm>` 导致的编译错误，以及 `galay.http` / `galay.http2` / `galay.rpc` / `galay.mcp` 在 GCC 16 C++23 命名模块构建时的跨模块 BMI cluster 读取与递归懒加载错误。
 - 修复 HTTP 路由与 MCP HTTP 服务端回调中捕获式协程 lambda 的闭包生命周期隐患。
+
+### Chore
+
+- 恢复与包声明一致的 Apache-2.0 许可证文件。为 macOS 上的 ASan 和 TSan 构建分别选择系统链接器和动态 libc++abi。
 
 ## [v11.0.0-rc.2] - 2026-12-19
 

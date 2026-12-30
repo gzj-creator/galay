@@ -384,6 +384,23 @@ int main()
         return 1;
     }
 
+    v2::Tool type_argument;
+    type_argument.inputSchema =
+        R"({"type":"object","properties":{"type":{"type":"string","x-mcp-header":"Kind"},"other":{"type":["integer","null"]}}})";
+    const auto type_headers = v2::tool_header_annotations(type_argument);
+    if (!require(type_headers && type_headers->size() == 1 &&
+                     type_headers->front().name == "Kind" &&
+                     type_headers->front().path == std::vector<std::string>{"type"},
+                 "a parameter named type prevented header annotation discovery")) {
+        return 1;
+    }
+    type_argument.inputSchema =
+        R"({"type":"object","properties":{"type":{"type":["integer","null"],"x-mcp-header":"Kind"}}})";
+    if (!require(!v2::tool_header_annotations(type_argument),
+                 "header annotation with a non-string schema type was accepted")) {
+        return 1;
+    }
+
     v2::Tool headerTool;
     headerTool.name = "header-tool";
     headerTool.inputSchema = R"({"type":"object","properties":{"region":{"type":"string","x-mcp-header":"Region"},"count":{"type":"integer","x-mcp-header":"Count"},"enabled":{"type":"boolean","x-mcp-header":"Enabled"}}})";

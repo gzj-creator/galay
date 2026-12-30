@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <memory>
 #include <optional>
 #include <set>
 #include <span>
@@ -80,6 +81,75 @@ std::string raw_frame(Http2FrameType type, uint8_t flags, uint32_t stream_id, st
         std::memcpy(out.data() + kHttp2FrameHeaderLength, payload.data(), payload.size());
     }
     return out;
+}
+
+template<typename Client, typename CloseTask>
+void check_reconnect_during_shutdown(Runtime& runtime, Client& client, CloseTask close)
+{
+    auto* conn = client.m_conn.get();
+    conn->init_stream_manager();
+    auto* manager = conn->stream_manager();
+    // The reader has stopped, but the last loop has not signalled completion yet.
+    manager->m_started = true;
+    auto closing = runtime.spawn_io(std::move(close));
+    require(closing.has_value(), "could not schedule client shutdown");
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!manager->m_shutdown_waiter.is_waiting() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    require(manager->m_shutdown_waiter.is_waiting(), "client shutdown did not suspend");
+    auto reconnect = runtime.block_on_io(client.connect("127.0.0.1", 0));
+    require(reconnect && !*reconnect && client.m_conn.get() == conn && client.m_host.empty(),
+            "reconnect replaced transport during shutdown");
+    require(manager->m_shutdown_waiter.notify(), "could not finish manager shutdown");
+    auto closed = closing->join();
+    require(closed && *closed && **closed && !client.m_conn, "client shutdown did not complete");
+
+    // The caller can reuse its host string before the lazy reconnect task starts.
+    std::string host = "127.0.0.1";
+    auto pending = client.connect(host, 0);
+    host = "127.0.0.2";
+    auto refused = runtime.block_on_io(std::move(pending));
+    require(refused && !*refused && client.m_host == "127.0.0.1",
+            "delayed reconnect borrowed the caller's host string");
+}
+
+void test_reconnect_during_shutdown()
+{
+    auto runtime = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
+    require(runtime.start().has_value(), "runtime start failed");
+    H2cClient cleartext;
+    cleartext.m_conn = std::make_unique<Http2Conn>(AsyncTcpSocket(IPType::IPV4));
+    cleartext.m_upgraded = true;
+    check_reconnect_during_shutdown(runtime, cleartext, cleartext.shutdown());
+#ifdef GALAY_SSL_FEATURE_ENABLED
+    H2Client tls(H2ClientBuilder().verify_peer(false).build());
+    tls.m_conn = std::make_unique<Http2ConnImpl<galay::ssl::SslSocket>>(
+        galay::ssl::SslSocket(&tls.m_ssl_ctx));
+    tls.m_connected = true;
+    check_reconnect_during_shutdown(runtime, tls, tls.close());
+#endif
+    runtime.stop();
+}
+
+template<typename SocketType>
+Task<void> check_idle_send_release(Http2StreamManagerImpl<SocketType>& manager)
+{
+    // A PING ACK keeps the connection open without provoking another write.
+    std::array<char, kHttp2FrameHeaderLength> header{};
+    Http2FrameHeader{.length = 8, .type = Http2FrameType::Ping, .flags = Http2FrameFlags::kAck}
+        .serialize(reinterpret_cast<uint8_t*>(header.data()));
+    auto payload = std::make_shared<const std::string>("idleping");
+    auto waiter = std::make_shared<Http2OutgoingFrame::Waiter>();
+    std::weak_ptr<const std::string> payload_ref = payload;
+    std::weak_ptr<Http2OutgoingFrame::Waiter> waiter_ref = waiter;
+    manager.enqueue_outgoing_item(
+        Http2OutgoingFrame::segmented_shared(header, std::move(payload), waiter));
+    auto sent = co_await waiter->wait().timeout(std::chrono::seconds(2));
+    require(sent.has_value(), "PING ACK write failed");
+    waiter.reset();
+    require(payload_ref.expired(), "idle writer retained the completed batch payload");
+    require(waiter_ref.expired(), "idle writer retained the completed batch waiter");
 }
 
 bool has_goaway_with_code(Http2StreamManager& mgr, Http2ErrorCode expected)
@@ -1588,6 +1658,7 @@ void test_r1_32_header_content_length_host_upgrade_and_plugin_regressions()
             const bool ok = done.has_value() &&
                             s1->response().status == 200 &&
                             s1->response().body == ("1:" + auth);
+            require((co_await check_idle_send_release(*mgr)).has_value(), "h2c idle write check failed");
             (void)co_await client.shutdown();
             co_return ok;
         }(port));
@@ -1830,6 +1901,8 @@ void test_r1_32_header_content_length_host_upgrade_and_plugin_regressions()
                 co_return false;
             }
             auto resp = co_await std::move(aw);
+            require((co_await check_idle_send_release(*client.m_conn->stream_manager())).has_value(),
+                    "TLS idle write check failed");
             (void)co_await client.close();
             co_return resp.has_value() && resp->has_value() &&
                       (*resp)->status == 200 &&
@@ -2283,6 +2356,7 @@ void test_r4_batch1_timeout_ownership_wake_gate_and_hotpath()
 
 int main()
 {
+    test_reconnect_during_shutdown();
     test_rfc9113_frame_and_continuation_guards();
     test_h2c_upgrade_priorknowledge_and_fallback();
     test_p0_batch_waiter_static_canonical_range_cache_and_h2c_limit();

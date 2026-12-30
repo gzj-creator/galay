@@ -559,13 +559,13 @@ inline std::expected<EtcdKeyValue, EtcdError> parse_kv_object(
         return std::unexpected(make_json_parse_error(context, "missing key in kv item"));
     }
 
-    const auto decoded_key = decode_base64(*encoded_key);
+    auto decoded_key = decode_base64(*encoded_key);
     if (!decoded_key.has_value()) {
         return std::unexpected(make_json_parse_error(context, "failed to decode base64 key"));
     }
 
     const auto encoded_value = find_string_view_field(kv_object, "value").value_or(std::string_view{});
-    const auto decoded_value = decode_base64(encoded_value);
+    auto decoded_value = decode_base64(encoded_value);
     if (!decoded_value.has_value()) {
         return std::unexpected(make_json_parse_error(context, "failed to decode base64 value"));
     }

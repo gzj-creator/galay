@@ -108,7 +108,7 @@ public:
      * @param port 目标端口，默认 443
      * @return `Task<std::expected<bool, Http2ErrorCode>>`；成功后连接进入可发起 stream 的状态
      */
-    ConnectAwaitable connect(const std::string& host, uint16_t port = 443);
+    ConnectAwaitable connect(std::string host, uint16_t port = 443);
 
     /**
      * @brief 发送一个完整的 HTTP/2 请求
@@ -364,7 +364,7 @@ inline H2Client::H2Client(const H2ClientConfig& config)
 }
 
 inline H2Client::ConnectAwaitable H2Client::connect(
-    const std::string& host,
+    std::string host,
     uint16_t port) {
     const auto discard_socket = [](std::unique_ptr<galay::ssl::SslSocket>& socket) {
         // SslSocket 析构函数已负责单次关闭底层 fd 并置为 invalid，禁止手工二次 ::close(fd)
@@ -404,6 +404,10 @@ inline H2Client::ConnectAwaitable H2Client::connect(
     if (m_scheduler && m_scheduler != galay::kernel::detail::current_scheduler()) {
         co_return std::unexpected(Http2ErrorCode::kConnectError);
     }
+    // close() clears m_connected before the manager finishes using m_conn.
+    if (m_conn && !m_connected) {
+        co_return std::unexpected(Http2ErrorCode::kConnectError);
+    }
     if (m_connected) {
         auto closed = co_await close();
         if (!closed || !*closed || !**closed) {
@@ -411,7 +415,7 @@ inline H2Client::ConnectAwaitable H2Client::connect(
         }
     }
     m_connected = false;
-    m_host = host;
+    m_host = std::move(host);
     m_port = port;
     if (m_host.find(':') != std::string::npos &&
         !(m_host.front() == '[' && m_host.back() == ']')) {

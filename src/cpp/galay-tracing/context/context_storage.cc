@@ -163,6 +163,17 @@ SavedContextToken& SavedContextToken::operator=(SavedContextToken&& other) noexc
     return *this;
 }
 
+bool SavedContextToken::saved_span_is(const SpanContext& context) const noexcept {
+    if (!engaged) {
+        return false;
+    }
+    if (!from_coroutine) {
+        return previous_context == context;
+    }
+    const auto* node = static_cast<const TracingCoroutineContext*>(saved_node);
+    return node != nullptr && node->state.spanContext == context;
+}
+
 SavedContextToken push_context_state(CurrentContextState next) noexcept {
     if (!next.spanContext.has_value()) {
         next.tracestate.clear();

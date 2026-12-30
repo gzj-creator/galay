@@ -319,7 +319,8 @@ public:
     {
         using ValueType = typename std::invoke_result_t<Fn&, EtcdClient&>::value_type;
         const size_t attempts = max_retry_attempts();
-        std::optional<size_t> excluded_endpoint = std::nullopt;
+        std::optional<EtcdRetryDecision> retry;
+        size_t endpoint_index = 0;
         EtcdError last_error(EtcdErrorType::kConnection, "cluster operation failed");
 
         if (has_unhealthy_endpoints()) {
@@ -327,8 +328,7 @@ public:
         }
 
         for (size_t attempt = 0; attempt < attempts; ++attempt) {
-            size_t endpoint_index = 0;
-            auto lease_res = acquire_for_attempt(attempt > 0, excluded_endpoint, endpoint_index);
+            auto lease_res = acquire_for_attempt(retry, endpoint_index);
             if (!lease_res.has_value()) {
                 return std::unexpected(lease_res.error());
             }
@@ -339,15 +339,12 @@ public:
                 if (!connected.has_value()) {
                     last_error = connected.error();
                     const bool unhealthy = is_endpoint_unhealthy_error(last_error);
-                    auto decision = record_attempt_failure(
+                    retry = record_attempt_failure(
                         endpoint_index, last_error, unhealthy, attempt);
                     lease.release();
-                    if (decision == EtcdRetryDecision::FailFast) {
+                    if (retry == EtcdRetryDecision::FailFast) {
                         return std::unexpected(last_error);
                     }
-                    excluded_endpoint = (decision == EtcdRetryDecision::RetryNextEndpoint)
-                        ? std::optional<size_t>(endpoint_index)
-                        : std::nullopt;
                     const auto backoff = retry_backoff_for_attempt(attempt);
                     if (backoff.count() > 0) {
                         std::this_thread::sleep_for(backoff);
@@ -372,15 +369,12 @@ public:
                 // 网络错误主动关闭底层坏连接，确保下次重连重建干净会话。
                 (void)lease->close();
             }
-            auto decision = record_attempt_failure(
+            retry = record_attempt_failure(
                 endpoint_index, last_error, unhealthy, attempt);
             lease.release();
-            if (decision == EtcdRetryDecision::FailFast) {
+            if (retry == EtcdRetryDecision::FailFast) {
                 return std::unexpected(last_error);
             }
-            excluded_endpoint = (decision == EtcdRetryDecision::RetryNextEndpoint)
-                ? std::optional<size_t>(endpoint_index)
-                : std::nullopt;
             const auto backoff = retry_backoff_for_attempt(attempt);
             if (backoff.count() > 0) {
                 std::this_thread::sleep_for(backoff);
@@ -426,9 +420,8 @@ private:
     [[nodiscard]] std::chrono::milliseconds retry_backoff_for_attempt(size_t attempt) const noexcept;
     void probe_due_endpoints();
     [[nodiscard]] EtcdClientAcquireResult acquire_for_attempt(
-        bool is_retry,
-        std::optional<size_t> excluded_endpoint,
-        size_t& out_endpoint_index);
+        std::optional<EtcdRetryDecision> retry,
+        size_t& endpoint_index);
     void record_attempt_success(size_t endpoint_index);
     [[nodiscard]] EtcdRetryDecision record_attempt_failure(
         size_t endpoint_index,

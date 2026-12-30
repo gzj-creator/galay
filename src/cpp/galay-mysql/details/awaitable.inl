@@ -829,6 +829,7 @@ MysqlConnectAwaitable::MysqlConnectAwaitable(AsyncMysqlClient& client, MysqlConf
                             Machine(std::move(init_state)))
                             .build());
     } else {
+        m_slow_close_generation = client.m_close_generation;
         m_pending_state.emplace(std::move(init_state));
     }
 }
@@ -872,6 +873,7 @@ MysqlConnectAwaitable::MysqlConnectAwaitable(MysqlConnectAwaitable&& other) noex
     , m_pending_state(std::move(other.m_pending_state))
     , m_slow_bridge(std::move(other.m_slow_bridge))
     , m_slow_target_client(std::exchange(other.m_slow_target_client, nullptr))
+    , m_slow_close_generation(other.m_slow_close_generation)
     , m_bound_timeout_timer(std::move(other.m_bound_timeout_timer))
     , m_explicit_timeout(std::exchange(other.m_explicit_timeout, std::nullopt))
     , m_cfg_timeout(std::move(other.m_cfg_timeout))
@@ -888,6 +890,7 @@ MysqlConnectAwaitable::operator=(MysqlConnectAwaitable&& other) noexcept
         m_pending_state = std::move(other.m_pending_state);
         m_slow_bridge = std::move(other.m_slow_bridge);
         m_slow_target_client = std::exchange(other.m_slow_target_client, nullptr);
+        m_slow_close_generation = other.m_slow_close_generation;
         m_bound_timeout_timer = std::move(other.m_bound_timeout_timer);
         m_explicit_timeout = std::exchange(other.m_explicit_timeout, std::nullopt);
         m_cfg_timeout = std::move(other.m_cfg_timeout);
@@ -904,8 +907,13 @@ MysqlConnectAwaitable::~MysqlConnectAwaitable() noexcept
 
 void MysqlConnectAwaitable::cancel_slow_bridge() noexcept
 {
-    m_slow_target_client = nullptr;
     SlowDnsBridge::cancel(m_slow_bridge);
+    // A retry can register a new bridge before the cancelled caller resumes.
+    if (auto* target = std::exchange(m_slow_target_client, nullptr);
+        target && target->m_close_generation == m_slow_close_generation) {
+        target->m_dns_bridge.reset();
+        target->m_dns_owner.store(nullptr, std::memory_order_release);
+    }
 }
 
 bool MysqlConnectAwaitable::is_invalid() const
@@ -949,11 +957,21 @@ MysqlConnectAwaitable::await_resume()
         return m_inner->await_resume();
     }
     if (m_slow_bridge != nullptr) {
-        return SlowDnsBridge::consume_on_resume(
+        // The handshake used a temporary client. A close may have won before adoption.
+        if (m_slow_target_client->m_close_generation != m_slow_close_generation) {
+            cancel_slow_bridge();
+            return std::unexpected(MysqlError(MysqlErrorType::kConnectionClosed,
+                                              "MySQL connection closed during DNS connect"));
+        }
+        auto* target = m_slow_target_client;
+        auto result = SlowDnsBridge::consume_on_resume(
             m_slow_bridge,
             m_slow_target_client,
             Result(std::unexpected(
                 MysqlError(MysqlErrorType::kConnection, "Async DNS connect incomplete"))));
+        target->m_dns_bridge.reset();
+        target->m_dns_owner.store(nullptr, std::memory_order_release);
+        return result;
     }
     if (m_pending_state.has_value() && m_pending_state->result.has_value()) {
         return std::move(*m_pending_state->result);

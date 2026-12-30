@@ -667,6 +667,26 @@ void p1_shutdown_buffered_close_notify_keyupdate_and_threadsafe_err()
     assert(driver.completed());
     assert(driver.take_shutdown_result().has_value());
 
+    for (const bool zero_write : {false, true}) {
+        galay::ssl::SslSocket client(&cli_ctx);
+        galay::ssl::SslOperationDriver closing(&client);
+        closing.start_handshake();
+        galay::ssl::SslEngine peer(&srv_ctx);
+        assert(peer.init_memory_bio().has_value());
+        peer.set_accept_state();
+        complete_in_memory_handshake(*client.engine(), peer);
+        closing.start_shutdown();
+        assert(closing.poll().kind == galay::ssl::SslOperationDriver::WaitKind::kWrite);
+        if (zero_write) {
+            closing.on_write(size_t{0});
+        } else {
+            closing.on_write(std::unexpected(galay::kernel::IOError(galay::kernel::kSendFailed, EPIPE)));
+        }
+        assert(closing.completed());
+        const auto failed = closing.take_shutdown_result();
+        assert(!failed && failed.error().code() == galay::ssl::SslErrorCode::kShutdownFailed);
+    }
+
     // Also verify that if post-handshake control write fails AFTER plaintext was already decrypted,
     // driver still delivers the decrypted plaintext and marks write corrupted rather than dropping data.
     {

@@ -64,6 +64,12 @@ public:
         return galay::tracing::ExportResult::kSuccess;
     }
 
+    bool force_flush(std::chrono::milliseconds) override {
+        flush_calls.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+
+    std::atomic<std::size_t> flush_calls{0};
     std::atomic<std::size_t> export_calls{0};
     std::atomic<bool> export_started{false};
     std::atomic<bool> release_first{false};
@@ -310,6 +316,51 @@ void shutdown_deadline_stops_further_drain_after_timed_out_export() {
     assert(raw->export_calls.load(std::memory_order_acquire) == 1);
 }
 
+void shutdown_checks_deadline_between_queued_batches() {
+    auto config = test_config();
+    config.max_batch_size = 1;
+    config.schedule_mode = galay::tracing::BatchSpanScheduleMode::kTimed;
+    auto exporter = std::make_unique<BlockingFirstExporter>();
+    auto* raw = exporter.get();
+    galay::tracing::BatchSpanProcessor processor(std::move(exporter), config);
+    processor.on_end(make_span("first"));
+    processor.on_end(make_span("second"));
+
+    assert(!processor.shutdown(std::chrono::milliseconds(100)));
+    assert(raw->export_started.load(std::memory_order_acquire));
+    raw->release_first.store(true, std::memory_order_release);
+    const bool drained = processor.shutdown(std::chrono::seconds(1));
+    assert(raw->export_calls.load(std::memory_order_acquire) == 1);
+    assert(!drained);
+}
+
+void shutdown_limits_in_flight_force_flush() {
+    auto config = test_config();
+    config.max_batch_size = 1;
+    config.schedule_mode = galay::tracing::BatchSpanScheduleMode::kTimed;
+    auto exporter = std::make_unique<BlockingFirstExporter>();
+    auto* raw = exporter.get();
+    galay::tracing::BatchSpanProcessor processor(std::move(exporter), config);
+    processor.on_end(make_span("first"));
+    processor.on_end(make_span("second"));
+
+    bool flushed = false;
+    std::thread caller([&] { flushed = processor.force_flush(std::chrono::seconds(5)); });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+    while (!raw->export_started.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    assert(raw->export_started.load(std::memory_order_acquire));
+    assert(!processor.shutdown(std::chrono::milliseconds(10)));
+    raw->release_first.store(true, std::memory_order_release);
+    caller.join();
+    assert(raw->export_calls.load() == 1);
+    assert(raw->flush_calls.load() == 0);
+    assert(!flushed);
+    assert(!processor.shutdown(std::chrono::seconds(1)));
+}
+
 int run_slow_exporter_destructor_case()
 {
     auto exporter = std::make_unique<SlowExporter>(std::chrono::milliseconds(700));
@@ -360,5 +411,7 @@ int main() {
     shutdown_flushes_and_stops();
     shutdown_honors_timeout_while_worker_is_exporting();
     shutdown_deadline_stops_further_drain_after_timed_out_export();
+    shutdown_checks_deadline_between_queued_batches();
+    shutdown_limits_in_flight_force_flush();
     destructor_waits_for_slow_exporter_instead_of_terminating();
 }

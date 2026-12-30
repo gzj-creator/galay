@@ -1022,6 +1022,11 @@
 
     // ==================== BasicRedisConnectOperation ====================
 
+    bool detail::RedisConnectTraits::is_current(const ColdDnsParams& params) noexcept
+    {
+        return params.client && params.client->m_close_generation == params.close_generation;
+    }
+
     void detail::RedisConnectTraits::on_cold_dns_error(ColdDnsParams& params) noexcept
     {
         if (params.client != nullptr) {
@@ -1111,6 +1116,11 @@
         if (m_cold_live_token) {
             m_cold_live_token->store(false, std::memory_order_release);
             m_cold_live_token.reset();
+            // A close releases the old owner itself. A retry may already own this slot.
+            if (Traits::is_current(*m_cold_params)) {
+                m_cold_params->dns_owner->store(nullptr, std::memory_order_release);
+            }
+            m_cold_params.reset();
         }
     }
 
@@ -1123,7 +1133,7 @@
         if (m_ready_result.has_value()) {
             return true;
         }
-        if (m_cold_params != nullptr && Traits::has_target(*m_cold_params)) {
+        if (m_cold_params != nullptr && Traits::is_current(*m_cold_params)) {
             std::expected<galay::kernel::Host, IOError> fast_host{
                 std::unexpected(IOError(galay::kernel::kNotReady, 0))};
             if (galay::kernel::detail::try_resolve_host_fast(
@@ -1152,9 +1162,14 @@
         void* handle_addr,
         SuspendOpFn suspend_fn)
     {
-        if (!m_cold_params || !Traits::has_target(*m_cold_params)) {
+        if (!m_cold_params) {
             m_ready_result = std::unexpected(
                 RedisError(RedisErrorType::kInternal, Traits::kInvalidColdDnsMessage));
+            return false;
+        }
+        if (!Traits::is_current(*m_cold_params)) {
+            m_ready_result = std::unexpected(
+                RedisError(RedisErrorType::kConnectionClosed, "Redis connection closed during DNS lookup"));
             return false;
         }
 
@@ -1184,9 +1199,11 @@
         const std::string host_copy = m_cold_params->host;
         const uint16_t port_copy = static_cast<uint16_t>(m_cold_params->port);
 
+        // Keep close on the DNS caller until the replacement socket is installed.
+        m_cold_params->dns_owner->store(io_scheduler, std::memory_order_release);
         if (!detail::schedule_cold_dns_lookup(io_scheduler, host_copy, port_copy, live_token, this)) {
-            cancel_cold_dns_token();
             Traits::on_cold_dns_error(*m_cold_params);
+            cancel_cold_dns_token();
             m_ready_result = std::unexpected(
                 RedisError(RedisErrorType::kConnection, "Failed to schedule async DNS resolution"));
             return false;
@@ -1198,17 +1215,26 @@
     void detail::BasicRedisConnectOperation<Traits>::on_cold_dns_resolved(
         std::expected<galay::kernel::Host, IOError> resolved) noexcept
     {
-        cancel_cold_dns_token();
-        auto params = std::move(m_cold_params);
-        if (!params || !Traits::has_target(*params)) {
+        auto* params = m_cold_params.get();
+        if (!params) {
             return;
         }
 
         if ((m_observed_inline_timer != nullptr && m_observed_inline_timer->timed_out()) ||
             (m_observed_raw_timer != nullptr && m_observed_raw_timer->timeouted())) {
-            Traits::on_cold_dns_error(*params);
+            if (Traits::is_current(*params)) {
+                Traits::on_cold_dns_error(*params);
+            }
             m_ready_result = std::unexpected(
                 RedisError(RedisErrorType::kTimeout, Traits::kTimeoutMessage));
+            return;
+        }
+
+        if (!Traits::is_current(*params)) {
+            m_ready_result = std::unexpected(
+                RedisError(RedisErrorType::kConnectionClosed, "Redis connection closed during DNS lookup"));
+            cancel_bound_timeout_timer();
+            m_cold_waker.wake_up();
             return;
         }
 
@@ -1254,17 +1280,16 @@
     template<typename Traits>
     void detail::BasicRedisConnectOperation<Traits>::mark_timeout()
     {
-        cancel_cold_dns_token();
         if (m_op.has_value()) {
             m_op->mark_timeout();
-            return;
+        } else {
+            if (m_cold_params && Traits::is_current(*m_cold_params)) {
+                Traits::on_cold_dns_error(*m_cold_params);
+            }
+            m_ready_result = std::unexpected(
+                RedisError(RedisErrorType::kTimeout, Traits::kTimeoutMessage));
         }
-        if (m_cold_params && Traits::has_target(*m_cold_params)) {
-            Traits::on_cold_dns_error(*m_cold_params);
-            m_cold_params.reset();
-        }
-        m_ready_result = std::unexpected(
-            RedisError(RedisErrorType::kTimeout, Traits::kTimeoutMessage));
+        cancel_cold_dns_token();
     }
 
     template<typename Traits>

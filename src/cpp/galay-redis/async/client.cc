@@ -557,6 +557,9 @@ namespace galay::redis
 
     IOScheduler* RedisClient::resolve_owner_scheduler() noexcept
     {
+        if (auto* owner = m_dns_owner.load(std::memory_order_acquire)) {
+            return owner;
+        }
         if (auto* ctrl = m_socket.controller(); ctrl != nullptr) {
             if (auto* tracked = ctrl->m_owner_scheduler.load(std::memory_order_acquire);
                 tracked != nullptr && tracked->type() == galay::kernel::kIOScheduler) {
@@ -566,34 +569,15 @@ namespace galay::redis
         return m_scheduler;
     }
 
-    RedisClient::DetachedClosePayload RedisClient::detach_close_payload() noexcept
-    {
-        const bool prev_used = m_socket_used;
-        const auto prev_state = m_state.load(std::memory_order_acquire);
-        DetachedClosePayload payload{std::move(m_socket), prev_used, prev_state};
-        m_socket_used = false;
-        set_closed(true);
-        return payload;
-    }
-
-    void RedisClient::restore_close_payload(DetachedClosePayload&& payload) noexcept
-    {
-        m_socket = std::move(payload.socket);
-        m_socket_used = payload.socket_used;
-        m_state.store(payload.prev_state, std::memory_order_release);
-    }
-
     std::expected<void, IOError>
-    RedisClient::close_detached_on_owner(DetachedClosePayload& payload,
-                                         IOScheduler* owner) noexcept
+    RedisClient::close_on_owner(IOScheduler* owner) noexcept
     {
-        auto* ctrl = payload.socket.controller();
-        if (ctrl == nullptr || ctrl->m_handle == GHandle::invalid()) {
-            AsyncTcpSocket released(std::move(payload.socket));
-            return std::unexpected(IOError(galay::kernel::kClosed, 0));
-        }
+        ++m_close_generation;
+        auto* ctrl = m_socket.controller();
         std::expected<void, IOError> result{};
-        if (owner != nullptr && payload.socket.get_shared_count() <= 1) {
+        if (ctrl == nullptr || ctrl->m_handle == GHandle::invalid()) {
+            result = std::unexpected(IOError(galay::kernel::kClosed, 0));
+        } else if (owner != nullptr && m_socket.get_shared_count() <= 1) {
             const int rc = galay::kernel::detail::register_io_scheduler_close(owner, ctrl);
             if (rc != 0) {
                 result = std::unexpected(IOError(
@@ -601,15 +585,11 @@ namespace galay::redis
                     galay::kernel::detail::normalize_awaitable_errno(rc)));
             }
         }
-        AsyncTcpSocket released(std::move(payload.socket));
+        AsyncTcpSocket released(std::move(m_socket));
+        m_socket_used = false;
+        set_closed(true);
+        m_dns_owner.store(nullptr, std::memory_order_release);
         return result;
-    }
-
-    std::expected<void, IOError>
-    RedisClient::close_on_owner(IOScheduler* owner) noexcept
-    {
-        auto payload = detach_close_payload();
-        return close_detached_on_owner(payload, owner);
     }
 
     RedisClient::RedisClient(RedisClient&& other) noexcept
@@ -992,6 +972,8 @@ namespace galay::redis
 
         auto cold_params = std::make_unique<detail::RedisConnectOperation::ColdDnsParams>();
         cold_params->client = this;
+        cold_params->dns_owner = &m_dns_owner;
+        cold_params->close_generation = m_close_generation;
         cold_params->host = ip;
         cold_params->port = port;
         cold_params->options = std::move(options);
@@ -1124,6 +1106,8 @@ namespace galay::redis
             protocol::RespParser parser;
             bool active_exchange_in_send = false;
             std::atomic<bool> is_closed{true};
+            std::atomic<IOScheduler*> dns_owner{nullptr};
+            std::atomic<uint64_t> close_generation{0};
         };
 
         template<typename ResultT>
@@ -1663,6 +1647,11 @@ namespace galay::redis
                 .build();
         }
 
+        bool RedissConnectTraits::is_current(const ColdDnsParams& params) noexcept
+        {
+            return params.impl && params.impl->close_generation == params.close_generation;
+        }
+
         void RedissConnectTraits::on_cold_dns_error(ColdDnsParams& params) noexcept
         {
             if (params.impl != nullptr) {
@@ -1800,6 +1789,8 @@ namespace galay::redis
 
             auto cold_params = std::make_unique<RedissConnectOperation::ColdDnsParams>();
             cold_params->impl = impl;
+            cold_params->dns_owner = &impl->dns_owner;
+            cold_params->close_generation = impl->close_generation;
             cold_params->host = std::move(host);
             cold_params->server_name = std::move(server_name);
             cold_params->port = port;
@@ -1816,8 +1807,15 @@ namespace galay::redis
     {
     }
 
-    RedissClient::RedissClient(RedissClient&& other) noexcept = default;
-    RedissClient& RedissClient::operator=(RedissClient&& other) noexcept = default;
+    RedissClient::RedissClient(RedissClient&& other) noexcept
+        : m_impl(std::move(other.m_impl)) {}
+
+    RedissClient& RedissClient::operator=(RedissClient&& other) noexcept
+    {
+        m_impl = std::move(other.m_impl);
+        return *this;
+    }
+
     RedissClient::~RedissClient() = default;
 
     detail::RedissConnectOperation RedissClient::connect(const std::string& url)
@@ -2121,6 +2119,9 @@ namespace galay::redis
         if (!m_impl) {
             return nullptr;
         }
+        if (auto* owner = m_impl->dns_owner.load(std::memory_order_acquire)) {
+            return owner;
+        }
         if (m_impl->socket.has_value()) {
             if (auto* ctrl = m_impl->socket->controller(); ctrl != nullptr) {
                 if (auto* tracked = ctrl->m_owner_scheduler.load(std::memory_order_acquire);
@@ -2132,43 +2133,18 @@ namespace galay::redis
         return m_impl->scheduler;
     }
 
-    RedissClient::DetachedClosePayload RedissClient::detach_close_payload() noexcept
-    {
-        DetachedClosePayload payload{};
-        if (!m_impl) {
-            return payload;
-        }
-        payload.was_closed = m_impl->is_closed.load(std::memory_order_acquire);
-        payload.socket = std::move(m_impl->socket);
-        m_impl->socket.reset();
-        m_impl->is_closed.store(true, std::memory_order_release);
-        m_impl->reset_protocol_state();
-        return payload;
-    }
-
-    void RedissClient::restore_close_payload(DetachedClosePayload&& payload) noexcept
-    {
-        if (!m_impl) {
-            return;
-        }
-        m_impl->socket = std::move(payload.socket);
-        m_impl->is_closed.store(payload.was_closed, std::memory_order_release);
-    }
-
     std::expected<void, IOError>
-    RedissClient::close_detached_on_owner(DetachedClosePayload& payload,
-                                          IOScheduler* owner) noexcept
+    RedissClient::close_on_owner(IOScheduler* owner) noexcept
     {
-        if (!payload.socket.has_value()) {
+        if (!m_impl) {
             return std::unexpected(IOError(galay::kernel::kClosed, 0));
         }
-        auto* ctrl = payload.socket->controller();
-        if (ctrl == nullptr || ctrl->m_handle == GHandle::invalid()) {
-            payload.socket.reset();
-            return std::unexpected(IOError(galay::kernel::kClosed, 0));
-        }
+        ++m_impl->close_generation;
+        auto* ctrl = m_impl->socket ? m_impl->socket->controller() : nullptr;
         std::expected<void, IOError> result{};
-        if (owner != nullptr) {
+        if (ctrl == nullptr || ctrl->m_handle == GHandle::invalid()) {
+            result = std::unexpected(IOError(galay::kernel::kClosed, 0));
+        } else if (owner != nullptr) {
             const int rc = galay::kernel::detail::register_io_scheduler_close(owner, ctrl);
             if (rc != 0) {
                 result = std::unexpected(IOError(
@@ -2176,18 +2152,10 @@ namespace galay::redis
                     galay::kernel::detail::normalize_awaitable_errno(rc)));
             }
         }
-        payload.socket.reset();
+        m_impl->socket.reset();
+        set_closed(true);
+        m_impl->dns_owner.store(nullptr, std::memory_order_release);
         return result;
-    }
-
-    std::expected<void, IOError>
-    RedissClient::close_on_owner(IOScheduler* owner) noexcept
-    {
-        if (!m_impl) {
-            return std::unexpected(IOError(galay::kernel::kClosed, 0));
-        }
-        auto payload = detach_close_payload();
-        return close_detached_on_owner(payload, owner);
     }
 #endif // GALAY_SSL_FEATURE_ENABLED
 } // namespace galay::redis

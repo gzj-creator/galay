@@ -23,12 +23,13 @@ struct Ipv4RouteConfig {
     net::Ipv4Address gateway{};
 };
 
-/// @brief 跨队列复制的邻居映射，只含地址，不持有 mbuf 或邻居表引用。
+/// @brief 跨队列复制的邻居映射或待核对应答，不持有 mbuf 或邻居表引用。
 struct ArpUpdate {
     net::Ipv4Address address;
     net::MacAddress mac;
-    /// @brief 将环消息大小补齐为 4 字节的倍数。
-    std::array<uint8_t, 2> padding{};
+    /// @brief 候选应答仅允许发起队列按请求时间窗确认，再广播已确认的映射。
+    bool requires_solicitation = false;
+    uint64_t received_at = 0;
 };
 
 namespace detail {
@@ -75,12 +76,14 @@ public:
     net::Ipv4Address address() const noexcept { return m_ip; }
     net::MacAddress mac() const noexcept { return m_mac; }
 
-    /// @brief 按子网掩码与默认网关解析目的 IP 的二层下一跳地址。
+    /// @brief 按子网掩码与默认网关解析目的 IP 的二层下一跳地址，无路由时返回全零。
     net::Ipv4Address resolve_next_hop(net::Ipv4Address destination) const noexcept;
     /// @brief 判断某 IPv4 地址是否为合法的同子网邻居或已配置默认网关（拒绝 127.0.0.0/8、本机地址与跨网段非网关地址）。
     bool is_valid_neighbor(net::Ipv4Address ip) const noexcept;
     /// @brief 判断某邻居当前是否处于活跃缓存或正在等待本队列 ARP 请求应答（拒绝未请求的伪造新邻居 ARP Reply）。
     bool is_solicited_or_known(net::Ipv4Address ip, uint64_t now) noexcept;
+    /// @brief 本队列可确认单播应答时学习并返回 true，否则转交其他队列核对。
+    bool learn_reply(QueueContext& context, net::Ipv4Address ip, net::MacAddress mac);
     /// @brief 更新本队列邻居表并尽力向其他队列广播；返回是否学习成功。
     bool learn(QueueContext& context, net::Ipv4Address ip, net::MacAddress mac);
     /// @brief 仅当邻居已在本队列表内有效时原地更新 MAC 与可达时间并广播（RFC 826 Merge_flag，支持 VRRP 免费 ARP 秒级切换）。
@@ -126,7 +129,9 @@ private:
     };
     struct SolicitTracker {
         net::Ipv4Address address;
+        uint64_t first_solicited;
         uint64_t last_solicited;
+        uint64_t last_queued;
         uint8_t attempts;
     };
 

@@ -326,7 +326,7 @@ public:
         if (m_client == nullptr) {
             co_return std::unexpected(PostgresError(PostgresErrorType::kTransaction, "transaction client is null"));
         }
-        if (m_active) {
+        if (m_active || m_client->transaction_status() != 'I') {
             co_return std::unexpected(PostgresError(PostgresErrorType::kTransaction, "transaction already active"));
         }
         auto res = co_await m_client->begin_transaction();

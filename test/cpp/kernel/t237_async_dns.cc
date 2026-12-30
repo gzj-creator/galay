@@ -146,31 +146,42 @@ bool verify_zero_alloc_await_ready_and_cache_hit()
     return true;
 }
 
+Task<bool> tick_during_resolution(std::atomic<int>& ticks)
+{
+    for (int i = 0; i < 3; ++i) {
+        co_await sleep(1ms);
+        ticks.fetch_add(1, std::memory_order_relaxed);
+    }
+    co_return true;
+}
+
+Task<bool> resolve_on_runtime()
+{
+    auto ok_v4 = co_await async_resolve_host("127.0.0.1", 8088, IPType::IPV4);
+    if (!ok_v4 || ok_v4->port() != 8088) {
+        co_return false;
+    }
+    // An empty label exercises the executor without querying an external DNS server.
+    auto bad = co_await async_resolve_host(
+        "bad..runtime", 80, IPType::AUTO);
+    co_return !bad.has_value();
+}
+
+Task<void> resolve_without_runtime(std::atomic<bool>& done, std::atomic<bool>& passed)
+{
+    // Clear current_runtime() to exercise standalone IOScheduler fallback BlockingExecutor.
+    detail::CurrentRuntimeScope clear_rt(nullptr);
+    auto bad = co_await async_resolve_host(
+        "bad..standalone", 443, IPType::AUTO);
+    passed.store(!bad.has_value(), std::memory_order_release);
+    done.store(true, std::memory_order_release);
+}
+
 Task<bool> verify_runtime_and_nonblocking_io_resolution()
 {
     std::atomic<int> ticks{0};
 
-    auto ticker = [&ticks]() -> Task<bool> {
-        for (int i = 0; i < 3; ++i) {
-            co_await sleep(1ms);
-            ticks.fetch_add(1, std::memory_order_relaxed);
-        }
-        co_return true;
-    };
-
-    // An empty interior DNS label fails locally in getaddrinfo. Still exercise
-    // the executor and wakeup, without querying an external name server.
-    auto resolver = []() -> Task<bool> {
-        auto ok_v4 = co_await async_resolve_host("127.0.0.1", 8088, IPType::IPV4);
-        if (!ok_v4 || ok_v4->port() != 8088) {
-            co_return false;
-        }
-        auto bad = co_await async_resolve_host(
-            "bad..runtime", 80, IPType::AUTO);
-        co_return !bad.has_value();
-    };
-
-    auto [t_res, r_res] = co_await when_all(ticker(), resolver());
+    auto [t_res, r_res] = co_await when_all(tick_during_resolution(ticks), resolve_on_runtime());
     co_return t_res.has_value() && *t_res &&
               r_res.has_value() && *r_res &&
               ticks.load(std::memory_order_relaxed) == 3;
@@ -186,16 +197,7 @@ bool verify_standalone_io_scheduler_fallback()
     std::atomic<bool> done{false};
     std::atomic<bool> passed{false};
 
-    auto standalone_coro = [&done, &passed]() -> Task<void> {
-        // Clear current_runtime() to exercise standalone IOScheduler fallback BlockingExecutor.
-        detail::CurrentRuntimeScope clear_rt(nullptr);
-        auto bad = co_await async_resolve_host(
-            "bad..standalone", 443, IPType::AUTO);
-        passed.store(!bad.has_value(), std::memory_order_release);
-        done.store(true, std::memory_order_release);
-    };
-
-    Task<void> task = standalone_coro();
+    Task<void> task = resolve_without_runtime(done, passed);
     TaskRef ref = detail::TaskAccess::detach_task(std::move(task));
     detail::set_task_scheduler(ref, sched);
     if (!sched->schedule(ref)) {
@@ -256,6 +258,21 @@ bool verify_slow_dns_bridge_race()
 {
     using Result = std::expected<int, IOError>;
     using Bridge = detail::SlowDnsConnectBridge<MockSlowDnsClient, Result>;
+
+    // A late DNS result must leave the winning timeout free to wake its caller.
+    {
+        auto bridge = std::make_shared<Bridge>();
+        auto timer = TimeoutTimer::create(50ms);
+        bridge->timeout_timer = timer;
+        auto candidate = std::make_unique<MockSlowDnsClient>();
+        timer->mark_timeout_without_wake();
+        if (bridge->try_publish(candidate, Result(1)) || !candidate ||
+            !bridge->is_pending() || !timer->completion_waker().request_wake()) {
+            std::cerr << "[T237] late DNS result displaced the winning timeout\n";
+            return false;
+        }
+        Bridge::cancel(bridge);
+    }
 
     Runtime rt = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
     if (!rt.start()) {

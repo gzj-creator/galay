@@ -590,7 +590,8 @@ MongoResult MongoClient::run_command_request(const std::string& database,
         return std::unexpected(message.error());
     }
 
-    if (message->header.response_to != 0 && message->header.response_to != request_id) {
+    if (message->header.response_to != request_id) {
+        close();
         return std::unexpected(MongoError(MongoErrorType::kProtocol,
                                           "Unexpected responseTo: " +
                                           std::to_string(message->header.response_to) +

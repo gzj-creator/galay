@@ -306,6 +306,8 @@ struct SlowDnsConnectBridge
     std::atomic<uint8_t> state{kPending};
     DeferredWaker waker{};
     TimeoutTimer::ptr timeout_timer{};
+    // Only the DNS scheduler touches the handshake socket, including an owner-side close.
+    std::unique_ptr<ClientT> connecting_client;
     std::unique_ptr<ClientT> connected_client;
     std::optional<ResultT> result;
 
@@ -315,9 +317,10 @@ struct SlowDnsConnectBridge
         return st == kPending || st == kCompleting;
     }
 
-    [[nodiscard]] bool is_cancelled() const noexcept
+    [[nodiscard]] bool can_connect() const noexcept
     {
-        return state.load(std::memory_order_acquire) == kCancelled;
+        return state.load(std::memory_order_acquire) == kPending &&
+               (!timeout_timer || !timeout_timer->timeouted());
     }
 
     [[nodiscard]] bool arm_suspend() noexcept
@@ -339,9 +342,9 @@ struct SlowDnsConnectBridge
 
         if (timeout_timer != nullptr) {
             if (!timeout_timer->try_complete_operation()) {
-                timeout_timer->completion_waker().clear_waker();
-                waker.clear_waker();
-                state.store(kCancelled, std::memory_order_release);
+                // The timeout owns the wake. Keep the bridge pending until
+                // WithTimeout observes the registration and cancels it.
+                state.store(kPending, std::memory_order_release);
                 return false;
             }
             auto timer = timeout_timer;
@@ -488,7 +491,7 @@ Task<void> run_slow_dns_connect(
     MakeDnsErrFn make_dns_err,
     MakeFastConnectFn make_fast_connect)
 {
-    if (bridge == nullptr || bridge->is_cancelled()) {
+    if (bridge == nullptr || !bridge->can_connect()) {
         co_return;
     }
     if (timeout_ms < std::chrono::milliseconds::zero() && bridge->timeout_timer != nullptr) {
@@ -505,7 +508,7 @@ Task<void> run_slow_dns_connect(
         resolved = co_await async_resolve_host(config.host, config.port, IPType::AUTO);
     }
 
-    if (bridge->is_cancelled()) {
+    if (!bridge->can_connect()) {
         co_return;
     }
 
@@ -516,7 +519,8 @@ Task<void> run_slow_dns_connect(
         co_return;
     }
 
-    auto temp_client = std::make_unique<ClientT>(
+    auto& temp_client = bridge->connecting_client;
+    temp_client = std::make_unique<ClientT>(
         client_scheduler, std::move(client_async_config));
     auto fast_connect = make_fast_connect(*temp_client, std::move(config), *resolved);
     std::optional<ResultT> conn_res;

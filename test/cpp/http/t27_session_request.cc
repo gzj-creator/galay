@@ -7,6 +7,20 @@
 #include <galay/cpp/galay-kernel/common/sleep.hpp>
 #include <galay/cpp/galay-kernel/core/runtime.h>
 
+static galay::kernel::Task<bool> read_moved_session()
+{
+    galay::async::AsyncTcpSocket socket(GHandle::invalid());
+    galay::http::HttpSession original(socket);
+    constexpr std::string_view wire = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    if (original.get_ring_buffer().try_write_batch(wire) != wire.size()) {
+        co_return false;
+    }
+    galay::http::HttpSession moved(std::move(original));
+    galay::http::HttpResponse response;
+    auto read = co_await moved.get_response(response);
+    co_return read && *read && response.body_str() == "ok" && moved.get_ring_buffer().readable() == 0;
+}
+
 int main()
 {
     using galay::async::AsyncTcpSocket;
@@ -62,6 +76,13 @@ int main()
         Runtime rt = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
         if (!rt.start().has_value()) {
             std::cerr << "[T78] runtime start failed\n";
+            return 1;
+        }
+
+        auto moved = rt.block_on_io(read_moved_session());
+        if (!moved || !*moved) {
+            rt.stop();
+            std::cerr << "moved session did not consume its own buffered response\n";
             return 1;
         }
 

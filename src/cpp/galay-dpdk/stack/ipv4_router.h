@@ -191,13 +191,11 @@ private:
         }
         if (message->operation == arp::ArpOperation::kReply) {
             if (ethernet.destination() != m_mac || message->target_mac != m_mac ||
-                !m_arp.is_solicited_or_known(message->sender_ip, context.now_tsc())) {
+                !m_arp.learn_reply(context, message->sender_ip, message->sender_mac)) {
                 ++m_stats.filtered;
                 return;
             }
-            if (m_arp.learn(context, message->sender_ip, message->sender_mac)) {
-                ++m_stats.arp_learned;
-            }
+            ++m_stats.arp_learned;
             return;
         }
         // 先排入 ARP 应答，再由 learn() 冲刷待发队列，避免大量积压数据帧占满 TX 批次饿死 ARP Reply。

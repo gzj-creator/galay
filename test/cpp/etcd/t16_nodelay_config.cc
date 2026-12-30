@@ -175,6 +175,23 @@ void test_sync_client_applies_config()
     require(disabled_nodelay == 0, "disabled EtcdClient socket should leave TCP_NODELAY off");
 }
 
+void test_zero_request_timeout()
+{
+    LoopbackListener listener;
+    EtcdClient client(EtcdClientBuilder().endpoint(endpoint_for(listener.port())).build_config());
+    require(client.connect().has_value(), "loopback connection failed");
+    require(client.apply_socket_timeout(std::chrono::milliseconds(0)).has_value(),
+            "applying a zero timeout failed");
+    for (int option : {SO_RCVTIMEO, SO_SNDTIMEO}) {
+        timeval timeout{};
+        socklen_t length = sizeof(timeout);
+        require(::getsockopt(client.m_socket_fd, SOL_SOCKET, option, &timeout, &length) == 0,
+                "reading socket timeout failed");
+        require(timeout.tv_sec == 0 && timeout.tv_usec > 0, "zero milliseconds disabled socket timeout");
+    }
+    require(client.close().has_value(), "closing loopback connection failed");
+}
+
 void test_async_client_applies_config()
 {
     const int default_nodelay = observe_async_connect_setup_tcp_no_delay(true);
@@ -190,6 +207,7 @@ int main()
 {
     test_config_surface();
     test_sync_client_applies_config();
+    test_zero_request_timeout();
     test_async_client_applies_config();
 
     std::cout << "T16-EtcdNoDelayConfig PASS\n";

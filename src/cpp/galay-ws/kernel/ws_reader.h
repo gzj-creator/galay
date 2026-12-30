@@ -664,6 +664,7 @@ struct WsFragmentProgress {
     std::string payload;
     WsUtf8Validator utf8_validator{};
     WsStreamingFrameProgress streaming_frame{};
+    size_t manual_fragment_bytes = 0;
     bool manual_fragment_active = false;
     WsOpcode manual_fragment_opcode = WsOpcode::Close;
     WsUtf8Validator manual_utf8_validator{};
@@ -679,6 +680,7 @@ struct WsFragmentProgress {
         payload.clear();
         utf8_validator.reset();
         streaming_frame.reset();
+        manual_fragment_bytes = 0;
         manual_fragment_active = false;
         manual_fragment_opcode = WsOpcode::Close;
         manual_utf8_validator.reset();
@@ -1247,6 +1249,38 @@ struct WsMessageReadState : WsRingBufferReadBase<Strategy> {
         }
     }
 
+    bool exceeds_message_limit(uint64_t incoming) const noexcept {
+        size_t accumulated = 0;
+        if (!m_first_frame) {
+            if (m_setting.auto_fragment) {
+                accumulated = m_message->size();
+            } else if (m_fragment_progress != nullptr) {
+                accumulated = m_fragment_progress->manual_fragment_bytes;
+            }
+        }
+        return incoming > m_setting.max_message_size ||
+               accumulated > m_setting.max_message_size - incoming;
+    }
+
+    void finish_fragment_delivery(bool fin) noexcept {
+        m_manual_fragment_in_progress = !fin;
+        if (fin) {
+            m_utf8_validator.reset();
+            m_first_frame = true;
+        }
+        if (m_fragment_progress != nullptr) {
+            m_fragment_progress->manual_fragment_active = !fin;
+            m_fragment_progress->manual_fragment_bytes = fin ? 0 :
+                m_fragment_progress->manual_fragment_bytes + m_message->size();
+            m_fragment_progress->manual_fragment_opcode = m_manual_base_opcode;
+            m_fragment_progress->manual_utf8_validator = m_utf8_validator;
+        }
+        if (m_is_control_frame_out != nullptr) {
+            *m_is_control_frame_out = false;
+        }
+        m_completed_delivery = true;
+    }
+
     enum class LargeStreamStart : uint8_t {
         kNotApplicable,
         kStarted,
@@ -1275,9 +1309,7 @@ struct WsMessageReadState : WsRingBufferReadBase<Strategy> {
         }
 
         const size_t payload_size = static_cast<size_t>(header.payload_length);
-        const size_t accumulated = (m_first_frame || !m_setting.auto_fragment) ? 0 : m_message->size();
-        if (payload_size > m_setting.max_message_size ||
-            accumulated > m_setting.max_message_size - payload_size) {
+        if (exceeds_message_limit(payload_size)) {
             set_parse_error(WsError(kWsMessageTooLarge, "Message size exceeds limit"));
             return LargeStreamStart::kError;
         }
@@ -1349,30 +1381,11 @@ struct WsMessageReadState : WsRingBufferReadBase<Strategy> {
                         set_parse_error(WsError(kWsInvalidUtf8));
                         return true;
                     }
-                    m_utf8_validator.reset();
-                    m_first_frame = true;
-                    m_manual_fragment_in_progress = false;
-                    if (m_fragment_progress != nullptr) {
-                        m_fragment_progress->manual_fragment_active = false;
-                        m_fragment_progress->manual_utf8_validator.reset();
-                    }
-                    if (m_is_control_frame_out != nullptr) {
-                        *m_is_control_frame_out = false;
-                    }
-                    m_completed_delivery = true;
+                    finish_fragment_delivery(true);
                     return true;
                 }
                 if (!m_setting.auto_fragment) {
-                    m_manual_fragment_in_progress = true;
-                    if (m_fragment_progress != nullptr) {
-                        m_fragment_progress->manual_fragment_active = true;
-                        m_fragment_progress->manual_fragment_opcode = m_manual_base_opcode;
-                        m_fragment_progress->manual_utf8_validator = m_utf8_validator;
-                    }
-                    if (m_is_control_frame_out != nullptr) {
-                        *m_is_control_frame_out = false;
-                    }
-                    m_completed_delivery = true;
+                    finish_fragment_delivery(false);
                     return true;
                 }
                 if (m_ring_buffer->readable() == 0) {
@@ -1467,6 +1480,10 @@ struct WsMessageReadState : WsRingBufferReadBase<Strategy> {
                 return true;
             }
 
+            if (exceeds_message_limit(frame.payload.size())) {
+                set_parse_error(WsError(kWsMessageTooLarge, "Message size exceeds limit"));
+                return true;
+            }
             if (m_first_frame) {
                 if (frame.header.opcode == WsOpcode::Continuation) {
                     set_parse_error(WsError(kWsProtocolError, "First frame cannot be continuation"));
@@ -1504,11 +1521,6 @@ struct WsMessageReadState : WsRingBufferReadBase<Strategy> {
                 }
             }
 
-            if (m_message->size() > m_setting.max_message_size) {
-                set_parse_error(WsError(kWsMessageTooLarge, "Message size exceeds limit"));
-                return true;
-            }
-
             if (frame.header.fin) {
                 const WsOpcode effective_opcode =
                     (!m_setting.auto_fragment && m_manual_fragment_in_progress)
@@ -1518,31 +1530,12 @@ struct WsMessageReadState : WsRingBufferReadBase<Strategy> {
                     set_parse_error(WsError(kWsInvalidUtf8));
                     return true;
                 }
-                m_utf8_validator.reset();
-                m_first_frame = true;
-                m_manual_fragment_in_progress = false;
-                if (m_fragment_progress != nullptr) {
-                    m_fragment_progress->manual_fragment_active = false;
-                    m_fragment_progress->manual_utf8_validator.reset();
-                }
-                if (m_is_control_frame_out != nullptr) {
-                    *m_is_control_frame_out = false;
-                }
-                m_completed_delivery = true;
+                finish_fragment_delivery(true);
                 return true;
             }
 
             if (!m_setting.auto_fragment) {
-                m_manual_fragment_in_progress = true;
-                if (m_fragment_progress != nullptr) {
-                    m_fragment_progress->manual_fragment_active = true;
-                    m_fragment_progress->manual_fragment_opcode = m_manual_base_opcode;
-                    m_fragment_progress->manual_utf8_validator = m_utf8_validator;
-                }
-                if (m_is_control_frame_out != nullptr) {
-                    *m_is_control_frame_out = false;
-                }
-                m_completed_delivery = true;
+                finish_fragment_delivery(false);
                 return true;
             }
 
@@ -1576,8 +1569,7 @@ struct WsMessageReadState : WsRingBufferReadBase<Strategy> {
         const bool replace_message = is_initial_fragment || !m_setting.auto_fragment;
         const size_t old_size = replace_message ? 0 : m_message->size();
         if (payload_size > m_setting.max_frame_size ||
-            payload_size > m_setting.max_message_size ||
-            old_size > m_setting.max_message_size - payload_size) {
+            exceeds_message_limit(payload_size)) {
             set_parse_error(WsError(kWsMessageTooLarge, "Message size exceeds limit"));
             return WsMessageFastPathStatus::kReturn;
         }
@@ -1642,31 +1634,12 @@ struct WsMessageReadState : WsRingBufferReadBase<Strategy> {
         }
 
         if (prefix.fin) {
-            m_utf8_validator.reset();
-            m_first_frame = true;
-            m_manual_fragment_in_progress = false;
-            if (m_fragment_progress != nullptr) {
-                m_fragment_progress->manual_fragment_active = false;
-                m_fragment_progress->manual_utf8_validator.reset();
-            }
-            if (m_is_control_frame_out != nullptr) {
-                *m_is_control_frame_out = false;
-            }
-            m_completed_delivery = true;
+            finish_fragment_delivery(true);
             return WsMessageFastPathStatus::kReturn;
         }
 
         if (!m_setting.auto_fragment) {
-            m_manual_fragment_in_progress = true;
-            if (m_fragment_progress != nullptr) {
-                m_fragment_progress->manual_fragment_active = true;
-                m_fragment_progress->manual_fragment_opcode = m_manual_base_opcode;
-                m_fragment_progress->manual_utf8_validator = m_utf8_validator;
-            }
-            if (m_is_control_frame_out != nullptr) {
-                *m_is_control_frame_out = false;
-            }
-            m_completed_delivery = true;
+            finish_fragment_delivery(false);
             return WsMessageFastPathStatus::kReturn;
         }
 
@@ -1729,9 +1702,7 @@ struct WsMessageReadState : WsRingBufferReadBase<Strategy> {
             return true;
         }
         if (!is_control_frame(declared_opcode)) {
-            const size_t accumulated = (m_first_frame || !m_setting.auto_fragment) ? 0 : m_message->size();
-            if (declared_len > m_setting.max_message_size ||
-                accumulated > m_setting.max_message_size - static_cast<size_t>(declared_len)) {
+            if (exceeds_message_limit(declared_len)) {
                 set_parse_error(WsError(kWsMessageTooLarge, "Message size exceeds limit"));
                 return true;
             }

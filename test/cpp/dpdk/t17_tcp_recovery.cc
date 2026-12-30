@@ -220,6 +220,43 @@ int zero_window() {
     return 0;
 }
 
+int reopen_before_persist_drain() {
+    auto config = fixture::tcp_config();
+    config.receive_capacity = 128;
+    auto server = tcp::TcpStack::create(config, 100);
+    auto client = tcp::TcpStack::create(fixture::tcp_config(fixture::kClientIp), 100);
+    CHECK(server && client);
+    fixture::Connection link{*client, *server};
+    CHECK(link.open());
+    std::array<std::byte, 129> data{};
+    data.back() = std::byte{42};
+    CHECK(client->send(link.client_id, data) == data.size());
+    client->drain(link.from_client);
+    fixture::transfer(link.from_client, *server);
+    server->drain(link.from_server);
+    fixture::transfer(link.from_server, *client);
+    CHECK(client->connection_info(link.client_id)->send_window == 0);
+    link.clear();
+
+    // 探测已入队、尚未发出时收到开窗 ACK，最后一字节须由普通 RTO 保护。
+    client->advance(120);
+    CHECK(client->has_pending_tx());
+    CHECK(server->consume(link.server_id, 128));
+    server->drain(link.from_server);
+    fixture::transfer(link.from_server, *client);
+    CHECK(client->connection_info(link.client_id)->send_window == 128);
+    client->drain(link.from_client);
+    CHECK(link.from_client.segments.size() == 1 && link.from_client.segments[0].payload.size() == 1);
+    link.clear();
+    client->advance(140);
+    client->drain(link.from_client);
+    CHECK(link.from_client.segments.size() == 1);
+    const auto& retry = link.from_client.segments.front();
+    CHECK(retry.sequence == link.client_next + 128 && retry.payload.size() == 1 &&
+          retry.payload.bytes().front() == data.back());
+    return 0;
+}
+
 int keepalive() {
     auto config = fixture::tcp_config(fixture::kClientIp);
     config.keepalive_idle_ms = 30;
@@ -281,5 +318,5 @@ int nagle_and_backpressure() {
 int main() {
     return recovery() || rto_configuration() || timeout_recovery(false, 0) || timeout_recovery(true, 0) ||
            timeout_recovery(false, 5, 20) || timeout_recovery(true, 5, 20) || zero_window() ||
-           keepalive() || nagle_and_backpressure();
+           reopen_before_persist_drain() || keepalive() || nagle_and_backpressure();
 }

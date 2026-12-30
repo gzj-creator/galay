@@ -651,6 +651,17 @@ public:
         , m_writer(m_writer_setting, socket)
         , m_default_host(std::move(default_host)) {}
 
+    // The session owns the buffer. Rebind both the reader and its cached state.
+    HttpSessionImpl(HttpSessionImpl&& other) noexcept
+        : m_socket(other.m_socket)
+        , m_ring_buffer(std::move(other.m_ring_buffer))
+        , m_reader_setting(std::move(other.m_reader_setting))
+        , m_writer_setting(std::move(other.m_writer_setting))
+        , m_reader(std::move(other.m_reader), m_ring_buffer)
+        , m_writer(std::move(other.m_writer))
+        , m_default_host(std::move(other.m_default_host))
+        , m_last_request_method(other.m_last_request_method) {}
+
     void set_default_host(std::string host) { m_default_host = std::move(host); }
     const std::string& default_host() const noexcept { return m_default_host; }
 

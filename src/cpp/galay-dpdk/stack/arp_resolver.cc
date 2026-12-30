@@ -97,10 +97,7 @@ ArpResolver::ArpResolver(net::Ipv4Address ip, net::MacAddress mac, uint64_t tsc_
 }
 
 net::Ipv4Address ArpResolver::resolve_next_hop(net::Ipv4Address destination) const noexcept {
-    if (m_route.gateway != net::Ipv4Address{} && !same_subnet(destination, m_ip, m_route.netmask)) {
-        return m_route.gateway;
-    }
-    return destination;
+    return same_subnet(destination, m_ip, m_route.netmask) ? destination : m_route.gateway;
 }
 
 bool ArpResolver::is_valid_neighbor(net::Ipv4Address ip) const noexcept {
@@ -118,11 +115,10 @@ bool ArpResolver::within_solicitation_window(const SolicitTracker& tracker, uint
 void ArpResolver::record_solicitation(net::Ipv4Address ip, uint64_t now, uint8_t attempts) {
     const auto tracker = std::ranges::find(m_solicitations, ip, &SolicitTracker::address);
     if (tracker != m_solicitations.end()) {
-        tracker->last_solicited = now;
-        tracker->attempts = attempts;
+        *tracker = SolicitTracker{ip, now, now, now, attempts};
         return;
     }
-    m_solicitations.push_back(SolicitTracker{ip, now, attempts});
+    m_solicitations.push_back(SolicitTracker{ip, now, now, now, attempts});
 }
 
 void ArpResolver::erase_solicitation(net::Ipv4Address ip) noexcept {
@@ -141,6 +137,16 @@ bool ArpResolver::is_solicited_or_known(net::Ipv4Address ip, uint64_t now) noexc
     return std::ranges::any_of(m_solicitations, [this, ip, now](const SolicitTracker& tracker) {
         return tracker.address == ip && within_solicitation_window(tracker, now);
     });
+}
+
+bool ArpResolver::learn_reply(QueueContext& context, net::Ipv4Address ip, net::MacAddress mac) {
+    if (is_solicited_or_known(ip, context.now_tsc())) {
+        return learn(context, ip, mac);
+    }
+    if (m_fanout && is_valid_neighbor(ip)) {
+        m_broadcast_drops += publish_fanout(m_fanout.get(), context.queue_id(), {ip, mac, true, context.now_tsc()});
+    }
+    return false;
 }
 
 bool ArpResolver::has_pending_for(net::Ipv4Address ip) const noexcept {
@@ -246,6 +252,9 @@ std::expected<void, DpdkError> ArpResolver::transmit(QueueContext& context, net:
         return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
     }
     const net::Ipv4Address next_hop = resolve_next_hop(destination);
+    if (next_hop == net::Ipv4Address{}) {
+        return std::unexpected(DpdkError{DpdkErrorCode::kNetworkUnreachable, ENETUNREACH});
+    }
     if (next_hop[0] == 0 || next_hop[0] == 127 || next_hop[0] >= 224 || next_hop == m_ip) {
         return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
     }
@@ -280,12 +289,15 @@ std::expected<void, DpdkError> ArpResolver::transmit(QueueContext& context, net:
             return std::unexpected(sent.error());
         }
         record_solicitation(next_hop, now, 1);
+    } else {
+        tracker->last_queued = now;
     }
     m_pending.push_back(Pending{next_hop, std::move(packet), now});
     return {};
 }
 
 void ArpResolver::on_tick(QueueContext& context) {
+    const uint64_t now = context.now_tsc();
     if (m_fanout && context.queue_id() < m_fanout->rings.size()) {
         auto* ring = m_fanout->rings[context.queue_id()];
         for (size_t drained = 0; drained < 32; ++drained) {
@@ -293,14 +305,24 @@ void ArpResolver::on_tick(QueueContext& context) {
             if (rte_ring_dequeue_elem(ring, &update, sizeof(update)) != 0) {
                 break;
             }
-            if (!is_valid_neighbor(update.address) || !m_table.learn(update.address, update.mac, context.now_tsc())) {
+            if (update.requires_solicitation) {
+                const auto tracker = std::ranges::find(m_solicitations, update.address, &SolicitTracker::address);
+                if (tracker == m_solicitations.end() || update.received_at < tracker->first_solicited ||
+                    !within_solicitation_window(*tracker, update.received_at) ||
+                    !within_solicitation_window(*tracker, now)) {
+                    continue;
+                }
+            }
+            if (!is_valid_neighbor(update.address) || !m_table.learn(update.address, update.mac, now)) {
                 ++m_broadcast_drops;
-            } else {
-                erase_solicitation(update.address);
+                continue;
+            }
+            erase_solicitation(update.address);
+            if (update.requires_solicitation) {
+                m_broadcast_drops += publish_fanout(m_fanout.get(), context.queue_id(), {update.address, update.mac});
             }
         }
     }
-    const uint64_t now = context.now_tsc();
     std::optional<net::Ipv4Address> cached_addr;
     std::optional<net::MacAddress> cached_mac;
     size_t kept = 0;
@@ -329,7 +351,9 @@ void ArpResolver::on_tick(QueueContext& context) {
     size_t kept_solicits = 0;
     for (size_t index = 0; index < m_solicitations.size(); ++index) {
         auto& tracker = m_solicitations[index];
-        const bool still_pending = has_pending_for(tracker.address);
+        // 学习成功时同步删除 tracker，未解析报文只会按固定寿命过期，故只需检查最新一帧。
+        const bool still_pending = tracker.attempts != 0 &&
+                                   (now < tracker.last_queued || now - tracker.last_queued < m_second);
         if (!still_pending) {
             if (!within_solicitation_window(tracker, now)) {
                 continue;

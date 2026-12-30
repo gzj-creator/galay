@@ -556,25 +556,34 @@ bool is_likely_streaming_request(std::string_view uri, const HeaderPair& headers
     return has_exact_stream_uri_hint(uri);
 }
 
-Task<void> send_proxy_error(HttpConn& conn, HttpStatusCode code, const std::string& message) {
+void log_route_task_failure(const auto& status)
+{
+    if (!status) {
+        HTTP_LOG_ERROR("[route] [task-fail]", "error={}", status.error().message());
+    }
+}
+
+Task<void> send_route_error(HttpConn& conn, HttpMethod method, HttpResponse response,
+                            const char* fail_context)
+{
+    auto writer = conn.get_writer();
+    auto result = method == HttpMethod::HEAD
+        ? co_await writer.send_header(response.header())
+        : co_await writer.send_response(std::move(response));
+    if (!result || !*result) {
+        log_route_task_failure(co_await close_downstream_on_failure(conn, fail_context));
+    }
+}
+
+Task<void> send_proxy_error(HttpConn& conn, HttpMethod method, std::string_view message)
+{
     auto response = Http1_1ResponseBuilder()
-        .status(code)
+        .status(HttpStatusCode::BadGateway_502)
         .header("Server", "Galay-Proxy/1.0")
+        .header("Content-Length", std::to_string(message.size()))
         .text(message)
         .build_move();
-
-    auto writer = conn.get_writer();
-    while (true) {
-        auto result = co_await writer.send_response(response);
-        if (!result) {
-            co_await close_downstream_on_failure(conn, "proxy-error-send-fail");
-            break;
-        }
-        if (result.value()) {
-            break;
-        }
-    }
-    co_return;
+    return send_route_error(conn, method, std::move(response), "proxy-error-send-fail");
 }
 
 Task<void> connect_proxy_upstream(HttpClient& client,
@@ -1303,26 +1312,17 @@ namespace
 {
 
 Task<void> send_static_status_response(HttpConn& conn,
+                                       HttpMethod method,
                                        HttpStatusCode status,
                                        std::string_view body,
                                        const char* fail_context)
 {
     auto response = Http1_1ResponseBuilder()
         .status(status)
-        .body(std::string(body))
+        .header("Content-Length", std::to_string(body.size()))
+        .body(body)
         .build_move();
-    auto writer = conn.get_writer();
-    while (true) {
-        auto send_result = co_await writer.send_response(response);
-        if (!send_result) {
-            co_await close_downstream_on_failure(conn, fail_context);
-            break;
-        }
-        if (send_result.value()) {
-            break;
-        }
-    }
-    co_return;
+    return send_route_error(conn, method, std::move(response), fail_context);
 }
 
 template <typename WriterT>
@@ -1369,8 +1369,8 @@ Task<void> handle_mount_fallback(
         co_await (*fallback_state).value()(conn, std::move(req));
         co_return;
     }
-    co_await send_static_status_response(
-        conn, HttpStatusCode::NotFound_404, "404 Not Found", "mount-fallback-404-send-fail");
+    log_route_task_failure(co_await send_static_status_response(
+        conn, req.header().method(), HttpStatusCode::NotFound_404, "404 Not Found", "mount-fallback-404-send-fail"));
     co_return;
 }
 
@@ -1615,8 +1615,8 @@ Task<void> HttpRouter::serve_mounted_static_route(
     // 获取请求的路径参数（通配符匹配的部分）
     std::string requestPath = req.header().uri();
     if (requestPath.find('\0') != std::string::npos) {
-        co_await send_static_status_response(
-            conn, HttpStatusCode::Forbidden_403, "403 Forbidden", "static-403-send-fail");
+        log_route_task_failure(co_await send_static_status_response(
+            conn, req.header().method(), HttpStatusCode::Forbidden_403, "403 Forbidden", "static-403-send-fail"));
         co_return;
     }
 
@@ -1673,15 +1673,15 @@ Task<void> HttpRouter::serve_mounted_static_route(
     fs::path relFsPath(relativePath);
     if (relFsPath.is_absolute()) {
         HTTP_LOG_WARN("[path] [traversal]", "request={}", requestPath);
-        co_await send_static_status_response(
-            conn, HttpStatusCode::Forbidden_403, "403 Forbidden", "static-403-send-fail");
+        log_route_task_failure(co_await send_static_status_response(
+            conn, req.header().method(), HttpStatusCode::Forbidden_403, "403 Forbidden", "static-403-send-fail"));
         co_return;
     }
     for (const auto& comp : relFsPath.lexically_normal()) {
         if (comp == "..") {
             HTTP_LOG_WARN("[path] [traversal]", "request={}", requestPath);
-            co_await send_static_status_response(
-                conn, HttpStatusCode::Forbidden_403, "403 Forbidden", "static-403-send-fail");
+            log_route_task_failure(co_await send_static_status_response(
+                conn, req.header().method(), HttpStatusCode::Forbidden_403, "403 Forbidden", "static-403-send-fail"));
             co_return;
         }
     }
@@ -1692,8 +1692,8 @@ Task<void> HttpRouter::serve_mounted_static_route(
         (void)fullIt;
         if (rootIt != lexicalRoot.end()) {
             HTTP_LOG_WARN("[path] [traversal]", "request={}", requestPath);
-            co_await send_static_status_response(
-                conn, HttpStatusCode::Forbidden_403, "403 Forbidden", "static-403-send-fail");
+            log_route_task_failure(co_await send_static_status_response(
+                conn, req.header().method(), HttpStatusCode::Forbidden_403, "403 Forbidden", "static-403-send-fail"));
             co_return;
         }
     }
@@ -1704,8 +1704,8 @@ Task<void> HttpRouter::serve_mounted_static_route(
             co_await fallback_handler(conn, std::move(req));
             co_return;
         }
-        co_await send_static_status_response(
-            conn, HttpStatusCode::NotFound_404, "404 Not Found", "static-404-send-fail");
+        log_route_task_failure(co_await send_static_status_response(
+            conn, req.header().method(), HttpStatusCode::NotFound_404, "404 Not Found", "static-404-send-fail"));
         co_return;
     }
 
@@ -1719,8 +1719,8 @@ Task<void> HttpRouter::serve_mounted_static_route(
     if (dirIt != canonicalDir.end()) {
         // 路径遍历攻击
         HTTP_LOG_WARN("[path] [traversal]", "request={}", requestPath);
-        co_await send_static_status_response(
-            conn, HttpStatusCode::Forbidden_403, "403 Forbidden", "static-403-send-fail");
+        log_route_task_failure(co_await send_static_status_response(
+            conn, req.header().method(), HttpStatusCode::Forbidden_403, "403 Forbidden", "static-403-send-fail"));
         co_return;
     }
 
@@ -1912,8 +1912,8 @@ Task<void> HttpRouter::serve_single_file_route(
 
     auto inspected = co_await StaticFileReader::inspect_canonical(lookupPath);
     if (!inspected.has_value() || !inspected.value().has_value()) {
-        co_await send_static_status_response(
-            conn, HttpStatusCode::NotFound_404, "404 Not Found", "single-static-404-send-fail");
+        log_route_task_failure(co_await send_static_status_response(
+            conn, req.header().method(), HttpStatusCode::NotFound_404, "404 Not Found", "single-static-404-send-fail"));
         co_return;
     }
 
@@ -1924,8 +1924,8 @@ Task<void> HttpRouter::serve_single_file_route(
         std::filesystem::path canonicalFile(metadata.canonical_path);
         if (!is_canonical_path_within_root(canonicalRootPath, canonicalFile)) {
             HTTP_LOG_WARN("[path] [traversal]", "file={}", lookupPath);
-            co_await send_static_status_response(
-                conn, HttpStatusCode::Forbidden_403, "403 Forbidden", "single-static-403-send-fail");
+            log_route_task_failure(co_await send_static_status_response(
+                conn, req.header().method(), HttpStatusCode::Forbidden_403, "403 Forbidden", "single-static-403-send-fail"));
             co_return;
         }
         const std::string extension = canonicalFile.extension().string();
@@ -2029,8 +2029,8 @@ Task<void> HttpRouter::serve_proxy_route(
                 *client, upstream_connect_url, proxy_policy.connect_timeout, connect_ok, connect_err);
             if (!connect_ok) {
                 HTTP_LOG_ERROR("[proxy-raw] [connect-fail]", "error={}", connect_err);
-                co_await send_proxy_error(conn, HttpStatusCode::BadGateway_502,
-                                        "Bad Gateway: connect upstream failed");
+                log_route_task_failure(co_await send_proxy_error(
+                    conn, req.header().method(), "Bad Gateway: connect upstream failed"));
                 co_return;
             }
 
@@ -2038,8 +2038,8 @@ Task<void> HttpRouter::serve_proxy_route(
             if (!session_result) {
                 HTTP_LOG_ERROR("[proxy-raw] [session-fail]", "error={}", session_result.error().message());
                 co_await close_http_client_logged(*client, "raw-session-fail");
-                co_await send_proxy_error(conn, HttpStatusCode::BadGateway_502,
-                                        "Bad Gateway: upstream session failed");
+                log_route_task_failure(co_await send_proxy_error(
+                    conn, req.header().method(), "Bad Gateway: upstream session failed"));
                 co_return;
             }
             auto& upstream_writer = session_result.value()->get_writer();
@@ -2060,8 +2060,8 @@ Task<void> HttpRouter::serve_proxy_route(
 
             if (!send_ok) {
                 co_await close_http_client_logged(*client, "raw-send-fail");
-                co_await send_proxy_error(conn, HttpStatusCode::BadGateway_502,
-                                        "Bad Gateway: send upstream failed");
+                log_route_task_failure(co_await send_proxy_error(
+                    conn, req.header().method(), "Bad Gateway: send upstream failed"));
                 co_return;
             }
 
@@ -2071,8 +2071,8 @@ Task<void> HttpRouter::serve_proxy_route(
             if (!upstream_socket) {
                 HTTP_LOG_ERROR("[proxy-raw] [socket-fail]", "error={}", upstream_socket.error().message());
                 co_await close_http_client_logged(*client, "raw-socket-fail");
-                co_await send_proxy_error(conn, HttpStatusCode::BadGateway_502,
-                                        "Bad Gateway: upstream socket failed");
+                log_route_task_failure(co_await send_proxy_error(
+                    conn, req.header().method(), "Bad Gateway: upstream socket failed"));
                 co_return;
             }
             co_await relay_raw_upstream_to_downstream(upstream_socket.value().get(),
@@ -2117,8 +2117,8 @@ Task<void> HttpRouter::serve_proxy_route(
                 *client, upstream_connect_url, proxy_policy.connect_timeout, connect_ok, connect_err);
             if (!connect_ok) {
                 HTTP_LOG_ERROR("[proxy] [connect-fail]", "error={}", connect_err);
-                co_await send_proxy_error(conn, HttpStatusCode::BadGateway_502,
-                                        "Bad Gateway: connect upstream failed");
+                log_route_task_failure(co_await send_proxy_error(
+                    conn, req.header().method(), "Bad Gateway: connect upstream failed"));
                 co_return;
             }
         }
@@ -2133,8 +2133,8 @@ Task<void> HttpRouter::serve_proxy_route(
                 if (!session_result) {
                     HTTP_LOG_ERROR("[proxy] [session-fail]", "error={}", session_result.error().message());
                     co_await close_http_client_logged(*client, "session-fail");
-                    co_await send_proxy_error(conn, HttpStatusCode::BadGateway_502,
-                                            "Bad Gateway: upstream session failed");
+                    log_route_task_failure(co_await send_proxy_error(
+                        conn, req.header().method(), "Bad Gateway: upstream session failed"));
                     co_return;
                 }
                 session = std::move(session_result.value());
@@ -2171,15 +2171,15 @@ Task<void> HttpRouter::serve_proxy_route(
                         *client, upstream_connect_url, proxy_policy.connect_timeout, reconnect_ok, reconnect_err);
                     if (!reconnect_ok) {
                         HTTP_LOG_ERROR("[proxy] [reconnect-fail]", "error={}", reconnect_err);
-                        co_await send_proxy_error(conn, HttpStatusCode::BadGateway_502,
-                                                "Bad Gateway: send upstream failed");
+                        log_route_task_failure(co_await send_proxy_error(
+                            conn, req.header().method(), "Bad Gateway: send upstream failed"));
                         co_return;
                     }
                     continue;
                 }
 
-                co_await send_proxy_error(conn, HttpStatusCode::BadGateway_502,
-                                        "Bad Gateway: send upstream failed");
+                log_route_task_failure(co_await send_proxy_error(
+                    conn, req.header().method(), "Bad Gateway: send upstream failed"));
                 co_return;
             }
 
@@ -2220,15 +2220,15 @@ Task<void> HttpRouter::serve_proxy_route(
                         *client, upstream_connect_url, proxy_policy.connect_timeout, reconnect_ok, reconnect_err);
                     if (!reconnect_ok) {
                         HTTP_LOG_ERROR("[proxy] [reconnect-fail]", "error={}", reconnect_err);
-                        co_await send_proxy_error(conn, HttpStatusCode::BadGateway_502,
-                                                "Bad Gateway: recv upstream failed");
+                        log_route_task_failure(co_await send_proxy_error(
+                            conn, req.header().method(), "Bad Gateway: recv upstream failed"));
                         co_return;
                     }
                     continue;
                 }
 
-                co_await send_proxy_error(conn, HttpStatusCode::BadGateway_502,
-                                        "Bad Gateway: recv upstream failed");
+                log_route_task_failure(co_await send_proxy_error(
+                    conn, req.header().method(), "Bad Gateway: recv upstream failed"));
                 co_return;
             }
 
@@ -2434,30 +2434,9 @@ Task<void> HttpRouter::send_file_content(HttpConn& conn,
                 .header("Content-Length", std::to_string(body.size()))
                 .body(body)
                 .build_move();
-            if (isHeadRequest) {
-                HttpResponseHeader header = response.header().clone();
-                while (true) {
-                    auto send_result = co_await writer.send_header(std::move(header));
-                    if (!send_result) {
-                        co_await close_downstream_on_failure(conn, "static-416-head-send-fail");
-                        break;
-                    }
-                    if (send_result.value()) {
-                        break;
-                    }
-                }
-                co_return;
-            }
-            while (true) {
-                auto send_result = co_await writer.send_response(response);
-                if (!send_result) {
-                    co_await close_downstream_on_failure(conn, "static-416-send-fail");
-                    break;
-                }
-                if (send_result.value()) {
-                    break;
-                }
-            }
+            log_route_task_failure(co_await send_route_error(
+                conn, req.header().method(), std::move(response),
+                isHeadRequest ? "static-416-head-send-fail" : "static-416-send-fail"));
             co_return;
         }
     }
@@ -2789,7 +2768,9 @@ Task<void> HttpRouter::send_single_range(HttpConn& conn,
                        filePath,
                        range.start,
                        range.length);
-        co_await send_file_open_error(conn, writer, EOVERFLOW, "range-offset-overflow", true);
+        log_route_task_failure(co_await send_static_status_response(
+            conn, req.header().method(), HttpStatusCode::InternalServerError_500,
+            "500 Internal Server Error", "range-offset-overflow"));
         co_return;
     }
 
@@ -2984,13 +2965,9 @@ Task<void> HttpRouter::send_multiple_ranges(HttpConn& conn,
                            filePath,
                            range.start,
                            range.length);
-            auto error_response = Http1_1ResponseBuilder()
-                .status(HttpStatusCode::InternalServerError_500)
-                .body("500 Internal Server Error")
-                .build_move();
-            if (!co_await writer.send(error_response.to_string())) {
-                co_await close_downstream_on_failure(conn, "range-multi-offset-overflow-send");
-            }
+            log_route_task_failure(co_await send_static_status_response(
+                conn, req.header().method(), HttpStatusCode::InternalServerError_500,
+                "500 Internal Server Error", "range-multi-offset-overflow-send"));
             co_return;
         }
     }

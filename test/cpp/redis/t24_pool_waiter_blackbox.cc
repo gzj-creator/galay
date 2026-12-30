@@ -230,17 +230,23 @@ Task<bool> run_shutdown_wakes_waiter_case(IOScheduler* scheduler, TestState* sta
         fail(state, "shutdown-waiter waiter did not resume");
         co_return false;
     }
-    if (waiter.got_connection || !waiter.got_error) {
-        fail(state, "shutdown-waiter returned a connection after shutdown");
+    if (waiter.got_connection || !waiter.got_error ||
+        waiter.error_type != RedisErrorType::kConnectionClosed) {
+        fail(state, "shutdown-waiter expected connection closed, got " + waiter.error_message);
         co_return false;
     }
-    if (!stats_match(pool.get_stats(), 0, 0, 0)) {
-        fail(state, "shutdown-waiter stats leaked after shutdown");
+    const auto held = pool.get_stats();
+    if (!stats_match(held, 1, 0, 0) || held.total_connections != 1 || held.total_destroyed != 0) {
+        fail(state, "shutdown-waiter expected one outstanding lease after shutdown");
         co_return false;
     }
 
-    auto first_conn = std::move(first.value());
-    first_conn.reset();
+    pool.release(std::move(first.value()));
+    const auto released = pool.get_stats();
+    if (!stats_match(released, 0, 0, 0) || released.total_connections != 0 || released.total_destroyed != 1) {
+        fail(state, "shutdown-waiter expected the returned connection to be destroyed");
+        co_return false;
+    }
     co_return true;
 }
 

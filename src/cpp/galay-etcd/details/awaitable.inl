@@ -165,17 +165,23 @@ std::expected<std::string, EtcdError> details::PostJsonAwaitable::await_resume()
             refreshes = state->auth_refreshes_delta;
         }
 
+        bool stale = false;
         if (m_client != nullptr) {
-            m_client->m_stats.auth_refreshes += refreshes;
-            if (resolved_host.has_value()) {
-                m_client->m_server_host = *resolved_host;
-                m_client->m_ip_type = ip_type;
-            }
-            if (returned_sock != nullptr && returned_sess != nullptr &&
-                !m_client->m_connected && m_client->m_socket == nullptr) {
-                m_client->m_socket = std::move(returned_sock);
-                m_client->m_http_session = std::move(returned_sess);
-                m_client->m_connected = true;
+            auto& registry = *m_client->m_watch_registry;
+            SpinFlagGuard lock(registry.lock);
+            stale = state->worker.close_generation != registry.close_generation;
+            if (!stale) {
+                m_client->m_stats.auth_refreshes += refreshes;
+                if (resolved_host.has_value()) {
+                    m_client->m_server_host = *resolved_host;
+                    m_client->m_ip_type = ip_type;
+                }
+                if (returned_sock != nullptr && returned_sess != nullptr &&
+                    !m_client->m_connected && m_client->m_socket == nullptr) {
+                    m_client->m_socket = std::move(returned_sock);
+                    m_client->m_http_session = std::move(returned_sess);
+                    m_client->m_connected = true;
+                }
             }
         }
         if (returned_sock != nullptr) {
@@ -183,6 +189,9 @@ std::expected<std::string, EtcdError> details::PostJsonAwaitable::await_resume()
             retire_etcd_socket_safely(state->scheduler, std::move(returned_sock));
         }
 
+        if (stale) {
+            return std::unexpected(EtcdError(EtcdErrorType::kNotConnected, "client closed during request"));
+        }
         if (!waited.has_value()) {
             EtcdError err = map_kernel_io_error(waited.error(), EtcdErrorType::kInternal);
             if (m_client != nullptr) {
@@ -629,11 +638,6 @@ EtcdBoolResult details::ConnectAwaitable::await_resume()
             state_err = std::move(state->error);
         }
 
-        if (m_client != nullptr && resolved_host.has_value()) {
-            m_client->m_server_host = *resolved_host;
-            m_client->m_ip_type = ip_type;
-        }
-
         if (!waited.has_value()) {
             connected_sess.reset();
             if (connected_sock != nullptr) {
@@ -660,15 +664,27 @@ EtcdBoolResult details::ConnectAwaitable::await_resume()
             return std::unexpected(std::move(err));
         }
 
+        bool adopted = false;
         if (m_client != nullptr) {
-            m_client->retire_client_socket();
-            m_client->m_socket = std::move(connected_sock);
-            m_client->m_http_session = std::move(connected_sess);
-            (void)m_client->ensure_watch_alive_gate();
-            m_client->m_connected = true;
-        } else {
-            connected_sess.reset();
+            auto& registry = *m_client->m_watch_registry;
+            SpinFlagGuard lock(registry.lock);
+            if (state->worker.close_generation == registry.close_generation) {
+                if (resolved_host.has_value()) {
+                    m_client->m_server_host = *resolved_host;
+                    m_client->m_ip_type = ip_type;
+                }
+                m_client->m_socket.swap(connected_sock);
+                m_client->m_http_session.swap(connected_sess);
+                m_client->m_connected = true;
+                adopted = true;
+            }
+        }
+        connected_sess.reset();
+        if (connected_sock != nullptr) {
             retire_etcd_socket_safely(state->scheduler, std::move(connected_sock));
+        }
+        if (!adopted) {
+            return std::unexpected(EtcdError(EtcdErrorType::kNotConnected, "client closed during connect"));
         }
         return std::move(*waited);
     }
@@ -677,20 +693,68 @@ EtcdBoolResult details::ConnectAwaitable::await_resume()
 
 details::CloseAwaitable::CloseAwaitable(AsyncEtcdClient& client)
     : IoAwaitableBase(client)
-    , m_already_closed(!client.m_connected &&
-                       client.m_socket == nullptr &&
-                       !client.has_active_watch_workers())
 {
 }
 
 bool details::CloseAwaitable::await_ready() const noexcept
 {
-    return m_already_closed;
+    auto& registry = *m_client->m_watch_registry;
+    SpinFlagGuard lock(registry.lock);
+    if (!registry.active_drain.expired() || m_client->m_connected || m_client->m_socket) {
+        return false;
+    }
+    registry.prune_exited_locked();
+    if (!registry.workers.empty()) {
+        return false;
+    }
+    // Workers may exit before their caller resumes to adopt the socket.
+    ++registry.close_generation;
+    return true;
+}
+
+void details::CloseAwaitable::prepare_close(
+    const galay::kernel::TaskState* caller, bool on_owner_scheduler)
+{
+    auto& registry = *m_client->m_watch_registry;
+    SpinFlagGuard lock(registry.lock);
+    if (!registry.active_drain.expired()) {
+        m_phase = Phase::kRejected;
+        return;
+    }
+    registry.prune_exited_locked();
+    if (!registry.workers.empty() && caller != nullptr) {
+        const auto root_id = caller->await_root_id();
+        for (const auto& worker : registry.workers) {
+            if (worker->handler_root_id == root_id) {
+                m_phase = Phase::kRejected;
+                return;
+            }
+        }
+    }
+    ++registry.close_generation;
+    m_phase = Phase::kClosing;
+    m_client->reset_last_operation();
+    registry.watch_alive->store(false, std::memory_order_seq_cst);
+    if (on_owner_scheduler && registry.workers.empty()) {
+        m_client->m_http_session.reset();
+        m_client->m_connected = false;
+        if (auto socket = std::move(m_client->m_socket)) {
+            start_io(socket->close());
+        }
+        return;
+    }
+    m_drain_state = std::make_shared<EtcdWatchDrainState>();
+    m_drain_state->remaining.store(1, std::memory_order_relaxed);
+    registry.active_drain = m_drain_state;
 }
 
 EtcdBoolResult details::CloseAwaitable::await_resume()
 {
-    if (m_already_closed) {
+    if (m_phase == Phase::kRejected) {
+        return std::unexpected(EtcdError(
+            EtcdErrorType::kInvalidParam, "close is already draining or called from its watch handler"));
+    }
+    if (m_phase == Phase::kIdle) {
         m_client->reset_last_operation();
         return true;
     }
@@ -728,6 +792,11 @@ EtcdBoolResult details::CloseAwaitable::await_resume()
 
     m_client->stop_watch_workers();
     m_client->retire_client_socket();
+    if (m_drain_state) {
+        auto& registry = *m_client->m_watch_registry;
+        SpinFlagGuard lock(registry.lock);
+        registry.active_drain.reset();
+    }
     ETCD_LOG_INFO("[async] [close]", "closed endpoint={}", m_client->m_config.endpoint);
     return result;
 }

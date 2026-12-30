@@ -1,5 +1,5 @@
 /**
- * @file t119_connbld.cc
+ * @file t120_connbld.cc
  * @brief 用途：在同一 IO scheduler 下并发压测 `AsyncTcpSocket::connect` 与 `AwaitableBuilder::connect` 的混合路径。
  * 关键覆盖点：高并发 paired client/server 建连、传统 connect awaitable 与 sequence/state-machine connect 桥接并发共存。
  * 通过条件：所有建连成功、服务端 accept 计数完整、无 connect 超时/失败。
@@ -125,8 +125,14 @@ Task<void> run_server(TestState* state) {
         co_return;
     }
     AsyncTcpSocket listener = std::move(*listener_result);
-    listener.option().handle_reuse_addr();
-    listener.option().handle_non_block();
+    if (auto reuse = listener.option().handle_reuse_addr(); !reuse) {
+        fail(state, "listener reuse_addr failed: " + reuse.error().message());
+        co_return;
+    }
+    if (auto non_block = listener.option().handle_non_block(); !non_block) {
+        fail(state, "listener non_block failed: " + non_block.error().message());
+        co_return;
+    }
 
     auto bind_result = listener.bind(Host(IPType::IPV4, "127.0.0.1", 0));
     if (!bind_result) {
@@ -155,85 +161,85 @@ Task<void> run_server(TestState* state) {
                             ": " + accepted.error().message());
             break;
         }
-        state->accepted.fetch_add(1, std::memory_order_relaxed);
-
         AsyncTcpSocket peer(std::move(accepted.value()));
-        (void)co_await peer.close();
+        // 等客户端实际观察到 connect 完成，避免提前关闭与 kqueue 的连接通知竞争。
+        char marker = 0;
+        auto received = co_await peer.recv(&marker, 1).timeout(kAcceptTimeout);
+        if (!received || *received != 1 || marker != 'C') {
+            fail(state, received ? "missing connect marker" : "marker recv failed: " + received.error().message());
+            break;
+        }
+        if (auto closed = co_await peer.close(); !closed) {
+            fail(state, "peer close failed: " + closed.error().message());
+            break;
+        }
+        state->accepted.fetch_add(1, std::memory_order_relaxed);
     }
 
-    (void)co_await listener.close();
+    if (auto closed = co_await listener.close(); !closed) {
+        fail(state, "listener close failed: " + closed.error().message());
+    }
 }
 
-Task<void> run_plain_client(TestState* state) {
+Task<void> run_client(TestState* state, bool use_builder) {
+    const char* mode = use_builder ? "builder" : "plain";
     const Host target(IPType::IPV4,
                       "127.0.0.1",
                       static_cast<uint16_t>(state->port.load(std::memory_order_acquire)));
     for (int round = 0; round < kRoundsPerClient; ++round) {
         auto socket_result = AsyncTcpSocket::create(IPType::IPV4);
         if (!socket_result) {
-            record_open_failure(state, "plain", round, socket_result.error());
-            continue;
+            record_open_failure(state, mode, round, socket_result.error());
+            break;
         }
         AsyncTcpSocket socket = std::move(*socket_result);
         auto non_block = socket.option().handle_non_block();
         if (!non_block) {
-            record_connect_failure(state, "plain", round, non_block.error());
-            (void)co_await socket.close();
-            continue;
+            record_connect_failure(state, mode, round, non_block.error());
+            break;
         }
 
-        auto connected = co_await socket.connect(target).timeout(kConnectTimeout);
-        if (!connected) {
-            record_connect_failure(state, "plain", round, connected.error());
-            (void)co_await socket.close();
-            continue;
+        if (use_builder) {
+            BuilderConnectFlow flow;
+            auto awaitable = AwaitableBuilder<BuilderResult, 4, BuilderConnectFlow>(socket.controller(), flow)
+                                 .connect<&BuilderConnectFlow::on_connect>(target)
+                                 .build()
+                                 .timeout(kConnectTimeout);
+            auto connected = co_await awaitable;
+            if (!connected) {
+                record_connect_failure(state, mode, round, connected.error());
+                break;
+            }
+            if (*connected != 1) {
+                fail(state, "builder connect returned unexpected value");
+                break;
+            }
+            state->builder_success.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            auto connected = co_await socket.connect(target).timeout(kConnectTimeout);
+            if (!connected) {
+                record_connect_failure(state, mode, round, connected.error());
+                break;
+            }
+            state->plain_success.fetch_add(1, std::memory_order_relaxed);
         }
 
-        state->plain_success.fetch_add(1, std::memory_order_relaxed);
-        (void)co_await socket.close();
-    }
-
-    state->client_done.fetch_add(1, std::memory_order_relaxed);
-}
-
-Task<void> run_builder_client(TestState* state) {
-    const Host target(IPType::IPV4,
-                      "127.0.0.1",
-                      static_cast<uint16_t>(state->port.load(std::memory_order_acquire)));
-    for (int round = 0; round < kRoundsPerClient; ++round) {
-        auto socket_result = AsyncTcpSocket::create(IPType::IPV4);
-        if (!socket_result) {
-            record_open_failure(state, "builder", round, socket_result.error());
-            continue;
+        auto sent = co_await socket.send("C", 1).timeout(kConnectTimeout);
+        if (!sent || *sent != 1) {
+            fail(state, sent ? "short connect marker" : "marker send failed: " + sent.error().message());
+            break;
         }
-        AsyncTcpSocket socket = std::move(*socket_result);
-        auto non_block = socket.option().handle_non_block();
-        if (!non_block) {
-            record_connect_failure(state, "builder", round, non_block.error());
-            (void)co_await socket.close();
-            continue;
+        // 由服务端先发 FIN，连续执行时客户端临时端口可立即释放。
+        char byte = 0;
+        auto eof = co_await socket.recv(&byte, 1).timeout(kConnectTimeout);
+        if (!eof || *eof != 0) {
+            fail(state, eof ? "unexpected server data" : "recv EOF failed: " + eof.error().message());
+            break;
         }
-
-        BuilderConnectFlow flow;
-        auto awaitable = AwaitableBuilder<BuilderResult, 4, BuilderConnectFlow>(socket.controller(), flow)
-                             .connect<&BuilderConnectFlow::on_connect>(target)
-                             .build()
-                             .timeout(kConnectTimeout);
-        auto connected = co_await awaitable;
-        if (!connected) {
-            record_connect_failure(state, "builder", round, connected.error());
-            (void)co_await socket.close();
-            continue;
+        if (auto closed = co_await socket.close(); !closed) {
+            fail(state, "client close failed: " + closed.error().message());
+            break;
         }
-        if (connected.value() != 1) {
-            state->connect_fail.fetch_add(1, std::memory_order_relaxed);
-            fail(state, "builder connect returned unexpected value");
-            (void)co_await socket.close();
-            continue;
-        }
-
-        state->builder_success.fetch_add(1, std::memory_order_relaxed);
-        (void)co_await socket.close();
     }
 
     state->client_done.fetch_add(1, std::memory_order_relaxed);
@@ -284,7 +290,7 @@ int main() {
     TestState state;
     if (!schedule_task(scheduler, run_server(&state))) {
         scheduler.stop();
-        std::cerr << "[T119] schedule server failed\n";
+        std::cerr << "[T120] schedule server failed\n";
         return 1;
     }
 
@@ -292,16 +298,14 @@ int main() {
     try {
         wait_for_server_ready(state);
         for (int i = 0; i < kClients; ++i) {
-            const bool scheduled = (i % 2 == 0)
-                ? schedule_task(scheduler, run_plain_client(&state))
-                : schedule_task(scheduler, run_builder_client(&state));
+            const bool scheduled = schedule_task(scheduler, run_client(&state, i % 2 != 0));
             if (!scheduled) {
                 throw std::runtime_error("schedule client failed");
             }
         }
         wait_for_clients(state);
     } catch (const std::exception& ex) {
-        std::cerr << "[T119] " << ex.what() << "\n";
+        std::cerr << "[T120] " << ex.what() << "\n";
         rc = 1;
     }
 
@@ -312,7 +316,7 @@ int main() {
     }
     if (state.failed.load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lock(state.failure_mu);
-        std::cerr << "[T119] failure: "
+        std::cerr << "[T120] failure: "
                   << (state.failure.empty() ? "connect stress failed" : state.failure)
                   << "\n";
         return 1;
@@ -328,7 +332,7 @@ int main() {
         state.accepted.load(std::memory_order_relaxed) != kTotalConnections ||
         state.connect_fail.load(std::memory_order_relaxed) != 0 ||
         state.timeout_fail.load(std::memory_order_relaxed) != 0) {
-        std::cerr << "[T119] count mismatch [accepted="
+        std::cerr << "[T120] count mismatch [accepted="
                   << state.accepted.load(std::memory_order_relaxed)
                   << ", plain_success=" << state.plain_success.load(std::memory_order_relaxed)
                   << ", builder_success=" << state.builder_success.load(std::memory_order_relaxed)
@@ -338,7 +342,7 @@ int main() {
         return 1;
     }
 
-    std::cout << "T119-MixedConnectBuilderStress PASS"
+    std::cout << "T120-MixedConnectBuilderStress PASS"
               << " [accepted=" << state.accepted.load(std::memory_order_relaxed)
               << ", plain_success=" << state.plain_success.load(std::memory_order_relaxed)
               << ", builder_success=" << state.builder_success.load(std::memory_order_relaxed)

@@ -105,6 +105,48 @@ int test_sack_pipe_multi_loss_and_rto_skip() {
     return 0;
 }
 
+int test_sack_obeys_receive_window() {
+    constexpr uint16_t initial_window = 2 * 536;
+    auto server_cfg = fixture::tcp_config();
+    auto client_cfg = fixture::tcp_config(fixture::kClientIp);
+    server_cfg.timestamps = client_cfg.timestamps = false;
+    server_cfg.receive_capacity = initial_window;
+    auto server = tcp::TcpStack::create(server_cfg, 100);
+    auto client = tcp::TcpStack::create(client_cfg, 100);
+    CHECK(server && client);
+    fixture::Connection link{*client, *server};
+    CHECK(link.open());
+    std::array<std::byte, initial_window + 4> data{};
+    CHECK(client->send(link.client_id, data) == data.size());
+    CHECK(client->shutdown_write(link.client_id));
+    client->drain(link.from_client);
+    CHECK(link.from_client.segments.size() == 2);
+    server->input(fixture::flip(link.from_client.segments.back()));
+    server->drain(link.from_server);
+    CHECK(link.from_server.segments.size() == 1 && link.from_server.segments[0].sack_count == 1);
+    auto ack = fixture::flip(link.from_server.segments[0]);
+    link.clear();
+
+    // 乱序到达的第二段仍占用接收窗口，只有右边界新增的字节可用于新数据和 FIN。
+    ack.window = initial_window + 3;
+    client->input(ack);
+    CHECK(client->drain_segments(1, link.from_client) == 1);
+    CHECK(link.from_client.segments[0].payload.size() == 3 && !client->has_pending_tx());
+    client->input(ack);
+    CHECK(!client->has_pending_tx());
+    ack.window = initial_window + 4;
+    client->input(ack);
+    client->drain(link.from_client);
+    CHECK(link.from_client.segments.size() == 2 && link.from_client.segments[1].payload.size() == 1);
+    CHECK(!client->has_pending_tx());
+    ack.window = initial_window + 5;
+    client->input(ack);
+    client->drain(link.from_client);
+    CHECK(link.from_client.segments.size() == 3 && link.from_client.segments[2].flags.fin);
+    CHECK(link.from_client.segments[2].sequence == link.client_next + data.size());
+    return 0;
+}
+
 int test_rto_skips_sacked_segments() {
     auto server_cfg = fixture::tcp_config();
     auto client_cfg = fixture::tcp_config(fixture::kClientIp);
@@ -573,6 +615,7 @@ int test_rto_dupack_sack_guard_and_pending_coalesce() {
 int main() {
     return test_checksum_and_split_headers() ||
            test_sack_pipe_multi_loss_and_rto_skip() ||
+           test_sack_obeys_receive_window() ||
            test_rto_skips_sacked_segments() ||
            test_tlp_tail_loss_probe() ||
            test_pull_backpressure_and_small_packet_truesize() ||

@@ -639,7 +639,7 @@ public:
                 childState->set_caller_result_slot(static_cast<void*>(&m_direct_slot));
             }
             childState->m_next = TaskRef(parentState, true);
-            childState->m_symmetric_continuation = true;
+            childState->m_continuation_kind = TaskState::ContinuationKind::kSymmetric;
             childState->m_resume_queue_claimed.store(false, std::memory_order_relaxed);
             childState->m_queued.store(false, std::memory_order_release);
             detail::swap_current_task_state(childState);
@@ -649,7 +649,7 @@ public:
         // 跨调度器或测试手动调度器路径：跨调度器预绑定子任务必须排入目标调度器，不得在父线程直接 resume。
         childState->set_caller_result_slot(nullptr);
         childState->m_next = TaskRef(parentState, true);
-        childState->m_symmetric_continuation = false;
+        childState->m_continuation_kind = TaskState::ContinuationKind::kScheduled;
         const bool scheduled = (childState->m_scheduler != scheduler)
             ? detail::schedule_task(childTask)
             : detail::schedule_task_immediately(childTask);
@@ -723,7 +723,7 @@ public:
                 return false;
             }
             child_state->m_next = TaskRef(parent_state, true);
-            child_state->m_symmetric_continuation = false;
+            // 已独立运行的任务保留 kIndependent，不能在此修改其直接等待链。
             child_state->m_completion_status.store(TaskCompletionStatus::kAwaiterAttached,
                                                    std::memory_order_release);
             return true;

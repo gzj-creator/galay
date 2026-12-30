@@ -161,6 +161,7 @@ public:
         }
 
         m_parent = TaskRef(parent_state, true);
+        root_id = parent_state->await_root_id();
         m_parent_scheduler = scheduler;
         m_allow_symmetric = (current_scheduler() == scheduler);
         // 初始额外加 1 作为启动门控，防止早完成的子任务在全部提交完毕前提前恢复父协程。
@@ -355,6 +356,7 @@ public:
         }
 
         m_parent = TaskRef(parent_state, true);
+        root_id = parent_state->await_root_id();
         m_parent_scheduler = scheduler;
         m_allow_symmetric = (current_scheduler() == scheduler);
         m_remaining.store(1, std::memory_order_relaxed);
@@ -615,7 +617,9 @@ public:
         state->m_parent_scheduler = scheduler;
         state->m_allow_symmetric = false;
 
+        const auto root_id = parent_state->await_root_id();
         for (auto& branch : state->m_branches) {
+            branch.root_id = root_id;
             const TaskRef& child_ref = TaskAccess::task_ref(branch.task);
             TaskState* child_state = child_ref.state();
             inherit_task_runtime(child_state, parent_state->m_runtime);

@@ -277,8 +277,7 @@ public:
         m_stop.store(true, std::memory_order_release);
         if (m_listen_fd >= 0) {
             (void)::shutdown(m_listen_fd, SHUT_RDWR);
-            (void)::close(m_listen_fd);
-            m_listen_fd = -1;
+            require_true(::close(m_listen_fd) == 0, "closing mock listener failed");
         }
         if (m_thread.joinable()) {
             m_thread.join();
@@ -665,6 +664,25 @@ Task<int> test_async_and_pool_regressions(IOScheduler* sched, MockPgRegressionSe
         co_return 19;
     }
 
+    {
+        PostgresTransactionGuard outer(client);
+        auto started = co_await outer.begin();
+        require_true(started && *started && client.transaction_status() == 'T', "outer BEGIN failed");
+        for (char status : {'T', 'E'}) {
+            if (status == 'E') {
+                auto failed = co_await client.query("SELECT fail_in_tx").timeout(2s);
+                require_true(!failed && client.transaction_status() == 'E', "expected failed transaction");
+            }
+            PostgresTransactionGuard inner(client);
+            auto nested = co_await inner.begin();
+            require_true(nested && !*nested && nested->error().type() == PostgresErrorType::kTransaction &&
+                             !inner.is_active() && outer.is_active() && client.transaction_status() == status,
+                         "a nested guard must leave the outer transaction intact");
+        }
+        auto rolled_back = co_await outer.rollback();
+        require_true(rolled_back && *rolled_back && client.transaction_status() == 'I', "outer ROLLBACK failed");
+    }
+
     // DB-B4: with_transaction rejects implicit ROLLBACK on COMMIT with 25P02
     server->implicit_rollback_next_commit.store(true, std::memory_order_release);
     auto tx_res = co_await with_transaction(
@@ -750,6 +768,11 @@ Task<int> test_async_and_pool_regressions(IOScheduler* sched, MockPgRegressionSe
                 bad_res.error().type() != PostgresErrorType::kInvalidParam) {
                 co_return 28;
             }
+            bad_builder.clear();
+            bad_builder.append_parse("bad", "SELECT (").append_query("SELECT 1").append_sync();
+            auto mixed = co_await (*l2)->get()->batch(bad_builder.commands()).timeout(2s);
+            require_true(!mixed && mixed.error().type() == PostgresErrorType::kInvalidParam,
+                         "async batch must reject Query before Sync");
         }
 
         // P1-69: Async batch with DescribeStatement + Sync handles ParameterDescription('t') cleanly
@@ -798,6 +821,10 @@ Task<int> test_r1_batch8_pool_timeout_retire_close_and_guards(
     IOScheduler* sched1,
     MockPgRegressionServer* server)
 {
+    // block_on_io selects the next scheduler. Keep the query and lease retirement on its owner.
+    if (galay::kernel::detail::current_scheduler() == sched1) {
+        std::swap(sched0, sched1);
+    }
     auto open_silent_listener = []() -> std::pair<int, uint16_t> {
         const int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
         if (lfd < 0) {
@@ -1186,6 +1213,11 @@ void test_p1_sync_batch_sync_guard_param_desc_and_progressive_frame(MockPgRegres
         auto bad_res = client.batch(bad_builder.commands());
         require_true(!bad_res.has_value() && bad_res.error().type() == PostgresErrorType::kInvalidParam,
                      "P1-68 sync batch missing trailing Sync/Query must fail with kInvalidParam");
+        bad_builder.clear();
+        bad_builder.append_parse("bad", "SELECT (").append_query("SELECT 1").append_sync();
+        auto mixed = client.batch(bad_builder.commands());
+        require_true(!mixed && mixed.error().type() == PostgresErrorType::kInvalidParam,
+                     "sync batch must reject Query before Sync");
     }
 
     // P1-69: Sync batch with DescribeStatement + Sync consumes ParameterDescription('t')

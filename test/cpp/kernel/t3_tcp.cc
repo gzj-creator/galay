@@ -39,9 +39,7 @@ using namespace std::chrono_literals;
 
 namespace {
 
-uint16_t tcp_test_port() {
-    return galay::test::resolve_port_from_env("GALAY_TEST_TCP_PORT", 28080);
-}
+uint16_t server_port = 0;
 
 constexpr std::array<std::string_view, 3> kMessages{
     "Hello, Server!",
@@ -93,7 +91,7 @@ Task<void> echo_server() {
     }
 
     // 绑定地址
-    Host bindHost(IPType::IPV4, "127.0.0.1", tcp_test_port());
+    Host bindHost(IPType::IPV4, "127.0.0.1", galay::test::resolve_port_from_env("GALAY_TEST_TCP_PORT", 0));
     auto bindResult = listener.bind(bindHost);
     if (!bindResult) {
         LogError("Failed to bind: {}", bindResult.error().message());
@@ -112,7 +110,15 @@ Task<void> echo_server() {
         co_return;
     }
 
-    LogInfo("TCP Server listening on 127.0.0.1:{}", tcp_test_port());
+    const auto local = listener.local_addr();
+    if (!local || local->port() == 0) {
+        LogError("Failed to resolve bound TCP port");
+        g_failed++;
+        g_test_done = true;
+        co_return;
+    }
+    server_port = local->port();
+    LogInfo("TCP Server listening on 127.0.0.1:{}", server_port);
     g_server_ready = true;
 
     // 接受连接
@@ -181,7 +187,7 @@ Task<void> peer_echo_client() {
     AsyncTcpSocket client;
     client.option().handle_non_block();
 
-    Host serverHost(IPType::IPV4, "127.0.0.1", tcp_test_port());
+    Host serverHost(IPType::IPV4, "127.0.0.1", server_port);
     auto connectResult = co_await client.connect(serverHost);
     if (!connectResult) {
         LogError("Peer client failed to connect: {}", connectResult.error().message());

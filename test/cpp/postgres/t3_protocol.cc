@@ -635,6 +635,12 @@ void test_command_builder_boundaries()
     require(invalid_release.encoded.empty() && invalid.empty(),
             "releasing an invalid builder must clear it without partial output");
 
+    invalid.append_parse("bad", "SELECT (").append_query("SELECT 1").append_sync();
+    require(invalid.build().encoded.empty() && invalid.release().encoded.empty(),
+            "Query before an extended protocol Sync must invalidate the batch");
+    invalid.append_parse("ok", "SELECT 1").append_sync().append_query("SELECT 2");
+    require(invalid.build().expected_ready == 2, "Query following Sync must start a new cycle");
+
     // Verify encode_bind_execute_sync omits DescribePortal (7B shorter than encode_bind_describe_execute_sync)
     PostgresEncoder encoder;
     PostgresParser parser;

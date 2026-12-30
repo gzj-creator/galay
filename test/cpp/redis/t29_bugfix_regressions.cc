@@ -1,3 +1,4 @@
+#include <galay/cpp/galay-kernel/async/async_dns.h>
 #include <galay/cpp/galay-kernel/common/sleep.hpp>
 #include <galay/cpp/galay-kernel/core/runtime.h>
 #include <galay/cpp/galay-redis/async/client.h>
@@ -2111,6 +2112,77 @@ namespace
         return closed && passed && wire_ok;
     }
 
+    template<typename Client>
+    galay::kernel::Task<bool> connect_via_slow_dns(Client& client, uint16_t port)
+    {
+        // Abbreviated loopback goes through getaddrinfo without an external DNS server.
+        auto result = co_await client.connect("127.1", port).timeout(2s);
+        co_return !result && result.error().type() == galay::redis::RedisErrorType::kConnectionClosed;
+    }
+
+    template<typename Operation>
+    galay::kernel::Task<bool> wait_for_dns_timeout(Operation& operation)
+    {
+        auto result = co_await operation;
+        co_return !result && result.error().type() == galay::redis::RedisErrorType::kTimeout;
+    }
+
+    template<typename Client>
+    galay::kernel::Task<bool> close_while_dns_owner_busy(Client& client, std::atomic<bool>& done)
+    {
+        using namespace galay::kernel;
+        auto result = co_await client.close().timeout(10ms);
+        done.store(true, std::memory_order_release);
+        co_return !result && IOError::contains(result.error().code(), kTimeout);
+    }
+
+    template<typename Client>
+    galay::kernel::Task<bool> check_close_during_dns(galay::kernel::Runtime& runtime,
+                                                   Client& client,
+                                                   uint16_t port)
+    {
+        using namespace galay::kernel;
+        auto* owner = static_cast<IOScheduler*>(detail::current_scheduler());
+        detail::clear_dns_cache();
+        auto first = client.connect("127.1", port);
+        auto prior = detail::TaskAccess::detach_task(wait_for_dns_timeout(first));
+        if (!owner->schedule_immediately(prior)) {
+            co_return false;
+        }
+        auto previous_close = co_await client.close();
+        if (!previous_close && !IOError::contains(previous_close.error().code(), kClosed)) {
+            co_return false;
+        }
+        auto task = detail::TaskAccess::detach_task(connect_via_slow_dns(client, port));
+        // Stop exactly between DNS submission and its owner-side callback.
+        if (!owner->schedule_immediately(task)) {
+            co_return false;
+        }
+        // Deliver the old timer after the retry has registered its own DNS owner.
+        first.mark_timeout();
+        if (!owner->schedule_immediately(prior)) {
+            co_return false;
+        }
+        // A close sent to the constructor's scheduler would beat the CPU
+        // deadline while the scheduler running this DNS callback is busy.
+        std::atomic<bool> done{false};
+        auto closing = runtime.spawn_cpu(close_while_dns_owner_busy(client, done));
+        const auto deadline = std::chrono::steady_clock::now() + 2s;
+        while (closing && !done.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::yield();
+        }
+        auto closed = co_await client.close();
+        auto expired = co_await JoinHandle<bool>(std::move(prior));
+        auto cancelled = co_await JoinHandle<bool>(std::move(task));
+        if (!closing) {
+            co_return false;
+        }
+        auto timed_out = co_await std::move(*closing);
+        co_return expired && *expired && timed_out && *timed_out &&
+                  (closed || IOError::contains(closed.error().code(), kClosed)) &&
+                  cancelled && *cancelled && client.is_closed() && !client.has_active_socket();
+    }
+
     bool test_r1_07_scheduler_affine_close_and_deferred_reset()
     {
         auto [listen_fd, port] = create_loopback_listener();
@@ -2150,9 +2222,24 @@ namespace
         auto* sched1 = runtime.get_io_scheduler(1);
 
         auto run = [&]() -> galay::kernel::Task<bool> {
-            // 1) RedisClient: zero mutation before co_await + off-owner close from CPU scheduler
-            galay::redis::RedisClient client(sched0);
-            auto conn = co_await client.connect("127.0.0.1", port).timeout(2s);
+            auto* configured = galay::kernel::detail::current_scheduler() == sched0 ? sched1 : sched0;
+            galay::redis::RedisClient client(configured);
+            auto dns_close = co_await check_close_during_dns(runtime, client, port);
+            if (!dns_close || !*dns_close) {
+                std::cerr << "[FAIL] late DNS connect restored a closed Redis session\n";
+                co_return false;
+            }
+#ifdef GALAY_SSL_FEATURE_ENABLED
+            galay::redis::RedissClient resolving_tls(configured);
+            auto tls_dns_close = co_await check_close_during_dns(runtime, resolving_tls, port);
+            if (!tls_dns_close || !*tls_dns_close) {
+                std::cerr << "[FAIL] late DNS connect restored a closed Redis TLS session\n";
+                co_return false;
+            }
+#endif
+            // A fresh DNS attempt on the same client must still be able to connect.
+            galay::kernel::detail::clear_dns_cache();
+            auto conn = co_await client.connect("127.1", port).timeout(2s);
             if (!conn) {
                 co_return false;
             }
@@ -2161,7 +2248,7 @@ namespace
             if (!ping_res || !ping_res->has_value()) {
                 co_return false;
             }
-            // Seed ring_buffer so we can verify close() does NOT wipe ring_buffer before co_await
+            // 1) RedisClient: zero mutation before co_await + off-owner close from CPU scheduler
             (void)client.ring_buffer().try_write_batch("+EXTRA\r\n");
             auto close_aw = client.close();
             if (client.is_closed() ||
@@ -2229,6 +2316,10 @@ namespace
                     co_return false;
                 }
                 galay::redis::RedisClient stopped_cli(tmp_rt.get_io_scheduler(0));
+                constexpr std::string_view pending = "+OK\r\n";
+                if (stopped_cli.ring_buffer().try_write_batch(pending) != pending.size()) {
+                    co_return false;
+                }
                 tmp_rt.stop();
                 auto stopped_res = co_await stopped_cli.close();
                 if (stopped_res.has_value() ||
@@ -2237,6 +2328,7 @@ namespace
                     static_cast<uint32_t>(stopped_res.error().code() >> 32) !=
                         static_cast<uint32_t>(ESHUTDOWN) ||
                     stopped_cli.is_closed() ||
+                    stopped_cli.ring_buffer().readable() != pending.size() ||
                     stopped_cli.socket().handle() == GHandle::invalid()) {
                     co_return false;
                 }

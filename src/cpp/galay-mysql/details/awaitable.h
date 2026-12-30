@@ -34,7 +34,7 @@ class MysqlConnectAwaitable
     : public galay::kernel::TimeoutMethods<MysqlConnectAwaitable>
 {
 public:
-    using Result = std::expected<std::optional<bool>, MysqlError>;
+    using Result = AsyncMysqlClient::ConnectResult;
 
     MysqlConnectAwaitable(AsyncMysqlClient& client, MysqlConfig config);
     MysqlConnectAwaitable(MysqlConnectAwaitable&& other) noexcept;
@@ -148,8 +148,7 @@ private:
                           const galay::kernel::Host& pre_resolved,
                           PreResolvedTag);
 
-    using SlowDnsBridge =
-        galay::kernel::detail::SlowDnsConnectBridge<AsyncMysqlClient, Result>;
+    using SlowDnsBridge = AsyncMysqlClient::SlowDnsBridge;
 
     void cancel_slow_bridge() noexcept;
 
@@ -157,6 +156,7 @@ private:
     std::optional<SharedState> m_pending_state;
     std::shared_ptr<SlowDnsBridge> m_slow_bridge;
     AsyncMysqlClient* m_slow_target_client = nullptr;
+    uint64_t m_slow_close_generation = 0;
     galay::kernel::TimeoutTimer::ptr m_bound_timeout_timer{};
     std::optional<std::chrono::milliseconds> m_explicit_timeout;
     galay::kernel::detail::ConfiguredTimeoutBinder m_cfg_timeout{};
@@ -755,6 +755,13 @@ bool MysqlConnectAwaitable::await_suspend(std::coroutine_handle<Promise> handle)
         m_bound_timeout_timer.reset();
         return false;
     }
+    if (m_pending_state->client->m_close_generation != m_slow_close_generation) {
+        m_bound_timeout_timer.reset();
+        m_pending_state->result = std::unexpected(
+            MysqlError(MysqlErrorType::kConnectionClosed, "MySQL connection closed before DNS connect"));
+        m_pending_state->phase = Phase::Invalid;
+        return false;
+    }
 
     galay::kernel::Waker waker(handle);
     auto* sched = waker.get_scheduler();
@@ -809,6 +816,8 @@ bool MysqlConnectAwaitable::await_suspend(std::coroutine_handle<Promise> handle)
             tmp, std::move(cfg), resolved_host, PreResolvedTag{});
     };
 
+    client_ptr->m_dns_bridge = bridge;
+    client_ptr->m_dns_owner.store(io_sched, std::memory_order_release);
     if (!galay::kernel::schedule_task(
             io_sched,
             galay::kernel::detail::run_slow_dns_connect<AsyncMysqlClient, Result>(
@@ -819,11 +828,8 @@ bool MysqlConnectAwaitable::await_suspend(std::coroutine_handle<Promise> handle)
                 timeout_ms,
                 make_dns_err,
                 make_fast_connect))) {
-        bridge->timeout_timer.reset();
-        bridge->waker.clear_waker();
-        m_slow_bridge.reset();
-        m_slow_target_client = nullptr;
         m_pending_state.emplace(*client_ptr, MysqlConfig{});
+        cancel_slow_bridge();
         m_pending_state->result = std::unexpected(
             MysqlError(MysqlErrorType::kInternal, "Failed to schedule async DNS connect task"));
         m_pending_state->phase = Phase::Invalid;

@@ -592,6 +592,8 @@
             struct ColdDnsParams
             {
                 RedisClient* client = nullptr;
+                std::atomic<IOScheduler*>* dns_owner = nullptr;
+                uint64_t close_generation = 0;
                 std::string host;
                 int32_t port = 0;
                 RedisConnectOptions options;
@@ -602,10 +604,7 @@
             static constexpr const char* kTimeoutMessage = "Redis connect timed out";
             static constexpr const char* kMissingResultMessage = "Redis connect completed without result";
 
-            static bool has_target(const ColdDnsParams& params) noexcept
-            {
-                return params.client != nullptr;
-            }
+            static bool is_current(const ColdDnsParams& params) noexcept;
 
             static void on_cold_dns_error(ColdDnsParams& params) noexcept;
             static StateMachineOp build_resolved_sm(ColdDnsParams& params,
@@ -845,6 +844,8 @@
             struct ColdDnsParams
             {
                 RedissClientImpl* impl = nullptr;
+                std::atomic<IOScheduler*>* dns_owner = nullptr;
+                uint64_t close_generation = 0;
                 std::string host;
                 std::string server_name;
                 int32_t port = 0;
@@ -856,10 +857,7 @@
             static constexpr const char* kTimeoutMessage = "Rediss connect timed out";
             static constexpr const char* kMissingResultMessage = "Rediss connect completed without result";
 
-            static bool has_target(const ColdDnsParams& params) noexcept
-            {
-                return params.impl != nullptr;
-            }
+            static bool is_current(const ColdDnsParams& params) noexcept;
 
             static void on_cold_dns_error(ColdDnsParams& params) noexcept;
             static StateMachineOp build_resolved_sm(ColdDnsParams& params,

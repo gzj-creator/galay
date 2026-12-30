@@ -1053,7 +1053,14 @@ public:
     }
 
     HttpReaderImpl(HttpReaderImpl&& other) noexcept
-        : m_ring_buffer(other.m_ring_buffer)
+        : HttpReaderImpl(std::move(other), *other.m_ring_buffer) {}
+
+private:
+    template<typename> friend class HttpSessionImpl;
+
+    HttpReaderImpl(HttpReaderImpl&& other,
+                   RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>& buffer) noexcept
+        : m_ring_buffer(&buffer)
         , m_setting(std::move(other.m_setting))
         , m_socket(other.m_socket)
         , m_request_read_state(std::move(other.m_request_read_state))
@@ -1064,6 +1071,7 @@ public:
         }
     }
 
+public:
     HttpReaderImpl& operator=(HttpReaderImpl&& other) noexcept {
         if (this != &other) {
             m_ring_buffer = other.m_ring_buffer;

@@ -173,6 +173,17 @@ void test_mvcc() {
     assert(*val1 == "value1");
     assert(*snapshotVal == "value1");
 
+    Mvcc<std::string> cleared;
+    const auto original = cleared.put_value("before");
+    Transaction<std::string> stale(cleared);
+    cleared.clear();
+    const auto replacement = cleared.put_value("after");
+    stale.write(std::make_unique<std::string>("stale"));
+    assert(replacement > original);
+    assert(!stale.read());
+    assert(!stale.commit());
+    assert(*cleared.get_current_value() == "after");
+
     std::cout << "MVCC tests passed!" << std::endl;
 }
 

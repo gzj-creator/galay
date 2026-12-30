@@ -2105,17 +2105,18 @@ PostgresPipelineAwaitable::SharedState::SharedState(
     }
     const size_t max_packet = client->effective_max_packet_size();
     size_t bytes = 0;
+    protocol::detail::BatchBoundary boundary;
     for (const auto& command : commands) {
         if (command.encoded.empty() ||
-            command.encoded.size() > max_packet + protocol::kMessageHeaderSize) {
+            command.encoded.size() > max_packet + protocol::kMessageHeaderSize ||
+            !boundary.accept(command.kind)) {
             phase = Phase::Invalid;
             result = std::unexpected(PostgresError(PostgresErrorType::kInvalidParam,
                                                    "Pipeline contains an invalid command"));
             return;
         }
         bytes += command.encoded.size();
-        if (command.kind == protocol::PostgresCommandKind::Query ||
-            command.kind == protocol::PostgresCommandKind::Sync) {
+        if (!boundary.needs_sync) {
             ++expected_ready;
         }
         if (command.kind == protocol::PostgresCommandKind::Parse ||
@@ -2123,9 +2124,7 @@ PostgresPipelineAwaitable::SharedState::SharedState(
             invalidates_prepared_cache = true;
         }
     }
-    if (expected_ready == 0 ||
-        (commands.back().kind != protocol::PostgresCommandKind::Query &&
-         commands.back().kind != protocol::PostgresCommandKind::Sync)) {
+    if (boundary.needs_sync) {
         phase = Phase::Invalid;
         result = std::unexpected(PostgresError(
             PostgresErrorType::kInvalidParam,

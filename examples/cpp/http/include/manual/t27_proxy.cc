@@ -12,6 +12,7 @@
 #include <iostream>
 #include <netinet/in.h>
 #include <string>
+#include <string_view>
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
@@ -128,7 +129,7 @@ Task<void> upstream_stream(HttpConn& conn, HttpRequest req)
         "0\r\n\r\n",
     };
     for (const auto chunk : kChunks) {
-        if (!co_await writer.send(std::string(chunk))) {
+        if (!co_await writer.send(chunk)) {
             co_return;
         }
     }

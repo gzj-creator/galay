@@ -147,6 +147,28 @@ int test_lru_hot_key_expiration_heap()
                   << cache.m_expirations.size() << "\n";
         return 1;
     }
+    ManualClock::advance(ManualClock::duration{999});
+    if (cache.purge_expired() != 0 || cache.peek("alpha") == nullptr) {
+        std::cerr << "the last hot-key access must extend its full TTL\n";
+        return 1;
+    }
+    ManualClock::advance(ManualClock::duration{1});
+    if (cache.purge_expired() != 1 || cache.peek("alpha") != nullptr) {
+        std::cerr << "the refreshed hot key must expire at the new deadline\n";
+        return 1;
+    }
+    if (!cache.put("rollback", 2)) {
+        return 1;
+    }
+    ManualClock::advance(ManualClock::duration{-100});
+    if (!cache.get("rollback")) {
+        return 1;
+    }
+    ManualClock::advance(ManualClock::duration{1000});
+    if (cache.purge_expired() != 1 || cache.size() != 0) {
+        std::cerr << "a clock rollback must reschedule an earlier expiration\n";
+        return 1;
+    }
     return 0;
 }
 

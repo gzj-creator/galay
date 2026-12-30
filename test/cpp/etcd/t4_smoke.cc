@@ -40,7 +40,7 @@ Task<void> run_smoke(IOScheduler* scheduler,
                     int* exit_code)
 {
     struct ThreadWatchState {
-        std::atomic<bool> seen{false};
+        galay::kernel::AsyncWaiter<void> created;
         galay::kernel::AsyncWaiter<void> observed;
     };
 
@@ -69,17 +69,24 @@ Task<void> run_smoke(IOScheduler* scheduler,
     auto watch_started = client.watch(
         key,
         [watch_state](galay::etcd::EtcdWatchResponse response) {
-            if (response.events.empty()) {
-                return;
+            if (response.created) {
+                // A reconnect may repeat the creation acknowledgement.
+                (void)watch_state->created.notify();
             }
-            watch_state->seen.store(true, std::memory_order_release);
-            watch_state->observed.notify();
+            if (!response.events.empty()) {
+                // Only the first event is needed for this one-shot observation.
+                (void)watch_state->observed.notify();
+            }
         });
     if (!watch_started.has_value()) {
         finish(fail("watch start failed: " + watch_started.error().message()));
         co_return;
     }
 
+    if (!co_await watch_state->created.wait().timeout(std::chrono::seconds(3))) {
+        finish(fail("server did not acknowledge watch creation"));
+        co_return;
+    }
     auto put = co_await client.put(key, value);
     if (!put.has_value()) {
         finish(fail("put failed: " + put.error().message()));
@@ -87,7 +94,7 @@ Task<void> run_smoke(IOScheduler* scheduler,
     }
 
     auto observed = co_await watch_state->observed.wait().timeout(std::chrono::seconds(3));
-    if (!observed || !watch_state->seen.load(std::memory_order_acquire)) {
+    if (!observed) {
         finish(fail("watch did not observe put"));
         co_return;
     }

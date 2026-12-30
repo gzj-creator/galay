@@ -1,10 +1,10 @@
+#include <cstdlib>
 #include <iostream>
 #include <string>
 #include <string_view>
 #include <type_traits>
 
 #ifdef GALAY_SSL_FEATURE_ENABLED
-#include <atomic>
 #include <chrono>
 #include <sstream>
 #include <sys/socket.h>
@@ -19,6 +19,166 @@
 #undef private
 #include <galay/cpp/galay-ws/protoc/ws_frame.h>
 #include <galay/cpp/galay-ssl/async/ssl_socket.h>
+
+namespace {
+using namespace galay::websocket;
+
+galay::kernel::Task<void> push_server_messages(
+    WssWriter* writer,
+    galay::kernel::AsyncWaiter<bool>* done)
+{
+    bool all_ok = true;
+    for (int i = 0; i < 4; ++i) {
+        auto s = co_await writer->send_text("srv-push-" + std::to_string(i))
+            .timeout(std::chrono::milliseconds(1500));
+        if (!s || !*s) {
+            all_ok = false;
+            break;
+        }
+    }
+    if (!done->notify(all_ok)) {
+        std::abort();
+    }
+}
+
+galay::kernel::Task<void> push_client_messages(
+    WssSession* sess,
+    galay::kernel::AsyncWaiter<bool>* done)
+{
+    bool all_ok = true;
+    for (int i = 0; i < 4; ++i) {
+        // Construct SendOperation + Awaiter under frame-allocation failure at i == 0
+        // to prove 0-Task preemption, then re-enable before suspending on io_uring SQE!
+        if (i == 0) {
+            galay::kernel::detail::set_frame_allocation_failure_for_testing(true);
+        }
+        auto send_op = sess->send_text("cli-push-" + std::to_string(i))
+            .timeout(std::chrono::milliseconds(1500));
+        auto send_awaiter = std::move(send_op).operator co_await();
+        if (i == 0) {
+            galay::kernel::detail::set_frame_allocation_failure_for_testing(false);
+            if (!std::holds_alternative<
+                    typename decltype(send_op)::Awaiter::DirectTimedState>(
+                    send_awaiter.m_state)) {
+                all_ok = false;
+                break;
+            }
+        }
+        auto s = co_await send_awaiter;
+        if (!s || !*s) {
+            all_ok = false;
+            break;
+        }
+    }
+    if (!done->notify(all_ok)) {
+        std::abort();
+    }
+}
+
+galay::kernel::Task<bool> run_wss_server(
+    galay::ssl::SslContext* ctx,
+    galay::kernel::Scheduler* io_sched,
+    int fd)
+{
+    galay::ssl::SslSocket srv_sock(ctx, ::GHandle{.fd = fd});
+    if (!srv_sock.option().handle_non_block() || !(co_await srv_sock.handshake())) {
+        if (!(co_await srv_sock.close())) {
+            std::cerr << "[T55] cleanup failed for srv_sock\n";
+        }
+        co_return false;
+    }
+    WssConn srv_conn(std::move(srv_sock), true);
+    auto srv_reader = srv_conn.get_reader();
+    auto srv_writer = srv_conn.get_writer(WsWriterSetting::by_server());
+
+    galay::kernel::AsyncWaiter<bool> srv_push_done;
+    bool spawned = galay::kernel::schedule_task(
+        io_sched,
+        push_server_messages(&srv_writer, &srv_push_done));
+    if (!spawned) {
+        if (!(co_await srv_conn.close())) {
+            std::cerr << "[T55] cleanup failed for srv_conn\n";
+        }
+        co_return false;
+    }
+
+    int got_cli = 0;
+    bool read_ok = true;
+    while (got_cli < 4) {
+        std::string msg;
+        WsOpcode op = WsOpcode::Close;
+        auto r = co_await srv_reader.get_message(msg, op)
+            .timeout(std::chrono::milliseconds(1500));
+        if (!r || !*r || op != WsOpcode::Text ||
+            msg != "cli-push-" + std::to_string(got_cli)) {
+            read_ok = false;
+            break;
+        }
+        ++got_cli;
+    }
+    auto sent = co_await srv_push_done.wait();
+    bool close_ok = false;
+    if (read_ok && sent && *sent) {
+        auto close_sent = co_await srv_writer.send_close(WsCloseCode::Normal, "done")
+            .timeout(std::chrono::milliseconds(1500));
+        close_ok = close_sent.has_value() && *close_sent;
+    }
+    auto closed = co_await srv_conn.close();
+    co_return close_ok && closed.has_value();
+}
+
+galay::kernel::Task<bool> run_wss_client(
+    galay::ssl::SslContext* ctx,
+    galay::kernel::Scheduler* io_sched,
+    int fd)
+{
+    galay::ssl::SslSocket cli_sock(ctx, ::GHandle{.fd = fd});
+    if (!cli_sock.option().handle_non_block() || !(co_await cli_sock.handshake())) {
+        if (!(co_await cli_sock.close())) {
+            std::cerr << "[T55] cleanup failed for cli_sock\n";
+        }
+        co_return false;
+    }
+    WssSession session(cli_sock, *WsUrl::parse("wss://localhost/ws"), WsWriterSetting::by_client());
+
+    galay::kernel::AsyncWaiter<bool> cli_push_done;
+    bool spawned = galay::kernel::schedule_task(
+        io_sched,
+        push_client_messages(&session, &cli_push_done));
+    if (!spawned) {
+        if (!(co_await cli_sock.close())) {
+            std::cerr << "[T55] cleanup failed for cli_sock\n";
+        }
+        co_return false;
+    }
+
+    WsHeartbeatConfig hb;
+    hb.ping_interval = std::chrono::milliseconds(80);
+    hb.pong_timeout = std::chrono::milliseconds(500);
+    int got_srv = 0;
+    bool saw_close = false;
+    while (!saw_close) {
+        std::string msg;
+        WsOpcode op = WsOpcode::Continuation;
+        auto r = co_await session.read_message_with_heartbeat(msg, op, hb);
+        if (!r || !*r || !**r) {
+            break;
+        }
+        if (op == WsOpcode::Close) {
+            saw_close = true;
+            break;
+        }
+        if (op != WsOpcode::Text || msg != "srv-push-" + std::to_string(got_srv)) {
+            break;
+        }
+        ++got_srv;
+    }
+    auto sent = co_await cli_push_done.wait();
+    auto closed = co_await cli_sock.close();
+    co_return saw_close && got_srv == 4 && sent && *sent && closed.has_value();
+}
+
+} // namespace
 #endif
 
 int main() {
@@ -183,160 +343,19 @@ int main() {
             return 1;
         }
 
-        std::atomic<bool> srv_ok{false};
-        std::atomic<bool> cli_ok{false};
         auto* sched = rt.get_io_scheduler(0);
-
-        auto srv_join = rt.spawn_io(
-            [](galay::ssl::SslContext* ctx,
-               galay::kernel::Scheduler* io_sched,
-               int fd,
-               std::atomic<bool>* ok_out) -> galay::kernel::Task<void> {
-                galay::ssl::SslSocket srv_sock(ctx, ::GHandle{.fd = fd});
-                if (!srv_sock.option().handle_non_block() || !(co_await srv_sock.handshake())) {
-                    (void)co_await srv_sock.close();
-                    co_return;
-                }
-                WssConn srv_conn(std::move(srv_sock), true);
-                auto srv_reader = srv_conn.get_reader();
-                auto srv_writer = srv_conn.get_writer(WsWriterSetting::by_server());
-
-                std::atomic<bool> srv_push_ok{false};
-                galay::kernel::AsyncWaiter<void> srv_push_done;
-                bool spawned = galay::kernel::schedule_task(
-                    io_sched,
-                    [](WssWriter* writer,
-                       std::atomic<bool>* push_ok,
-                       galay::kernel::AsyncWaiter<void>* done) -> galay::kernel::Task<void> {
-                        bool all_ok = true;
-                        for (int i = 0; i < 4; ++i) {
-                            auto s = co_await writer->send_text("srv-push-" + std::to_string(i))
-                                .timeout(std::chrono::milliseconds(1500));
-                            if (!s || !*s) {
-                                all_ok = false;
-                                break;
-                            }
-                        }
-                        push_ok->store(all_ok, std::memory_order_release);
-                        done->notify();
-                    }(&srv_writer, &srv_push_ok, &srv_push_done));
-                if (!spawned) {
-                    (void)co_await srv_conn.close();
-                    co_return;
-                }
-
-                int got_cli = 0;
-                bool read_ok = true;
-                while (got_cli < 4) {
-                    std::string msg;
-                    WsOpcode op = WsOpcode::Close;
-                    auto r = co_await srv_reader.get_message(msg, op)
-                        .timeout(std::chrono::milliseconds(1500));
-                    if (!r || !*r || op != WsOpcode::Text ||
-                        msg != "cli-push-" + std::to_string(got_cli)) {
-                        read_ok = false;
-                        break;
-                    }
-                    ++got_cli;
-                }
-                (void)co_await srv_push_done.wait();
-                bool close_ok = false;
-                if (read_ok && srv_push_ok.load(std::memory_order_acquire)) {
-                    auto close_sent = co_await srv_writer.send_close(WsCloseCode::Normal, "done")
-                        .timeout(std::chrono::milliseconds(1500));
-                    close_ok = close_sent.has_value() && *close_sent;
-                }
-                (void)co_await srv_conn.close();
-                if (read_ok && close_ok && srv_push_ok.load(std::memory_order_acquire)) {
-                    ok_out->store(true, std::memory_order_release);
-                }
-            }(&srv_ctx, sched, fds[0], &srv_ok));
-
-        auto cli_join = rt.spawn_io(
-            [](galay::ssl::SslContext* ctx,
-               galay::kernel::Scheduler* io_sched,
-               int fd,
-               std::atomic<bool>* ok_out) -> galay::kernel::Task<void> {
-                galay::ssl::SslSocket cli_sock(ctx, ::GHandle{.fd = fd});
-                if (!cli_sock.option().handle_non_block() || !(co_await cli_sock.handshake())) {
-                    (void)co_await cli_sock.close();
-                    co_return;
-                }
-                WssSession session(cli_sock, *WsUrl::parse("wss://localhost/ws"), WsWriterSetting::by_client());
-
-                std::atomic<bool> cli_push_ok{false};
-                galay::kernel::AsyncWaiter<void> cli_push_done;
-                bool spawned = galay::kernel::schedule_task(
-                    io_sched,
-                    [](WssSession* sess,
-                       std::atomic<bool>* push_ok,
-                       galay::kernel::AsyncWaiter<void>* done) -> galay::kernel::Task<void> {
-                        bool all_ok = true;
-                        for (int i = 0; i < 4; ++i) {
-                            // Construct SendOperation + Awaiter under frame-allocation failure at i == 0
-                            // to prove 0-Task preemption, then re-enable before suspending on io_uring SQE!
-                            if (i == 0) {
-                                galay::kernel::detail::set_frame_allocation_failure_for_testing(true);
-                            }
-                            auto send_op = sess->send_text("cli-push-" + std::to_string(i))
-                                .timeout(std::chrono::milliseconds(1500));
-                            auto send_awaiter = std::move(send_op).operator co_await();
-                            if (i == 0) {
-                                galay::kernel::detail::set_frame_allocation_failure_for_testing(false);
-                                if (!std::holds_alternative<
-                                        typename decltype(send_op)::Awaiter::DirectTimedState>(
-                                        send_awaiter.m_state)) {
-                                    all_ok = false;
-                                    break;
-                                }
-                            }
-                            auto s = co_await send_awaiter;
-                            if (!s || !*s) {
-                                all_ok = false;
-                                break;
-                            }
-                        }
-                        push_ok->store(all_ok, std::memory_order_release);
-                        done->notify();
-                    }(&session, &cli_push_ok, &cli_push_done));
-                if (!spawned) {
-                    (void)co_await cli_sock.close();
-                    co_return;
-                }
-
-                WsHeartbeatConfig hb;
-                hb.ping_interval = std::chrono::milliseconds(80);
-                hb.pong_timeout = std::chrono::milliseconds(500);
-                int got_srv = 0;
-                bool saw_close = false;
-                while (!saw_close) {
-                    std::string msg;
-                    WsOpcode op = WsOpcode::Continuation;
-                    auto r = co_await session.read_message_with_heartbeat(msg, op, hb);
-                    if (!r || !*r || !**r) {
-                        break;
-                    }
-                    if (op == WsOpcode::Close) {
-                        saw_close = true;
-                        break;
-                    }
-                    if (op != WsOpcode::Text || msg != "srv-push-" + std::to_string(got_srv)) {
-                        break;
-                    }
-                    ++got_srv;
-                }
-                (void)co_await cli_push_done.wait();
-                (void)co_await cli_sock.close();
-                if (saw_close && got_srv == 4 && cli_push_ok.load(std::memory_order_acquire)) {
-                    ok_out->store(true, std::memory_order_release);
-                }
-            }(&cli_ctx, sched, fds[1], &cli_ok));
-
-        if (srv_join) (void)srv_join->join();
-        if (cli_join) (void)cli_join->join();
+        auto srv_join = rt.spawn_io(run_wss_server(&srv_ctx, sched, fds[0]));
+        auto cli_join = rt.spawn_io(run_wss_client(&cli_ctx, sched, fds[1]));
+        if (!srv_join || !cli_join) {
+            rt.stop();
+            std::cerr << "[T55] failed to schedule WSS endpoints\n";
+            return 1;
+        }
+        auto srv_ok = srv_join->join();
+        auto cli_ok = cli_join->join();
         rt.stop();
 
-        if (!srv_ok.load(std::memory_order_acquire) || !cli_ok.load(std::memory_order_acquire)) {
+        if (!srv_ok || !*srv_ok || !cli_ok || !*cli_ok) {
             std::cerr << "[T55] WSS full-duplex concurrent read + write regression failed\n";
             return 1;
         }

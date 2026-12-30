@@ -68,10 +68,26 @@ struct OptionalOnly { std::optional<int> count = 3; };
 #define OPTIONAL_FIELDS(X) X(count, "count", (reflect::field_options<std::optional<int>>{.minimum = 0, .maximum = 5}))
 REFLECT_FIELDS(OptionalOnly, OPTIONAL_FIELDS)
 #undef OPTIONAL_FIELDS
-struct InvalidDefault { std::optional<int> count = 9; };
-#define INVALID_DEFAULT_FIELDS(X) X(count, "count", (reflect::field_options<std::optional<int>>{.maximum = 5}))
-REFLECT_FIELDS(InvalidDefault, INVALID_DEFAULT_FIELDS)
-#undef INVALID_DEFAULT_FIELDS
+struct DynamicDefault {
+    static inline int initial_count = 9;
+    std::optional<int> count = initial_count;
+};
+#define DYNAMIC_DEFAULT_FIELDS(X) X(count, "count", (reflect::field_options<std::optional<int>>{.maximum = 5}))
+REFLECT_FIELDS(DynamicDefault, DYNAMIC_DEFAULT_FIELDS)
+#undef DYNAMIC_DEFAULT_FIELDS
+struct PartialDefaults {
+    std::optional<std::string> label = "default";
+    std::optional<int> page = 1;
+    double ratio = std::numeric_limits<double>::infinity();
+    std::optional<std::vector<Mode>> modes = std::vector{static_cast<Mode>(0)};
+};
+constexpr auto reflect_fields(std::type_identity<PartialDefaults>) {
+    return std::make_tuple(
+        json::make_field("title", &PartialDefaults::label),
+        json::make_field("page", &PartialDefaults::page),
+        json::make_field("ratio", &PartialDefaults::ratio, json::FieldPolicy{.optional = true}),
+        json::make_field("modes", &PartialDefaults::modes));
+}
 struct Complex { std::vector<int> values; };
 #define COMPLEX_FIELDS(X) X(values)
 REFLECT_FIELDS(Complex, COMPLEX_FIELDS)
@@ -100,16 +116,24 @@ REFLECT_FIELDS(HeaderAndCookie, HEADER_COOKIE_FIELDS)
 #define CHARACTER_FIELDS(X) X(value)
 REFLECT_FIELDS(Character, CHARACTER_FIELDS)
 #undef CHARACTER_FIELDS
-struct Unstable { int value{}; int other{}; };
+struct Unstable {
+    int value{};
+    int other{};
+    std::optional<int> count = 1;
+};
 inline int descriptor_change = 0;
 constexpr auto reflect_fields(std::type_identity<Unstable>) {
     return std::tuple{reflect::make_field("value", &Unstable::value,
-        reflect::field_options<int>{.minimum = 0})};
+        reflect::field_options<int>{.minimum = 0}),
+        reflect::make_field("count", &Unstable::count,
+            reflect::field_options<std::optional<int>>{.maximum = 5})};
 }
-inline auto reflect_fields(const Unstable&) {
+inline auto reflect_fields(const Unstable& input) {
     return std::tuple{reflect::make_field(descriptor_change == 1 ? "other-name" : "value",
         descriptor_change == 2 ? &Unstable::other : &Unstable::value,
-        reflect::field_options<int>{.minimum = descriptor_change == 3 ? 5 : 0})};
+        reflect::field_options<int>{.minimum = descriptor_change == 3 ? 5 : 0}),
+        reflect::make_field("count", &Unstable::count,
+            reflect::field_options<std::optional<int>>{.maximum = input.value == 8 ? 0 : 5})};
 }
 
 } // namespace fixture
@@ -263,14 +287,49 @@ void test_optional_defaults() {
     decoded = body_plan->decode(absent);
     require(decoded && decoded->count == 3, "missing optional body retains default");
 
-    auto bad_query = InputBinding<fixture::InvalidDefault>{};
-    bad_query.query<&fixture::InvalidDefault::count>("count");
-    auto bad_query_plan = bad_query.prepare(HttpMethod::GET, "/invalid-default");
-    require(bad_query_plan.has_value(), "default value is validated at decode, not registration");
-    rejected(bad_query_plan->decode(absent), ApiErrorCode::kBadRequest, "invalid missing-query default rejected");
-    auto bad_body_plan = InputBinding<fixture::InvalidDefault>{}.prepare(HttpMethod::POST, "/invalid-default");
-    require(bad_body_plan.has_value(), "prepare optional body with invalid default");
-    rejected(bad_body_plan->decode(absent), ApiErrorCode::kBadRequest, "invalid missing-body default rejected");
+    using fixture::DynamicDefault;
+    auto dynamic = InputBinding<DynamicDefault>{};
+    dynamic.query<&DynamicDefault::count>("count");
+    auto dynamic_query = dynamic.prepare(HttpMethod::GET, "/dynamic");
+    auto dynamic_body = InputBinding<DynamicDefault>{}.prepare(HttpMethod::POST, "/dynamic");
+    require(dynamic_query && dynamic_body, "prepare optional fields with invalid default");
+    rejected(dynamic_query->decode(absent), ApiErrorCode::kBadRequest, "invalid missing-query default rejected");
+    rejected(dynamic_body->decode(absent), ApiErrorCode::kBadRequest, "invalid missing-body default rejected");
+    DynamicDefault::initial_count = 4;
+    const auto from_query = dynamic_query->decode(absent);
+    const auto from_body = dynamic_body->decode(absent);
+    require(from_query && from_query->count == 4, "query validates the current default");
+    require(from_body && from_body->count == 4, "body validates the current default");
+
+    auto valid = InputBinding<DynamicDefault>{};
+    valid.query<&DynamicDefault::count>("count");
+    auto valid_plan = valid.prepare(HttpMethod::GET, "/dynamic");
+    require(valid_plan.has_value(), "prepare query with valid default");
+    DynamicDefault::initial_count = 9;
+    rejected(valid_plan->decode(absent), ApiErrorCode::kBadRequest, "query rejects newly invalid default");
+    auto explicit_value = request({}, {});
+    explicit_value.header().args() = {{"count", "2"}};
+    const auto supplied = valid_plan->decode(explicit_value);
+    require(supplied && supplied->count == 2, "explicit query replaces invalid default");
+
+    using fixture::PartialDefaults;
+    auto mixed = InputBinding<PartialDefaults>{};
+    mixed.query<&PartialDefaults::page>("p");
+    const auto partial = mixed.prepare(HttpMethod::POST, "/partial");
+    require(partial && !partial->body_required, "prepare optional mixed fields");
+    auto missing_ratio = request(R"({"modes":null,"title":"new"})");
+    rejected(partial->decode(missing_ratio), ApiErrorCode::kBadRequest, "invalid wire-optional default rejected");
+    auto missing_modes = request(R"({"ratio":0.5})");
+    rejected(partial->decode(missing_modes), ApiErrorCode::kBadRequest, "invalid nested enum default rejected");
+    auto some_fields = request(R"({"modes":null,"ratio":0.5})");
+    some_fields.header().args() = {{"p", "2"}};
+    const auto some = partial->decode(some_fields);
+    require(some && !some->modes && some->ratio == 0.5 && some->page == 2 && some->label == "default",
+            "out-of-order body values replace invalid defaults and preserve omitted fields");
+    auto all_fields = request(R"({"modes":["active"],"title":"new","ratio":1})");
+    const auto all = partial->decode(all_fields);
+    require(all && all->modes && *all->modes == std::vector{fixture::Mode::active} &&
+            all->label == "new" && all->page == 1 && all->ratio == 1, "complete body with omitted query");
 }
 
 void test_prepare_errors() {
@@ -327,6 +386,17 @@ void test_descriptor_stability() {
     require(stable.has_value(), "matching public static/runtime field descriptors accepted");
     auto req = request(R"({"value":7})");
     require(stable->decode(req).has_value(), "stable descriptor body decoded");
+    auto changed = request(R"({"value":8})");
+    rejected(stable->decode(changed), ApiErrorCode::kInvalidBinding,
+             "decoded values must not change the descriptor used for omitted defaults");
+    auto mixed = InputBinding<fixture::Unstable>{};
+    mixed.query<&fixture::Unstable::value>("value");
+    auto mixed_plan = mixed.prepare(HttpMethod::POST, "/mixed");
+    require(mixed_plan.has_value(), "prepare mixed descriptor contract");
+    auto changed_query = request("{}");
+    changed_query.header().args() = {{"value", "8"}};
+    rejected(mixed_plan->decode(changed_query), ApiErrorCode::kInvalidBinding,
+             "query values must not change the descriptor used during body decoding");
     for (int change = 1; change <= 3; ++change) {
         fixture::descriptor_change = change;
         rejected(InputBinding<fixture::Unstable>{}.prepare(HttpMethod::POST, "/stable"),

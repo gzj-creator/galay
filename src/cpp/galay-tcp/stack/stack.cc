@@ -540,6 +540,17 @@ uint32_t TcpStack::effective_send_window(const Control& connection) const noexce
     return window;
 }
 
+uint32_t TcpStack::new_send_credit(const Control& connection) const noexcept {
+    // SACK 释放拥塞窗口额度，接收窗口的左边界仍由累计 ACK 决定。
+    const uint32_t outstanding = connection.send_next - connection.send_unacknowledged;
+    const uint32_t pipe = compute_pipe(connection);
+    const uint32_t window = effective_send_window(connection);
+    if (outstanding >= connection.send_window || pipe >= window) {
+        return 0;
+    }
+    return std::min(connection.send_window - outstanding, window - pipe);
+}
+
 void TcpStack::update_rtt(Control& connection, uint64_t elapsed) {
     const auto sample = static_cast<uint32_t>(std::clamp<uint64_t>(elapsed, 1, kMaxRto));
     if (!connection.smoothed_rtt) {
@@ -970,6 +981,8 @@ void TcpStack::schedule_tx_work(Control& connection) noexcept {
         connection.pto_at = kNoDeadline;
         return;
     }
+    // 开窗 ACK 可能在探测定时器到期后、drain 前到达。
+    connection.pending_persist_probe = false;
     if (connection.persist_at != kNoDeadline) {
         connection.persist_at = kNoDeadline;
         connection.persist_probes = 0;
@@ -985,7 +998,7 @@ void TcpStack::schedule_tx_work(Control& connection) noexcept {
         return;
     }
     if (can_send(connection.state) && connection.lost_bytes == 0 &&
-        (!connection.pending.empty() || connection.shutdown) && compute_pipe(connection) < window) {
+        (!connection.pending.empty() || connection.shutdown) && new_send_credit(connection) > 0) {
         enqueue_tx_ready(connection);
     }
 }

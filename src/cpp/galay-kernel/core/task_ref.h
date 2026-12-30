@@ -67,6 +67,7 @@ inline bool begin_attach_task_waiter(std::atomic<TaskCompletionStatus>& completi
 struct TaskCompletionWaiter
 {
     std::coroutine_handle<> (*on_complete)(TaskCompletionWaiter* self) noexcept = nullptr;
+    uintptr_t root_id = 0;  ///< 结构化等待启动前保存，仅作身份比较，when_any 的父任务可能提前完成。
 };
 
 /**
@@ -417,6 +418,7 @@ struct alignas(::galay::utils::kCacheLineSize) TaskState
 {
     static constexpr size_t kInlineResultBytes = 32;
     enum class ResultStorageKind : uint8_t { Empty, Inline, Heap, DirectCaller };
+    enum class ContinuationKind : uint8_t { kIndependent, kScheduled, kSymmetric };
 
     template <typename Promise>
     explicit TaskState(std::coroutine_handle<Promise> handle) noexcept
@@ -448,6 +450,20 @@ struct alignas(::galay::utils::kCacheLineSize) TaskState
     bool is_done(std::memory_order order = std::memory_order_acquire) const noexcept
     {
         return m_completion_status.load(order) == detail::TaskCompletionStatus::kDone;
+    }
+
+    /** 仅在当前运行任务上调用。直接 co_await 的父任务在子任务运行期间保持挂起；
+     *  独立任务的 m_next 可能由 JoinHandle 并发写入，必须在该边界停止。 */
+    uintptr_t await_root_id() const noexcept
+    {
+        auto* task = this;
+        while (task->m_continuation_kind != ContinuationKind::kIndependent) {
+            task = task->m_next.state();
+        }
+        if (task->m_completion_waiter != nullptr) {
+            return task->m_completion_waiter->root_id;
+        }
+        return reinterpret_cast<uintptr_t>(task);
     }
 
     /** @brief 返回当前任务结果的存储形态。 */
@@ -531,7 +547,7 @@ struct alignas(::galay::utils::kCacheLineSize) TaskState
     std::atomic<bool> m_result_consumed{false};  ///< 任务结果是否已被 join/await 消费
     ResultStorageKind m_result_kind = ResultStorageKind::Empty;  ///< 当前结果存储形态
     std::optional<detail::TaskResultError> m_result_error;  ///< 任务错误
-    bool m_symmetric_continuation = false;  ///< 是否允许在 final_suspend 直接对称转移回父任务
+    ContinuationKind m_continuation_kind = ContinuationKind::kIndependent;
     bool m_has_caller_slot = false;  ///< m_result_storage 前 8 字节是否暂存了父 awaiter 直写槽
     uint32_t m_context_owner_epoch = 0;  ///< 协程局部上下文宿主代次标签（供守卫免引用计数校验 ABA）
     /**

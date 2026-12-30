@@ -1,5 +1,6 @@
 #include "check.h"
 #include <galay/cpp/galay-net/common/binary.h>
+#include <galay/cpp/galay-net/common/checksum.h>
 #include <galay/cpp/galay-arp/protocol/arp.h>
 #include <galay/cpp/galay-net/protocol/icmp.h>
 
@@ -39,5 +40,33 @@ int main() {
     icmp[10] = std::byte{0xba};
     const auto bad_checksum = net::parse_icmp_echo(icmp);
     CHECK(!bad_checksum && bad_checksum.error().code() == net::ParseErrorCode::kBadChecksum);
+
+    std::array<std::byte, 40> unreachable{};
+    unreachable[0] = std::byte{3};
+    auto quoted = std::span{unreachable}.subspan(net::IcmpDestUnreachable::kHeaderLength);
+    const auto parse_quote = [&](size_t length) {
+        auto message = std::span{unreachable}.first(net::IcmpDestUnreachable::kHeaderLength + length);
+        net::write_be16(message, 2, 0);
+        net::write_be16(message, 2, net::internet_checksum(message));
+        return net::parse_icmp_dest_unreachable(message);
+    };
+    CHECK(!parse_quote(0));
+    CHECK(net::write_ipv4_header(quoted, 1500, {}, false) == 20);
+    CHECK(!parse_quote(19) && !parse_quote(27));
+    CHECK(parse_quote(28));
+    quoted[0] = std::byte{0x46};
+    net::write_be16(quoted, 10, 0);
+    net::write_be16(quoted, 10, net::internet_checksum(quoted.first(24)));
+    CHECK(!parse_quote(23) && !parse_quote(31));
+    const auto with_options = parse_quote(32);
+    CHECK(with_options && with_options->quoted.data() == quoted.data() && with_options->quoted.size() == 32);
+    net::write_be16(quoted, 2, 23);
+    CHECK(!parse_quote(32));
+    CHECK(net::write_ipv4_header(quoted, 23, {}, false) == 20);
+    CHECK(!parse_quote(22) && parse_quote(23));
+    quoted[0] = std::byte{0x44};
+    CHECK(!parse_quote(23));
+    quoted[0] = std::byte{0x65};
+    CHECK(!parse_quote(23));
     return 0;
 }

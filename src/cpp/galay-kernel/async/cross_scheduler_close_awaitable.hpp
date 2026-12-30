@@ -1,16 +1,14 @@
 #ifndef GALAY_KERNEL_CROSS_SCHEDULER_CLOSE_AWAITABLE_HPP
 #define GALAY_KERNEL_CROSS_SCHEDULER_CLOSE_AWAITABLE_HPP
 
-#include "async_waiter.h"
 #include "../common/error.h"
 #include "../core/io_scheduler.hpp"
 #include "../core/task.h"
 #include "../core/timeout.hpp"
+#include <atomic>
 #include <cerrno>
 #include <coroutine>
 #include <expected>
-#include <memory>
-#include <new>
 #include <optional>
 #include <utility>
 
@@ -19,26 +17,21 @@ namespace galay::kernel::detail
 
 template<typename ClientT>
 class CrossSchedulerCloseAwaitable
-    : public galay::kernel::TimeoutMethods<CrossSchedulerCloseAwaitable<ClientT>>
+    : public TimeoutMethods<CrossSchedulerCloseAwaitable<ClientT>>
 {
 public:
-    using CloseResult = std::expected<void, galay::kernel::IOError>;
+    using CloseResult = std::expected<void, IOError>;
 
-    explicit CrossSchedulerCloseAwaitable(ClientT* client) noexcept
-        : m_client(client)
-    {
-    }
+    explicit CrossSchedulerCloseAwaitable(ClientT* client) noexcept : m_client(client) {}
 
     CrossSchedulerCloseAwaitable(const CrossSchedulerCloseAwaitable&) = delete;
     CrossSchedulerCloseAwaitable& operator=(const CrossSchedulerCloseAwaitable&) = delete;
 
+    // Only an unsubmitted close can move. The wake gate is armed at suspension.
     CrossSchedulerCloseAwaitable(CrossSchedulerCloseAwaitable&& other) noexcept
         : m_client(std::exchange(other.m_client, nullptr))
-        , m_waiter(std::move(other.m_waiter))
-        , m_waitable(std::move(other.m_waitable))
-        , m_timeout_timer(std::move(other.m_timeout_timer))
+        , m_timer(std::move(other.m_timer))
         , m_result(std::move(other.m_result))
-        , m_timed_out(std::exchange(other.m_timed_out, false))
     {
     }
 
@@ -46,164 +39,131 @@ public:
     {
         if (this != &other) {
             m_client = std::exchange(other.m_client, nullptr);
-            m_waiter = std::move(other.m_waiter);
-            m_waitable = std::move(other.m_waitable);
-            m_timeout_timer = std::move(other.m_timeout_timer);
+            m_timer = std::move(other.m_timer);
             m_result = std::move(other.m_result);
-            m_timed_out = std::exchange(other.m_timed_out, false);
         }
         return *this;
     }
 
-    ~CrossSchedulerCloseAwaitable() noexcept = default;
-
-    bool await_ready() const noexcept { return m_timed_out; }
+    bool await_ready() const noexcept { return !m_result; }
 
     template<typename Promise>
     bool await_suspend(std::coroutine_handle<Promise> handle) noexcept
     {
-        if (m_timed_out) {
-            m_timeout_timer.reset();
-            m_result = std::unexpected(galay::kernel::IOError(galay::kernel::kTimeout, 0));
+        if (!m_result) {
             return false;
         }
         if (m_client == nullptr) {
-            complete_timeout_timer();
-            m_result = std::unexpected(galay::kernel::IOError(galay::kernel::kClosed, 0));
+            m_result = std::unexpected(IOError(kClosed, 0));
             return false;
         }
-
-        galay::kernel::IOScheduler* owner = m_client->resolve_owner_scheduler();
-        auto* cur = galay::kernel::detail::current_scheduler();
-        if (owner != nullptr &&
-            cur == static_cast<const galay::kernel::Scheduler*>(owner)) {
+        // Resolving the owner reads the same socket that close_on_owner releases.
+        if (m_client->m_close_pending.test_and_set(std::memory_order_acquire)) {
+            m_result = std::unexpected(IOError(kNotReady, EALREADY));
+            return false;
+        }
+        m_owns_close = true;
+        auto* owner = m_client->resolve_owner_scheduler();
+        auto* current = current_scheduler();
+        if (owner == nullptr && current != nullptr && current->type() == kIOScheduler) {
+            owner = static_cast<IOScheduler*>(current);
+        }
+        if (owner == nullptr || current == static_cast<Scheduler*>(owner)) {
             m_result = m_client->close_on_owner(owner);
-            complete_timeout_timer();
-            return false;
-        }
-        if (owner == nullptr) {
-            if (cur != nullptr && cur->type() == galay::kernel::kIOScheduler) {
-                m_result = m_client->close_on_owner(
-                    static_cast<galay::kernel::IOScheduler*>(cur));
-            } else {
-                m_result = m_client->close_on_owner(nullptr);
-            }
-            complete_timeout_timer();
             return false;
         }
 
-        m_waiter = create_waiter();
-        if (m_waiter == nullptr) {
-            m_result = std::unexpected(
-                galay::kernel::IOError(galay::kernel::kOutOfMemory, ENOMEM));
-            complete_timeout_timer();
-            return false;
+        // The calling scheduler only publishes work. It must never move a
+        // socket or clear a buffer borrowed by an owner-side callback.
+        const bool timed = static_cast<bool>(m_timer);
+        if (!timed) {
+            m_gate.emplace(Waker(handle));
         }
-
-        using Payload = typename ClientT::DetachedClosePayload;
-        auto payload = std::shared_ptr<Payload>(
-            new (std::nothrow) Payload(m_client->detach_close_payload()));
-        if (payload == nullptr) {
-            m_waiter.reset();
-            m_result = std::unexpected(
-                galay::kernel::IOError(galay::kernel::kOutOfMemory, ENOMEM));
-            complete_timeout_timer();
-            return false;
-        }
-
-        auto task = run_close_on_owner(payload, owner, m_waiter);
+        auto task = run_close_on_owner(Submission(this, Waker(handle)), owner);
         if (!task.is_valid()) {
-            m_client->restore_close_payload(std::move(*payload));
-            m_waiter.reset();
-            m_result = std::unexpected(
-                galay::kernel::IOError(galay::kernel::kOutOfMemory, ENOMEM));
-            complete_timeout_timer();
+            m_gate.reset();
+            m_result = std::unexpected(IOError(kOutOfMemory, ENOMEM));
             return false;
         }
-
-        auto ref = galay::kernel::detail::TaskAccess::detach_task(std::move(task));
+        auto ref = TaskAccess::detach_task(std::move(task));
         ref.state()->m_scheduler = owner;
         if (!owner->schedule_resume(std::move(ref))) {
-            m_client->restore_close_payload(std::move(*payload));
-            m_waiter.reset();
-            m_result = std::unexpected(
-                galay::kernel::IOError(galay::kernel::kClosed, ESHUTDOWN));
-            complete_timeout_timer();
+            m_gate.reset();
+            m_result = std::unexpected(IOError(kClosed, ESHUTDOWN));
             return false;
         }
-
-        m_client = nullptr;
-        m_waitable.emplace(m_waiter->wait());
-        if (m_timeout_timer != nullptr) {
-            m_waitable->bind_timeout_timer(m_timeout_timer);
-            m_timeout_timer.reset();
-        }
-        return m_waitable->await_suspend(handle);
+        // WithTimeout arms its own wake gate after adding the timer.
+        return timed || m_gate->arm();
     }
 
     CloseResult await_resume() noexcept
     {
-        m_timeout_timer.reset();
-        if (m_timed_out) {
-            return std::unexpected(galay::kernel::IOError(galay::kernel::kTimeout, 0));
-        }
-        if (m_waitable.has_value()) {
-            auto outer = m_waitable->await_resume();
-            if (!outer.has_value()) {
-                return std::unexpected(outer.error());
-            }
-            return std::move(*outer);
-        }
+        release_close();
         return std::move(m_result);
     }
 
-    void bind_timeout_timer(const galay::kernel::TimeoutTimer::ptr& timer) noexcept
-    {
-        m_timeout_timer = timer;
-    }
+    void bind_timeout_timer(const TimeoutTimer::ptr& timer) noexcept { m_timer = timer; }
 
-    void mark_timeout() noexcept
+    void mark_timeout() noexcept { m_result = std::unexpected(IOError(kTimeout, 0)); }
+
+private:
+    void release_close() noexcept
     {
-        m_timed_out = true;
-        m_timeout_timer.reset();
-        if (m_waitable.has_value()) {
-            m_waitable->mark_timeout();
+        if (std::exchange(m_owns_close, false)) {
+            m_client->m_close_pending.clear(std::memory_order_release);
         }
     }
 
-private:
-    using Waiter = galay::kernel::AsyncWaiter<CloseResult>;
-    using Waitable = galay::kernel::AsyncWaiterAwaitable<CloseResult>;
-
-    static std::shared_ptr<Waiter> create_waiter() noexcept
+    struct Submission
     {
-        return std::shared_ptr<Waiter>(new (std::nothrow) Waiter());
-    }
+        Submission(CrossSchedulerCloseAwaitable* target, Waker pin) noexcept
+            : awaiting(target), caller(std::move(pin)), timer(target->m_timer) {}
 
-    static galay::kernel::Task<void> run_close_on_owner(
-        std::shared_ptr<typename ClientT::DetachedClosePayload> detached_payload,
-        galay::kernel::IOScheduler* target,
-        std::shared_ptr<Waiter> waiter)
+        Submission(Submission&& other) noexcept
+            : awaiting(std::exchange(other.awaiting, nullptr))
+            , caller(std::move(other.caller))
+            , timer(std::move(other.timer)) {}
+
+        // An accepted task dropped during shutdown must also release its caller.
+        ~Submission() { complete(nullptr); }
+
+        void complete(IOScheduler* owner) noexcept
+        {
+            auto* target = std::exchange(awaiting, nullptr);
+            // A timed-out caller can already have destroyed or reused its client.
+            // Claim completion before dereferencing either borrowed pointer.
+            if (target == nullptr || (timer && !timer->try_complete_operation())) {
+                return;
+            }
+            if (owner == nullptr) {
+                target->m_result = std::unexpected(IOError(kClosed, ESHUTDOWN));
+            } else {
+                target->m_result = target->m_client->close_on_owner(owner);
+            }
+            // A stopped caller may never resume to release the claim.
+            target->release_close();
+            auto& wake = timer ? timer->completion_waker() : *target->m_gate;
+            if (!wake.request_wake()) {
+                // The caller's scheduler has already cleared its registration.
+            }
+        }
+
+        CrossSchedulerCloseAwaitable* awaiting;
+        Waker caller; // Pins the suspended frame while the owner accesses it.
+        TimeoutTimer::ptr timer;
+    };
+
+    static Task<void> run_close_on_owner(Submission submission, IOScheduler* owner)
     {
-        auto res = ClientT::close_detached_on_owner(*detached_payload, target);
-        (void)waiter->notify(std::move(res));
+        submission.complete(owner);
         co_return;
     }
 
-    void complete_timeout_timer() noexcept
-    {
-        if (m_timeout_timer != nullptr) {
-            (void)m_timeout_timer->try_complete_operation();
-            m_timeout_timer.reset();
-        }
-    }
-
-    ClientT* m_client = nullptr;
-    std::shared_ptr<Waiter> m_waiter;
-    std::optional<Waitable> m_waitable;
-    galay::kernel::TimeoutTimer::ptr m_timeout_timer{};
+    ClientT* m_client;
+    bool m_owns_close = false;
+    TimeoutTimer::ptr m_timer;
+    std::optional<DeferredWaker> m_gate;
     CloseResult m_result{};
-    bool m_timed_out = false;
 };
 
 } // namespace galay::kernel::detail

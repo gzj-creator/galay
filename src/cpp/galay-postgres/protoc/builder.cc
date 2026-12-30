@@ -9,11 +9,6 @@ namespace galay::postgres::protocol
 namespace
 {
 
-bool produces_ready_for_query(PostgresCommandKind kind) noexcept
-{
-    return kind == PostgresCommandKind::Query || kind == PostgresCommandKind::Sync;
-}
-
 bool ascii_starts_with_ci(std::string_view text, std::string_view prefix) noexcept
 {
     if (text.size() < prefix.size()) {
@@ -321,7 +316,7 @@ PostgresCommandBuilder& PostgresCommandBuilder::commit_appended_slice(
         .encoded = Slice{offset, length},
         .kind = kind,
     });
-    if (produces_ready_for_query(kind)) {
+    if (detail::produces_ready_for_query(kind)) {
         ++m_expected_ready;
     }
     m_views_dirty = true;
@@ -339,17 +334,13 @@ void PostgresCommandBuilder::append_invalid(PostgresCommandKind kind)
 
 bool PostgresCommandBuilder::has_invalid_command() const noexcept
 {
+    detail::BatchBoundary boundary;
     for (const auto& command : m_commands) {
-        if (command.encoded.length == 0) {
+        if (command.encoded.length == 0 || !boundary.accept(command.kind)) {
             return true;
         }
     }
-    if (!m_commands.empty() &&
-        m_commands.back().kind != PostgresCommandKind::Query &&
-        m_commands.back().kind != PostgresCommandKind::Sync) {
-        return true;
-    }
-    return false;
+    return boundary.needs_sync;
 }
 
 void PostgresCommandBuilder::rebuild_views_if_needed() const

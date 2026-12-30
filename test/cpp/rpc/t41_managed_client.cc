@@ -29,9 +29,12 @@ public:
 
     Task<void> echo(RpcContext& ctx)
     {
+        echo_calls.fetch_add(1, std::memory_order_relaxed);
         ctx.set_payload(ctx.request().payload_view());
         co_return;
     }
+
+    std::atomic<int> echo_calls{0};
 
     Task<void> slow_echo(RpcContext& ctx)
     {
@@ -106,6 +109,59 @@ Task<bool> check_last_reply()
               peer_result && *peer_result && closed && *closed;
 }
 
+Task<bool> read_then_close(galay::async::AsyncTcpSocket listener)
+{
+    Host peer;
+    auto accepted = co_await listener.accept(&peer);
+    if (!accepted) co_return false;
+    RpcConn conn(*accepted);
+    auto reader = conn.get_reader();
+    RpcRequest request;
+    const auto read = co_await reader.get_request(request);
+    const auto closed = co_await conn.close();
+    const auto stopped = co_await listener.close();
+    co_return read && *read && closed && stopped;
+}
+
+Task<bool> check_replay_policy(uint16_t backup_port, const ManagedService& backup)
+{
+    enum class Policy { Default, NonIdempotent, Idempotent };
+    for (auto policy : {Policy::Default, Policy::NonIdempotent, Policy::Idempotent}) {
+        auto server = test::reserve_loopback_port();
+        if (!server || !server->socket.option().handle_non_block() || !server->socket.listen(1)) {
+            co_return false;
+        }
+        auto rt = RuntimeHandle::current();
+        if (!rt) co_return false;
+        auto peer = rt->spawn_io(read_then_close(std::move(server->socket)));
+        if (!peer) co_return false;
+        RpcStaticDiscovery discovery;
+        discovery.set("ManagedService", {
+            RpcEndpoint{"127.0.0.1", server->port},
+            RpcEndpoint{"127.0.0.1", backup_port},
+        });
+        RpcManagedClientConfig config;
+        RpcCallOptions options;
+        if (policy != Policy::Default) {
+            config.retry.max_attempts = 2;
+            config.retry.retryable_errors = {RpcErrorCode::kConnectionClosed, RpcErrorCode::kUnavailable};
+            options.idempotent(policy == Policy::Idempotent);
+        }
+        RpcManagedClient client(discovery, config);
+        const int previous_calls = backup.echo_calls.load();
+        auto result = co_await client.call("ManagedService", "echo", "once", options);
+        auto received = co_await *peer;
+        auto closed = co_await client.close_async();
+        if (!received || !*received || !closed || !*closed) co_return false;
+        if (policy == Policy::Idempotent) {
+            if (!payload_equals(result, "once") || backup.echo_calls.load() != previous_calls + 1) co_return false;
+        } else if (!result || *result || backup.echo_calls.load() != previous_calls) {
+            co_return false;
+        }
+    }
+    co_return true;
+}
+
 Task<void> run_managed_checks(uint16_t port, uint16_t unavailable_port, TestState* state)
 {
     RpcStaticDiscovery discovery;
@@ -113,6 +169,15 @@ Task<void> run_managed_checks(uint16_t port, uint16_t unavailable_port, TestStat
         RpcEndpoint{"127.0.0.1", unavailable_port},
         RpcEndpoint{"127.0.0.1", port},
     });
+
+    RpcManagedClient failover(discovery);
+    auto recovered = co_await failover.call("ManagedService", "echo", "unsent");
+    auto closed = co_await failover.close_async();
+    if (!payload_equals(recovered, "unsent") || !closed || !*closed) {
+        fail(state, "managed client did not switch endpoints after a failed connect");
+        state->done.store(true, std::memory_order_release);
+        co_return;
+    }
 
     RpcManagedClientConfig config;
     config.pool.max_connections_per_endpoint = 1;
@@ -655,6 +720,13 @@ int main()
     }
     TestState state;
     const uint16_t port = server.bound_port();
+    const auto replay = runtime.block_on_io(check_replay_policy(port, service));
+    if (!replay || !*replay) {
+        runtime.stop();
+        server.stop();
+        std::cerr << "managed client ignored retry policy after peer received request and closed\n";
+        return 1;
+    }
 #ifdef USE_KQUEUE
     // macOS 上仅 bind 会让连接停在 SYN_SENT。用已建立连接的源端口模拟拒绝连接，
     // 既保留端口，又能让客户端收到 ECONNREFUSED 并切换到可用端点。

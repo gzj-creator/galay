@@ -44,6 +44,8 @@ struct SavedContextToken {
     SavedContextToken(const SavedContextToken&) = delete;
     SavedContextToken& operator=(const SavedContextToken&) = delete;
 
+    [[nodiscard]] bool saved_span_is(const SpanContext& context) const noexcept;
+
     void* saved_node{nullptr};                           ///< 协程上下文节点引用（from_coroutine 为 true 时有效）
     galay::kernel::TaskState* owner_task{nullptr};       ///< 压栈时的宿主协程指针（仅在与 current_task_state() 相等且代次一致时恢复）
     std::string previous_tracestate;                     ///< 普通线程模式保存的 tracestate

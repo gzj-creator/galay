@@ -267,6 +267,17 @@ void test_upgrade_key_must_decode_to16_bytes()
     check(custom_proto_res.success &&
               custom_proto_res.response.header().header_pairs().get_value("Sec-WebSocket-Protocol") == "chat",
           "custom subprotocol selector should pick matching candidate");
+    for (const auto* choice : {"unknown", "chat, json", "CHAT"}) {
+        auto invalid = WsUpgrade::handle_upgrade(
+            multi_proto, [choice](std::span<const std::string_view>) { return std::string(choice); });
+        check(!invalid.success, "selector must return a single offered subprotocol");
+    }
+    for (const auto* offer : {"chat, chat", "bad token", "chat,", "chat,,json"}) {
+        auto malformed = parse_upgrade_request("dGhlIHNhbXBsZSBub25jZQ==");
+        check(malformed.header().header_pairs().add_header_pair("Sec-WebSocket-Protocol", offer) == kNoError,
+              "subprotocol header setup failed");
+        check(!WsUpgrade::handle_upgrade(malformed).success, "malformed subprotocol list accepted");
+    }
 }
 
 void test_unaligned_mask_round_trip()
@@ -318,6 +329,51 @@ void send_all_fd(int fd, const std::string& data)
     }
 }
 
+galay::kernel::Task<bool> check_heartbeat_timeout(int fd)
+{
+    AsyncTcpSocket sock(::GHandle{.fd = fd});
+    if (!sock.option().handle_non_block()) {
+        auto closed = co_await sock.close();
+        if (!closed) {
+            std::cerr << "[T7] sock close failed: " << closed.error().message() << "\n";
+        }
+        co_return false;
+    }
+    WsConn conn(std::move(sock), true);
+    WsHeartbeatConfig hb;
+    hb.ping_interval = std::chrono::milliseconds(40);
+    hb.pong_timeout = std::chrono::milliseconds(60);
+    hb.auto_reply_pong = true;
+    hb.close_on_timeout = true;
+    hb.ping_payload = "hb";
+
+    std::string msg;
+    WsOpcode op = WsOpcode::Close;
+
+    auto r1 = co_await conn.read_message_with_heartbeat(msg, op, hb);
+    if (!r1 || !*r1 || !**r1 || op != WsOpcode::Text || msg != "after-ping") {
+        auto closed = co_await conn.close();
+        if (!closed) {
+            std::cerr << "[T7] conn close failed: " << closed.error().message() << "\n";
+        }
+        co_return false;
+    }
+
+    auto r2 = co_await conn.read_message_with_heartbeat(msg, op, hb);
+    if (!r2 || !*r2 || !**r2 || op != WsOpcode::Text || msg != "kept-alive") {
+        auto closed = co_await conn.close();
+        if (!closed) {
+            std::cerr << "[T7] conn close failed: " << closed.error().message() << "\n";
+        }
+        co_return false;
+    }
+
+    auto r3 = co_await conn.read_message_with_heartbeat(msg, op, hb);
+    const bool timed_out = r3.has_value() && !r3->has_value() && r3->error().code() == kWsTimeout;
+    auto closed = co_await conn.close();
+    co_return timed_out && closed.has_value();
+}
+
 void test_heartbeat_ping_pong_and_timeout()
 {
     int fds[2]{-1, -1};
@@ -346,13 +402,14 @@ void test_heartbeat_ping_pong_and_timeout()
         send_all_fd(fds[1], encode_masked_frame(WsOpcode::Pong, "hb"));
         send_all_fd(fds[1], encode_masked_frame(WsOpcode::Text, "kept-alive"));
 
-        // Scenario C: stay silent so server emits Ping("hb") and then Close(GoingAway) on pong timeout.
+        // Scenario C: a stale Pong must not acknowledge the current Ping.
         WsFrame ping2;
         if (!read_unmasked_frame(fds[1], pending, ping2) ||
             ping2.header.opcode != WsOpcode::Ping ||
             ping2.payload != "hb") {
             return;
         }
+        send_all_fd(fds[1], encode_masked_frame(WsOpcode::Pong, "old"));
         WsFrame close_frame;
         if (!read_unmasked_frame(fds[1], pending, close_frame) ||
             close_frame.header.opcode != WsOpcode::Close) {
@@ -367,50 +424,7 @@ void test_heartbeat_ping_pong_and_timeout()
         .build();
     check(runtime.start().has_value(), "ws heartbeat runtime start failed");
 
-    auto hb_coro_fn = [&]() -> galay::kernel::Task<bool> {
-        AsyncTcpSocket sock(::GHandle{.fd = fds[0]});
-        if (!sock.option().handle_non_block()) {
-            auto closed = co_await sock.close();
-            if (!closed) {
-                std::cerr << "[T7] sock close failed: " << closed.error().message() << "\n";
-            }
-            co_return false;
-        }
-        WsConn conn(std::move(sock), true);
-        WsHeartbeatConfig hb;
-        hb.ping_interval = std::chrono::milliseconds(40);
-        hb.pong_timeout = std::chrono::milliseconds(60);
-        hb.auto_reply_pong = true;
-        hb.close_on_timeout = true;
-        hb.ping_payload = "hb";
-
-        std::string msg;
-        WsOpcode op = WsOpcode::Close;
-
-        auto r1 = co_await conn.read_message_with_heartbeat(msg, op, hb);
-        if (!r1 || !*r1 || !**r1 || op != WsOpcode::Text || msg != "after-ping") {
-            auto closed = co_await conn.close();
-            if (!closed) {
-                std::cerr << "[T7] conn close failed: " << closed.error().message() << "\n";
-            }
-            co_return false;
-        }
-
-        auto r2 = co_await conn.read_message_with_heartbeat(msg, op, hb);
-        if (!r2 || !*r2 || !**r2 || op != WsOpcode::Text || msg != "kept-alive") {
-            auto closed = co_await conn.close();
-            if (!closed) {
-                std::cerr << "[T7] conn close failed: " << closed.error().message() << "\n";
-            }
-            co_return false;
-        }
-
-        auto r3 = co_await conn.read_message_with_heartbeat(msg, op, hb);
-        const bool timed_out = r3.has_value() && !r3->has_value() && r3->error().code() == kWsTimeout;
-        auto closed = co_await conn.close();
-        co_return timed_out && closed.has_value();
-    };
-    auto join = runtime.spawn_io(hb_coro_fn());
+    auto join = runtime.spawn_io(check_heartbeat_timeout(fds[0]));
 
     bool server_ok = false;
     if (join) {
@@ -454,6 +468,162 @@ std::string encode_unmasked_frame(WsOpcode opcode, std::string payload, bool fin
     std::string encoded;
     WsFrameParser::encode_into(encoded, frame, false);
     return encoded;
+}
+
+galay::kernel::Task<void> send_connection_frames(
+    WsConn* conn_ptr,
+    std::string prefix,
+    int frames,
+    galay::kernel::AsyncWaiter<bool>* done)
+{
+    auto writer = conn_ptr->get_writer(WsWriterSetting::by_server());
+    for (int i = 0; i < frames; ++i) {
+        auto sent = co_await writer.send_text(prefix + std::to_string(i));
+        if (!sent || !*sent) {
+            check(done->notify(false), "writer_done notify(false) failed");
+            co_return;
+        }
+    }
+    check(done->notify(true), "writer_done notify(true) failed");
+    co_return;
+}
+
+galay::kernel::Task<bool> check_connection_writes(
+    galay::kernel::Runtime* rt_ptr,
+    int client_fd,
+    std::string large_prefix,
+    int user_frames)
+{
+    AsyncTcpSocket sock(::GHandle{.fd = client_fd});
+    if (!sock.option().handle_non_block()) {
+        auto closed = co_await sock.close();
+        if (!closed) {
+            std::cerr << "[T7] sock close failed: " << closed.error().message() << "\n";
+        }
+        co_return false;
+    }
+    WsConn conn(std::move(sock), true);
+    WsHeartbeatConfig hb;
+    hb.ping_interval = std::chrono::milliseconds(35);
+    hb.pong_timeout = std::chrono::milliseconds(200);
+    hb.auto_reply_pong = true;
+    hb.close_on_timeout = true;
+    hb.ping_payload = "hb-frag";
+
+    std::string msg1;
+    WsOpcode op1 = WsOpcode::Close;
+    auto r1 = co_await conn.read_message_with_heartbeat(msg1, op1, hb);
+    if (!r1 || !*r1 || !**r1 || op1 != WsOpcode::Text || msg1 != "frag-middle-end") {
+        auto closed = co_await conn.close();
+        if (!closed) {
+            std::cerr << "[T7] conn close failed: " << closed.error().message() << "\n";
+        }
+        co_return false;
+    }
+
+    // Spawn concurrent user writer on the same connection while read_message_with_heartbeat auto-replies Pong
+    galay::kernel::AsyncWaiter<bool> writer_done;
+    auto* sched = rt_ptr->get_io_scheduler(0);
+    if (sched == nullptr) {
+        auto closed = co_await conn.close();
+        if (!closed) {
+            std::cerr << "[T7] conn close failed: " << closed.error().message() << "\n";
+        }
+        co_return false;
+    }
+    const bool scheduled = galay::kernel::schedule_task(
+        sched,
+        send_connection_frames(&conn, std::move(large_prefix), user_frames, &writer_done));
+    if (!scheduled) {
+        auto closed = co_await conn.close();
+        if (!closed) {
+            std::cerr << "[T7] conn close failed: " << closed.error().message() << "\n";
+        }
+        co_return false;
+    }
+
+    std::string msg2;
+    WsOpcode op2 = WsOpcode::Close;
+    auto r2 = co_await conn.read_message_with_heartbeat(msg2, op2, hb);
+    auto joined_writer = co_await writer_done.wait();
+    const bool writer_ok = joined_writer.has_value() && *joined_writer;
+    auto closed = co_await conn.close();
+    co_return closed.has_value() && writer_ok &&
+              r2.has_value() && r2->has_value() && **r2 &&
+              op2 == WsOpcode::Text && msg2 == "all-pings-sent";
+}
+
+galay::kernel::Task<void> send_session_frames(
+    WsSession* session_ptr,
+    int frames,
+    galay::kernel::AsyncWaiter<bool>* done)
+{
+    for (int i = 0; i < frames; ++i) {
+        auto res = co_await session_ptr->send_text("cli-" + std::to_string(i));
+        if (!res || !*res) {
+            check(done->notify(false), "session writer_done notify(false) failed");
+            co_return;
+        }
+    }
+    check(done->notify(true), "session writer_done notify(true) failed");
+    co_return;
+}
+
+galay::kernel::Task<bool> check_session_writes(
+    galay::kernel::Runtime* rt_ptr,
+    int client_fd,
+    int session_frames)
+{
+    AsyncTcpSocket sock(::GHandle{.fd = client_fd});
+    if (!sock.option().handle_non_block()) {
+        auto closed = co_await sock.close();
+        if (!closed) {
+            std::cerr << "[T7] sock close failed: " << closed.error().message() << "\n";
+        }
+        co_return false;
+    }
+    auto parsed_url = WsUrl::parse("ws://127.0.0.1/chat");
+    if (!parsed_url.has_value()) {
+        auto closed = co_await sock.close();
+        if (!closed) {
+            std::cerr << "[T7] sock close failed: " << closed.error().message() << "\n";
+        }
+        co_return false;
+    }
+    WsSession session(sock, *parsed_url, WsWriterSetting::by_client());
+    WsHeartbeatConfig hb;
+    hb.ping_interval = std::chrono::milliseconds(80);
+    hb.pong_timeout = std::chrono::milliseconds(200);
+    hb.auto_reply_pong = true;
+
+    galay::kernel::AsyncWaiter<bool> writer_done;
+    auto* sched = rt_ptr->get_io_scheduler(0);
+    if (sched == nullptr) {
+        auto closed = co_await sock.close();
+        if (!closed) {
+            std::cerr << "[T7] sock close failed: " << closed.error().message() << "\n";
+        }
+        co_return false;
+    }
+    const bool scheduled = galay::kernel::schedule_task(
+        sched,
+        send_session_frames(&session, session_frames, &writer_done));
+    if (!scheduled) {
+        auto closed = co_await sock.close();
+        if (!closed) {
+            std::cerr << "[T7] sock close failed: " << closed.error().message() << "\n";
+        }
+        co_return false;
+    }
+
+    std::string msg;
+    WsOpcode op = WsOpcode::Close;
+    auto r = co_await session.read_message_with_heartbeat(msg, op, hb);
+    auto joined_send = co_await writer_done.wait();
+    const bool writer_ok = joined_send.has_value() && *joined_send;
+    auto closed = co_await sock.close();
+    co_return closed.has_value() && writer_ok &&
+              r.has_value() && *r && op == WsOpcode::Binary && msg == "bin-tail";
 }
 
 void test_heartbeat_fragmented_message_and_concurrent_writes()
@@ -534,82 +704,7 @@ void test_heartbeat_fragmented_message_and_concurrent_writes()
             .build();
         check(runtime.start().has_value(), "ws frag+concurrent runtime start failed");
 
-        auto join = runtime.spawn_io([](galay::kernel::Runtime* rt_ptr,
-                                        int client_fd,
-                                        std::string large_prefix,
-                                        int user_frames) -> galay::kernel::Task<bool> {
-            AsyncTcpSocket sock(::GHandle{.fd = client_fd});
-            if (!sock.option().handle_non_block()) {
-                auto closed = co_await sock.close();
-                if (!closed) {
-                    std::cerr << "[T7] sock close failed: " << closed.error().message() << "\n";
-                }
-                co_return false;
-            }
-            WsConn conn(std::move(sock), true);
-            WsHeartbeatConfig hb;
-            hb.ping_interval = std::chrono::milliseconds(35);
-            hb.pong_timeout = std::chrono::milliseconds(200);
-            hb.auto_reply_pong = true;
-            hb.close_on_timeout = true;
-            hb.ping_payload = "hb-frag";
-
-            std::string msg1;
-            WsOpcode op1 = WsOpcode::Close;
-            auto r1 = co_await conn.read_message_with_heartbeat(msg1, op1, hb);
-            if (!r1 || !*r1 || !**r1 || op1 != WsOpcode::Text || msg1 != "frag-middle-end") {
-                auto closed = co_await conn.close();
-                if (!closed) {
-                    std::cerr << "[T7] conn close failed: " << closed.error().message() << "\n";
-                }
-                co_return false;
-            }
-
-            // Spawn concurrent user writer on the same connection while read_message_with_heartbeat auto-replies Pong
-            galay::kernel::AsyncWaiter<bool> writer_done;
-            auto* sched = rt_ptr->get_io_scheduler(0);
-            if (sched == nullptr) {
-                auto closed = co_await conn.close();
-                if (!closed) {
-                    std::cerr << "[T7] conn close failed: " << closed.error().message() << "\n";
-                }
-                co_return false;
-            }
-            const bool scheduled = galay::kernel::schedule_task(
-                sched,
-                [](WsConn* conn_ptr,
-                   std::string prefix,
-                   int frames,
-                   galay::kernel::AsyncWaiter<bool>* done) -> galay::kernel::Task<void> {
-                    auto writer = conn_ptr->get_writer(WsWriterSetting::by_server());
-                    for (int i = 0; i < frames; ++i) {
-                        auto sent = co_await writer.send_text(prefix + std::to_string(i));
-                        if (!sent || !*sent) {
-                            check(done->notify(false), "writer_done notify(false) failed");
-                            co_return;
-                        }
-                    }
-                    check(done->notify(true), "writer_done notify(true) failed");
-                    co_return;
-                }(&conn, large_prefix, user_frames, &writer_done));
-            if (!scheduled) {
-                auto closed = co_await conn.close();
-                if (!closed) {
-                    std::cerr << "[T7] conn close failed: " << closed.error().message() << "\n";
-                }
-                co_return false;
-            }
-
-            std::string msg2;
-            WsOpcode op2 = WsOpcode::Close;
-            auto r2 = co_await conn.read_message_with_heartbeat(msg2, op2, hb);
-            auto joined_writer = co_await writer_done.wait();
-            const bool writer_ok = joined_writer.has_value() && *joined_writer;
-            auto closed = co_await conn.close();
-            co_return closed.has_value() && writer_ok &&
-                      r2.has_value() && r2->has_value() && **r2 &&
-                      op2 == WsOpcode::Text && msg2 == "all-pings-sent";
-        }(&runtime, fds[0], kLargePrefix, kUserFrames));
+        auto join = runtime.spawn_io(check_connection_writes(&runtime, fds[0], kLargePrefix, kUserFrames));
 
         bool server_ok = false;
         if (join) {
@@ -674,72 +769,7 @@ void test_heartbeat_fragmented_message_and_concurrent_writes()
             .build();
         check(runtime.start().has_value(), "ws session runtime start failed");
 
-        auto join = runtime.spawn_io([](galay::kernel::Runtime* rt_ptr,
-                                        int client_fd,
-                                        int session_frames) -> galay::kernel::Task<bool> {
-            AsyncTcpSocket sock(::GHandle{.fd = client_fd});
-            if (!sock.option().handle_non_block()) {
-                auto closed = co_await sock.close();
-                if (!closed) {
-                    std::cerr << "[T7] sock close failed: " << closed.error().message() << "\n";
-                }
-                co_return false;
-            }
-            auto parsed_url = WsUrl::parse("ws://127.0.0.1/chat");
-            if (!parsed_url.has_value()) {
-                auto closed = co_await sock.close();
-                if (!closed) {
-                    std::cerr << "[T7] sock close failed: " << closed.error().message() << "\n";
-                }
-                co_return false;
-            }
-            WsSession session(sock, *parsed_url, WsWriterSetting::by_client());
-            WsHeartbeatConfig hb;
-            hb.ping_interval = std::chrono::milliseconds(80);
-            hb.pong_timeout = std::chrono::milliseconds(200);
-            hb.auto_reply_pong = true;
-
-            galay::kernel::AsyncWaiter<bool> writer_done;
-            auto* sched = rt_ptr->get_io_scheduler(0);
-            if (sched == nullptr) {
-                auto closed = co_await sock.close();
-                if (!closed) {
-                    std::cerr << "[T7] sock close failed: " << closed.error().message() << "\n";
-                }
-                co_return false;
-            }
-            const bool scheduled = galay::kernel::schedule_task(
-                sched,
-                [](WsSession* session_ptr,
-                   int frames,
-                   galay::kernel::AsyncWaiter<bool>* done) -> galay::kernel::Task<void> {
-                    for (int i = 0; i < frames; ++i) {
-                        auto res = co_await session_ptr->send_text("cli-" + std::to_string(i));
-                        if (!res || !*res) {
-                            check(done->notify(false), "session writer_done notify(false) failed");
-                            co_return;
-                        }
-                    }
-                    check(done->notify(true), "session writer_done notify(true) failed");
-                    co_return;
-                }(&session, session_frames, &writer_done));
-            if (!scheduled) {
-                auto closed = co_await sock.close();
-                if (!closed) {
-                    std::cerr << "[T7] sock close failed: " << closed.error().message() << "\n";
-                }
-                co_return false;
-            }
-
-            std::string msg;
-            WsOpcode op = WsOpcode::Close;
-            auto r = co_await session.read_message_with_heartbeat(msg, op, hb);
-            auto joined_send = co_await writer_done.wait();
-            const bool writer_ok = joined_send.has_value() && *joined_send;
-            auto closed = co_await sock.close();
-            co_return closed.has_value() && writer_ok &&
-                      r.has_value() && *r && op == WsOpcode::Binary && msg == "bin-tail";
-        }(&runtime, fds[0], kSessionFrames));
+        auto join = runtime.spawn_io(check_session_writes(&runtime, fds[0], kSessionFrames));
 
         bool client_ok = false;
         if (join) {
@@ -753,6 +783,62 @@ void test_heartbeat_fragmented_message_and_concurrent_writes()
         check(client_ok, "WsSession concurrent send_text + read_message_with_heartbeat failed");
         check(server_peer_ok, "server peer did not observe intact masked Pongs and client Text frames");
     }
+}
+
+galay::kernel::Task<void> send_queued_message(
+    WsWriter* writer,
+    galay::kernel::AsyncWaiter<void>* queued,
+    galay::kernel::AsyncWaiter<bool>* done)
+{
+    auto b_op = writer->send_text("msg-B");
+    check(queued->notify(), "b_queued notify failed");
+    auto r = co_await std::move(b_op);
+    check(done->notify(r.has_value() && *r), "b_done notify failed");
+    co_return;
+}
+
+galay::kernel::Task<bool> check_writer_handoff(galay::kernel::Runtime* rt, int fd)
+{
+    AsyncTcpSocket sock(::GHandle{.fd = fd});
+    if (!sock.option().handle_non_block()) {
+        auto closed = co_await sock.close();
+        if (!closed) {
+            std::cerr << "[T7] handoff close failed: " << closed.error().message() << "\n";
+        }
+        co_return false;
+    }
+    auto write_mutex = std::make_shared<galay::kernel::AsyncMutex>();
+    WsWriter writer(WsWriterSetting::by_server(), sock, write_mutex);
+
+    // Hold write_mutex manually as A, queue B (deferred), then unlock A (handing lock to B before B runs)
+    // and immediately call writer.send_text("msg-C") BEFORE B resumes on the scheduler!
+    auto lock_a = co_await write_mutex->lock();
+    check(lock_a.has_value(), "manual lock_a failed");
+
+    galay::kernel::AsyncWaiter<void> b_queued;
+    galay::kernel::AsyncWaiter<bool> b_done;
+    auto* sched = rt->get_io_scheduler(0);
+    check(sched != nullptr, "handoff scheduler missing");
+    check(galay::kernel::schedule_task(
+              sched,
+              send_queued_message(&writer, &b_queued, &b_done)),
+          "schedule B failed");
+
+    auto waited_b = co_await b_queued.wait();
+    check(waited_b.has_value(), "b_queued wait failed");
+
+    // Unlock A: ownership transfers atomically to queued B (which has not resumed yet!),
+    // then C calls writer.send_text("msg-C") synchronously in the exact handoff window!
+    write_mutex->unlock();
+    auto c_op = writer.send_text("msg-C");
+    auto c_res = co_await std::move(c_op);
+    auto b_res = co_await b_done.wait();
+    auto a_tail = co_await writer.send_text("msg-tail");
+    auto closed = co_await sock.close();
+    co_return closed.has_value() &&
+              b_res.has_value() && *b_res &&
+              c_res.has_value() && *c_res &&
+              a_tail.has_value() && *a_tail;
 }
 
 void test_writer_lock_handoff_no_message_drop()
@@ -778,56 +864,7 @@ void test_writer_lock_handoff_no_message_drop()
         .build();
     check(runtime.start().has_value(), "lock handoff runtime start failed");
 
-    auto join = runtime.spawn_io([](galay::kernel::Runtime* rt, int fd) -> galay::kernel::Task<bool> {
-        AsyncTcpSocket sock(::GHandle{.fd = fd});
-        if (!sock.option().handle_non_block()) {
-            auto closed = co_await sock.close();
-            if (!closed) {
-                std::cerr << "[T7] handoff close failed: " << closed.error().message() << "\n";
-            }
-            co_return false;
-        }
-        auto write_mutex = std::make_shared<galay::kernel::AsyncMutex>();
-        WsWriter writer(WsWriterSetting::by_server(), sock, write_mutex);
-
-        // Hold write_mutex manually as A, queue B (deferred), then unlock A (handing lock to B before B runs)
-        // and immediately call writer.send_text("msg-C") BEFORE B resumes on the scheduler!
-        auto lock_a = co_await write_mutex->lock();
-        check(lock_a.has_value(), "manual lock_a failed");
-
-        galay::kernel::AsyncWaiter<void> b_queued;
-        galay::kernel::AsyncWaiter<bool> b_done;
-        auto* sched = rt->get_io_scheduler(0);
-        check(sched != nullptr, "handoff scheduler missing");
-        check(galay::kernel::schedule_task(
-                  sched,
-                  [](WsWriter* w,
-                     galay::kernel::AsyncWaiter<void>* queued,
-                     galay::kernel::AsyncWaiter<bool>* done) -> galay::kernel::Task<void> {
-                      auto b_op = w->send_text("msg-B");
-                      check(queued->notify(), "b_queued notify failed");
-                      auto r = co_await std::move(b_op);
-                      check(done->notify(r.has_value() && *r), "b_done notify failed");
-                      co_return;
-                  }(&writer, &b_queued, &b_done)),
-              "schedule B failed");
-
-        auto waited_b = co_await b_queued.wait();
-        check(waited_b.has_value(), "b_queued wait failed");
-
-        // Unlock A: ownership transfers atomically to queued B (which has not resumed yet!),
-        // then C calls writer.send_text("msg-C") synchronously in the exact handoff window!
-        write_mutex->unlock();
-        auto c_op = writer.send_text("msg-C");
-        auto c_res = co_await std::move(c_op);
-        auto b_res = co_await b_done.wait();
-        auto a_tail = co_await writer.send_text("msg-tail");
-        auto closed = co_await sock.close();
-        co_return closed.has_value() &&
-                  b_res.has_value() && *b_res &&
-                  c_res.has_value() && *c_res &&
-                  a_tail.has_value() && *a_tail;
-    }(&runtime, fds[0]));
+    auto join = runtime.spawn_io(check_writer_handoff(&runtime, fds[0]));
 
     bool ok = false;
     if (join) {
@@ -1039,6 +1076,31 @@ void test_echo_interleaved_ping_during_fragmentation()
     }
 }
 
+galay::kernel::Task<bool> read_after_reader_destruction(int fd)
+{
+    AsyncTcpSocket sock(::GHandle{.fd = fd});
+    if (!sock.option().handle_non_block()) {
+        auto closed = co_await sock.close();
+        if (!closed) {
+            std::cerr << "[T7] standalone close failed\n";
+        }
+        co_return false;
+    }
+    WsRingBuffer ring(1024);
+    std::string message;
+    WsOpcode opcode = WsOpcode::Close;
+    using ReadOp = decltype(std::declval<WsReader&>().get_message(message, opcode));
+    std::optional<ReadOp> op;
+    {
+        WsReader temp_reader(ring, WsReaderSetting(), sock, true);
+        op.emplace(temp_reader.get_message(message, opcode));
+    }
+    auto res = co_await std::move(*op);
+    auto closed = co_await sock.close();
+    co_return closed.has_value() && res.has_value() && *res &&
+              opcode == WsOpcode::Text && message == "temp-reader";
+}
+
 void test_multi_read_frame_limits_and_standalone_reader_lifetime()
 {
     WsReaderSetting limit_setting;
@@ -1129,30 +1191,7 @@ void test_multi_read_frame_limits_and_standalone_reader_lifetime()
             .build();
         check(runtime.start().has_value(), "standalone reader runtime start failed");
 
-        auto standalone_fn = [fd = fds[0]]() -> galay::kernel::Task<bool> {
-            AsyncTcpSocket sock(::GHandle{.fd = fd});
-            if (!sock.option().handle_non_block()) {
-                auto closed = co_await sock.close();
-                if (!closed) {
-                    std::cerr << "[T7] standalone close failed\n";
-                }
-                co_return false;
-            }
-            WsRingBuffer ring(1024);
-            std::string message;
-            WsOpcode opcode = WsOpcode::Close;
-            using ReadOp = decltype(std::declval<WsReader&>().get_message(message, opcode));
-            std::optional<ReadOp> op;
-            {
-                WsReader temp_reader(ring, WsReaderSetting(), sock, true);
-                op.emplace(temp_reader.get_message(message, opcode));
-            }
-            auto res = co_await std::move(*op);
-            auto closed = co_await sock.close();
-            co_return closed.has_value() && res.has_value() && *res &&
-                      opcode == WsOpcode::Text && message == "temp-reader";
-        };
-        auto join = runtime.spawn_io(standalone_fn());
+        auto join = runtime.spawn_io(read_after_reader_destruction(fds[0]));
 
         bool ok = false;
         if (join) {
@@ -1164,6 +1203,147 @@ void test_multi_read_frame_limits_and_standalone_reader_lifetime()
         ::close(fds[1]);
         check(ok, "standalone temporary WsReader awaitable failed");
     }
+}
+
+galay::kernel::Task<void> send_concurrent_messages(
+    WsWriter* writer,
+    galay::kernel::AsyncWaiter<bool>* done)
+{
+    for (int i = 0; i < 4; ++i) {
+        auto r = co_await writer->send_text("conc-B-" + std::to_string(i));
+        if (!r || !*r) {
+            check(done->notify(false), "notify failed");
+            co_return;
+        }
+    }
+    check(done->notify(true), "notify failed");
+    co_return;
+}
+
+galay::kernel::Task<bool> check_writer_lifecycle(
+    galay::kernel::Runtime& runtime,
+    int fd,
+    std::atomic<bool>& allow_peer_drain)
+{
+    AsyncTcpSocket sock(::GHandle{.fd = fd});
+    if (!sock.option().handle_non_block()) {
+        allow_peer_drain.store(true, std::memory_order_release);
+        auto closed = co_await sock.close();
+        if (!closed) {
+            std::cerr << "[T7] sock close failed\n";
+        }
+        co_return false;
+    }
+    auto parsed_url = WsUrl::parse("ws://127.0.0.1:8080/ws");
+    check(parsed_url.has_value(), "WsUrl::parse failed");
+
+    // A. Armed WsSessionUpgradeOperation move-assignment and destruction before m_flow UAF check
+    {
+        WsSession session(sock, *parsed_url, WsWriterSetting::by_client());
+        auto upgrader1 = session.upgrade();
+        auto upgrader2 = session.upgrade();
+        {
+            auto op1 = upgrader1();
+            // Simulate armed inner operation via timeout cancel (1ms timeout when peer has not replied)
+            auto r_timeout = co_await std::move(op1).timeout(std::chrono::milliseconds(5));
+            check(!r_timeout.has_value(), "upgrade without peer reply must time out");
+
+            // Also exercise move-assignment and unawaited destruction cleanly
+            auto op_a = upgrader1();
+            auto op_b = upgrader2();
+            op_a = std::move(op_b);
+        }
+        check(sock.controller()->m_sequence_owner[galay::kernel::IOController::READ] == nullptr &&
+                  sock.controller()->m_sequence_owner[galay::kernel::IOController::WRITE] == nullptr,
+              "WsSessionUpgradeOperation teardown must release IOController sequence owners");
+    }
+
+    // B. WsWriter with nullptr write_mutex must allocate its own mutex + clean up abandoned operations
+    WsWriter writer(WsWriterSetting::by_server(), sock, nullptr);
+    check(writer.m_write_mutex != nullptr, "WsWriter must always allocate non-null m_write_mutex");
+
+    {
+        auto unawaited = writer.send_text("MUST-NOT-SEND-1");
+    }
+    check(writer.get_remaining_bytes() == 0 && !writer.m_write_mutex->is_locked(),
+          "unawaited SendOperation must reset pending state and unlock mutex");
+
+    {
+        auto timed_unawaited =
+            writer.send_text("MUST-NOT-SEND-2").timeout(std::chrono::milliseconds(100));
+        auto awaiter = std::move(timed_unawaited).operator co_await();
+        check(!awaiter.await_ready(), "timed awaiter with payload should not be trivially ready");
+    }
+    check(writer.get_remaining_bytes() == 0 && !writer.m_write_mutex->is_locked(),
+          "abandoned initial-suspend execute_send must reset pending state and unlock mutex");
+
+    allow_peer_drain.store(true, std::memory_order_release);
+
+    // Concurrent sends on writer (with auto-allocated m_write_mutex)
+    galay::kernel::AsyncWaiter<bool> c_done;
+    auto* sched = runtime.get_io_scheduler(0);
+    check(sched != nullptr, "scheduler missing");
+    check(galay::kernel::schedule_task(
+              sched,
+              send_concurrent_messages(&writer, &c_done)),
+          "schedule concurrent writer failed");
+
+    for (int i = 0; i < 4; ++i) {
+        auto r = co_await writer.send_text("conc-A-" + std::to_string(i));
+        check(r.has_value() && *r, "concurrent send A failed");
+    }
+    auto b_ok = co_await c_done.wait();
+    auto closed = co_await sock.close();
+    co_return closed.has_value() && b_ok.has_value() && *b_ok;
+}
+
+galay::kernel::Task<void> unlock_writer(std::shared_ptr<galay::kernel::AsyncMutex> mutex)
+{
+    mutex->unlock();
+    co_return;
+}
+
+galay::kernel::Task<bool> check_write_deadline(galay::kernel::Runtime& runtime, int tfd)
+{
+    AsyncTcpSocket tsock(::GHandle{.fd = tfd});
+    if (!tsock.option().handle_non_block()) {
+        auto closed = co_await tsock.close();
+        if (!closed) {
+            std::cerr << "[T7] tsock close failed\n";
+        }
+        co_return false;
+    }
+    auto mtx = std::make_shared<galay::kernel::AsyncMutex>();
+    WsWriter twriter(WsWriterSetting::by_server(), tsock, mtx);
+    auto guard_lock = co_await mtx->lock();
+    check(guard_lock.has_value(), "manual mtx lock failed");
+
+    auto* sched = runtime.get_io_scheduler(0);
+    check(sched != nullptr, "timeout scheduler missing");
+    std::thread releaser([sched, mtx]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(45));
+        check(galay::kernel::schedule_task(
+                  sched,
+                  unlock_writer(mtx)),
+              "schedule unlock failed");
+    });
+
+    const auto start = std::chrono::steady_clock::now();
+    auto res = co_await twriter
+        .send_text(std::string(256 * 1024, 'T'))
+        .timeout(std::chrono::milliseconds(80));
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - start).count();
+    releaser.join();
+
+    const bool single_budget =
+        !res.has_value() &&
+        res.error().code() == kWsTimeout &&
+        elapsed_ms < 140 &&
+        twriter.get_remaining_bytes() == 0 &&
+        !mtx->is_locked();
+    auto closed = co_await tsock.close();
+    co_return closed.has_value() && single_budget;
 }
 
 void test_session_upgrade_teardown_and_writer_slot_lifecycle()
@@ -1215,89 +1395,7 @@ void test_session_upgrade_teardown_and_writer_slot_lifecycle()
         .build();
     check(runtime.start().has_value(), "lifecycle runtime start failed");
 
-    auto lifecycle_fn = [&runtime, fd = fds[0], &allow_peer_drain]() -> galay::kernel::Task<bool> {
-        AsyncTcpSocket sock(::GHandle{.fd = fd});
-        if (!sock.option().handle_non_block()) {
-            allow_peer_drain.store(true, std::memory_order_release);
-            auto closed = co_await sock.close();
-            if (!closed) {
-                std::cerr << "[T7] sock close failed\n";
-            }
-            co_return false;
-        }
-        auto parsed_url = WsUrl::parse("ws://127.0.0.1:8080/ws");
-        check(parsed_url.has_value(), "WsUrl::parse failed");
-
-        // A. Armed WsSessionUpgradeOperation move-assignment and destruction before m_flow UAF check
-        {
-            WsSession session(sock, *parsed_url, WsWriterSetting::by_client());
-            auto upgrader1 = session.upgrade();
-            auto upgrader2 = session.upgrade();
-            {
-                auto op1 = upgrader1();
-                // Simulate armed inner operation via timeout cancel (1ms timeout when peer has not replied)
-                auto r_timeout = co_await std::move(op1).timeout(std::chrono::milliseconds(5));
-                check(!r_timeout.has_value(), "upgrade without peer reply must time out");
-
-                // Also exercise move-assignment and unawaited destruction cleanly
-                auto op_a = upgrader1();
-                auto op_b = upgrader2();
-                op_a = std::move(op_b);
-            }
-            check(sock.controller()->m_sequence_owner[galay::kernel::IOController::READ] == nullptr &&
-                      sock.controller()->m_sequence_owner[galay::kernel::IOController::WRITE] == nullptr,
-                  "WsSessionUpgradeOperation teardown must release IOController sequence owners");
-        }
-
-        // B. WsWriter with nullptr write_mutex must allocate its own mutex + clean up abandoned operations
-        WsWriter writer(WsWriterSetting::by_server(), sock, nullptr);
-        check(writer.m_write_mutex != nullptr, "WsWriter must always allocate non-null m_write_mutex");
-
-        {
-            auto unawaited = writer.send_text("MUST-NOT-SEND-1");
-        }
-        check(writer.get_remaining_bytes() == 0 && !writer.m_write_mutex->is_locked(),
-              "unawaited SendOperation must reset pending state and unlock mutex");
-
-        {
-            auto timed_unawaited =
-                writer.send_text("MUST-NOT-SEND-2").timeout(std::chrono::milliseconds(100));
-            auto awaiter = std::move(timed_unawaited).operator co_await();
-            check(!awaiter.await_ready(), "timed awaiter with payload should not be trivially ready");
-        }
-        check(writer.get_remaining_bytes() == 0 && !writer.m_write_mutex->is_locked(),
-              "abandoned initial-suspend execute_send must reset pending state and unlock mutex");
-
-        allow_peer_drain.store(true, std::memory_order_release);
-
-        // Concurrent sends on writer (with auto-allocated m_write_mutex)
-        galay::kernel::AsyncWaiter<bool> c_done;
-        auto* sched = runtime.get_io_scheduler(0);
-        check(sched != nullptr, "scheduler missing");
-        check(galay::kernel::schedule_task(
-                  sched,
-                  [](WsWriter* w, galay::kernel::AsyncWaiter<bool>* done) -> galay::kernel::Task<void> {
-                      for (int i = 0; i < 4; ++i) {
-                          auto r = co_await w->send_text("conc-B-" + std::to_string(i));
-                          if (!r || !*r) {
-                              check(done->notify(false), "notify failed");
-                              co_return;
-                          }
-                      }
-                      check(done->notify(true), "notify failed");
-                      co_return;
-                  }(&writer, &c_done)),
-              "schedule concurrent writer failed");
-
-        for (int i = 0; i < 4; ++i) {
-            auto r = co_await writer.send_text("conc-A-" + std::to_string(i));
-            check(r.has_value() && *r, "concurrent send A failed");
-        }
-        auto b_ok = co_await c_done.wait();
-        auto closed = co_await sock.close();
-        co_return closed.has_value() && b_ok.has_value() && *b_ok;
-    };
-    auto join = runtime.spawn_io(lifecycle_fn());
+    auto join = runtime.spawn_io(check_writer_lifecycle(runtime, fds[0], allow_peer_drain));
 
     bool main_ok = false;
     if (join) {
@@ -1321,51 +1419,7 @@ void test_session_upgrade_teardown_and_writer_slot_lifecycle()
         while (::send(tfds[0], fill.data(), fill.size(), MSG_DONTWAIT) > 0) {
         }
 
-        auto tcoro_fn = [&runtime, tfd = tfds[0]]() -> galay::kernel::Task<bool> {
-            AsyncTcpSocket tsock(::GHandle{.fd = tfd});
-            if (!tsock.option().handle_non_block()) {
-                auto closed = co_await tsock.close();
-                if (!closed) {
-                    std::cerr << "[T7] tsock close failed\n";
-                }
-                co_return false;
-            }
-            auto mtx = std::make_shared<galay::kernel::AsyncMutex>();
-            WsWriter twriter(WsWriterSetting::by_server(), tsock, mtx);
-            auto guard_lock = co_await mtx->lock();
-            check(guard_lock.has_value(), "manual mtx lock failed");
-
-            auto* sched = runtime.get_io_scheduler(0);
-            check(sched != nullptr, "timeout scheduler missing");
-            std::thread releaser([sched, mtx]() {
-                std::this_thread::sleep_for(std::chrono::milliseconds(45));
-                check(galay::kernel::schedule_task(
-                          sched,
-                          [](std::shared_ptr<galay::kernel::AsyncMutex> m) -> galay::kernel::Task<void> {
-                              m->unlock();
-                              co_return;
-                          }(mtx)),
-                      "schedule unlock failed");
-            });
-
-            const auto start = std::chrono::steady_clock::now();
-            auto res = co_await twriter
-                .send_text(std::string(256 * 1024, 'T'))
-                .timeout(std::chrono::milliseconds(80));
-            const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - start).count();
-            releaser.join();
-
-            const bool single_budget =
-                !res.has_value() &&
-                res.error().code() == kWsTimeout &&
-                elapsed_ms < 140 &&
-                twriter.get_remaining_bytes() == 0 &&
-                !mtx->is_locked();
-            auto closed = co_await tsock.close();
-            co_return closed.has_value() && single_budget;
-        };
-        auto tjoin = runtime.spawn_io(tcoro_fn());
+        auto tjoin = runtime.spawn_io(check_write_deadline(runtime, tfds[0]));
 
         if (tjoin) {
             auto tjoined = tjoin->join();
@@ -1385,6 +1439,78 @@ void test_session_upgrade_teardown_and_writer_slot_lifecycle()
         check(frame_payload.starts_with("conc-A-") || frame_payload.starts_with("conc-B-"),
               "abandoned or corrupted payload leaked onto wire: " + frame_payload);
     }
+}
+
+galay::kernel::Task<bool> check_poisoned_writer(int fd)
+{
+    AsyncTcpSocket psock(::GHandle{.fd = fd});
+    if (!psock.option().handle_non_block()) {
+        check((co_await psock.close()).has_value(), "psock cleanup failed");
+        co_return false;
+    }
+    WsConn conn(std::move(psock), true);
+    auto w1 = conn.get_writer(WsWriterSetting::by_server());
+    // Socket starts empty so writev writes >0 bytes before filling send buffer and timing out!
+    auto r1 = co_await w1.send_binary(std::string(4 * 1024 * 1024, 'P'))
+        .timeout(std::chrono::milliseconds(40));
+    auto w2 = conn.get_writer(WsWriterSetting::by_server());
+    auto r2 = co_await w2.send_text("must-fail-poisoned");
+    auto closed = co_await conn.close();
+    co_return closed.has_value() &&
+              !r1.has_value() && r1.error().code() == kWsTimeout &&
+              !r2.has_value() && r2.error().code() == kWsSendError;
+}
+
+galay::kernel::Task<bool> check_pong_deadline(int fd)
+{
+    AsyncTcpSocket hsock(::GHandle{.fd = fd});
+    if (!hsock.option().handle_non_block()) {
+        check((co_await hsock.close()).has_value(), "hsock cleanup failed");
+        co_return false;
+    }
+    WsConn conn(std::move(hsock), true);
+    WsHeartbeatConfig hb;
+    hb.ping_interval = std::chrono::milliseconds(30);
+    hb.pong_timeout = std::chrono::milliseconds(60);
+    hb.auto_reply_pong = true;
+    hb.close_on_timeout = false;
+
+    std::string msg;
+    WsOpcode op = WsOpcode::Close;
+    const auto t0 = std::chrono::steady_clock::now();
+    auto res = co_await conn.read_message_with_heartbeat(msg, op, hb);
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    auto closed = co_await conn.close();
+    co_return closed.has_value() &&
+              res.has_value() && !res->has_value() &&
+              res->error().code() == kWsTimeout &&
+              elapsed_ms < 220;
+}
+
+galay::kernel::Task<bool> check_session_writer_reuse(int fd)
+{
+    AsyncTcpSocket ssock(::GHandle{.fd = fd});
+    if (!ssock.option().handle_non_block()) {
+        check((co_await ssock.close()).has_value(), "ssock cleanup failed");
+        co_return false;
+    }
+    WsSession session(ssock, *WsUrl::parse("ws://127.0.0.1:8080/ws"), WsWriterSetting::by_client());
+    session.m_upgraded = true;
+    std::string msg;
+    WsOpcode op = WsOpcode::Close;
+    WsHeartbeatConfig hb;
+    hb.ping_interval = std::chrono::milliseconds(500);
+    hb.pong_timeout = std::chrono::milliseconds(500);
+    hb.auto_reply_pong = true;
+    auto res = co_await session.read_message_with_heartbeat(msg, op, hb);
+    const uint64_t sends_on_member_writer =
+        session.get_writer().m_operation_counters.send_awaitables_started;
+    auto closed = co_await ssock.close();
+    co_return closed.has_value() &&
+              res.has_value() && *res &&
+              op == WsOpcode::Text && msg == "hb-done" &&
+              sends_on_member_writer == 1;
 }
 
 } // namespace
@@ -1514,24 +1640,7 @@ int main()
         check(prt.start().has_value(), "poison runtime start failed");
 
         bool poison_ok = false;
-        auto pjoin = prt.spawn_io([fd = pfds[0]]() -> galay::kernel::Task<bool> {
-            AsyncTcpSocket psock(::GHandle{.fd = fd});
-            if (!psock.option().handle_non_block()) {
-                (void)co_await psock.close();
-                co_return false;
-            }
-            WsConn conn(std::move(psock), true);
-            auto w1 = conn.get_writer(WsWriterSetting::by_server());
-            // Socket starts empty so writev writes >0 bytes before filling send buffer and timing out!
-            auto r1 = co_await w1.send_binary(std::string(4 * 1024 * 1024, 'P'))
-                .timeout(std::chrono::milliseconds(40));
-            auto w2 = conn.get_writer(WsWriterSetting::by_server());
-            auto r2 = co_await w2.send_text("must-fail-poisoned");
-            auto closed = co_await conn.close();
-            co_return closed.has_value() &&
-                      !r1.has_value() && r1.error().code() == kWsTimeout &&
-                      !r2.has_value() && r2.error().code() == kWsSendError;
-        }());
+        auto pjoin = prt.spawn_io(check_poisoned_writer(pfds[0]));
         if (pjoin) {
             auto j = pjoin->join();
             poison_ok = j.has_value() && *j;
@@ -1581,31 +1690,7 @@ int main()
         check(hrt.start().has_value(), "heartbeat trickle runtime start failed");
 
         bool deadline_fired = false;
-        auto hjoin = hrt.spawn_io([fd = hfds[0]]() -> galay::kernel::Task<bool> {
-            AsyncTcpSocket hsock(::GHandle{.fd = fd});
-            if (!hsock.option().handle_non_block()) {
-                (void)co_await hsock.close();
-                co_return false;
-            }
-            WsConn conn(std::move(hsock), true);
-            WsHeartbeatConfig hb;
-            hb.ping_interval = std::chrono::milliseconds(30);
-            hb.pong_timeout = std::chrono::milliseconds(60);
-            hb.auto_reply_pong = true;
-            hb.close_on_timeout = false;
-
-            std::string msg;
-            WsOpcode op = WsOpcode::Close;
-            const auto t0 = std::chrono::steady_clock::now();
-            auto res = co_await conn.read_message_with_heartbeat(msg, op, hb);
-            const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - t0).count();
-            auto closed = co_await conn.close();
-            co_return closed.has_value() &&
-                      res.has_value() && !res->has_value() &&
-                      res->error().code() == kWsTimeout &&
-                      elapsed_ms < 220;
-        }());
+        auto hjoin = hrt.spawn_io(check_pong_deadline(hfds[0]));
         if (hjoin) {
             auto j = hjoin->join();
             deadline_fired = j.has_value() && *j;
@@ -1645,29 +1730,7 @@ int main()
         check(srt.start().has_value(), "session heartbeat runtime start failed");
 
         bool reused_writer_ok = false;
-        auto sjoin = srt.spawn_io([fd = sfds[0]]() -> galay::kernel::Task<bool> {
-            AsyncTcpSocket ssock(::GHandle{.fd = fd});
-            if (!ssock.option().handle_non_block()) {
-                (void)co_await ssock.close();
-                co_return false;
-            }
-            WsSession session(ssock, *WsUrl::parse("ws://127.0.0.1:8080/ws"), WsWriterSetting::by_client());
-            session.m_upgraded = true;
-            std::string msg;
-            WsOpcode op = WsOpcode::Close;
-            WsHeartbeatConfig hb;
-            hb.ping_interval = std::chrono::milliseconds(500);
-            hb.pong_timeout = std::chrono::milliseconds(500);
-            hb.auto_reply_pong = true;
-            auto res = co_await session.read_message_with_heartbeat(msg, op, hb);
-            const uint64_t sends_on_member_writer =
-                session.get_writer().m_operation_counters.send_awaitables_started;
-            auto closed = co_await ssock.close();
-            co_return closed.has_value() &&
-                      res.has_value() && *res &&
-                      op == WsOpcode::Text && msg == "hb-done" &&
-                      sends_on_member_writer == 1;
-        }());
+        auto sjoin = srt.spawn_io(check_session_writer_reuse(sfds[0]));
         if (sjoin) {
             auto j = sjoin->join();
             reused_writer_ok = j.has_value() && *j;

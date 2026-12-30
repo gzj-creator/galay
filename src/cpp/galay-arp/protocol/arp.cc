@@ -94,7 +94,9 @@ uint32_t ArpTable::find_slot(uint32_t key) const noexcept {
 
 void ArpTable::insert_bucket(uint32_t key, uint32_t slot) noexcept {
     if (m_tombstones * 2 >= m_buckets.size()) {
+        // learn 已将新节点标为 active，重建时会一并插入。
         rebuild_index();
+        return;
     }
     const size_t mask = m_buckets.size() - 1;
     size_t idx = mix32(key) & mask;

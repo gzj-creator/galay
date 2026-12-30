@@ -147,10 +147,10 @@ struct EmptyDto {};
 REFLECT_EMPTY(EmptyDto)
 
 struct TemporalAndPolicyDto {
-    json::date d{};
+    json::date d{2026, 1, 1};
     json::time t{};
-    json::local_date_time ldt{};
-    json::offset_date_time odt{};
+    json::local_date_time ldt{d, t};
+    json::offset_date_time odt{ldt, 0};
     int optional_int = 7;
     std::optional<int> non_null_opt{};
     std::optional<std::string> omitted_opt{};
@@ -158,6 +158,7 @@ struct TemporalAndPolicyDto {
     bool presence = false;
     std::string raw_obj = "{}";
     std::string raw_any = "null";
+    std::optional<std::vector<std::string>> raw_items;
 };
 
 constexpr auto reflect_fields(std::type_identity<TemporalAndPolicyDto>) {
@@ -168,11 +169,12 @@ constexpr auto reflect_fields(std::type_identity<TemporalAndPolicyDto>) {
         json::make_field("odt", &TemporalAndPolicyDto::odt),
         json::make_field("optional_int", &TemporalAndPolicyDto::optional_int, json::FieldPolicy{.optional = true}),
         json::make_field("non_null_opt", &TemporalAndPolicyDto::non_null_opt, json::FieldPolicy{.reject_null = true}),
-        json::make_field("omitted_opt", &TemporalAndPolicyDto::omitted_opt, json::FieldPolicy{.omit_empty = true}),
+        json::make_field("omitted_opt", &TemporalAndPolicyDto::omitted_opt, json::FieldPolicy{.omit_empty = true, .reject_null = true}),
         json::make_field("omitted_bool", &TemporalAndPolicyDto::omitted_bool, json::FieldPolicy{.omit_false = true}),
         json::make_field("presence", &TemporalAndPolicyDto::presence, json::FieldPolicy{.optional = true, .presence_object = true}),
         json::make_field("raw_obj", &TemporalAndPolicyDto::raw_obj, json::FieldPolicy{.raw = true, .object_only = true}),
-        json::make_field("raw_any", &TemporalAndPolicyDto::raw_any, json::FieldPolicy{.raw = true, .reject_null = true})
+        json::make_field("raw_any", &TemporalAndPolicyDto::raw_any, json::FieldPolicy{.raw = true, .reject_null = true}),
+        json::make_field("raw_items", &TemporalAndPolicyDto::raw_items, json::FieldPolicy{.raw = true, .reject_null = true})
     );
 }
 constexpr auto reflect_fields(const TemporalAndPolicyDto&) {
@@ -418,7 +420,19 @@ int main(int argc, char** argv) {
         passed &= expect(tp_in->properties.at("ldt").type == "string" && tp_in->properties.at("ldt").format == "local-date-time", "json::local_date_time format");
         passed &= expect(tp_in->properties.at("odt").type == "string" && tp_in->properties.at("odt").format == "date-time", "json::offset_date_time format");
         passed &= expect(!has_required(*tp_in, "optional_int") && has_required(*tp_out, "optional_int"), "wire_policy.optional omitted only on input");
-        passed &= expect(!tp_in->properties.at("non_null_opt").nullable && !tp_out->properties.at("non_null_opt").nullable, "wire_policy.reject_null clears nullable");
+        const auto response = json::serialize(fixture::TemporalAndPolicyDto{});
+        passed &= expect(response.has_value(), "serialize policy DTO");
+        if (response) {
+            const auto payload = json::parse(*response);
+            for (const auto* name : {"non_null_opt", "raw_any", "raw_items"}) {
+                passed &= expect(payload && payload->contains(name) && (*payload)[name].is_null() &&
+                                 !tp_in->properties.at(name).nullable && tp_out->properties.at(name).nullable &&
+                                 has_required(*tp_out, name), "reject_null allows null in serialized responses");
+            }
+            passed &= expect(payload && !payload->contains("omitted_opt") &&
+                             !tp_out->properties.at("omitted_opt").nullable,
+                             "omit_empty suppresses a disengaged optional in responses");
+        }
         passed &= expect(!has_required(*tp_out, "omitted_opt") && !has_required(*tp_out, "omitted_bool") && !has_required(*tp_out, "presence"),
                          "omit_empty/omit_false/presence_object omitted from output required");
         passed &= expect(tp_in->properties.at("presence").type == "object" && tp_in->properties.at("raw_obj").type == "object" &&
@@ -476,8 +490,8 @@ int main(int argc, char** argv) {
         const RawOptVecDesc reject_null{.wire_policy = json::FieldPolicy{.raw = true, .reject_null = true}};
         const auto rn_in = schema_for_field(reject_null, SchemaUse::input);
         const auto rn_out = schema_for_field(reject_null, SchemaUse::output);
-        passed &= expect(rn_in && !rn_in->nullable && rn_out && !rn_out->nullable,
-                         "R4-07 raw optional vector with reject_null is non-nullable");
+        passed &= expect(rn_in && !rn_in->nullable && rn_out && rn_out->nullable,
+                         "R4-07 raw optional vector rejects null only on input");
 
         const RawOptVecDesc obj_only{.wire_policy = json::FieldPolicy{.raw = true, .object_only = true}};
         const auto oo_in = schema_for_field(obj_only, SchemaUse::input);

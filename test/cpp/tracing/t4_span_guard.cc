@@ -353,6 +353,21 @@ void span_guard_is_move_only_and_restores_once() {
     assert(!galay::tracing::current_context().has_value());
 }
 
+void replacing_active_span_restores_original_context() {
+    using namespace galay::tracing;
+    clear_current_context();
+    auto root = start_span("root");
+    const auto previous = current_context();
+    {
+        auto guard = start_span("first");
+        const auto first_id = guard.span().span_context().span_id();
+        guard = start_span("second");
+        assert(guard.span().span_context().parent_span_id() == first_id);
+        assert(current_context() == guard.span().context());
+    }
+    assert(current_context() == previous);
+}
+
 } // namespace
 
 int main() {
@@ -371,4 +386,5 @@ int main() {
     ratio_sampler_handles_boundary_ratios();
     ratio_sampler_uses_trace_id_high_bits_threshold();
     span_guard_is_move_only_and_restores_once();
+    replacing_active_span_restores_original_context();
 }

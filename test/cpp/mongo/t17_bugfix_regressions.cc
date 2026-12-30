@@ -6,7 +6,11 @@
 #include <galay/cpp/galay-kernel/common/sleep.hpp>
 #include <galay/cpp/galay-kernel/core/runtime.h>
 #include <galay/cpp/galay-mongo/async/client.h>
+#include <galay/thirdparty/concurrentqueue/moodycamel/concurrentqueue.h>
+#include <deque>
+#define private public
 #include <galay/cpp/galay-mongo/async/conn_pool.h>
+#undef private
 #include <galay/cpp/galay-mongo/base/mongo_uri.h>
 #include <galay/cpp/galay-mongo/base/mongo_value.h>
 #include <galay/cpp/galay-mongo/protoc/bson.h>
@@ -434,6 +438,107 @@ bool serve_one_op_msg(int fd, bool mismatch = false)
     return send_all_fd(fd, wire);
 }
 
+bool test_pool_grants_before_draining_incoming()
+{
+    using galay::mongo::detail::PoolPermitController;
+    using galay::mongo::detail::PoolPermitWaiterSlot;
+
+    PoolPermitController permits(1);
+    if (!permits.try_acquire()) return fail_check("could not reserve pool permit");
+    auto first = std::make_shared<PoolPermitWaiterSlot>();
+    permits.enqueue_waiter(first);
+
+    // Pause the pump while producers enqueue a burst and a lease returns.
+    permits.m_work.store(1);
+    std::vector<std::shared_ptr<PoolPermitWaiterSlot>> burst;
+    for (int i = 0; i < 1024; ++i) {
+        burst.push_back(std::make_shared<PoolPermitWaiterSlot>());
+        permits.enqueue_waiter(burst.back());
+    }
+    permits.release_permit();
+    permits.pump_waiters();
+    if (!first->waiter.is_ready() || first->claim_state != PoolPermitWaiterSlot::kGranted ||
+        permits.m_incoming.size_approx() == 0) {
+        return fail_check("a permit must reach the first waiter before the incoming burst drains");
+    }
+    // A single coalesced wake must process all remaining batches.
+    permits.m_work.store(0);
+    permits.close();
+    for (const auto& waiter : burst) {
+        if (waiter->claim_state != PoolPermitWaiterSlot::kClosed || !waiter->waiter.is_ready()) {
+            return fail_check("close stranded a waiter beyond the first pump batch");
+        }
+    }
+    return true;
+}
+
+bool test_cancelled_pool_waiters_are_reclaimed()
+{
+    using galay::mongo::detail::PoolPermitController;
+    using galay::mongo::detail::PoolPermitWaiterSlot;
+    using galay::mongo::detail::WaiterSlotClaimCleanup;
+
+    auto permits = std::make_shared<PoolPermitController>(1);
+    if (!permits->try_acquire()) return fail_check("could not hold the only pool permit");
+    auto first = std::make_shared<PoolPermitWaiterSlot>();
+    auto second = std::make_shared<PoolPermitWaiterSlot>();
+    permits->enqueue_waiter(first);
+    permits->enqueue_waiter(second);
+
+    std::vector<std::weak_ptr<PoolPermitWaiterSlot>> cancelled;
+    for (int i = 0; i < 1024; ++i) {
+        auto slot = std::make_shared<PoolPermitWaiterSlot>();
+        cancelled.emplace_back(slot);
+        WaiterSlotClaimCleanup cleanup{permits, slot};
+        permits->enqueue_waiter(slot);
+    }
+    size_t retained = 0;
+    for (const auto& slot : cancelled) {
+        if (!slot.expired()) ++retained;
+    }
+    if (retained > 2 || permits->available_permits() != 0) {
+        return fail_check("cancelled slots accumulated behind live waiters while the pool was saturated");
+    }
+    permits->release_permit();
+    if (first->claim_state != PoolPermitWaiterSlot::kGranted ||
+        second->claim_state != PoolPermitWaiterSlot::kPending || permits->available_permits() != 0) {
+        return fail_check("cancellation changed pool waiter order or duplicated a permit");
+    }
+    permits->release_permit();
+    if (second->claim_state != PoolPermitWaiterSlot::kGranted || permits->available_permits() != 0) {
+        return fail_check("second live waiter missed its permit");
+    }
+    permits->release_permit();
+    if (permits->available_permits() != 1) return fail_check("pool permit did not return");
+
+    for (int round = 0; round < 100; ++round) {
+        auto controller = std::make_shared<PoolPermitController>(1);
+        if (!controller->try_acquire()) return fail_check("could not reserve pool permit");
+        auto racing = std::make_shared<PoolPermitWaiterSlot>();
+        auto live = std::make_shared<PoolPermitWaiterSlot>();
+        controller->enqueue_waiter(racing);
+        controller->enqueue_waiter(live);
+        std::thread returning([controller] { controller->release_permit(); });
+        {
+            WaiterSlotClaimCleanup cleanup{controller, racing};
+        }
+        const bool closing = round % 2 == 0;
+        if (closing) controller->close();
+        returning.join();
+
+        const auto state = live->claim_state.load();
+        if (!live->waiter.is_ready() || controller->available_permits() != 0 ||
+            (state != PoolPermitWaiterSlot::kGranted && !(closing && state == PoolPermitWaiterSlot::kClosed))) {
+            return fail_check("release racing cancellation or close lost a waiter or duplicated a permit");
+        }
+        if (state == PoolPermitWaiterSlot::kGranted) controller->release_permit();
+        if (controller->available_permits() != (closing ? 0 : 1)) {
+            return fail_check("permit count failed to converge after racing release");
+        }
+    }
+    return true;
+}
+
 bool test_async_mutex_pool_timeouts_and_off_scheduler_close()
 {
     const int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -522,6 +627,19 @@ bool test_async_mutex_pool_timeouts_and_off_scheduler_close()
         server.join();
         if (::close(listen_fd) != 0) return fail_check("failed to close listener");
         return fail_check("hello must reject a response for another request");
+    }
+
+    MongoClient sync_client;
+    const auto connected = sync_client.connect(MongoConfig::create("127.0.0.1", port, "admin"));
+    mismatch_next.store(true, std::memory_order_release);
+    const auto ping = sync_client.ping();
+    if (!connected || ping || ping.error().type() != MongoErrorType::kProtocol ||
+        sync_client.is_connected()) {
+        stop_server.store(true);
+        rt.stop();
+        server.join();
+        if (::close(listen_fd) != 0) return fail_check("failed to close listener");
+        return fail_check("sync ping must reject responseTo=0 and close the connection");
     }
 
     // 1. Concurrent commands on a single AsyncMongoClient (guarded by AsyncMutex) + localhost DNS
@@ -1448,6 +1566,8 @@ int main()
     if (!test_op_msg_section_kind1_flags_and_checksum()) return 3;
     if (!test_scram_bounds_nonce_and_hashed_cache()) return 4;
     if (!test_crc32c_hw_sw_equivalence()) return 5;
+    if (!test_pool_grants_before_draining_incoming()) return 6;
+    if (!test_cancelled_pool_waiters_are_reclaimed()) return 6;
     if (!test_async_mutex_pool_timeouts_and_off_scheduler_close()) return 6;
     if (!test_p1_concurrent_close_vs_inflight_io_and_sync_replica_deadline()) return 7;
     if (!test_p2_uri_percent_decode_auth_db_and_double_conversion_bounds()) return 8;

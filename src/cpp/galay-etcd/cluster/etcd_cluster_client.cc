@@ -425,9 +425,8 @@ void EtcdClusterClient::probe_due_endpoints()
 }
 
 EtcdClientAcquireResult EtcdClusterClient::acquire_for_attempt(
-    bool is_retry,
-    std::optional<size_t> excluded_endpoint,
-    size_t& out_endpoint_index)
+    std::optional<EtcdRetryDecision> retry,
+    size_t& endpoint_index)
 {
     if (m_state == nullptr) {
         return std::unexpected(
@@ -435,14 +434,14 @@ EtcdClientAcquireResult EtcdClusterClient::acquire_for_attempt(
     }
     auto slot_res = m_state->acquire_slot(
         true,
-        is_retry,
-        excluded_endpoint,
+        retry,
+        endpoint_index,
         "sync client pool queue failed",
         "no idle sync EtcdClient");
     if (!slot_res.has_value()) {
         return std::unexpected(slot_res.error());
     }
-    out_endpoint_index = (*slot_res)->endpoint_index;
+    endpoint_index = (*slot_res)->endpoint_index;
     return EtcdClientLease(m_state, *slot_res);
 }
 
@@ -473,8 +472,8 @@ EtcdClientAcquireResult EtcdClusterClient::try_acquire()
     }
     auto slot_res = m_state->acquire_slot(
         false,
-        false,
         std::nullopt,
+        0,
         "sync client pool queue failed",
         "no idle sync EtcdClient");
     if (!slot_res.has_value()) {
@@ -489,12 +488,12 @@ EtcdClientAcquireResult EtcdClusterClient::acquire_connected()
         probe_due_endpoints();
     }
     const size_t attempts = max_retry_attempts();
-    std::optional<size_t> excluded_endpoint = std::nullopt;
+    std::optional<EtcdRetryDecision> retry;
+    size_t endpoint_index = 0;
     EtcdError last_error(EtcdErrorType::kConnection, "connect failed");
 
     for (size_t attempt = 0; attempt < attempts; ++attempt) {
-        size_t endpoint_index = 0;
-        auto lease_res = acquire_for_attempt(attempt > 0, excluded_endpoint, endpoint_index);
+        auto lease_res = acquire_for_attempt(retry, endpoint_index);
         if (!lease_res.has_value()) {
             return std::unexpected(lease_res.error());
         }
@@ -512,15 +511,12 @@ EtcdClientAcquireResult EtcdClusterClient::acquire_connected()
 
         last_error = connected.error();
         const bool unhealthy = is_endpoint_unhealthy_error(last_error);
-        const auto decision = record_attempt_failure(
+        retry = record_attempt_failure(
             endpoint_index, last_error, unhealthy, attempt);
         lease.release();
-        if (decision == EtcdRetryDecision::FailFast) {
+        if (retry == EtcdRetryDecision::FailFast) {
             return std::unexpected(last_error);
         }
-        excluded_endpoint = (decision == EtcdRetryDecision::RetryNextEndpoint)
-            ? std::optional<size_t>(endpoint_index)
-            : std::nullopt;
         const auto backoff = retry_backoff_for_attempt(attempt);
         if (backoff.count() > 0) {
             std::this_thread::sleep_for(backoff);

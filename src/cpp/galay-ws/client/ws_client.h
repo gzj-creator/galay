@@ -176,13 +176,11 @@ protected:
             co_return std::unexpected(WsError(kWsConnectionError, "Invalid WebSocket URL"));
         }
 
-        m_url = parsed_url.value();
-
-        if (!expect_secure && m_url.is_secure) {
+        if (!expect_secure && parsed_url->is_secure) {
             co_return std::unexpected(WsError(
                 kWsConnectionError, "Plain WsClient cannot connect to wss:// URL; use WssClient"));
         }
-        if (expect_secure && !m_url.is_secure) {
+        if (expect_secure && !parsed_url->is_secure) {
             co_return std::unexpected(WsError(
                 kWsConnectionError, "WssClient requires a wss:// URL"));
         }
@@ -198,6 +196,7 @@ protected:
             }
         }
 
+        m_url = std::move(*parsed_url);
         auto resolved = co_await galay::kernel::async_resolve_host(
             m_url.host, static_cast<uint16_t>(m_url.port));
         if (!resolved) {

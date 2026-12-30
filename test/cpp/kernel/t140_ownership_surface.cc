@@ -92,6 +92,18 @@ bool buffer_clone_deep_copies()
     std::string payload = "kernel-buffer";
     Buffer original(payload);
     Buffer cloned = original.clone();
+    Buffer raw(payload.data(), payload.size());
+    for (const auto* buffer : {&original, &cloned, &raw}) {
+        if (buffer->capacity() != payload.size() || buffer->length() != payload.size() ||
+            buffer->data()[buffer->length()] != '\0') {
+            std::cerr << "[T140] terminator must be outside the logical capacity\n";
+            return false;
+        }
+    }
+    raw.resize(3);
+    if (raw.to_string() != "ker" || raw.data()[3] != '\0') {
+        return false;
+    }
 
     if (cloned.to_string() != payload) {
         std::cerr << "[T140] clone should preserve buffer bytes\n";

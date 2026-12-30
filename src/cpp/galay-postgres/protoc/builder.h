@@ -31,6 +31,29 @@ enum class PostgresCommandKind : uint8_t
     Close,
 };
 
+namespace detail
+{
+[[nodiscard]] constexpr bool produces_ready_for_query(PostgresCommandKind kind) noexcept
+{
+    return kind == PostgresCommandKind::Query || kind == PostgresCommandKind::Sync;
+}
+
+struct BatchBoundary
+{
+    bool needs_sync = false;
+
+    [[nodiscard]] bool accept(PostgresCommandKind kind) noexcept
+    {
+        // After an extended-protocol error PostgreSQL discards even Query until Sync.
+        if (needs_sync && kind == PostgresCommandKind::Query) {
+            return false;
+        }
+        needs_sync = !produces_ready_for_query(kind);
+        return true;
+    }
+};
+} // namespace detail
+
 /**
  * A non-owning view into an encoded frontend message. The view remains valid
  * only until its originating builder is mutated, moved, released, or destroyed.

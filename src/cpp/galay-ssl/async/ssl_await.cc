@@ -209,7 +209,7 @@ std::expected<void, SslError> SslOperationDriver::take_shutdown_result()
 {
     auto result = m_shutdown.result_set
         ? std::move(m_shutdown.result)
-        : std::expected<void, SslError>{};
+        : std::unexpected(SslError(SslErrorCode::kShutdownFailed));
     reset_shutdown_state();
     clear_transient_buffers();
     clear_operation();
@@ -722,7 +722,7 @@ SslOperationDriver::WaitAction SslOperationDriver::poll_shutdown()
             const size_t pending = m_socket->m_engine.pending_encrypted_output();
             if (pending > 0) {
                 if (!prepare_write_from_pending(pending)) {
-                    set_shutdown_result();
+                    set_shutdown_result(std::unexpected(SslError(SslErrorCode::kShutdownFailed)));
                     return {};
                 }
                 m_shutdown.flush_success = true;
@@ -735,8 +735,7 @@ SslOperationDriver::WaitAction SslOperationDriver::poll_shutdown()
         {
             const size_t pending = m_socket->m_engine.pending_encrypted_output();
             if (!prepare_write_from_pending(pending)) {
-                ERR_clear_error();
-                set_shutdown_result();
+                set_shutdown_result(std::unexpected(SslError::from_open_ssl(SslErrorCode::kShutdownFailed)));
                 return {};
             }
         }
@@ -746,27 +745,24 @@ SslOperationDriver::WaitAction SslOperationDriver::poll_shutdown()
             const size_t pending = m_socket->m_engine.pending_encrypted_output();
             if (pending > 0) {
                 if (!prepare_write_from_pending(pending)) {
-                    ERR_clear_error();
-                    set_shutdown_result();
+                    set_shutdown_result(std::unexpected(SslError::from_open_ssl(SslErrorCode::kShutdownFailed)));
                     return {};
                 }
                 return {&m_send_context, WaitKind::kWrite};
             }
         }
         if (!prepare_read_buffer()) {
-            set_shutdown_result();
+            set_shutdown_result(std::unexpected(SslError(SslErrorCode::kShutdownFailed)));
             return {};
         }
         return {&m_recv_context, WaitKind::kRead};
     case SslIOResult::Syscall:
     case SslIOResult::Error:
-        ERR_clear_error();
-        set_shutdown_result();
+        set_shutdown_result(std::unexpected(SslError::from_open_ssl(SslErrorCode::kShutdownFailed)));
         return {};
     }
 
-    ERR_clear_error();
-    set_shutdown_result();
+    set_shutdown_result(std::unexpected(SslError::from_open_ssl(SslErrorCode::kShutdownFailed)));
     return {};
 }
 
@@ -964,7 +960,10 @@ void SslOperationDriver::on_shutdown_read(std::expected<size_t, IOError> result)
 {
     if (!result || result.value() == 0) {
         release_read_buffer(true);
-        set_shutdown_result();
+        if (!result) {
+            SSL_LOG_ERROR("[driver] [shutdown]", "error={}", result.error().message());
+        }
+        set_shutdown_result(std::unexpected(SslError(SslErrorCode::kShutdownFailed)));
         return;
     }
 
@@ -978,7 +977,10 @@ void SslOperationDriver::on_shutdown_read(std::expected<size_t, IOError> result)
 void SslOperationDriver::on_shutdown_write(std::expected<size_t, IOError> result)
 {
     if (!result || result.value() == 0) {
-        set_shutdown_result();
+        if (!result) {
+            SSL_LOG_ERROR("[driver] [shutdown]", "error={}", result.error().message());
+        }
+        set_shutdown_result(std::unexpected(SslError(SslErrorCode::kShutdownFailed)));
         return;
     }
 
@@ -990,7 +992,7 @@ void SslOperationDriver::on_shutdown_write(std::expected<size_t, IOError> result
     const size_t pending = m_socket->m_engine.pending_encrypted_output();
     if (pending > 0) {
         if (!prepare_write_from_pending(pending)) {
-            set_shutdown_result();
+            set_shutdown_result(std::unexpected(SslError(SslErrorCode::kShutdownFailed)));
         }
         return;
     }

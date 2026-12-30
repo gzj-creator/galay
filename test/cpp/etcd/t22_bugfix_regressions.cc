@@ -6,6 +6,7 @@
 #include <galay/cpp/galay-kernel/async/async_waiter.h>
 #include <galay/cpp/galay-kernel/common/sleep.hpp>
 #include <galay/cpp/galay-kernel/core/runtime.h>
+#include <galay/cpp/galay-kernel/core/when_all.hpp>
 
 #include <arpa/inet.h>
 #include <atomic>
@@ -451,7 +452,7 @@ void serve_auth_and_refresh_sequence(
 bool test_sync_and_async_auth_and_401_refresh()
 {
     // 1. Sync EtcdClient: /v3/auth/authenticate + 401 token refresh
-    {
+    for (bool keepalive : {true, false}) {
         int listen_fd = -1;
         uint16_t port = 0;
         if (!create_loopback_listener(listen_fd, port)) {
@@ -468,11 +469,13 @@ bool test_sync_and_async_auth_and_401_refresh()
         EtcdConfig cfg;
         cfg.endpoint = "http://127.0.0.1:" + std::to_string(port);
         cfg.request_timeout = std::chrono::seconds(2);
+        cfg.keepalive = keepalive;
         cfg.credentials.username = "root";
         cfg.credentials.password = "secret";
 
         EtcdClient client(cfg);
         const auto connected = client.connect();
+        const bool ready = client.connected();
         const auto put_res = connected.has_value()
             ? client.put("/auth/key", "val")
             : EtcdBoolResult(std::unexpected(connected.error()));
@@ -483,12 +486,12 @@ bool test_sync_and_async_auth_and_401_refresh()
         ::close(listen_fd);
         server_thread.join();
 
-        if (!connected.has_value() || !put_res.has_value() ||
+        if (!connected.has_value() || !ready || !put_res.has_value() ||
             auth_calls.load(std::memory_order_acquire) != 2 ||
             put_401_calls.load(std::memory_order_acquire) != 1 ||
             put_ok_calls.load(std::memory_order_acquire) != 1 ||
             stats.auth_refreshes != 1) {
-            std::cerr << "sync EtcdClient auth + 401 refresh failed\n";
+            std::cerr << "sync EtcdClient auth + 401 refresh failed, keepalive=" << keepalive << '\n';
             return false;
         }
     }
@@ -1014,6 +1017,108 @@ bool test_cluster_failover_and_retry_sync_and_async()
     return true;
 }
 
+galay::kernel::Task<bool> check_nested_watch_close(AsyncEtcdClient& client)
+{
+    auto result = co_await client.close();
+    co_return !result && result.error().type() == EtcdErrorType::kInvalidParam;
+}
+
+galay::kernel::Task<void> close_from_watch_handler(
+    AsyncEtcdClient& client,
+    galay::kernel::AsyncWaiter<bool>& checked,
+    bool& rejected_during_drain)
+{
+    co_await galay::kernel::sleep(std::chrono::milliseconds(1));
+    auto result = co_await client.close();
+    auto nested = co_await check_nested_watch_close(client);
+    auto [branch] = co_await galay::kernel::when_all(check_nested_watch_close(client));
+    const bool rejected = !result && result.error().type() == EtcdErrorType::kInvalidParam;
+    if (!checked.notify(rejected && nested && *nested && branch && *branch)) {
+        std::cerr << "watch handler close notification failed\n";
+    }
+    // 让外层 close 先开始排空，当前回调仍应被识别为正在被等待的任务。
+    co_await galay::kernel::sleep(std::chrono::milliseconds(25));
+    auto during_drain = co_await client.close();
+    rejected_during_drain = !during_drain &&
+        during_drain.error().type() == EtcdErrorType::kInvalidParam;
+}
+
+// Stop on the owning scheduler after the worker publishes its result, before adoption.
+struct WaitForConnectWorker
+{
+    AsyncEtcdClient::ConnectAwaitable& operation;
+
+    bool await_ready() const { return operation.await_ready(); }
+
+    template<typename Promise>
+    bool await_suspend(std::coroutine_handle<Promise> handle)
+    {
+        return operation.await_suspend(handle);
+    }
+
+    void await_resume() const noexcept {}
+};
+
+galay::kernel::Task<bool> check_watch_close(
+    galay::kernel::IOScheduler* scheduler, uint16_t port)
+{
+    EtcdCredentialConfig credentials;
+    credentials.username = "root";
+    credentials.password = "secret";
+    auto authenticating = AsyncEtcdClientBuilder()
+        .scheduler(scheduler)
+        .endpoint("http://127.0.0.1:" + std::to_string(port))
+        .request_timeout(std::chrono::seconds(2))
+        .credentials(std::move(credentials))
+        .build();
+    auto pending = authenticating.connect();
+    co_await WaitForConnectWorker{pending};
+    auto stopped = co_await authenticating.close();
+    auto late = pending.await_resume();
+    if (!stopped || !*stopped || late || late.error().type() != EtcdErrorType::kNotConnected ||
+        authenticating.connected()) {
+        std::cerr << "close did not invalidate a completed async connect before adoption\n";
+        co_return false;
+    }
+
+    auto client = AsyncEtcdClientBuilder()
+        .scheduler(scheduler)
+        .endpoint("http://127.0.0.1:" + std::to_string(port))
+        .request_timeout(std::chrono::seconds(2))
+        .build();
+    auto deferred_close = client.close();
+    auto connected = co_await client.connect();
+    if (!connected || !*connected) {
+        co_return false;
+    }
+    auto closed = co_await std::move(deferred_close);
+    const bool deferred_ok = closed && *closed && !client.connected();
+    if (!deferred_ok) {
+        std::cerr << "delayed close used the connection state at construction\n";
+    }
+
+    galay::kernel::AsyncWaiter<bool> checked;
+    bool rejected_during_drain = false;
+    EtcdWatchOptions options;
+    options.auto_reconnect = false;
+    auto started = client.watch("/p0/watch", options, AsyncEtcdClient::WatchTaskHandler(
+        [&](EtcdWatchResponse) {
+            return close_from_watch_handler(client, checked, rejected_during_drain);
+        }));
+    if (!started || !*started) {
+        co_return false;
+    }
+    auto rejected = co_await checked.wait().timeout(std::chrono::seconds(2));
+    if (!rejected || !*rejected) {
+        std::cerr << "watch callback must reject waiting for its own completion\n";
+    }
+    auto drained = co_await client.close();
+    if (!rejected_during_drain) {
+        std::cerr << "close during watch drain bypassed the in-flight close\n";
+    }
+    co_return deferred_ok && rejected && *rejected && drained && *drained && rejected_during_drain;
+}
+
 bool test_p0_async_dns_connect_cancel_and_task_watch_close_race()
 {
     int listen_fd = -1;
@@ -1138,6 +1243,13 @@ bool test_p0_async_dns_connect_cancel_and_task_watch_close_race()
     if (auto join = runtime.spawn_io(run_coro()); join.has_value()) {
         auto res = join->join();
         ok = res.has_value() && *res;
+    }
+    auto close_check = runtime.spawn_io(check_watch_close(scheduler, port));
+    if (close_check) {
+        auto res = close_check->join();
+        ok = ok && res && *res;
+    } else {
+        ok = false;
     }
     runtime.stop();
     stop_server.store(true, std::memory_order_release);

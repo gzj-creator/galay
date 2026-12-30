@@ -23,7 +23,7 @@ namespace galay::kernel
      */
     Buffer::Buffer(size_t capacity)
     {
-        if (auto allocated = galay::utils::malloc_bytes(capacity)) {
+        if (auto allocated = galay::utils::malloc_bytes(capacity, 1)) {
             m_data = *allocated;
         }
     }
@@ -38,7 +38,7 @@ namespace galay::kernel
         if (size > 0 && data == nullptr) {
             return;
         }
-        if (auto allocated = galay::utils::malloc_bytes(size)) {
+        if (auto allocated = galay::utils::malloc_bytes(size, 1)) {
             m_data = *allocated;
             if (size > 0 && data != nullptr && m_data.data != nullptr) {
                 std::memcpy(m_data.data, data, size);
@@ -53,15 +53,8 @@ namespace galay::kernel
      * @param str 源字符串
      */
     Buffer::Buffer(const std::string &str)
+        : Buffer(str.data(), str.size())
     {
-        if (auto allocated = galay::utils::malloc_bytes(str.size())) {
-            m_data = *allocated;
-            if (!str.empty() && m_data.data != nullptr) {
-                std::memcpy(m_data.data, str.data(), str.size());
-                m_data.size = str.size();
-                m_data.data[str.size()] = 0;
-            }
-        }
     }
 
     /**
@@ -81,7 +74,7 @@ namespace galay::kernel
     Buffer Buffer::clone() const
     {
         Buffer copy;
-        if (auto cloned = galay::utils::deep_copy_bytes(m_data)) {
+        if (auto cloned = galay::utils::deep_copy_bytes(m_data, 1)) {
             copy.m_data = *cloned;
         }
         return copy;
@@ -94,6 +87,9 @@ namespace galay::kernel
     void Buffer::clear()
     {
         galay::utils::clear_bytes(m_data);
+        if (m_data.data != nullptr) {
+            m_data.data[0] = 0;
+        }
     }
 
     /**
@@ -139,7 +135,7 @@ namespace galay::kernel
      */
     void Buffer::resize(size_t capacity)
     {
-        if (auto resized = galay::utils::realloc_bytes(m_data, capacity); !resized) {
+        if (auto resized = galay::utils::realloc_bytes(m_data, capacity, 1); !resized) {
             // realloc_bytes 失败时保持原 m_data 有效不变。
         }
     }

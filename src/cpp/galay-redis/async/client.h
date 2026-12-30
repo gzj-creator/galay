@@ -446,19 +446,8 @@ namespace galay::redis
 
         enum class ConnectionState : uint8_t { kIdle, kConnected, kClosed };
 
-        struct DetachedClosePayload
-        {
-            AsyncTcpSocket socket;
-            bool socket_used = false;
-            ConnectionState prev_state = ConnectionState::kIdle;
-        };
-
         [[nodiscard]] IOScheduler* resolve_owner_scheduler() noexcept;
         std::expected<void, IOError> close_on_owner(IOScheduler* owner) noexcept;
-        DetachedClosePayload detach_close_payload() noexcept;
-        void restore_close_payload(DetachedClosePayload&& payload) noexcept;
-        static std::expected<void, IOError>
-        close_detached_on_owner(DetachedClosePayload& payload, IOScheduler* owner) noexcept;
 
         detail::RedisConnectOperation::StateMachineOp
         build_resolved_connect_sm(const Host& resolved_host,
@@ -472,6 +461,9 @@ namespace galay::redis
         PushHandler m_push_handler;                                            ///< RESP3 主动推送回调
         detail::RedisConnectionStateTracker m_state_tracker;                   ///< 订阅/事务状态追踪
         IOScheduler* m_scheduler;                                              ///< IO 调度器
+        std::atomic_flag m_close_pending{};
+        std::atomic<IOScheduler*> m_dns_owner{nullptr};                         ///< DNS 回调与套接字重建所在的调度器
+        std::atomic<uint64_t> m_close_generation{0};                           ///< 使重连前的旧 DNS 回调失效
         IPType m_socket_ip_type = IPType::IPV4;                                ///< 当前套接字地址族
         bool m_socket_used = false;                                            ///< 当前套接字是否已发起过连接
         std::atomic<ConnectionState> m_state{ConnectionState::kIdle};
@@ -551,19 +543,10 @@ namespace galay::redis
     private:
         friend class galay::kernel::detail::CrossSchedulerCloseAwaitable<RedissClient>;
 
-        struct DetachedClosePayload
-        {
-            std::optional<galay::ssl::SslSocket> socket;
-            bool was_closed = false;
-        };
-
         [[nodiscard]] IOScheduler* resolve_owner_scheduler() noexcept;
         std::expected<void, IOError> close_on_owner(IOScheduler* owner) noexcept;
-        DetachedClosePayload detach_close_payload() noexcept;
-        void restore_close_payload(DetachedClosePayload&& payload) noexcept;
-        static std::expected<void, IOError>
-        close_detached_on_owner(DetachedClosePayload& payload, IOScheduler* owner) noexcept;
 
+        std::atomic_flag m_close_pending{};
         std::unique_ptr<detail::RedissClientImpl> m_impl;
     };
 #endif

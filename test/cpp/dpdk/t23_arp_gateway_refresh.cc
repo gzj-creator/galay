@@ -45,5 +45,17 @@ int main() {
     CHECK(table.learn(gw_ip, gw_mac2, 101));
     CHECK(table.epoch() > epoch_before_confirm);
     CHECK(table.lookup(gw_ip, 101) == gw_mac2);
+
+    // 连续淘汰触发索引重建，过期节点应只移除一次。
+    arp::ArpTable rebuilt{10, 2};
+    constexpr net::Ipv4Address retained{192, 0, 2, 5};
+    CHECK(rebuilt.learn(gw_ip, gw_mac, 0));
+    CHECK(rebuilt.learn({192, 0, 2, 2}, gw_mac2, 1));
+    CHECK(rebuilt.learn(retained, mac_b, 2));
+    CHECK(rebuilt.learn(host_a, mac_a, 3));
+    CHECK(rebuilt.confirm_reachable(retained, 4));
+    CHECK(!rebuilt.lookup(host_a, 13));
+    CHECK(!rebuilt.lookup(host_a, 13));
+    CHECK(rebuilt.size() == 1 && rebuilt.lookup(retained, 13) == mac_b);
     return 0;
 }

@@ -422,7 +422,8 @@ EtcdVoidResult EtcdClient::apply_socket_timeout(std::optional<std::chrono::milli
 
     timeval tv{};
     if (timeout.has_value() && timeout.value().count() >= 0) {
-        const auto total_ms = timeout.value().count();
+        // A zero timeval disables SO_SNDTIMEO and SO_RCVTIMEO.
+        const auto total_ms = std::max(*timeout, std::chrono::milliseconds(1)).count();
         tv.tv_sec = static_cast<decltype(tv.tv_sec)>(total_ms / 1000);
         tv.tv_usec = static_cast<decltype(tv.tv_usec)>((total_ms % 1000) * 1000);
     }
@@ -643,7 +644,7 @@ EtcdVoidResult EtcdClient::authenticate_sync(bool count_as_refresh)
         ++m_stats.auth_refreshes;
     }
 
-    if (!m_connected && m_network_config.keepalive) {
+    if (!m_connected) {
         auto reconnected = connect_tcp_socket();
         if (!reconnected.has_value()) {
             return std::unexpected(reconnected.error());

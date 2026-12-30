@@ -438,8 +438,10 @@ void test_p2_stdio_notifications_and_non_chunked_sse()
               "P2-30: McpStdioClient failed when interleaved notification preceded response");
     }
 
-    // P2-31: McpHttpClient::listen supports non-chunked Content-Length / close-delimited text/event-stream
-    {
+    // P2-31: The event limit applies independently of HTTP framing.
+    enum class Stream { Coalesced, SplitDelimiter, OversizedTail };
+    constexpr std::size_t event_limit = 256;
+    for (auto stream : {Stream::Coalesced, Stream::SplitDelimiter, Stream::OversizedTail}) {
         const uint16_t port = pick_port();
         check(port != 0, "P2-31: pick_port failed");
         int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -454,7 +456,7 @@ void test_p2_stdio_notifications_and_non_chunked_sse()
                   ::listen(listen_fd, 4) == 0,
               "P2-31: bind/listen failed");
 
-        std::thread raw_sse_srv([listen_fd] {
+        std::thread raw_sse_srv([listen_fd, stream] {
             int cfd = ::accept(listen_fd, nullptr, nullptr);
             if (cfd >= 0) {
                 std::string req_buf;
@@ -479,45 +481,138 @@ void test_p2_stdio_notifications_and_non_chunked_sse()
                 auto upd_notif = v2::make_subscription_notification(
                     v2::NotificationMethods::TOOLS_LIST_CHANGED, rid);
                 auto done_resp = v2::make_subscription_complete_response(rid);
-                const std::string sse_body =
+                check(ack_notif && upd_notif && done_resp, "SSE message encoding failed");
+                const std::string prefix = ":" + std::string(event_limit - 5, 'x') + "\r\n\r\n";
+                const std::string sse_body = prefix +
                     "data: " + *ack_notif + "\n\n" +
-                    "data: " + *upd_notif + "\n\n" +
-                    "data: " + *done_resp + "\n\n";
-                const std::string raw_http =
+                    "data: " + *upd_notif + "\r\n\r\n" +
+                    (stream == Stream::OversizedTail ? std::string(event_limit + 1, ':')
+                                                     : "data: " + *done_resp + "\n\n");
+                std::ostringstream raw_http;
+                raw_http <<
                     "HTTP/1.1 200 OK\r\n"
                     "Content-Type: text/event-stream; charset=utf-8\r\n"
-                    "Content-Length: " + std::to_string(sse_body.size()) + "\r\n"
-                    "Connection: close\r\n\r\n" + sse_body;
-                (void)::send(cfd, raw_http.data(), raw_http.size(), 0);
-                ::close(cfd);
+                    "Connection: close\r\n";
+                if (stream == Stream::SplitDelimiter) {
+                    const auto split = prefix.size() - 1;
+                    raw_http << "Transfer-Encoding: chunked\r\n\r\n" << std::hex
+                             << split << "\r\n" << sse_body.substr(0, split) << "\r\n"
+                             << sse_body.size() - split << "\r\n" << sse_body.substr(split)
+                             << "\r\n0\r\n\r\n";
+                } else {
+                    raw_http << "Content-Length: " << sse_body.size() << "\r\n\r\n" << sse_body;
+                }
+                check(send_all(cfd, raw_http.str()), "SSE response send failed");
+                check(::close(cfd) == 0, "SSE response socket close failed");
             }
-            ::close(listen_fd);
+            check(::close(listen_fd) == 0, "SSE listener close failed");
         });
 
         galay::kernel::Runtime rt =
             galay::kernel::RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
         check(rt.start().has_value(), "P2-31: rt start failed");
 
-        v2::McpHttpClient cli(rt, "http://127.0.0.1:" + std::to_string(port) + "/mcp");
+        v2::ClientConfig config;
+        config.maxSseEventBytes = event_limit;
+        v2::McpHttpClient cli(rt, "http://127.0.0.1:" + std::to_string(port) + "/mcp", config);
         std::atomic<int> events{0};
         std::expected<v2::SubscriptionFilter, McpError> listen_res;
-        auto j = rt.spawn_io([&]() -> galay::kernel::Task<void> {
-            v2::SubscriptionFilter f;
-            f.toolsListChanged = true;
-            co_await cli.listen(f, [&](std::string) {
-                events.fetch_add(1, std::memory_order_acq_rel);
-                return true;
-            }, listen_res);
-        }());
-        if (j) (void)j->join();
+        v2::SubscriptionFilter filter;
+        filter.toolsListChanged = true;
+        auto listened = rt.block_on_io(cli.listen(filter, [&](std::string) {
+            events.fetch_add(1, std::memory_order_acq_rel);
+            return true;
+        }, listen_res));
         rt.stop();
         raw_sse_srv.join();
 
-        check(listen_res.has_value() && listen_res->toolsListChanged &&
-                  events.load(std::memory_order_acquire) == 1,
-              "P2-31: non-chunked Content-Length SSE subscription failed");
+        check(listened && events.load(std::memory_order_acquire) == 1,
+              "SSE client failed to deliver the complete event within the limit");
+        if (stream == Stream::OversizedTail) {
+            check(!listen_res && listen_res.error().code() == McpErrorCode::kPayloadTooLarge,
+                  "SSE client accepted an oversized unfinished event");
+        } else {
+            check(listen_res && listen_res->toolsListChanged, "bounded SSE subscription failed");
+        }
     }
 }
+
+galay::kernel::Task<void> check_http_tools(v2::McpHttpClient& cli, std::atomic<bool>& http_ok)
+{
+    // Pre-connect invalid JSON and empty name/uri checks
+    std::expected<std::string, McpError> bad_json_before_connect;
+    co_await cli.call_tool("plain_echo", "{bad-json", bad_json_before_connect);
+    if (bad_json_before_connect ||
+        bad_json_before_connect.error().code() != McpErrorCode::kInvalidMessage) {
+        co_return;
+    }
+    std::expected<std::string, McpError> empty_name_res;
+    co_await cli.call_tool("", "{}", empty_name_res);
+    if (empty_name_res || empty_name_res.error().code() != McpErrorCode::kInvalidParams) {
+        co_return;
+    }
+    std::expected<std::string, McpError> empty_uri_res;
+    co_await cli.read_resource("", empty_uri_res);
+    if (empty_uri_res || empty_uri_res.error().code() != McpErrorCode::kInvalidParams) {
+        co_return;
+    }
+
+    std::expected<std::vector<v2::Tool>, McpError> tools;
+    co_await cli.list_tools(tools);
+    if (!tools || tools->size() != 2) co_return;
+
+    std::expected<std::string, McpError> annotated_call;
+    co_await cli.call_tool("annotated_echo", R"({"region":"us west","count":7})", annotated_call);
+    if (!annotated_call || annotated_call->find("us west:7") == std::string::npos) co_return;
+
+    std::expected<std::string, McpError> non_obj_args;
+    co_await cli.call_tool("annotated_echo", "[1,2]", non_obj_args);
+    if (non_obj_args || non_obj_args.error().code() != McpErrorCode::kInvalidParams) co_return;
+
+    std::expected<std::string, McpError> plain_call;
+    co_await cli.call_tool("plain_echo", "", plain_call);
+    if (!plain_call || plain_call->find("plain-ok") == std::string::npos) co_return;
+
+    std::expected<std::string, McpError> res_read;
+    co_await cli.read_resource("mem://doc", res_read);
+    if (!res_read || *res_read != "resource:mem://doc") co_return;
+
+    std::expected<std::string, McpError> prompt_get;
+    co_await cli.get_prompt("review", R"({"lang":"cpp23"})", prompt_get);
+    if (!prompt_get || prompt_get->find("cpp23") == std::string::npos) co_return;
+
+    if (auto c = cli.close()) {
+        auto closed = co_await std::move(*c);
+        if (!closed || !*closed) co_return;
+    }
+    http_ok.store(true, std::memory_order_release);
+}
+
+#ifdef GALAY_SSL_FEATURE_ENABLED
+galay::kernel::Task<void> check_https_tools(v2::McpHttpClient& https_cli, std::atomic<bool>& https_ok)
+{
+    std::expected<std::vector<v2::Tool>, McpError> tools;
+    co_await https_cli.list_tools(tools);
+    if (!tools || tools->size() != 1 || tools->front().name != "tls_echo") co_return;
+
+    // Server returned Connection: close on list_tools; call_tool must auto-reconnect over TLS
+    // and mirror Mcp-Name + Mcp-Param-Region
+    std::expected<std::string, McpError> call_res;
+    co_await https_cli.call_tool("tls_echo", R"({"region":"eu central"})", call_res);
+    if (!call_res || call_res->find("tls:eu central") == std::string::npos) co_return;
+
+    // Non-200 JSON-RPC error status (404 METHOD_NOT_FOUND) must parse into McpErrorCode::kMethodNotFound
+    std::expected<std::vector<v2::Prompt>, McpError> prompts;
+    co_await https_cli.list_prompts(prompts);
+    if (prompts || prompts.error().code() != McpErrorCode::kMethodNotFound) co_return;
+
+    if (auto c = https_cli.close()) {
+        auto closed = co_await std::move(*c);
+        if (!closed || !*closed) co_return;
+    }
+    https_ok.store(true, std::memory_order_release);
+}
+#endif
 
 void test_r1_94_http_and_https_tool_header_mirroring_and_single_parse()
 {
@@ -590,52 +685,7 @@ void test_r1_94_http_and_https_tool_header_mirroring_and_single_parse()
 
         v2::McpHttpClient cli(rt, "http://127.0.0.1:" + std::to_string(port) + "/mcp");
         std::atomic<bool> http_ok{false};
-        auto j = rt.spawn_io([&]() -> galay::kernel::Task<void> {
-            // Pre-connect invalid JSON and empty name/uri checks
-            std::expected<std::string, McpError> bad_json_before_connect;
-            co_await cli.call_tool("plain_echo", "{bad-json", bad_json_before_connect);
-            if (bad_json_before_connect ||
-                bad_json_before_connect.error().code() != McpErrorCode::kInvalidMessage) {
-                co_return;
-            }
-            std::expected<std::string, McpError> empty_name_res;
-            co_await cli.call_tool("", "{}", empty_name_res);
-            if (empty_name_res || empty_name_res.error().code() != McpErrorCode::kInvalidParams) {
-                co_return;
-            }
-            std::expected<std::string, McpError> empty_uri_res;
-            co_await cli.read_resource("", empty_uri_res);
-            if (empty_uri_res || empty_uri_res.error().code() != McpErrorCode::kInvalidParams) {
-                co_return;
-            }
-
-            std::expected<std::vector<v2::Tool>, McpError> tools;
-            co_await cli.list_tools(tools);
-            if (!tools || tools->size() != 2) co_return;
-
-            std::expected<std::string, McpError> annotated_call;
-            co_await cli.call_tool("annotated_echo", R"({"region":"us west","count":7})", annotated_call);
-            if (!annotated_call || annotated_call->find("us west:7") == std::string::npos) co_return;
-
-            std::expected<std::string, McpError> non_obj_args;
-            co_await cli.call_tool("annotated_echo", "[1,2]", non_obj_args);
-            if (non_obj_args || non_obj_args.error().code() != McpErrorCode::kInvalidParams) co_return;
-
-            std::expected<std::string, McpError> plain_call;
-            co_await cli.call_tool("plain_echo", "", plain_call);
-            if (!plain_call || plain_call->find("plain-ok") == std::string::npos) co_return;
-
-            std::expected<std::string, McpError> res_read;
-            co_await cli.read_resource("mem://doc", res_read);
-            if (!res_read || *res_read != "resource:mem://doc") co_return;
-
-            std::expected<std::string, McpError> prompt_get;
-            co_await cli.get_prompt("review", R"({"lang":"cpp23"})", prompt_get);
-            if (!prompt_get || prompt_get->find("cpp23") == std::string::npos) co_return;
-
-            if (auto c = cli.close()) (void)co_await std::move(*c);
-            http_ok.store(true, std::memory_order_release);
-        }());
+        auto j = rt.spawn_io(check_http_tools(cli, http_ok));
         if (j) (void)j->join();
         rt.stop();
         server.stop();
@@ -725,25 +775,7 @@ void test_r1_94_http_and_https_tool_header_mirroring_and_single_parse()
             rt, "https://localhost:" + std::to_string(tls_port) + "/mcp", tls_cfg);
 
         std::atomic<bool> https_ok{false};
-        auto j = rt.spawn_io([&]() -> galay::kernel::Task<void> {
-            std::expected<std::vector<v2::Tool>, McpError> tools;
-            co_await https_cli.list_tools(tools);
-            if (!tools || tools->size() != 1 || tools->front().name != "tls_echo") co_return;
-
-            // Server returned Connection: close on list_tools; call_tool must auto-reconnect over TLS
-            // and mirror Mcp-Name + Mcp-Param-Region
-            std::expected<std::string, McpError> call_res;
-            co_await https_cli.call_tool("tls_echo", R"({"region":"eu central"})", call_res);
-            if (!call_res || call_res->find("tls:eu central") == std::string::npos) co_return;
-
-            // Non-200 JSON-RPC error status (404 METHOD_NOT_FOUND) must parse into McpErrorCode::kMethodNotFound
-            std::expected<std::vector<v2::Prompt>, McpError> prompts;
-            co_await https_cli.list_prompts(prompts);
-            if (prompts || prompts.error().code() != McpErrorCode::kMethodNotFound) co_return;
-
-            if (auto c = https_cli.close()) (void)co_await std::move(*c);
-            https_ok.store(true, std::memory_order_release);
-        }());
+        auto j = rt.spawn_io(check_https_tools(https_cli, https_ok));
         if (j) (void)j->join();
         rt.stop();
         tls_server.stop();

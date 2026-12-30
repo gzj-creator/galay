@@ -163,6 +163,8 @@ public:
     AsyncEtcdClient& operator=(AsyncEtcdClient&&) = delete;
 
     ConnectAwaitable connect();
+    /// 排空 Watch 回调。回调及其 co_await、when_all、when_any 分支或排空中的重复关闭返回 kInvalidParam。
+    /// 独立 spawn 的任务具有独立身份，回调不得等待负责关闭本客户端的独立任务。
     CloseAwaitable close();
 
     PutAwaitable put(const std::string& key,
@@ -233,12 +235,11 @@ private:
     EtcdBoolResult start_watch_worker(const std::string& key,
                                       EtcdWatchOptions options,
                                       std::function<void(EtcdWatchResponse)> dispatch);
-    [[nodiscard]] bool has_active_watch_workers() noexcept;
     bool register_watch_worker(std::shared_ptr<WatchWorkerState> worker);
     void disable_watch_callbacks() noexcept;
     std::shared_ptr<std::atomic<bool>> ensure_watch_alive_gate();
     void stop_watch_workers();
-    std::shared_ptr<WatchDrainState> begin_close_and_watch_drain();
+    void begin_close_and_watch_drain(const std::shared_ptr<WatchDrainState>& drain);
 
 private:
     galay::kernel::IOScheduler* m_scheduler;                              ///< IO 调度器指针
@@ -456,9 +457,8 @@ private:
     [[nodiscard]] std::chrono::milliseconds retry_backoff_for_attempt(size_t attempt) const noexcept;
     galay::kernel::Task<void> probe_due_endpoints();
     [[nodiscard]] AsyncEtcdClientAcquireResult acquire_for_attempt(
-        bool is_retry,
-        std::optional<size_t> excluded_endpoint,
-        size_t& out_endpoint_index);
+        std::optional<EtcdRetryDecision> retry,
+        size_t& endpoint_index);
     void record_attempt_success(size_t endpoint_index);
     [[nodiscard]] EtcdRetryDecision record_attempt_failure(
         size_t endpoint_index,
@@ -581,7 +581,8 @@ auto AsyncEtcdClusterClient::with_client(Fn fn) -> galay::kernel::Task<
     using ResultType = details::AsyncEtcdOperationResult<Fn>;
     using InvokeResult = std::remove_cvref_t<std::invoke_result_t<Fn&, AsyncEtcdClient&>>;
     const size_t attempts = max_retry_attempts();
-    std::optional<size_t> excluded_endpoint = std::nullopt;
+    std::optional<EtcdRetryDecision> retry;
+    size_t endpoint_index = 0;
     EtcdError last_error(EtcdErrorType::kConnection, "async cluster operation failed");
 
     if (has_unhealthy_endpoints()) {
@@ -589,8 +590,7 @@ auto AsyncEtcdClusterClient::with_client(Fn fn) -> galay::kernel::Task<
     }
 
     for (size_t attempt = 0; attempt < attempts; ++attempt) {
-        size_t endpoint_index = 0;
-        auto lease_result = acquire_for_attempt(attempt > 0, excluded_endpoint, endpoint_index);
+        auto lease_result = acquire_for_attempt(retry, endpoint_index);
         if (!lease_result.has_value()) {
             co_return std::unexpected(lease_result.error());
         }
@@ -601,15 +601,12 @@ auto AsyncEtcdClusterClient::with_client(Fn fn) -> galay::kernel::Task<
             if (!connected.has_value()) {
                 last_error = connected.error();
                 const bool unhealthy = is_endpoint_unhealthy_error(last_error);
-                const auto decision = record_attempt_failure(
+                retry = record_attempt_failure(
                     endpoint_index, last_error, unhealthy, attempt);
                 lease.release();
-                if (decision == EtcdRetryDecision::FailFast) {
+                if (retry == EtcdRetryDecision::FailFast) {
                     co_return std::unexpected(last_error);
                 }
-                excluded_endpoint = (decision == EtcdRetryDecision::RetryNextEndpoint)
-                    ? std::optional<size_t>(endpoint_index)
-                    : std::nullopt;
                 const auto backoff = retry_backoff_for_attempt(attempt);
                 if (backoff.count() > 0) {
                     co_await galay::kernel::sleep(backoff);
@@ -647,15 +644,12 @@ auto AsyncEtcdClusterClient::with_client(Fn fn) -> galay::kernel::Task<
             // 网络级故障时异步关闭损坏会话，确保后续尝试重建新连接。
             [[maybe_unused]] auto close_res = co_await lease->close();
         }
-        const auto decision = record_attempt_failure(
+        retry = record_attempt_failure(
             endpoint_index, last_error, unhealthy, attempt);
         lease.release();
-        if (decision == EtcdRetryDecision::FailFast) {
+        if (retry == EtcdRetryDecision::FailFast) {
             co_return std::unexpected(last_error);
         }
-        excluded_endpoint = (decision == EtcdRetryDecision::RetryNextEndpoint)
-            ? std::optional<size_t>(endpoint_index)
-            : std::nullopt;
         const auto backoff = retry_backoff_for_attempt(attempt);
         if (backoff.count() > 0) {
             co_await galay::kernel::sleep(backoff);

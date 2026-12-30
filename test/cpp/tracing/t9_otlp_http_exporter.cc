@@ -1,5 +1,6 @@
 #include <galay/cpp/galay-tracing/kernel/otlp_http_exporter.h>
 #include <galay/cpp/galay-tracing/log/logger.h>
+#include <serde/json/json.hpp>
 #include <thread>
 
 #include <cassert>
@@ -152,8 +153,12 @@ void semantic_span_fields_are_encoded() {
     bool captured = false;
     auto transport = [&](galay::tracing::OtlpHttpRequest request) {
         captured = true;
-        assert(request.body.find("\"kind\":\"SPAN_KIND_CLIENT\"") != std::string::npos);
-        assert(request.body.find("\"status\":{\"code\":\"STATUS_CODE_ERROR\",\"message\":\"timeout\"}") != std::string::npos);
+        const auto body = json::parse(request.body);
+        assert(body);
+        const auto span = (*body)["resourceSpans"].at(0)["scopeSpans"].at(0)["spans"].at(0);
+        assert(span["kind"].as_int64() == 3);
+        assert(span["status"]["code"].as_int64() == 2);
+        assert(span["status"]["message"].as_string() == "timeout");
         assert(request.body.find("\"attributes\"") != std::string::npos);
         assert(request.body.find("\"key\":\"http.method\",\"value\":{\"stringValue\":\"GET\"}") != std::string::npos);
         assert(request.body.find("\"key\":\"http.status_code\",\"value\":{\"intValue\":\"503\"}") != std::string::npos);
@@ -299,6 +304,12 @@ void builtin_transport_enforces_single_request_deadline() {
                 if (conn < 0) {
                     return;
                 }
+#ifdef SO_NOSIGPIPE
+                // The timed-out client can close before the delayed TLS response.
+                const int enabled = 1;
+                const int configured = ::setsockopt(conn, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled));
+                assert(configured == 0);
+#endif
                 SSL_CTX* ctx = ::SSL_CTX_new(::TLS_server_method());
                 if (ctx != nullptr) {
                     if (::SSL_CTX_use_certificate_file(ctx, cert_path.c_str(), SSL_FILETYPE_PEM) == 1 &&

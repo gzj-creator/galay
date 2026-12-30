@@ -756,23 +756,14 @@ private:
             return;
         }
 
-        const time_point now = now_ctx.get();
-        if (slot.payload->expiresAt.has_value()) {
-            if (*slot.payload->expiresAt == time_point::max()) {
-                return;
-            }
-            const duration refreshInterval = *slot.payload->ttl / 4;
-            if (*slot.payload->ttl > duration::zero() &&
-                *slot.payload->expiresAt >= add_ttl_saturating(time_point::min(), *slot.payload->ttl)) {
-                const time_point lastRefresh = *slot.payload->expiresAt - *slot.payload->ttl;
-                if (refreshInterval > duration::zero() && now >= lastRefresh &&
-                    now - lastRefresh < refreshInterval) {
-                    return;
-                }
-            }
+        const auto deadline = add_ttl_saturating(now_ctx.get(), *slot.payload->ttl);
+        if (deadline < slot.payload->expiresAt) {
+            // A clock rollback can move the new deadline ahead of the heap entry.
+            update_expiration(slot_idx, Expiration{deadline, slot.payload->ttl});
+            return;
         }
-
-        update_expiration(slot_idx, Expiration{add_ttl_saturating(now, *slot.payload->ttl), slot.payload->ttl});
+        // Reschedule an extended deadline only when the old entry reaches the top.
+        slot.payload->expiresAt = deadline;
     }
 
     size_type purge_expired_impl(LazyNow& now_ctx) {
@@ -796,8 +787,11 @@ private:
             const Slot& slot = slot_at(top.slot_idx);
             if (!slot.payload.has_value() ||
                 !slot.payload->expiresAt.has_value() ||
-                slot.version != top.version ||
-                *slot.payload->expiresAt != top.expiresAt) {
+                slot.version != top.version) {
+                continue;
+            }
+            if (*slot.payload->expiresAt > now) {
+                m_expirations.push(ExpireNode{*slot.payload->expiresAt, top.slot_idx, slot.version});
                 continue;
             }
 

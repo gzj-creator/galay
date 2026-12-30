@@ -368,7 +368,7 @@ ApiResult<Schema> build_field(const Descriptor& descriptor, SchemaUse use) {
                     built.type = "array";
                     built.nullable = (use == SchemaUse::output) &&
                                      reflect::is_optional_v<Member> &&
-                                     !policy.reject_null &&
+                                     !policy.omit_empty &&
                                      !policy.object_only &&
                                      !policy.array_only;
                     auto item = std::make_shared<Schema>();
@@ -407,9 +407,16 @@ ApiResult<Schema> build_field(const Descriptor& descriptor, SchemaUse use) {
                 } else {
                     Schema built;
                     built.any_value = true;
-                    built.nullable = !policy.reject_null;
+                    built.nullable = use == SchemaUse::output || !policy.reject_null;
                     special_schema.emplace(std::move(built));
                 }
+            }
+        } else if constexpr (reflect::is_optional_v<Member>) {
+            if (use == SchemaUse::output && policy.omit_empty) {
+                // 空 optional 会直接省略，出现时只按其内部值建模。
+                auto inner = build<typename reflect::is_optional<Member>::value_type, Seen..., Member>(use);
+                if (!inner) return inner;
+                special_schema.emplace(std::move(*inner));
             }
         }
     }
@@ -421,7 +428,7 @@ ApiResult<Schema> build_field(const Descriptor& descriptor, SchemaUse use) {
         const json::FieldPolicy& policy = descriptor.wire_policy;
         if (!policy.presence_object && !policy.raw) {
             using Value = Unwrapped<Member>;
-            if (policy.reject_null) {
+            if (use == SchemaUse::input && policy.reject_null) {
                 schema->nullable = false;
             }
             if (policy.object_only) {

@@ -174,6 +174,9 @@ Task<void> verify_nested_span_guard_in_coroutine() {
             }
 
             require_true(galay::tracing::current_context() == child_ctx);
+            child_guard = galay::tracing::start_span("coro-replacement");
+            co_yield true;
+            require_true(galay::tracing::current_context() == child_guard.span().context());
         }
 
         require_true(galay::tracing::current_context() == root_ctx);

@@ -21,6 +21,7 @@
 #include <galay/thirdparty/concurrentqueue/moodycamel/concurrentqueue.h>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <expected>
 #include <memory>
 #include <utility>
@@ -75,10 +76,58 @@ public:
 
     [[nodiscard]] bool try_acquire() noexcept
     {
+        return m_waiter_count.load(std::memory_order_seq_cst) == 0 && take_permit();
+    }
+
+    void enqueue_waiter(const std::shared_ptr<PoolPermitWaiterSlot>& slot)
+    {
+        m_waiter_count.fetch_add(1, std::memory_order_seq_cst);
+        if (!m_incoming.enqueue(slot)) {
+            m_waiter_count.fetch_sub(1, std::memory_order_seq_cst);
+            slot->claim_state.store(PoolPermitWaiterSlot::kClosed, std::memory_order_release);
+            if (!slot->waiter.notify(PoolPermitOutcome::kClosed)) {
+                MONGO_LOG_DEBUG("[pool]", "failed to notify rejected waiter");
+            }
+            return;
+        }
+        request_pump();
+    }
+
+    void release_permit() noexcept
+    {
+        if (is_closed()) return;
+        m_available.fetch_add(1, std::memory_order_seq_cst);
+        if (m_waiter_count.load(std::memory_order_seq_cst) > 0) {
+            request_pump();
+        }
+    }
+
+    void cancel_waiter(PoolPermitWaiterSlot& slot) noexcept
+    {
+        uint8_t expected = PoolPermitWaiterSlot::kPending;
+        if (slot.claim_state.compare_exchange_strong(
+                expected, PoolPermitWaiterSlot::kCancelled, std::memory_order_acq_rel)) {
+            m_cancelled.fetch_add(1, std::memory_order_release);
+            request_pump();
+        } else if (expected == PoolPermitWaiterSlot::kGranted) {
+            release_permit();
+        }
+    }
+
+    void close() noexcept
+    {
+        m_closed.store(true, std::memory_order_seq_cst);
+        request_pump();
+    }
+
+private:
+    [[nodiscard]] bool take_permit() noexcept
+    {
         if (m_closed.load(std::memory_order_acquire)) {
             return false;
         }
-        size_t cur = m_available.load(std::memory_order_acquire);
+        // Pair with release_permit's count check to avoid missing a concurrent release.
+        size_t cur = m_available.load(std::memory_order_seq_cst);
         while (cur > 0) {
             if (m_available.compare_exchange_weak(
                     cur,
@@ -95,142 +144,81 @@ public:
         return false;
     }
 
-    void enqueue_waiter(const std::shared_ptr<PoolPermitWaiterSlot>& slot)
+    // Only the first requester touches the FIFO. Concurrent or inline notifications
+    // publish another pass without waiting for the current owner to return.
+    void request_pump() noexcept
     {
-        if (!m_waiters.enqueue(slot)) {
-            if (slot) {
-                uint8_t expected = PoolPermitWaiterSlot::kPending;
-                if (slot->claim_state.compare_exchange_strong(
-                        expected,
-                        PoolPermitWaiterSlot::kClosed,
-                        std::memory_order_acq_rel,
-                        std::memory_order_acquire)) {
-                    (void)slot->waiter.notify(PoolPermitOutcome::kClosed);
-                }
-            }
-            return;
-        }
-        m_waiter_count.fetch_add(1, std::memory_order_seq_cst);
-        if (m_closed.load(std::memory_order_seq_cst)) {
-            drain_waiters_on_close();
-            return;
-        }
-        pump_available_to_waiters();
+        if (m_work.fetch_add(1, std::memory_order_acq_rel) != 0) return;
+        size_t work = 1;
+        do {
+            pump_waiters();
+            const auto requested = m_work.fetch_sub(work, std::memory_order_acq_rel);
+            work = requested - work;
+        } while (work != 0);
     }
 
-    void release_permit() noexcept
+    void pump_waiters() noexcept
     {
-        if (m_closed.load(std::memory_order_acquire)) {
-            drain_waiters_on_close();
-            return;
-        }
-
-        if (m_waiter_count.load(std::memory_order_acquire) > 0) {
-            std::shared_ptr<PoolPermitWaiterSlot> slot;
-            while (m_waiters.try_dequeue(slot)) {
-                m_waiter_count.fetch_sub(1, std::memory_order_acq_rel);
-                if (!slot) {
-                    continue;
-                }
-                uint8_t expected = PoolPermitWaiterSlot::kPending;
-                if (slot->claim_state.compare_exchange_strong(
-                        expected,
-                        PoolPermitWaiterSlot::kGranted,
-                        std::memory_order_acq_rel,
-                        std::memory_order_acquire)) {
-                    if (m_closed.load(std::memory_order_seq_cst)) {
-                        slot->claim_state.store(
-                            PoolPermitWaiterSlot::kClosed, std::memory_order_release);
-                        (void)slot->waiter.notify(PoolPermitOutcome::kClosed);
-                        drain_waiters_on_close();
-                        return;
-                    }
-                    (void)slot->waiter.notify(PoolPermitOutcome::kGranted);
-                    return;
-                }
-            }
-        }
-
-        m_available.fetch_add(1, std::memory_order_seq_cst);
-        if (m_closed.load(std::memory_order_seq_cst)) {
-            drain_waiters_on_close();
-            return;
-        }
-        if (m_waiter_count.load(std::memory_order_seq_cst) > 0) {
-            pump_available_to_waiters();
-        }
-    }
-
-    void close() noexcept
-    {
-        m_closed.store(true, std::memory_order_seq_cst);
-        drain_waiters_on_close();
-    }
-
-private:
-    void pump_available_to_waiters() noexcept
-    {
-        while (!m_closed.load(std::memory_order_acquire) &&
-               m_waiter_count.load(std::memory_order_seq_cst) > 0 &&
-               m_available.load(std::memory_order_seq_cst) > 0 &&
-               try_acquire()) {
-            bool handed_off = false;
-            std::shared_ptr<PoolPermitWaiterSlot> slot;
-            while (m_waiters.try_dequeue(slot)) {
-                m_waiter_count.fetch_sub(1, std::memory_order_acq_rel);
-                if (!slot) {
-                    continue;
-                }
-                uint8_t expected = PoolPermitWaiterSlot::kPending;
-                if (slot->claim_state.compare_exchange_strong(
-                        expected,
-                        PoolPermitWaiterSlot::kGranted,
-                        std::memory_order_acq_rel,
-                        std::memory_order_acquire)) {
-                    if (m_closed.load(std::memory_order_seq_cst)) {
-                        slot->claim_state.store(
-                            PoolPermitWaiterSlot::kClosed, std::memory_order_release);
-                        (void)slot->waiter.notify(PoolPermitOutcome::kClosed);
-                        handed_off = true;
-                        break;
-                    }
-                    (void)slot->waiter.notify(PoolPermitOutcome::kGranted);
-                    handed_off = true;
-                    break;
-                }
-            }
-            if (!handed_off) {
-                m_available.fetch_add(1, std::memory_order_seq_cst);
-                if (m_waiter_count.load(std::memory_order_seq_cst) <= 0) {
-                    break;
-                }
-            }
-        }
-    }
-
-    void drain_waiters_on_close() noexcept
-    {
+        const size_t cancelled = m_cancelled.load(std::memory_order_acquire);
         std::shared_ptr<PoolPermitWaiterSlot> slot;
-        while (m_waiters.try_dequeue(slot)) {
-            m_waiter_count.fetch_sub(1, std::memory_order_acq_rel);
-            if (!slot) {
+        // Give existing waiters a turn even while producers continuously enqueue.
+        constexpr size_t kIncomingBatch = 64;
+        size_t received = 0;
+        while (received < kIncomingBatch && m_incoming.try_dequeue(slot)) {
+            ++received;
+            // A previous pass may already have counted this cancellation during compaction.
+            if (slot->claim_state.load(std::memory_order_acquire) == PoolPermitWaiterSlot::kCancelled) {
+                m_waiter_count.fetch_sub(1, std::memory_order_seq_cst);
+            } else {
+                m_pending.push_back(std::move(slot));
+            }
+        }
+        if (received == kIncomingBatch) {
+            // Enqueue notifications may have been coalesced into the current pass.
+            m_work.fetch_add(1, std::memory_order_relaxed);
+        }
+
+        // Amortize compaction behind long-lived waiters, even without a release.
+        if (cancelled > 0 && cancelled >= (m_pending.size() + 1) / 2) {
+            m_cancelled.fetch_sub(cancelled, std::memory_order_relaxed);
+            const auto removed = std::erase_if(m_pending, [](const auto& waiter) {
+                return waiter->claim_state.load(std::memory_order_acquire) == PoolPermitWaiterSlot::kCancelled;
+            });
+            m_waiter_count.fetch_sub(removed, std::memory_order_seq_cst);
+        }
+
+        while (!m_pending.empty()) {
+            auto& front = m_pending.front();
+            if (front->claim_state.load(std::memory_order_acquire) == PoolPermitWaiterSlot::kCancelled) {
+                m_pending.pop_front();
+                m_waiter_count.fetch_sub(1, std::memory_order_seq_cst);
                 continue;
             }
+            const bool granted = take_permit();
+            if (!granted && !is_closed()) break;
+            slot = std::move(front);
+            m_pending.pop_front();
+            m_waiter_count.fetch_sub(1, std::memory_order_seq_cst);
             uint8_t expected = PoolPermitWaiterSlot::kPending;
-            if (slot->claim_state.compare_exchange_strong(
-                    expected,
-                    PoolPermitWaiterSlot::kClosed,
-                    std::memory_order_acq_rel,
-                    std::memory_order_acquire)) {
-                (void)slot->waiter.notify(PoolPermitOutcome::kClosed);
+            const auto claim = granted ? PoolPermitWaiterSlot::kGranted : PoolPermitWaiterSlot::kClosed;
+            if (!slot->claim_state.compare_exchange_strong(expected, claim, std::memory_order_acq_rel)) {
+                if (granted) m_available.fetch_add(1, std::memory_order_seq_cst);
+                continue;
+            }
+            const auto outcome = granted ? PoolPermitOutcome::kGranted : PoolPermitOutcome::kClosed;
+            if (!slot->waiter.notify(outcome)) {
+                MONGO_LOG_DEBUG("[pool]", "failed to notify claimed waiter");
             }
         }
     }
 
     std::atomic<size_t> m_available{1};
-    std::atomic<int64_t> m_waiter_count{0};
+    std::atomic<size_t> m_waiter_count{0};
+    std::atomic<size_t> m_cancelled{0};
+    std::atomic<size_t> m_work{0};
     std::atomic<bool> m_closed{false};
-    moodycamel::ConcurrentQueue<std::shared_ptr<PoolPermitWaiterSlot>> m_waiters;
+    moodycamel::ConcurrentQueue<std::shared_ptr<PoolPermitWaiterSlot>> m_incoming;
+    std::deque<std::shared_ptr<PoolPermitWaiterSlot>> m_pending;
 };
 
 class MongoPoolPermitGuard
@@ -287,19 +275,8 @@ struct WaiterSlotClaimCleanup
 
     ~WaiterSlotClaimCleanup() noexcept
     {
-        if (transferred || slot == nullptr) {
-            return;
-        }
-        uint8_t expected = PoolPermitWaiterSlot::kPending;
-        if (slot->claim_state.compare_exchange_strong(
-                expected,
-                PoolPermitWaiterSlot::kCancelled,
-                std::memory_order_acq_rel,
-                std::memory_order_acquire)) {
-            return;
-        }
-        if (expected == PoolPermitWaiterSlot::kGranted && controller != nullptr) {
-            controller->release_permit();
+        if (!transferred && controller && slot) {
+            controller->cancel_waiter(*slot);
         }
     }
 };
@@ -421,44 +398,18 @@ public:
                     ? co_await slot->waiter.wait().timeout(wait_timeout)
                     : co_await slot->waiter.wait();
 
-            uint8_t expected = detail::PoolPermitWaiterSlot::kPending;
-            if (slot->claim_state.compare_exchange_strong(
-                    expected,
-                    detail::PoolPermitWaiterSlot::kCancelled,
-                    std::memory_order_acq_rel,
-                    std::memory_order_acquire)) {
-                slot_cleanup.transferred = true;
-                if (pool->m_closed.load(std::memory_order_acquire)) {
-                    co_return std::unexpected(MongoError(MongoErrorType::kConnectionClosed,
-                                                         "MongoConnectionPool is closed"));
-                }
+            if (pool->m_closed.load(std::memory_order_acquire) ||
+                (wait_res && *wait_res == detail::PoolPermitOutcome::kClosed)) {
+                co_return std::unexpected(MongoError(MongoErrorType::kConnectionClosed,
+                                                     "MongoConnectionPool is closed"));
+            }
+            if (!wait_res) {
                 co_return std::unexpected(MongoError(
                     MongoErrorType::kTimeout,
                     "Timed out waiting for MongoDB connection from pool"));
             }
-
-            if (expected == detail::PoolPermitWaiterSlot::kClosed) {
-                slot_cleanup.transferred = true;
-                co_return std::unexpected(MongoError(MongoErrorType::kConnectionClosed,
-                                                     "MongoConnectionPool is closed"));
-            }
-
             slot_cleanup.transferred = true;
-            detail::MongoPoolPermitGuard claimed_permit(pool->m_permits);
-            if (pool->m_closed.load(std::memory_order_acquire)) {
-                co_return std::unexpected(MongoError(MongoErrorType::kConnectionClosed,
-                                                     "MongoConnectionPool is closed"));
-            }
-            if (!wait_res.has_value()) {
-                co_return std::unexpected(MongoError(
-                    MongoErrorType::kTimeout,
-                    "Timed out waiting for MongoDB connection from pool"));
-            }
-            if (*wait_res == detail::PoolPermitOutcome::kClosed) {
-                co_return std::unexpected(MongoError(MongoErrorType::kConnectionClosed,
-                                                     "MongoConnectionPool is closed"));
-            }
-            permit = std::move(claimed_permit);
+            permit = detail::MongoPoolPermitGuard(pool->m_permits);
         }
 
         if (!permit || pool->m_closed.load(std::memory_order_acquire)) {

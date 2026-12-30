@@ -46,7 +46,18 @@ std::string query_pkg_config(const char* arguments) {
  *  @details mcpp 仅向根包提供依赖图；仅在根包构建时为 ring 示例添加驱动库。
  */
 int main() {
-    const bool linux_target = std::string_view{mcpp::target_os()} == "linux";
+    const std::string_view target_os = mcpp::target_os();
+    const bool linux_target = target_os == "linux";
+    if (target_os == "macos") {
+        const std::string_view profile = mcpp::profile();
+        if (profile == "asan") {
+            // LLVM 23 的 LLD 构建下，spawn_blocking 无法捕获用户回调抛出的异常。
+            mcpp::link_flag("-fuse-ld=ld");
+        } else if (profile == "tsan") {
+            // TSan 需要拦截动态 libc++abi 的 __cxa_guard_* 才能观察局部静态变量初始化。
+            mcpp::link_flag("-lc++abi");
+        }
+    }
     const bool uring = mcpp::has_feature("backend-io-uring");
     const bool epoll = mcpp::has_feature("backend-epoll");
     const bool kqueue = mcpp::has_feature("backend-kqueue");

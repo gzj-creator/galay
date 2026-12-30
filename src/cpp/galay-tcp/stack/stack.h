@@ -352,6 +352,7 @@ private:
 
     uint32_t compute_pipe(const Control& connection) const noexcept;
     uint32_t effective_send_window(const Control& connection) const noexcept;
+    uint32_t new_send_credit(const Control& connection) const noexcept;
     uint32_t receive_window(const Control& connection) const noexcept;
     uint32_t initial_sequence(const TcpFlow& flow) const noexcept;
     uint32_t make_syn_cookie(const TcpFlow& flow, uint32_t peer_isn, uint8_t time_bucket,
@@ -609,13 +610,8 @@ size_t TcpStack::emit_for_connection(Control& connection, size_t quota, Sink& si
     // 6. 新数据发送（支持 Nagle 与硬件 TSO 超大段）及延迟 FIN
     if (emitted < quota && can_send(connection.state) && connection.lost_bytes == 0 &&
         connection.send_window > 0) {
-        const uint32_t window = effective_send_window(connection);
         while (emitted < quota && !connection.pending.empty()) {
-            const uint32_t pipe = compute_pipe(connection);
-            if (pipe >= window) {
-                break;
-            }
-            const uint32_t avail_window = window - pipe;
+            const uint32_t avail_window = new_send_credit(connection);
             TcpPayload payload;
             uint32_t seg_size = 0;
             bool psh = false;
@@ -633,7 +629,7 @@ size_t TcpStack::emit_for_connection(Control& connection, size_t quota, Sink& si
         }
 
         if (emitted < quota && connection.shutdown && connection.pending.empty() &&
-            compute_pipe(connection) < window) {
+            new_send_credit(connection) > 0) {
             const TcpFlags flags{.fin = true, .ack = true};
             const auto seg = build_segment(connection, connection.send_next, flags, {});
             if (!try_send(seg)) {
@@ -664,13 +660,15 @@ size_t TcpStack::emit_for_connection(Control& connection, size_t quota, Sink& si
     } else if (connection.lost_bytes > 0 && connection.send_window > 0 &&
                compute_pipe(connection) < effective_send_window(connection)) {
         has_more = true;
-    } else if (can_send(connection.state) && connection.lost_bytes == 0 && connection.send_window > 0 &&
-               compute_pipe(connection) < effective_send_window(connection) &&
+    } else if (can_send(connection.state) && connection.lost_bytes == 0 &&
                (!connection.pending.empty() || connection.shutdown)) {
+        const uint32_t avail = new_send_credit(connection);
+        if (avail == 0) {
+            return emitted;
+        }
         // 避免 Nagle 故意暂缓时无意义自旋：仅当非 Nagle 阻塞或已 shutdown 或满 MSS 时继续排队。
         const uint32_t mss = std::min<uint32_t>(connection.send_mss, m_config.mtu - (connection.timestamps ? 52 : 40));
         const uint32_t unsent = connection.send_buffered - (connection.send_next - connection.send_unacknowledged);
-        const uint32_t avail = effective_send_window(connection) - compute_pipe(connection);
         const bool nagle_hold = m_config.nagle && !connection.shutdown && compute_pipe(connection) > 0 &&
                                 std::min(unsent, avail) < mss && avail >= mss;
         if (!nagle_hold && (unsent > 0 || (connection.shutdown && connection.pending.empty()))) {

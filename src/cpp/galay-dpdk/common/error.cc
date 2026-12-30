@@ -40,6 +40,7 @@ const char* error_name(DpdkErrorCode code) noexcept {
     case DpdkErrorCode::kResourceAllocFailed: return "resource allocation failed";
     case DpdkErrorCode::kMulticastFilterFailed: return "multicast MAC filter configuration failed";
     case DpdkErrorCode::kTxPendingOnStop: return "TX packets still pending at shutdown";
+    case DpdkErrorCode::kNetworkUnreachable: return "network unreachable";
     }
     return "unknown DPDK error";
 }

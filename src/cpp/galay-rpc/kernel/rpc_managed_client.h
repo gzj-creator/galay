@@ -635,15 +635,15 @@ private:
                 }
             }
 
-            const bool can_consume = allow_consume_frame && (attempt + 1 == attempts);
+            bool dispatched = false;
             auto endpoint_task_result = co_await call_endpoint_preencoded(
-                current_endpoint, frame, can_consume, options);
+                current_endpoint, frame, allow_consume_frame, options, dispatched);
             if (!endpoint_task_result.has_value()) {
                 co_return RpcManagedCallResult(std::unexpected(
                     RpcError(RpcErrorCode::kInternalError, endpoint_task_result.error().message())));
             }
             auto call_result = std::move(endpoint_task_result.value());
-            if (call_result.has_value() || !is_endpoint_failure(call_result.error())) {
+            if (dispatched || call_result.has_value() || !is_endpoint_failure(call_result.error())) {
                 co_return std::move(call_result);
             }
             last_error = call_result.error();
@@ -655,7 +655,8 @@ private:
     Task<RpcManagedCallResult> call_endpoint_preencoded(const RpcEndpoint& endpoint,
                                                         detail::RpcSmallWireFrame& frame,
                                                         bool can_consume_frame,
-                                                        const RpcCallOptions& options) {
+                                                        const RpcCallOptions& options,
+                                                        bool& dispatched) {
         auto acquired_task = co_await m_pool.acquire(endpoint);
         if (!acquired_task.has_value()) {
             co_return RpcManagedCallResult(std::unexpected(
@@ -841,6 +842,9 @@ private:
         }
 
         auto client = entry->client;
+        // From here the peer may have executed the request. Only RpcRetryController
+        // can authorize another attempt, even if the connection closes without a reply.
+        dispatched = true;
         auto call_result = co_await client->call_preencoded(
             can_consume_frame ? std::move(frame) : frame.clone(),
             options);

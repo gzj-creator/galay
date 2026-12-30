@@ -95,11 +95,15 @@ public:
     }
 
     Task<std::expected<void, IOError>> connect_impl(
-        const std::string& host,
+        std::string host,
         uint16_t port,
         bool prior_knowledge = false) {
         if (m_scheduler && m_scheduler != galay::kernel::detail::current_scheduler()) {
             co_return std::unexpected(IOError(kNotRunningOnIOScheduler, 0));
+        }
+        // shutdown() clears m_upgraded before the manager finishes using m_conn.
+        if (m_conn && !m_upgraded) {
+            co_return std::unexpected(IOError(kNotReady, 0));
         }
         if (m_upgraded) {
             auto closed = co_await shutdown();
@@ -107,7 +111,7 @@ public:
                 co_return std::unexpected(IOError(kDisconnectError, 0));
             }
         }
-        m_host = host;
+        m_host = std::move(host);
         m_port = port;
         if (m_host.find(':') != std::string::npos &&
             !(m_host.front() == '[' && m_host.back() == ']')) {
@@ -123,7 +127,7 @@ public:
 
         co_await detail::CaptureSchedulerAwaitable(&m_scheduler);
 
-        auto resolved = co_await galay::kernel::async_resolve_host(host, port);
+        auto resolved = co_await galay::kernel::async_resolve_host(m_host, port);
         if (!resolved) {
             co_return std::unexpected(resolved.error());
         }

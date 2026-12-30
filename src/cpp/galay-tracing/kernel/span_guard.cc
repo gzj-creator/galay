@@ -90,15 +90,22 @@ SpanGuard::SpanGuard(SpanGuard&& other) noexcept
 
 SpanGuard& SpanGuard::operator=(SpanGuard&& other) noexcept {
     if (this != &other) {
-        restore();
+        if (m_active && other.m_active &&
+            m_savedToken.owner_task == other.m_savedToken.owner_task &&
+            m_savedToken.owner_epoch == other.m_savedToken.owner_epoch &&
+            other.m_savedToken.saved_span_is(m_span.span_context())) {
+            // g = start_span(...) 时新上下文已入栈，保留 g 原先的恢复点。
+            finish_span();
+            other.m_savedToken.engaged = false;
+            other.m_savedToken = {};
+        } else {
+            restore();
+            m_savedToken = std::move(other.m_savedToken);
+            m_previousContext = std::move(other.m_previousContext);
+            m_previousTracestate = std::move(other.m_previousTracestate);
+        }
         m_span = std::move(other.m_span);
-        m_savedToken = std::move(other.m_savedToken);
-        m_previousContext = std::move(other.m_previousContext);
-        m_previousTracestate = std::move(other.m_previousTracestate);
         m_active = other.m_active;
-        other.m_savedToken.engaged = false;
-        other.m_savedToken.saved_node = nullptr;
-        other.m_savedToken.owner_task = nullptr;
         other.m_active = false;
     }
     return *this;
@@ -110,11 +117,7 @@ void SpanGuard::end() noexcept {
     }
 }
 
-void SpanGuard::restore() noexcept {
-    if (!m_active) {
-        return;
-    }
-
+void SpanGuard::finish_span() noexcept {
     end();
     if (m_span.span_context().sampled()) {
         if (auto* processor = current_span_processor(); processor != nullptr) {
@@ -129,6 +132,14 @@ void SpanGuard::restore() noexcept {
 #endif
         }
     }
+}
+
+void SpanGuard::restore() noexcept {
+    if (!m_active) {
+        return;
+    }
+
+    finish_span();
     if (m_savedToken.engaged) {
         detail::pop_context_state(m_savedToken);
     } else {

@@ -91,6 +91,7 @@ tool_header_annotations(const Tool& tool)
     std::vector<HeaderAnnotation> annotations;
     auto visited = json::visit_objects(tool.inputSchema, [&](const json::Json& object,
         const std::vector<std::string>& schema_path) -> json::result<void> {
+        if (!object.contains("x-mcp-header")) return {};
         auto fields = json::decode<AnnotationFields>(object);
         if (!fields) return std::unexpected(fields.error());
         if (!fields->name) return {};

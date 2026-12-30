@@ -172,6 +172,86 @@ bool send_all_bytes(int fd, const std::string& data)
     return true;
 }
 
+galay::kernel::Task<bool> check_crud_wire_protocol(galay::kernel::IOScheduler* scheduler, uint16_t port)
+{
+    AsyncMongoClient client(scheduler);
+    auto conn = co_await client.connect("127.0.0.1", port, "app");
+    if (!conn || !*conn || !**conn) {
+        co_return false;
+    }
+
+    // Validation guards (must fail locally without hitting the wire).
+    auto empty_ins = co_await client.insert_many("app", "users", {});
+    auto bad_cursor = co_await client.get_more("app", "users", 0);
+    auto empty_kill = co_await client.kill_cursors("app", "users", {});
+    if ((empty_ins && empty_ins->has_value()) ||
+        (bad_cursor && bad_cursor->has_value()) ||
+        (empty_kill && empty_kill->has_value())) {
+        if (auto closed = co_await client.close(); !closed && !client.is_closed()) {
+            co_return false;
+        }
+        co_return false;
+    }
+
+    MongoDocument doc1;
+    doc1.append("name", "alice");
+    auto r1 = co_await client.insert_one("app", "users", std::move(doc1));
+
+    std::vector<MongoDocument> docs;
+    MongoDocument doc2;
+    doc2.append("name", "bob");
+    MongoDocument doc3;
+    doc3.append("name", "carol");
+    docs.push_back(std::move(doc2));
+    docs.push_back(std::move(doc3));
+    auto r2 = co_await client.insert_many("app", "users", std::move(docs), false);
+
+    MongoDocument filter1;
+    filter1.append("name", "alice");
+    MongoDocument proj1;
+    proj1.append("name", int32_t(1));
+    auto r3 = co_await client.find_one("app", "users", std::move(filter1), std::move(proj1));
+
+    MongoDocument filter2;
+    filter2.append("active", true);
+    MongoFindOptions opts;
+    opts.sort.append("name", int32_t(1));
+    opts.limit = 10;
+    opts.skip = 2;
+    opts.batch_size = 5;
+    auto r4 = co_await client.find("app", "users", std::move(filter2), std::move(opts));
+
+    MongoDocument uq1, uu1;
+    uq1.append("name", "alice");
+    uu1.append("$set", MongoDocument{});
+    auto r5 = co_await client.update_one("app", "users", std::move(uq1), std::move(uu1), true);
+
+    MongoDocument uq2, uu2;
+    uq2.append("active", false);
+    uu2.append("$set", MongoDocument{});
+    auto r6 = co_await client.update_many("app", "users", std::move(uq2), std::move(uu2), false);
+
+    MongoDocument dq1;
+    dq1.append("name", "bob");
+    auto r7 = co_await client.delete_one("app", "users", std::move(dq1));
+
+    MongoDocument dq2;
+    dq2.append("active", false);
+    auto r8 = co_await client.delete_many("app", "users", std::move(dq2));
+
+    auto r9 = co_await client.get_more("app", "users", int64_t(777), int32_t(50));
+    auto r10 = co_await client.kill_cursors("app", "users", std::vector<int64_t>{777, 888});
+
+    auto closed = co_await client.close();
+    auto ok_cmd = [](const auto& res) {
+        return res.has_value() && res->has_value();
+    };
+    co_return (closed.has_value() || client.is_closed()) &&
+              ok_cmd(r1) && ok_cmd(r2) && ok_cmd(r3) && ok_cmd(r4) &&
+              ok_cmd(r5) && ok_cmd(r6) && ok_cmd(r7) && ok_cmd(r8) &&
+              ok_cmd(r9) && ok_cmd(r10);
+}
+
 bool test_async_crud_and_cursors_wire_protocol()
 {
     std::cout << "Testing AsyncMongoClient CRUD and cursor wire protocol..." << std::endl;
@@ -265,84 +345,7 @@ bool test_async_crud_and_cursors_wire_protocol()
         return fail_case("runtime start failed");
     }
     auto* scheduler = runtime.get_io_scheduler(0);
-    auto join = runtime.spawn_io([&]() -> galay::kernel::Task<bool> {
-        AsyncMongoClient client(scheduler);
-        auto conn = co_await client.connect("127.0.0.1", port, "app");
-        if (!conn || !*conn || !**conn) {
-            co_return false;
-        }
-
-        // Validation guards (must fail locally without hitting the wire).
-        auto empty_ins = co_await client.insert_many("app", "users", {});
-        auto bad_cursor = co_await client.get_more("app", "users", 0);
-        auto empty_kill = co_await client.kill_cursors("app", "users", {});
-        if ((empty_ins && empty_ins->has_value()) ||
-            (bad_cursor && bad_cursor->has_value()) ||
-            (empty_kill && empty_kill->has_value())) {
-            if (auto closed = co_await client.close(); !closed && !client.is_closed()) {
-                co_return false;
-            }
-            co_return false;
-        }
-
-        MongoDocument doc1;
-        doc1.append("name", "alice");
-        auto r1 = co_await client.insert_one("app", "users", std::move(doc1));
-
-        std::vector<MongoDocument> docs;
-        MongoDocument doc2;
-        doc2.append("name", "bob");
-        MongoDocument doc3;
-        doc3.append("name", "carol");
-        docs.push_back(std::move(doc2));
-        docs.push_back(std::move(doc3));
-        auto r2 = co_await client.insert_many("app", "users", std::move(docs), false);
-
-        MongoDocument filter1;
-        filter1.append("name", "alice");
-        MongoDocument proj1;
-        proj1.append("name", int32_t(1));
-        auto r3 = co_await client.find_one("app", "users", std::move(filter1), std::move(proj1));
-
-        MongoDocument filter2;
-        filter2.append("active", true);
-        MongoFindOptions opts;
-        opts.sort.append("name", int32_t(1));
-        opts.limit = 10;
-        opts.skip = 2;
-        opts.batch_size = 5;
-        auto r4 = co_await client.find("app", "users", std::move(filter2), std::move(opts));
-
-        MongoDocument uq1, uu1;
-        uq1.append("name", "alice");
-        uu1.append("$set", MongoDocument{});
-        auto r5 = co_await client.update_one("app", "users", std::move(uq1), std::move(uu1), true);
-
-        MongoDocument uq2, uu2;
-        uq2.append("active", false);
-        uu2.append("$set", MongoDocument{});
-        auto r6 = co_await client.update_many("app", "users", std::move(uq2), std::move(uu2), false);
-
-        MongoDocument dq1;
-        dq1.append("name", "bob");
-        auto r7 = co_await client.delete_one("app", "users", std::move(dq1));
-
-        MongoDocument dq2;
-        dq2.append("active", false);
-        auto r8 = co_await client.delete_many("app", "users", std::move(dq2));
-
-        auto r9 = co_await client.get_more("app", "users", int64_t(777), int32_t(50));
-        auto r10 = co_await client.kill_cursors("app", "users", std::vector<int64_t>{777, 888});
-
-        auto closed = co_await client.close();
-        auto ok_cmd = [](const auto& res) {
-            return res.has_value() && res->has_value();
-        };
-        co_return (closed.has_value() || client.is_closed()) &&
-                  ok_cmd(r1) && ok_cmd(r2) && ok_cmd(r3) && ok_cmd(r4) &&
-                  ok_cmd(r5) && ok_cmd(r6) && ok_cmd(r7) && ok_cmd(r8) &&
-                  ok_cmd(r9) && ok_cmd(r10);
-    }());
+    auto join = runtime.spawn_io(check_crud_wire_protocol(scheduler, port));
 
     bool client_ok = false;
     if (join) {

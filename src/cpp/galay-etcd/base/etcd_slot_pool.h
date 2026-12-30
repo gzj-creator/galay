@@ -312,8 +312,8 @@ struct EtcdSlotPoolCore
 
     [[nodiscard]] std::expected<Slot*, EtcdError> acquire_slot(
         bool record_attempt,
-        bool is_retry,
-        std::optional<size_t> excluded_endpoint,
+        std::optional<EtcdRetryDecision> retry,
+        size_t previous_endpoint,
         std::string_view queue_failed_msg,
         std::string_view exhausted_msg)
     {
@@ -324,7 +324,16 @@ struct EtcdSlotPoolCore
             return std::unexpected(
                 EtcdError(EtcdErrorType::kInternal, std::string(queue_failed_msg)));
         }
-        Slot* slot = try_dequeue_preferred(excluded_endpoint, record_attempt, is_retry);
+        Slot* slot = nullptr;
+        if (retry == EtcdRetryDecision::RetrySameEndpoint) {
+            // Bypass policy selection so the retry also leaves the round-robin cursor intact.
+            slot = try_dequeue_exact_endpoint(previous_endpoint);
+            EtcdSpinFlagGuard lock(policy_lock);
+            cluster_state.record_retry();
+        } else {
+            const auto excluded = retry ? std::optional<size_t>(previous_endpoint) : std::nullopt;
+            slot = try_dequeue_preferred(excluded, record_attempt, retry.has_value());
+        }
         if (slot == nullptr) {
             return std::unexpected(
                 EtcdError(EtcdErrorType::kPoolExhausted, std::string(exhausted_msg)));

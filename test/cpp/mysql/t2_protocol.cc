@@ -568,6 +568,38 @@ void test_binary_row_parse()
     std::cout << "  PASSED" << std::endl;
 }
 
+galay::kernel::Task<bool> check_async_ping_reset_and_stmt_close(
+    galay::kernel::IOScheduler* scheduler, int fd)
+{
+    galay::mysql::AsyncMysqlClient client(scheduler);
+    client.socket() = galay::async::AsyncTcpSocket(::GHandle{.fd = fd});
+    client.set_server_capabilities(CLIENT_PROTOCOL_41);
+    auto nonblock = client.socket().option().handle_non_block();
+    if (!nonblock) {
+        if (auto cl = co_await client.close(); !cl && !client.is_closed()) {
+            co_return false;
+        }
+        co_return false;
+    }
+    auto ping_res = co_await client.ping();
+    if (!ping_res || !ping_res->has_value()) {
+        if (auto cl = co_await client.close(); !cl && !client.is_closed()) {
+            co_return false;
+        }
+        co_return false;
+    }
+    auto reset_res = co_await client.reset_connection();
+    if (!reset_res || !reset_res->has_value()) {
+        if (auto cl = co_await client.close(); !cl && !client.is_closed()) {
+            co_return false;
+        }
+        co_return false;
+    }
+    auto close_stmt_res = co_await client.stmt_close(42U);
+    auto cl = co_await client.close();
+    co_return close_stmt_res && close_stmt_res->has_value() && (cl.has_value() || client.is_closed());
+}
+
 void test_async_ping_reset_and_stmt_close()
 {
     std::cout << "Testing async COM_PING, COM_RESET_CONNECTION, and COM_STMT_CLOSE..." << std::endl;
@@ -618,35 +650,7 @@ void test_async_ping_reset_and_stmt_close()
         .build();
     require(runtime.start().has_value(), "runtime start failed");
     auto* scheduler = runtime.get_io_scheduler(0);
-    auto join = runtime.spawn_io([&]() -> galay::kernel::Task<bool> {
-        galay::mysql::AsyncMysqlClient client(scheduler);
-        client.socket() = galay::async::AsyncTcpSocket(::GHandle{.fd = fds[0]});
-        client.set_server_capabilities(CLIENT_PROTOCOL_41);
-        auto nonblock = client.socket().option().handle_non_block();
-        if (!nonblock) {
-            if (auto cl = co_await client.close(); !cl && !client.is_closed()) {
-                co_return false;
-            }
-            co_return false;
-        }
-        auto ping_res = co_await client.ping();
-        if (!ping_res || !ping_res->has_value()) {
-            if (auto cl = co_await client.close(); !cl && !client.is_closed()) {
-                co_return false;
-            }
-            co_return false;
-        }
-        auto reset_res = co_await client.reset_connection();
-        if (!reset_res || !reset_res->has_value()) {
-            if (auto cl = co_await client.close(); !cl && !client.is_closed()) {
-                co_return false;
-            }
-            co_return false;
-        }
-        auto close_stmt_res = co_await client.stmt_close(42U);
-        auto cl = co_await client.close();
-        co_return close_stmt_res && close_stmt_res->has_value() && (cl.has_value() || client.is_closed());
-    }());
+    auto join = runtime.spawn_io(check_async_ping_reset_and_stmt_close(scheduler, fds[0]));
     bool client_ok = false;
     if (join) {
         auto joined = join->join();
@@ -659,6 +663,45 @@ void test_async_ping_reset_and_stmt_close()
     require(client_ok, "async ping/reset_connection/stmt_close client check failed");
     require(server_ok, "async ping/reset_connection/stmt_close wire protocol check failed");
     std::cout << "  PASSED" << std::endl;
+}
+
+galay::kernel::Task<std::expected<int, galay::mysql::MysqlError>>
+insert_transaction_row(galay::mysql::AsyncMysqlClient& client)
+{
+    auto result = co_await client.query("INSERT INTO t VALUES (1)");
+    if (!result) co_return std::unexpected(std::move(result.error()));
+    co_return 77;
+}
+
+galay::kernel::Task<std::expected<void, galay::mysql::MysqlError>>
+fail_transaction(galay::mysql::AsyncMysqlClient&)
+{
+    co_return std::unexpected(galay::mysql::MysqlError(galay::mysql::MysqlErrorType::kQuery, "forced tx error"));
+}
+
+galay::kernel::Task<bool> check_async_transactions(
+    galay::kernel::IOScheduler* scheduler, int fd)
+{
+    galay::mysql::AsyncMysqlClient client(scheduler);
+    client.socket() = galay::async::AsyncTcpSocket(::GHandle{.fd = fd});
+    client.set_server_capabilities(CLIENT_PROTOCOL_41);
+    if (!client.socket().option().handle_non_block()) {
+        if (auto cl = co_await client.close(); !cl && !client.is_closed()) {
+            co_return false;
+        }
+        co_return false;
+    }
+
+    auto committed = co_await galay::mysql::with_transaction(client, insert_transaction_row);
+    const bool commit_ok = committed && committed->has_value() && committed->value() == 77;
+
+    auto rolled_back = co_await galay::mysql::with_transaction(client, fail_transaction);
+    const bool rollback_ok = rolled_back && !rolled_back->has_value() &&
+                             rolled_back->error().type() == galay::mysql::MysqlErrorType::kQuery &&
+                             rolled_back->error().message().find("forced tx error") != std::string::npos;
+
+    auto cl = co_await client.close();
+    co_return commit_ok && rollback_ok && (cl.has_value() || client.is_closed());
 }
 
 void test_async_with_transaction_commit_and_rollback()
@@ -714,41 +757,7 @@ void test_async_with_transaction_commit_and_rollback()
         .build();
     require(runtime.start().has_value(), "runtime start failed");
     auto* scheduler = runtime.get_io_scheduler(0);
-    auto join = runtime.spawn_io([&]() -> galay::kernel::Task<bool> {
-        galay::mysql::AsyncMysqlClient client(scheduler);
-        client.socket() = galay::async::AsyncTcpSocket(::GHandle{.fd = fds[0]});
-        client.set_server_capabilities(CLIENT_PROTOCOL_41);
-        if (!client.socket().option().handle_non_block()) {
-            if (auto cl = co_await client.close(); !cl && !client.is_closed()) {
-                co_return false;
-            }
-            co_return false;
-        }
-
-        auto committed = co_await galay::mysql::with_transaction(
-            client,
-            [](galay::mysql::AsyncMysqlClient& tx_client)
-                -> galay::kernel::Task<std::expected<int, galay::mysql::MysqlError>> {
-                auto q = co_await tx_client.query("INSERT INTO t VALUES (1)");
-                if (!q) co_return std::unexpected(std::move(q.error()));
-                co_return 77;
-            });
-        const bool commit_ok = committed && committed->has_value() && committed->value() == 77;
-
-        auto rolled_back = co_await galay::mysql::with_transaction(
-            client,
-            [](galay::mysql::AsyncMysqlClient&)
-                -> galay::kernel::Task<std::expected<void, galay::mysql::MysqlError>> {
-                co_return std::unexpected(galay::mysql::MysqlError(
-                    galay::mysql::MysqlErrorType::kQuery, "forced tx error"));
-            });
-        const bool rollback_ok = rolled_back && !rolled_back->has_value() &&
-                                 rolled_back->error().type() == galay::mysql::MysqlErrorType::kQuery &&
-                                 rolled_back->error().message().find("forced tx error") != std::string::npos;
-
-        auto cl = co_await client.close();
-        co_return commit_ok && rollback_ok && (cl.has_value() || client.is_closed());
-    }());
+    auto join = runtime.spawn_io(check_async_transactions(scheduler, fds[0]));
 
     bool client_ok = false;
     if (join) {
@@ -1345,6 +1354,54 @@ void test_tls_large_result_and_plaintext_injection()
     std::cout << "  PASSED" << std::endl;
 }
 
+galay::kernel::Task<bool> check_transaction_guard_and_pool_eviction(
+    galay::kernel::IOScheduler* scheduler, int guard_fd, uint16_t pool_port)
+{
+    galay::mysql::AsyncMysqlClient standalone(scheduler);
+    standalone.socket() = galay::async::AsyncTcpSocket(::GHandle{.fd = guard_fd});
+    standalone.set_server_capabilities(CLIENT_PROTOCOL_41 | CLIENT_TRANSACTIONS);
+    if (!standalone.socket().option().handle_non_block()) {
+        if (auto cl = co_await standalone.close(); !cl && !standalone.is_closed()) {
+            co_return false;
+        }
+        co_return false;
+    }
+    {
+        galay::mysql::MysqlTransactionGuard guard(standalone);
+        auto began = co_await guard.begin();
+        if (!began || !began->has_value() || !standalone.in_transaction()) {
+            if (auto cl = co_await standalone.close(); !cl && !standalone.is_closed()) {
+                co_return false;
+            }
+            co_return false;
+        }
+        // Destroy guard without commit()/rollback() -> must poison standalone client!
+    }
+    const bool guard_poisoned = standalone.is_closed();
+    auto cl = co_await standalone.close();
+    if (!guard_poisoned || (!cl.has_value() && !standalone.is_closed())) {
+        co_return false;
+    }
+
+    galay::mysql::MysqlConnectionPoolConfig pool_cfg;
+    pool_cfg.mysql_config = galay::mysql::MysqlConfig::create("127.0.0.1", pool_port, "root", "pw", "");
+    pool_cfg.min_connections = 0;
+    pool_cfg.max_connections = 1;
+    galay::mysql::MysqlConnectionPool pool(scheduler, std::move(pool_cfg));
+    {
+        auto lease = co_await pool.acquire_lease();
+        if (!lease || !lease->has_value()) {
+            co_return false;
+        }
+        auto began = co_await lease->value()->begin_transaction();
+        if (!began || !began->has_value() || !lease->value()->in_transaction()) {
+            co_return false;
+        }
+        // Release lease while SERVER_STATUS_IN_TRANS is still set!
+    }
+    co_return pool.idle_count() == 0;
+}
+
 void test_transaction_guard_and_pool_eviction()
 {
     std::cout << "Testing uncommitted MysqlTransactionGuard & pool dirty eviction..." << std::endl;
@@ -1444,67 +1501,105 @@ void test_transaction_guard_and_pool_eviction()
         .build();
     require(runtime.start().has_value(), "runtime start failed");
     auto* scheduler = runtime.get_io_scheduler(0);
-    auto join = runtime.spawn_io([&]() -> galay::kernel::Task<bool> {
-        galay::mysql::AsyncMysqlClient standalone(scheduler);
-        standalone.socket() = galay::async::AsyncTcpSocket(::GHandle{.fd = guard_fds[0]});
-        standalone.set_server_capabilities(CLIENT_PROTOCOL_41 | CLIENT_TRANSACTIONS);
-        if (!standalone.socket().option().handle_non_block()) {
-            if (auto cl = co_await standalone.close(); !cl && !standalone.is_closed()) {
-                co_return false;
-            }
-            co_return false;
-        }
-        {
-            galay::mysql::MysqlTransactionGuard guard(standalone);
-            auto began = co_await guard.begin();
-            if (!began || !began->has_value() || !standalone.in_transaction()) {
-                if (auto cl = co_await standalone.close(); !cl && !standalone.is_closed()) {
-                    co_return false;
-                }
-                co_return false;
-            }
-            // Destroy guard without commit()/rollback() -> must poison standalone client!
-        }
-        const bool guard_poisoned = standalone.is_closed();
-        auto cl = co_await standalone.close();
-        if (!guard_poisoned || (!cl.has_value() && !standalone.is_closed())) {
-            co_return false;
-        }
-
-        galay::mysql::MysqlConnectionPoolConfig pool_cfg;
-        pool_cfg.mysql_config = galay::mysql::MysqlConfig::create("127.0.0.1", pool_port, "root", "pw", "");
-        pool_cfg.min_connections = 0;
-        pool_cfg.max_connections = 1;
-        galay::mysql::MysqlConnectionPool pool(scheduler, std::move(pool_cfg));
-        {
-            auto lease = co_await pool.acquire_lease();
-            if (!lease || !lease->has_value()) {
-                co_return false;
-            }
-            auto began = co_await lease->value()->begin_transaction();
-            if (!began || !began->has_value() || !lease->value()->in_transaction()) {
-                co_return false;
-            }
-            // Release lease while SERVER_STATUS_IN_TRANS is still set!
-        }
-        co_return pool.idle_count() == 0;
-    }());
-
-    bool ok = false;
-    if (join) {
-        auto joined = join->join();
-        ok = joined.has_value() && *joined;
-    }
+    auto join = runtime.spawn_io(check_transaction_guard_and_pool_eviction(scheduler, guard_fds[0], pool_port));
+    require(join.has_value(), "failed to start transaction guard test");
+    auto joined = join->join();
     runtime.stop();
+    // On client failure the pool server may still be waiting in accept().
+    require(joined.has_value() && *joined, "uncommitted MysqlTransactionGuard / pool dirty eviction check failed");
     guard_server.join();
     pool_server.join();
-    ::close(guard_fds[1]);
-    ::close(listen_fd);
-
-    require(ok && guard_server_ok && pool_server_ok,
-            "uncommitted MysqlTransactionGuard / pool dirty eviction check failed");
+    require(::close(guard_fds[1]) == 0, "guard server close failed");
+    require(::close(listen_fd) == 0, "pool listener close failed");
+    require(guard_server_ok && pool_server_ok, "transaction guard / pool server check failed");
     std::cout << "  PASSED" << std::endl;
 }
+
+#if defined(GALAY_SSL_FEATURE_ENABLED)
+using QueryWaiter = galay::kernel::AsyncWaiter<
+    std::expected<std::optional<galay::mysql::MysqlResultSet>, galay::mysql::MysqlError>>;
+
+galay::kernel::Task<void> run_held_query(galay::mysql::AsyncMysqlClient& client,
+                                         std::string sql,
+                                         std::shared_ptr<QueryWaiter> waiter)
+{
+    require(waiter->notify(co_await client.query(sql)), "held query notification failed");
+}
+
+galay::kernel::Task<bool> check_tls_key_update_and_conflict(
+    galay::kernel::IOScheduler* scheduler, uint16_t port, std::string ca_file,
+    std::atomic<bool>& conflicts_checked, std::atomic<bool>& deferred_err_checked)
+{
+    galay::mysql::AsyncMysqlClient client(scheduler);
+    auto cfg = galay::mysql::MysqlConfig::create("127.0.0.1", port, "root", "pw", "");
+    cfg.ssl_mode = galay::mysql::MysqlSslMode::kVerifyIdentity;
+    cfg.ssl_ca_path = std::move(ca_file);
+    cfg.ssl_server_name = "localhost";
+
+    auto conn = co_await client.connect(cfg);
+    if (!conn || !conn->has_value() || !client.is_tls_active()) {
+        co_return false;
+    }
+
+    auto held_done = std::make_shared<QueryWaiter>();
+    std::string large_sql = "SELECT '";
+    large_sql.append(70000, 'Q');
+    large_sql.push_back('\'');
+
+    if (!galay::kernel::schedule_task(scheduler, run_held_query(client, std::move(large_sql), held_done))) {
+        co_return false;
+    }
+    co_yield true;
+
+    // Conflicting query() and connect() while TLS query is in-flight:
+    // must fail with kInternal, must NOT prematurely SSL_write in SharedState, and must NOT close/clear_tls()!
+    auto overlap_q = co_await client.query("SELECT conflict");
+    const bool q_conflict_ok = !overlap_q.has_value() &&
+                               overlap_q.error().type() == galay::mysql::MysqlErrorType::kInternal &&
+                               !client.is_closed() &&
+                               client.is_tls_active();
+
+    auto overlap_conn = co_await client.connect(cfg);
+    const bool conn_conflict_ok = !overlap_conn.has_value() &&
+                                  overlap_conn.error().type() == galay::mysql::MysqlErrorType::kInternal &&
+                                  !client.is_closed() &&
+                                  client.is_tls_active();
+    conflicts_checked.store(true, std::memory_order_release);
+
+    auto held_res = co_await held_done->wait();
+    const bool held_ok = held_res.has_value() && held_res->has_value() &&
+                         held_res->value().has_value() &&
+                         held_res->value()->row_count() == 1 &&
+                         held_res->value()->row(0).get_string(0) == "key-updated";
+
+    auto ping_res = co_await client.ping();
+    const bool ping_ok = ping_res.has_value() && ping_res->has_value();
+
+    // R1-12 (1/2): Complete ERR_Packet followed in the same burst by corrupt TLS record -> must return kServer.
+    auto err_q = co_await client.query("SELECT trigger_err_then_corrupt_tls");
+    const bool preserved_server_err =
+        !err_q.has_value() &&
+        err_q.error().type() == galay::mysql::MysqlErrorType::kServer &&
+        err_q.error().message().find("Access denied after KU") != std::string::npos;
+
+    // R1-12 (2/2): Partial ResultSet (col_cnt only) followed in the same burst by corrupt TLS record
+    // while server socket stays open -> must immediately surface deferred kRecv without hanging on wait_readv.
+    auto conn2 = co_await client.connect(cfg);
+    bool surfaced_deferred_err = false;
+    if (conn2 && conn2->has_value() && client.is_tls_active()) {
+        auto partial_q = co_await client.query("SELECT partial_then_corrupt_tls");
+        surfaced_deferred_err =
+            !partial_q.has_value() &&
+            partial_q.error().type() == galay::mysql::MysqlErrorType::kRecv;
+    }
+    deferred_err_checked.store(true, std::memory_order_release);
+
+    auto cl = co_await client.close();
+    co_return q_conflict_ok && conn_conflict_ok && held_ok && ping_ok &&
+              preserved_server_err && surfaced_deferred_err &&
+              (cl.has_value() || client.is_closed());
+}
+#endif
 
 void test_ssl_bio_session_and_tls_key_update_and_conflict()
 {
@@ -1872,83 +1967,8 @@ void test_ssl_bio_session_and_tls_key_update_and_conflict()
         .build();
     require(runtime.start().has_value(), "mysql KeyUpdate runtime start failed");
     auto* scheduler = runtime.get_io_scheduler(0);
-    auto join = runtime.spawn_io([&]() -> galay::kernel::Task<bool> {
-        galay::mysql::AsyncMysqlClient client(scheduler);
-        auto cfg = galay::mysql::MysqlConfig::create("127.0.0.1", port, "root", "pw", "");
-        cfg.ssl_mode = galay::mysql::MysqlSslMode::kVerifyIdentity;
-        cfg.ssl_ca_path = ca_path.string();
-        cfg.ssl_server_name = "localhost";
-
-        auto conn = co_await client.connect(cfg);
-        if (!conn || !conn->has_value() || !client.is_tls_active()) {
-            co_return false;
-        }
-
-        auto held_done = std::make_shared<
-            galay::kernel::AsyncWaiter<std::expected<std::optional<galay::mysql::MysqlResultSet>,
-                                                     galay::mysql::MysqlError>>>();
-        std::string large_sql = "SELECT '";
-        large_sql.append(70000, 'Q');
-        large_sql.push_back('\'');
-
-        auto spawn_held = [](galay::mysql::AsyncMysqlClient* c,
-                             std::string sql,
-                             auto waiter) -> galay::kernel::Task<void> {
-            waiter->notify(co_await c->query(sql));
-        };
-        if (!galay::kernel::schedule_task(scheduler, spawn_held(&client, std::move(large_sql), held_done))) {
-            co_return false;
-        }
-        co_yield true;
-
-        // Conflicting query() and connect() while TLS query is in-flight:
-        // must fail with kInternal, must NOT prematurely SSL_write in SharedState, and must NOT close/clear_tls()!
-        auto overlap_q = co_await client.query("SELECT conflict");
-        const bool q_conflict_ok = !overlap_q.has_value() &&
-                                   overlap_q.error().type() == galay::mysql::MysqlErrorType::kInternal &&
-                                   !client.is_closed() &&
-                                   client.is_tls_active();
-
-        auto overlap_conn = co_await client.connect(cfg);
-        const bool conn_conflict_ok = !overlap_conn.has_value() &&
-                                      overlap_conn.error().type() == galay::mysql::MysqlErrorType::kInternal &&
-                                      !client.is_closed() &&
-                                      client.is_tls_active();
-        conflicts_checked.store(true, std::memory_order_release);
-
-        auto held_res = co_await held_done->wait();
-        const bool held_ok = held_res.has_value() && held_res->has_value() &&
-                             held_res->value().has_value() &&
-                             held_res->value()->row_count() == 1 &&
-                             held_res->value()->row(0).get_string(0) == "key-updated";
-
-        auto ping_res = co_await client.ping();
-        const bool ping_ok = ping_res.has_value() && ping_res->has_value();
-
-        // R1-12 (1/2): Complete ERR_Packet followed in the same burst by corrupt TLS record -> must return kServer.
-        auto err_q = co_await client.query("SELECT trigger_err_then_corrupt_tls");
-        const bool preserved_server_err =
-            !err_q.has_value() &&
-            err_q.error().type() == galay::mysql::MysqlErrorType::kServer &&
-            err_q.error().message().find("Access denied after KU") != std::string::npos;
-
-        // R1-12 (2/2): Partial ResultSet (col_cnt only) followed in the same burst by corrupt TLS record
-        // while server socket stays open -> must immediately surface deferred kRecv without hanging on wait_readv.
-        auto conn2 = co_await client.connect(cfg);
-        bool surfaced_deferred_err = false;
-        if (conn2 && conn2->has_value() && client.is_tls_active()) {
-            auto partial_q = co_await client.query("SELECT partial_then_corrupt_tls");
-            surfaced_deferred_err =
-                !partial_q.has_value() &&
-                partial_q.error().type() == galay::mysql::MysqlErrorType::kRecv;
-        }
-        deferred_err_checked.store(true, std::memory_order_release);
-
-        auto cl = co_await client.close();
-        co_return q_conflict_ok && conn_conflict_ok && held_ok && ping_ok &&
-                  preserved_server_err && surfaced_deferred_err &&
-                  (cl.has_value() || client.is_closed());
-    }());
+    auto join = runtime.spawn_io(check_tls_key_update_and_conflict(
+        scheduler, port, ca_path.string(), conflicts_checked, deferred_err_checked));
 
     bool client_ok = false;
     if (join) {
@@ -1963,6 +1983,84 @@ void test_ssl_bio_session_and_tls_key_update_and_conflict()
             "mysql SslMemoryBioSession / TLS 1.3 KeyUpdate / >64KB / conflict check failed");
 #endif
     std::cout << "  PASSED" << std::endl;
+}
+
+galay::kernel::Task<bool> check_pipeline_bounds_and_reconnect(
+    galay::kernel::IOScheduler* scheduler, uint16_t port)
+{
+    galay::mysql::AsyncMysqlConfig async_cfg = galay::mysql::AsyncMysqlConfig::no_timeout();
+    async_cfg.buffer_size = 4096;
+    galay::mysql::AsyncMysqlClient client(scheduler, async_cfg);
+    const auto cfg = galay::mysql::MysqlConfig::create("127.0.0.1", port, "root", "pw", "");
+
+    auto conn1 = co_await client.connect(cfg);
+    if (!conn1 || !conn1->has_value()) co_return false;
+
+    // 1) Mid-pipeline kServer error must drain remaining results and keep connection usable
+    const std::array<std::string_view, 3> cmds{"DO 1", "BAD SQL", "SELECT 'drained-row'"};
+    auto pipe_res = co_await client.pipeline(cmds);
+    if (pipe_res.has_value() ||
+        pipe_res.error().type() != galay::mysql::MysqlErrorType::kServer ||
+        client.is_closed()) {
+        co_return false;
+    }
+
+    auto ping_after_pipe = co_await client.ping();
+    if (!ping_after_pipe || !ping_after_pipe->has_value()) {
+        co_return false;
+    }
+
+    // 2) Position ring buffer right before wrap boundary so response straddles end of ring
+    if (client.ring_buffer().readable() != 0) co_return false;
+    const size_t shift = client.ring_buffer().capacity() - 120;
+    client.ring_buffer().produce(shift);
+    client.ring_buffer().consume(shift);
+
+    auto wrapped_res = co_await client.query("SELECT wrap_rows");
+    if (!wrapped_res || !wrapped_res->has_value() ||
+        wrapped_res->value().row_count() != 6 ||
+        wrapped_res->value().row(0).get_string(0) != std::string(40, 'A') ||
+        wrapped_res->value().row(5).get_string(0) != std::string(40, 'F')) {
+        co_return false;
+    }
+
+    // 3) Empty-payload packet -> kProtocol & closed
+    auto empty_res = co_await client.query("SELECT empty_pkt");
+    if (empty_res.has_value() ||
+        empty_res.error().type() != galay::mysql::MysqlErrorType::kProtocol ||
+        !client.is_closed()) {
+        co_return false;
+    }
+
+    // 4) Reconnect SAME client without close() -> must recreate socket (no EISCONN/EINVAL) + reject 0xFB
+    auto conn2 = co_await client.connect(cfg);
+    if (!conn2 || !conn2->has_value()) co_return false;
+    auto infile_res = co_await client.query("LOAD DATA LOCAL INFILE");
+    if (infile_res.has_value() ||
+        infile_res.error().type() != galay::mysql::MysqlErrorType::kProtocol ||
+        !client.is_closed()) {
+        co_return false;
+    }
+
+    // 5) Reconnect SAME client -> reject column_count == 0
+    auto conn3 = co_await client.connect(cfg);
+    if (!conn3 || !conn3->has_value()) co_return false;
+    auto zero_col_res = co_await client.query("SELECT zero_cols");
+    if (zero_col_res.has_value() ||
+        zero_col_res.error().type() != galay::mysql::MysqlErrorType::kProtocol ||
+        !client.is_closed()) {
+        co_return false;
+    }
+
+    // 6) Reconnect SAME client -> reject column_count > 65535
+    auto conn4 = co_await client.connect(cfg);
+    if (!conn4 || !conn4->has_value()) co_return false;
+    auto huge_col_res = co_await client.query("SELECT huge_cols");
+    const bool huge_ok = !huge_col_res.has_value() &&
+                         huge_col_res.error().type() == galay::mysql::MysqlErrorType::kProtocol &&
+                         client.is_closed();
+    auto cl = co_await client.close();
+    co_return huge_ok && (cl.has_value() || client.is_closed());
 }
 
 void test_pipeline_mid_error_protocol_bounds_wrap_and_reconnect()
@@ -2172,81 +2270,7 @@ void test_pipeline_mid_error_protocol_bounds_wrap_and_reconnect()
         .build();
     require(runtime.start().has_value(), "mysql bounds/pipeline runtime start failed");
     auto* scheduler = runtime.get_io_scheduler(0);
-    auto join = runtime.spawn_io([&]() -> galay::kernel::Task<bool> {
-        galay::mysql::AsyncMysqlConfig async_cfg = galay::mysql::AsyncMysqlConfig::no_timeout();
-        async_cfg.buffer_size = 4096;
-        galay::mysql::AsyncMysqlClient client(scheduler, async_cfg);
-        const auto cfg = galay::mysql::MysqlConfig::create("127.0.0.1", port, "root", "pw", "");
-
-        auto conn1 = co_await client.connect(cfg);
-        if (!conn1 || !conn1->has_value()) co_return false;
-
-        // 1) Mid-pipeline kServer error must drain remaining results and keep connection usable
-        const std::array<std::string_view, 3> cmds{"DO 1", "BAD SQL", "SELECT 'drained-row'"};
-        auto pipe_res = co_await client.pipeline(cmds);
-        if (pipe_res.has_value() ||
-            pipe_res.error().type() != galay::mysql::MysqlErrorType::kServer ||
-            client.is_closed()) {
-            co_return false;
-        }
-
-        auto ping_after_pipe = co_await client.ping();
-        if (!ping_after_pipe || !ping_after_pipe->has_value()) {
-            co_return false;
-        }
-
-        // 2) Position ring buffer right before wrap boundary so response straddles end of ring
-        if (client.ring_buffer().readable() != 0) co_return false;
-        const size_t shift = client.ring_buffer().capacity() - 120;
-        client.ring_buffer().produce(shift);
-        client.ring_buffer().consume(shift);
-
-        auto wrapped_res = co_await client.query("SELECT wrap_rows");
-        if (!wrapped_res || !wrapped_res->has_value() ||
-            wrapped_res->value().row_count() != 6 ||
-            wrapped_res->value().row(0).get_string(0) != std::string(40, 'A') ||
-            wrapped_res->value().row(5).get_string(0) != std::string(40, 'F')) {
-            co_return false;
-        }
-
-        // 3) Empty-payload packet -> kProtocol & closed
-        auto empty_res = co_await client.query("SELECT empty_pkt");
-        if (empty_res.has_value() ||
-            empty_res.error().type() != galay::mysql::MysqlErrorType::kProtocol ||
-            !client.is_closed()) {
-            co_return false;
-        }
-
-        // 4) Reconnect SAME client without close() -> must recreate socket (no EISCONN/EINVAL) + reject 0xFB
-        auto conn2 = co_await client.connect(cfg);
-        if (!conn2 || !conn2->has_value()) co_return false;
-        auto infile_res = co_await client.query("LOAD DATA LOCAL INFILE");
-        if (infile_res.has_value() ||
-            infile_res.error().type() != galay::mysql::MysqlErrorType::kProtocol ||
-            !client.is_closed()) {
-            co_return false;
-        }
-
-        // 5) Reconnect SAME client -> reject column_count == 0
-        auto conn3 = co_await client.connect(cfg);
-        if (!conn3 || !conn3->has_value()) co_return false;
-        auto zero_col_res = co_await client.query("SELECT zero_cols");
-        if (zero_col_res.has_value() ||
-            zero_col_res.error().type() != galay::mysql::MysqlErrorType::kProtocol ||
-            !client.is_closed()) {
-            co_return false;
-        }
-
-        // 6) Reconnect SAME client -> reject column_count > 65535
-        auto conn4 = co_await client.connect(cfg);
-        if (!conn4 || !conn4->has_value()) co_return false;
-        auto huge_col_res = co_await client.query("SELECT huge_cols");
-        const bool huge_ok = !huge_col_res.has_value() &&
-                             huge_col_res.error().type() == galay::mysql::MysqlErrorType::kProtocol &&
-                             client.is_closed();
-        auto cl = co_await client.close();
-        co_return huge_ok && (cl.has_value() || client.is_closed());
-    }());
+    auto join = runtime.spawn_io(check_pipeline_bounds_and_reconnect(scheduler, port));
 
     bool client_ok = false;
     if (join) {

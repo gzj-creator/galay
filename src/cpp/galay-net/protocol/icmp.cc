@@ -4,6 +4,8 @@
 #include "icmp.h"
 #include "../common/checksum.h"
 
+#include <algorithm>
+
 namespace galay::net {
 
 /// @brief 验证回显类型、零代码和整条消息的校验和，再返回字段和借用的载荷。
@@ -54,10 +56,27 @@ parse_icmp_dest_unreachable(std::span<const std::byte> message) noexcept {
     if (internet_checksum(message) != 0) {
         return std::unexpected(ParseError{ParseErrorCode::kBadChecksum, 2});
     }
-    return IcmpDestUnreachable{
-        static_cast<IcmpDestUnreachableCode>(raw_code),
-        message.subspan(IcmpDestUnreachable::kHeaderLength),
-    };
+    const auto quoted = message.subspan(IcmpDestUnreachable::kHeaderLength);
+    if (quoted.size() < Ipv4View::kMinHeaderLength) {
+        return std::unexpected(ParseError{ParseErrorCode::kTruncated, static_cast<uint32_t>(quoted.size())});
+    }
+    const uint8_t version_ihl = read_u8(quoted, 0);
+    if ((version_ihl >> 4) != 4) {
+        return std::unexpected(ParseError{ParseErrorCode::kBadVersion, static_cast<uint32_t>(version_ihl >> 4)});
+    }
+    const uint32_t header_length = (version_ihl & 0x0f) * 4u;
+    const uint16_t total_length = read_be16(quoted, 2);
+    if (header_length < Ipv4View::kMinHeaderLength) {
+        return std::unexpected(ParseError{ParseErrorCode::kBadIhl, header_length});
+    }
+    if (total_length < header_length) {
+        return std::unexpected(ParseError{ParseErrorCode::kBadTotalLength, total_length});
+    }
+    // 引用只需覆盖原 IPv4 头（含选项）及最多 8 字节的原载荷。
+    if (quoted.size() < std::min<uint32_t>(total_length, header_length + 8)) {
+        return std::unexpected(ParseError{ParseErrorCode::kTruncated, static_cast<uint32_t>(quoted.size())});
+    }
+    return IcmpDestUnreachable{static_cast<IcmpDestUnreachableCode>(raw_code), quoted};
 }
 
 std::expected<size_t, ParseError>

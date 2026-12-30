@@ -37,8 +37,44 @@ Task<void> touch_counter(std::atomic<int>* counter)
     co_return;
 }
 
+Task<bool> check_await_root(uintptr_t expected)
+{
+    co_await sleep(1ms);
+    const auto* current = detail::current_task_state();
+    co_return current != nullptr && current->await_root_id() ==
+        (expected != 0 ? expected : reinterpret_cast<uintptr_t>(current));
+}
+
 Task<bool> verify_join_handles(Runtime* runtime)
 {
+    const auto root = detail::current_task_state()->await_root_id();
+    auto child = check_await_root(root);
+    if (!child.is_valid()) {
+        co_return false;
+    }
+    const size_t other_index = detail::current_scheduler() == runtime->get_io_scheduler(0) ? 1 : 0;
+    detail::TaskAccess::task_ref(child).state()->m_scheduler = runtime->get_io_scheduler(other_index);
+    auto nested = co_await std::move(child);
+    auto spawned = runtime->spawn_io(check_await_root(0));
+    if (!nested || !*nested || !spawned) {
+        co_return false;
+    }
+    auto independent = co_await *spawned;
+    if (!independent || !*independent) {
+        std::cerr << "[T211] JoinHandle must preserve the independent task root\n";
+        co_return false;
+    }
+    std::vector<Task<bool>> batch;
+    batch.push_back(check_await_root(root));
+    auto all = co_await when_all(std::move(batch));
+    std::vector<Task<bool>> race;
+    race.push_back(check_await_root(root));
+    auto winner = co_await when_any(std::move(race));
+    if (all.size() != 1 || !all[0] || !*all[0] || !winner.value || !*winner.value) {
+        std::cerr << "[T211] structured child lost its parent task root\n";
+        co_return false;
+    }
+
     auto io_handle = runtime->spawn_io(compute_square(9));
     auto cpu_handle = runtime->spawn_cpu(compute_square(12));
     auto blk_handle = runtime->spawn_blocking([]() -> int {

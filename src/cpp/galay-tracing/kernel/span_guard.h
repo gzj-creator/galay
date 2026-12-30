@@ -91,6 +91,8 @@ public:
 private:
     SpanGuard(Span span, detail::SavedContextToken savedToken) noexcept;
 
+    void finish_span() noexcept;
+
     /**
      * @brief 恢复之前的追踪上下文
      * @return 无返回值

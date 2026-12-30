@@ -33,17 +33,30 @@ int fail(const std::string& message)
     return 1;
 }
 
+struct TaskWatchState {
+    galay::kernel::AsyncWaiter<void> created;
+    galay::kernel::AsyncWaiter<std::string> observed;
+};
+
+Task<void> observe_watch(std::shared_ptr<TaskWatchState> state,
+                         galay::etcd::EtcdWatchResponse response)
+{
+    if (response.created) {
+        // A reconnect may repeat the creation acknowledgement.
+        (void)state->created.notify();
+    }
+    if (!response.events.empty()) {
+        // Only the first value is needed for this one-shot observation.
+        (void)state->observed.notify(std::move(response.events.front().kv.value));
+    }
+    co_return;
+}
+
 Task<void> run_task_watch(IOScheduler* scheduler,
                         std::string endpoint,
                         std::atomic<bool>* done,
                         int* exit_code)
 {
-    struct TaskWatchState {
-        std::atomic<bool> seen{false};
-        std::atomic<bool> matched{false};
-        galay::kernel::AsyncWaiter<void> observed;
-    };
-
     auto finish = [&](int code) {
         *exit_code = code;
         done->store(true, std::memory_order_release);
@@ -68,21 +81,18 @@ Task<void> run_task_watch(IOScheduler* scheduler,
     auto watch_started = client.watch(
         key,
         AsyncEtcdClient::WatchTaskHandler(
-            [watch_state, value](galay::etcd::EtcdWatchResponse response) -> Task<void> {
-                if (!response.events.empty()) {
-                    watch_state->matched.store(
-                        response.events.front().kv.value == value,
-                        std::memory_order_release);
-                    watch_state->seen.store(true, std::memory_order_release);
-                    watch_state->observed.notify();
-                }
-                co_return;
+            [watch_state](galay::etcd::EtcdWatchResponse response) {
+                return observe_watch(watch_state, std::move(response));
             }));
     if (!watch_started.has_value()) {
         finish(fail("task watch start failed: " + watch_started.error().message()));
         co_return;
     }
 
+    if (!co_await watch_state->created.wait().timeout(std::chrono::seconds(3))) {
+        finish(fail("server did not acknowledge task watch creation"));
+        co_return;
+    }
     auto put = co_await client.put(key, value);
     if (!put.has_value()) {
         finish(fail("put failed: " + put.error().message()));
@@ -90,11 +100,11 @@ Task<void> run_task_watch(IOScheduler* scheduler,
     }
 
     auto observed = co_await watch_state->observed.wait().timeout(std::chrono::seconds(3));
-    if (!observed || !watch_state->seen.load(std::memory_order_acquire)) {
+    if (!observed) {
         finish(fail("task watch did not observe put"));
         co_return;
     }
-    if (!watch_state->matched.load(std::memory_order_acquire)) {
+    if (*observed != value) {
         finish(fail("task watch value mismatch"));
         co_return;
     }

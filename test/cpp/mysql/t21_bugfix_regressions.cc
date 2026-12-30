@@ -1,5 +1,7 @@
+#include <galay/cpp/galay-kernel/async/async_waiter.h>
 #include <galay/cpp/galay-kernel/common/sleep.hpp>
 #include <galay/cpp/galay-kernel/core/runtime.h>
+#include <galay/cpp/galay-kernel/core/when_all.hpp>
 #include <galay/cpp/galay-mysql/async/client.h>
 #include <galay/cpp/galay-mysql/async/conn_pool.h>
 #include <galay/cpp/galay-mysql/protoc/builder.h>
@@ -15,7 +17,6 @@
 #include <arpa/inet.h>
 #include <array>
 #include <atomic>
-#include <barrier>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -222,21 +223,23 @@ void test_shutdown_during_waiter_publication()
     using Waiter = galay::mysql::detail::MysqlPoolWaiter;
     using Phase = galay::utils::detail::PoolWaiterPhase;
     std::shared_ptr<State> state;
-    std::barrier rendezvous(2);
+    std::atomic<bool> ready{false};
     constexpr size_t rounds = 256;
     std::jthread closer([&] {
         for (size_t round = 0; round < rounds; ++round) {
-            rendezvous.arrive_and_wait();
+            ready.wait(false, std::memory_order_acquire);
             state->shutdown();
-            rendezvous.arrive_and_wait();
+            ready.store(false, std::memory_order_release);
+            ready.notify_one();
         }
     });
     for (size_t round = 0; round < rounds; ++round) {
         state = std::make_shared<State>(nullptr, MysqlConnectionPoolConfig{});
         auto waiter = std::make_shared<Waiter>(state, Waker{});
-        rendezvous.arrive_and_wait();
+        ready.store(true, std::memory_order_release);
+        ready.notify_one();
         const bool queued = state->enqueue_waiter(waiter);
-        rendezvous.arrive_and_wait();
+        ready.wait(true, std::memory_order_acquire);
         require_true(!queued || waiter->phase.load() == Phase::kAssigned,
                      "shutdown missed an accepted waiter");
         require_true(waiter.use_count() == 1, "closed pool retained a waiter");
@@ -420,6 +423,12 @@ private:
         (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         (void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
+        if (m_hold_greeting.exchange(false, std::memory_order_acq_rel)) {
+            char byte;
+            require_true(::recv(fd, &byte, 1, 0) == 0, "temporary handshake connection was not closed");
+            require_true(::close(fd) == 0, "closing silent handshake peer failed");
+            return;
+        }
         if (!send_all_fd(fd, make_handshake_packet())) {
             (void)::close(fd);
             return;
@@ -559,6 +568,7 @@ private:
     }
 
 public:
+    std::atomic<bool> m_hold_greeting{false};
     std::atomic<bool> m_fail_next_commit{false};
     std::atomic<int> m_init_db_count{0};
     std::atomic<bool> m_last_init_db_matches_special{false};
@@ -765,11 +775,12 @@ Task<int> test_async_and_pool_regressions(IOScheduler* sched0,
         }
         const uint16_t silent_port = ntohs(saddr.sin_port);
         {
+            galay::kernel::detail::clear_dns_cache();
             auto ephemeral_client = std::make_unique<AsyncMysqlClient>(sched0, AsyncMysqlConfig::no_timeout());
             auto timed_conn = co_await ephemeral_client
-                                  ->connect(MysqlConfig::create("localhost", silent_port, "root", "", "test"))
+                                  ->connect(MysqlConfig::create("127.1", silent_port, "root", "", "test"))
                                   .timeout(15ms);
-            if (timed_conn.has_value()) {
+            if (timed_conn || timed_conn.error().type() != MysqlErrorType::kTimeout) {
                 ::close(silent_fd);
                 co_return 25;
             }
@@ -842,6 +853,162 @@ Task<int> test_async_and_pool_regressions(IOScheduler* sched0,
     }
 
     co_return 0;
+}
+
+Task<bool> reuse_close_awaitable(IOScheduler* owner)
+{
+    AsyncMysqlClient first(owner);
+    AsyncMysqlClient second(owner);
+    auto closing = first.close();
+    const auto first_result = co_await closing;
+    if (!first_result || !first.is_closed()) {
+        co_return false;
+    }
+    closing = second.close();
+    const auto second_result = co_await closing;
+    co_return second_result && second.is_closed();
+}
+
+Task<bool> close_while_owner_busy(AsyncMysqlClient* client, std::atomic<bool>* done)
+{
+    const auto result = co_await client->close().timeout(10ms);
+    done->store(true, std::memory_order_release);
+    co_return !result && IOError::contains(result.error().code(), kTimeout);
+}
+
+Task<bool> connect_via_slow_dns(AsyncMysqlClient& client, uint16_t port)
+{
+    // getaddrinfo accepts abbreviated loopback, while inet_pton rejects it.
+    auto result = co_await client.connect("127.1", port, "root", "", "test").timeout(2s);
+    co_return !result && result.error().type() == MysqlErrorType::kConnectionClosed;
+}
+
+Task<bool> wait_for_greeting(AsyncMysqlClient& client, uint16_t port)
+{
+    auto* owner = static_cast<IOScheduler*>(galay::kernel::detail::current_scheduler());
+    auto first = galay::kernel::detail::TaskAccess::detach_task(connect_via_slow_dns(client, port));
+    require_true(owner->schedule_immediately(first), "could not suspend first DNS connect");
+    auto closed = co_await client.close();
+    require_true(closed.has_value(), "could not close first DNS connect");
+
+    // Start the retry before the cancelled connect can resume and release its registration.
+    auto config = MysqlConfig::create("127.1", port, "root", "", "test");
+    config.connect_timeout_ms = 0;
+    auto result = co_await client.connect(std::move(config));
+    auto cancelled = co_await JoinHandle<bool>(std::move(first));
+    co_return cancelled && *cancelled && !result &&
+              result.error().type() == MysqlErrorType::kConnectionClosed;
+}
+
+Task<bool> close_during_greeting(AsyncMysqlClient& client)
+{
+    const auto closed = co_await client.close();
+    co_return closed && client.is_closed();
+}
+
+void test_close_during_greeting(Runtime& runtime, MockMysqlRegressionServer& server)
+{
+    AsyncMysqlClient client(runtime.get_io_scheduler(0));
+    galay::kernel::detail::clear_dns_cache();
+    server.m_hold_greeting.store(true, std::memory_order_release);
+    auto connecting = runtime.spawn_io(wait_for_greeting(client, server.port()));
+    require_true(connecting.has_value(), "could not start cold DNS connect");
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (server.m_hold_greeting.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(1ms);
+    }
+    require_true(!server.m_hold_greeting.load(), "silent server did not accept cold DNS connection");
+    auto closed = runtime.block_on_cpu(close_during_greeting(client));
+    require_true(closed && *closed, "off-owner close during handshake failed");
+    auto result = connecting->join();
+    require_true(result && *result, "close did not interrupt the pending greeting");
+}
+
+Task<bool> check_close_during_dns(Runtime& runtime, MockMysqlRegressionServer& server)
+{
+    const auto port = server.port();
+    auto* owner = static_cast<IOScheduler*>(galay::kernel::detail::current_scheduler());
+    auto* configured = runtime.get_io_scheduler(0) == owner ? runtime.get_io_scheduler(1)
+                                                            : runtime.get_io_scheduler(0);
+    AsyncMysqlClient client(configured);
+    galay::kernel::detail::clear_dns_cache();
+    auto deferred = client.connect("127.1", port, "root", "", "test");
+    auto task = galay::kernel::detail::TaskAccess::detach_task(connect_via_slow_dns(client, port));
+    // Run to the DNS suspension, then close before the owner processes its result.
+    if (!owner->schedule_immediately(task)) {
+        co_return false;
+    }
+    // Only the DNS scheduler is busy. A close routed to the constructor's
+    // scheduler would incorrectly complete before the CPU deadline.
+    std::atomic<bool> done{false};
+    auto closing = runtime.spawn_cpu(close_while_owner_busy(&client, &done));
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (closing && !done.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    auto closed = co_await client.close();
+    auto cancelled = co_await JoinHandle<bool>(std::move(task));
+    if (!closing) {
+        co_return false;
+    }
+    auto timed_out = co_await std::move(*closing);
+    require_true(timed_out && *timed_out, "CPU close did not time out on the busy DNS scheduler");
+    require_true(closed.has_value(), "owner close during DNS failed");
+    require_true(cancelled && *cancelled, "cold DNS connect did not report connection closed");
+    require_true(client.is_closed() && client.socket().handle() == GHandle::invalid(),
+                 "late DNS connect restored a closed MySQL session");
+    server.m_last_handshake_charset.store(0, std::memory_order_release);
+    auto stale = co_await std::move(deferred).timeout(2s);
+    require_true(!stale && stale.error().type() == MysqlErrorType::kConnectionClosed &&
+                     server.m_last_handshake_charset.load(std::memory_order_acquire) == 0,
+                 "an unsubmitted DNS connect sent a handshake after close");
+    galay::kernel::detail::clear_dns_cache();
+    auto retry = co_await client.connect("127.1", port, "root", "", "test").timeout(2s);
+    auto cleanup = co_await client.close();
+    require_true(retry && retry->has_value(), "cold DNS reconnect after close failed");
+    co_return cleanup.has_value();
+}
+
+Task<IOErrorCode> close_busy_client(AsyncMysqlClient& client)
+{
+    const auto result = co_await client.close().timeout(50ms);
+    require_true(!result, "close completed while owner was busy");
+    co_return static_cast<IOErrorCode>(static_cast<uint32_t>(result.error().code()));
+}
+
+Task<bool> overlapping_closes(AsyncMysqlClient& client, std::atomic<bool>& done)
+{
+    auto [first, second] = co_await when_all(close_busy_client(client), close_busy_client(client));
+    done.store(true, std::memory_order_release);
+    co_return first && second && ((*first == kTimeout && *second == kNotReady) ||
+                                  (*second == kTimeout && *first == kNotReady));
+}
+
+Task<bool> check_close_handoff(Runtime* runtime)
+{
+    auto* owner = static_cast<IOScheduler*>(galay::kernel::detail::current_scheduler());
+    AsyncMysqlClient client(owner);
+    client.set_in_transaction(true);
+    if (client.ring_buffer().try_write_batch("x") != 1) {
+        co_return false;
+    }
+    std::atomic<bool> done{false};
+    auto closing = runtime->spawn_cpu(overlapping_closes(client, done));
+    if (!closing) {
+        co_return false;
+    }
+    // Model an owner callback still borrowing data while the caller times out.
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (!done.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    auto timed_out = co_await std::move(*closing);
+    co_await galay::kernel::sleep(5ms);
+    const bool intact = timed_out && *timed_out && client.in_transaction() &&
+                        client.ring_buffer().readable() == 1 && !client.is_closed();
+    const auto closed = co_await client.close();
+    co_return intact && closed && client.is_closed();
 }
 
 Task<int> test_r1_batch8_mysql_pool_timeout_and_close(
@@ -1016,6 +1183,11 @@ Task<int> test_r1_batch8_mysql_pool_timeout_and_close(
                 co_return 118;
             }
             AsyncMysqlClient stopped_owner_cli(ephemeral_rt.get_io_scheduler(0));
+            stopped_owner_cli.set_in_transaction(true);
+            const auto flags = stopped_owner_cli.status_flags();
+            if (stopped_owner_cli.ring_buffer().try_write_batch("x") != 1) {
+                co_return 119;
+            }
             ephemeral_rt.stop();
             auto stopped_res = co_await stopped_owner_cli.close();
             if (stopped_res.has_value() ||
@@ -1023,6 +1195,9 @@ Task<int> test_r1_batch8_mysql_pool_timeout_and_close(
                 static_cast<uint32_t>(stopped_res.error().code() >> 32) !=
                     static_cast<uint32_t>(ESHUTDOWN) ||
                 stopped_owner_cli.is_closed() ||
+                !stopped_owner_cli.in_transaction() ||
+                stopped_owner_cli.status_flags() != flags ||
+                stopped_owner_cli.ring_buffer().readable() != 1 ||
                 stopped_owner_cli.socket().handle() == GHandle::invalid()) {
                 co_return 119;
             }
@@ -1320,6 +1495,15 @@ int main()
     require_true(static_cast<bool>(runtime.start()), "runtime.start() failed");
     auto* sched0 = runtime.get_io_scheduler(0);
     auto* sched1 = runtime.get_io_scheduler(1);
+    auto handoff = runtime.block_on_io(check_close_handoff(&runtime));
+    require_true(handoff && *handoff, "off-owner close changed the session before owner acceptance");
+    auto reuse = runtime.spawn_cpu(reuse_close_awaitable(sched0));
+    require_true(reuse.has_value(), "could not start close reuse test");
+    const auto reused = reuse->join();
+    require_true(reused && *reused, "reassigned close completed before the second owner operation");
+    auto dns_close = runtime.block_on_io(check_close_during_dns(runtime, server));
+    require_true(dns_close && *dns_close, "cold DNS close test scheduling or cleanup failed");
+    test_close_during_greeting(runtime, server);
     auto rc = runtime.block_on_io(test_async_and_pool_regressions(sched0, sched1, &server));
     require_true(rc.has_value() && *rc == 0,
                  "async/pool regressions failed with code " + std::to_string(rc ? *rc : -1));

@@ -1005,12 +1005,14 @@ PublishedContinuation publish_done_and_take_next(TaskState* state) noexcept
             if (status == TaskCompletionStatus::kWaiting) {
                 state->m_completion_status.notify_all();
             }
-            const bool allow_symmetric = std::exchange(state->m_symmetric_continuation, false);
+            const bool allow_symmetric = std::exchange(state->m_continuation_kind,
+                TaskState::ContinuationKind::kIndependent) == TaskState::ContinuationKind::kSymmetric;
             return {std::move(state->m_next), allow_symmetric};
         }
     }
 
-    const bool allow_symmetric = std::exchange(state->m_symmetric_continuation, false);
+    const bool allow_symmetric = std::exchange(state->m_continuation_kind,
+        TaskState::ContinuationKind::kIndependent) == TaskState::ContinuationKind::kSymmetric;
     TaskRef next = std::move(state->m_next);
     // A blocking observer may be parked on kAwaiterAttached or kWaiting.
     state->m_completion_status.store(TaskCompletionStatus::kDone, std::memory_order_release);

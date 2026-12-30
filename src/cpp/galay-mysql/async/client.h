@@ -332,30 +332,8 @@ public:
 private:
     friend class galay::kernel::detail::CrossSchedulerCloseAwaitable<AsyncMysqlClient>;
 
-    struct DetachedClosePayload
-    {
-        AsyncTcpSocket socket;
-        std::unique_ptr<TlsState> tls;
-        bool socket_used = false;
-        bool was_closed = false;
-
-        DetachedClosePayload(AsyncTcpSocket sock,
-                             std::unique_ptr<TlsState> tls_state,
-                             bool used,
-                             bool closed) noexcept;
-        DetachedClosePayload(DetachedClosePayload&&) noexcept;
-        DetachedClosePayload& operator=(DetachedClosePayload&&) noexcept;
-        DetachedClosePayload(const DetachedClosePayload&) = delete;
-        DetachedClosePayload& operator=(const DetachedClosePayload&) = delete;
-        ~DetachedClosePayload() noexcept;
-    };
-
     [[nodiscard]] IOScheduler* resolve_owner_scheduler() noexcept;
     std::expected<void, IOError> close_on_owner(IOScheduler* owner) noexcept;
-    DetachedClosePayload detach_close_payload() noexcept;
-    void restore_close_payload(DetachedClosePayload&& payload) noexcept;
-    static std::expected<void, IOError>
-    close_detached_on_owner(DetachedClosePayload& payload, IOScheduler* owner) noexcept;
 
 public:
 
@@ -376,8 +354,15 @@ private:
     friend class details::MysqlStmtExecuteAwaitable;
     friend class details::MysqlPipelineAwaitable;
 
+    using ConnectResult = std::expected<std::optional<bool>, MysqlError>;
+    using SlowDnsBridge = galay::kernel::detail::SlowDnsConnectBridge<AsyncMysqlClient, ConnectResult>;
+
     AsyncTcpSocket m_socket;
     IOScheduler* m_scheduler;
+    std::atomic_flag m_close_pending{};
+    std::atomic<IOScheduler*> m_dns_owner{nullptr};
+    std::weak_ptr<SlowDnsBridge> m_dns_bridge;
+    std::atomic<uint64_t> m_close_generation{0}; // A retry may run before the previous caller resumes.
     AsyncMysqlConfig m_config;
     MysqlRingBuffer m_ring_buffer;
     std::string m_parse_scratch;

@@ -37,6 +37,8 @@ struct EtcdWatchDrainState
 
 struct EtcdWatchWorkerState
 {
+    uint64_t close_generation = 0;
+    uintptr_t handler_root_id = 0; ///< 注册前设置，仅用于身份比较。
     std::atomic<int> fd{-1};
     std::atomic<bool> stop{false};
     mutable std::atomic_flag drain_lock = ATOMIC_FLAG_INIT;
@@ -220,31 +222,17 @@ public:
     template <typename Promise>
     bool await_suspend(std::coroutine_handle<Promise> handle)
     {
-        if (m_already_closed) {
-            return false;
-        }
-        m_client->reset_last_operation();
-        m_client->disable_watch_callbacks();
-
-        galay::kernel::Scheduler* belong = handle.promise().task_ref_view().belong_scheduler();
+        const auto& task = handle.promise().task_ref_view();
         const bool on_owner_scheduler =
             m_client->m_scheduler != nullptr &&
-            belong == m_client->m_scheduler &&
+            task.belong_scheduler() == m_client->m_scheduler &&
             galay::kernel::detail::current_scheduler() == m_client->m_scheduler;
-
-        if (on_owner_scheduler && !m_client->has_active_watch_workers()) {
-            m_client->m_http_session.reset();
-            m_client->m_connected = false;
-            if (m_client->m_socket != nullptr) {
-                auto sock = std::move(m_client->m_socket);
-                start_io(sock->close());
-                return IoAwaitableBase::await_suspend(handle);
-            }
-            return false;
+        prepare_close(task.state(), on_owner_scheduler);
+        if (awaitable().has_value()) {
+            return IoAwaitableBase::await_suspend(handle);
         }
-
-        m_drain_state = m_client->begin_close_and_watch_drain();
         if (m_drain_state != nullptr) {
+            m_client->begin_close_and_watch_drain(m_drain_state);
             m_drain_await.emplace(m_drain_state->waiter.wait());
             if (m_drain_await->await_ready()) {
                 return false;
@@ -257,11 +245,14 @@ public:
     EtcdBoolResult await_resume();
 
 private:
+    void prepare_close(const galay::kernel::TaskState* caller, bool on_owner_scheduler);
+
     using DrainWaitAwaitable =
         decltype(std::declval<galay::kernel::AsyncWaiter<void>&>().wait());
     std::shared_ptr<EtcdWatchDrainState> m_drain_state;
     std::optional<DrainWaitAwaitable> m_drain_await;
-    bool m_already_closed = false;
+    enum class Phase : uint8_t { kIdle, kClosing, kRejected };
+    Phase m_phase = Phase::kIdle;
 };
 
 /**

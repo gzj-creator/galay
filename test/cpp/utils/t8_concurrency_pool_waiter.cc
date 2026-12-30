@@ -303,28 +303,25 @@ void test_blocking_object_pool_destroy_while_waiting() {
         auto held = pool->acquire();
         assert(held != nullptr);
 
-        std::atomic<int> started{0};
         std::atomic<int> returned_null{0};
-
-        std::thread t1([&]() {
-            started.fetch_add(1, std::memory_order_release);
-            auto p = pool->acquire();
-            if (p == nullptr) {
+        std::thread t1([raw = pool.get(), &returned_null]() {
+            if (!raw->acquire()) {
                 returned_null.fetch_add(1, std::memory_order_relaxed);
             }
         });
-        std::thread t2([&]() {
-            started.fetch_add(1, std::memory_order_release);
-            auto p = pool->try_acquire_for(std::chrono::seconds(5));
-            if (p == nullptr) {
+        std::thread t2([raw = pool.get(), &returned_null]() {
+            if (!raw->try_acquire_for(std::chrono::seconds(5))) {
                 returned_null.fetch_add(1, std::memory_order_relaxed);
             }
         });
 
-        while (started.load(std::memory_order_acquire) < 2) {
+        // The pool, the lease and both blocked calls must each hold the shared state.
+        const auto& state = held.get_deleter().state;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (state.use_count() < 4 && std::chrono::steady_clock::now() < deadline) {
             std::this_thread::yield();
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        assert(state.use_count() == 4);
         pool.reset();
 
         t1.join();

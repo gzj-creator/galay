@@ -8,7 +8,7 @@
 #include <galay/cpp/galay-kernel/core/task.h>
 
 #include <atomic>
-#include <barrier>
+#include <semaphore>
 #include <chrono>
 #include <cstdint>
 #include <deque>
@@ -567,14 +567,14 @@ bool run_first_activation_waiter_race()
 #endif
 
     using Channel = galay::mpsc::UnboundedChannel<int>;
-    std::barrier startRound(2);
-    std::barrier finishRound(2);
+    std::binary_semaphore start_round{0};
+    std::binary_semaphore finish_round{0};
     std::atomic<Channel*> current{nullptr};
     std::atomic<bool> sendSucceeded{false};
 
     std::thread producer([&]() {
         for (size_t iteration = 0; iteration < kIterations; ++iteration) {
-            startRound.arrive_and_wait();
+            start_round.acquire();
             Channel* channel = current.load(std::memory_order_acquire);
             if ((iteration & 1U) == 0) {
                 std::this_thread::yield();
@@ -582,7 +582,7 @@ bool run_first_activation_waiter_race()
             sendSucceeded.store(
                 channel != nullptr && channel->send(73),
                 std::memory_order_release);
-            finishRound.arrive_and_wait();
+            finish_round.release();
         }
     });
 
@@ -597,12 +597,12 @@ bool run_first_activation_waiter_race()
         TaskRef scheduled = detail::TaskAccess::detach_task(std::move(task));
 
         current.store(&channel, std::memory_order_release);
-        startRound.arrive_and_wait();
+        start_round.release();
         if ((iteration & 1U) != 0) {
             std::this_thread::yield();
         }
         const bool started = scheduler.schedule_immediately(std::move(scheduled));
-        finishRound.arrive_and_wait();
+        finish_round.acquire();
 
         bool resumed = state.completed.load(std::memory_order_acquire);
         if (!resumed && scheduler.has_single_ready_task()) {
@@ -648,15 +648,15 @@ bool run_activated_token_stream_waiter_race()
 #endif
 
     using Channel = galay::mpsc::UnboundedChannel<int>;
-    std::barrier startRound(2);
-    std::barrier finishRound(2);
+    std::binary_semaphore start_round{0};
+    std::binary_semaphore finish_round{0};
     std::atomic<Channel*> currentChannel{nullptr};
     std::atomic<Channel::ProducerToken*> currentToken{nullptr};
     std::atomic<bool> sendSucceeded{false};
 
     std::thread producer([&]() {
         for (size_t iteration = 0; iteration < kIterations; ++iteration) {
-            startRound.arrive_and_wait();
+            start_round.acquire();
             Channel* channel = currentChannel.load(std::memory_order_acquire);
             Channel::ProducerToken* token =
                 currentToken.load(std::memory_order_acquire);
@@ -668,7 +668,7 @@ bool run_activated_token_stream_waiter_race()
                 channel != nullptr && token != nullptr &&
                     channel->send(*token, std::move(value)),
                 std::memory_order_release);
-            finishRound.arrive_and_wait();
+            finish_round.release();
         }
     });
 
@@ -704,12 +704,12 @@ bool run_activated_token_stream_waiter_race()
         sendSucceeded.store(false, std::memory_order_relaxed);
         currentChannel.store(&channel, std::memory_order_release);
         currentToken.store(&token, std::memory_order_release);
-        startRound.arrive_and_wait();
+        start_round.release();
         if ((iteration & 2U) != 0) {
             std::this_thread::yield();
         }
         const bool started = scheduler.schedule_immediately(std::move(scheduled));
-        finishRound.arrive_and_wait();
+        finish_round.acquire();
 
         bool resumed = receiveKind == 0
             ? singleState.completed.load(std::memory_order_acquire)

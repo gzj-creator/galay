@@ -319,6 +319,52 @@ bool test_op_msg_checksum()
     return true;
 }
 
+galay::kernel::Task<bool> check_large_reply(galay::kernel::IOScheduler* scheduler, uint16_t port, std::string_view big_payload)
+{
+    auto client = AsyncMongoClientBuilder()
+        .scheduler(scheduler)
+        .buffer_size(4096)
+        .build();
+    auto connected = mongo_test::unwrap_mongo_task_result(
+        co_await client.connect("127.0.0.1", port, "admin"));
+    if (!connected.has_value() || !*connected || client.is_closed()) {
+        if (auto closed = co_await client.close(); !closed && !client.is_closed()) {
+            co_return false;
+        }
+        co_return false;
+    }
+
+    // Empty database validation
+    MongoDocument dummy_cmd;
+    dummy_cmd.append("ping", int32_t(1));
+    auto empty_db = mongo_test::unwrap_mongo_task_result(
+        co_await client.command("", std::move(dummy_cmd)));
+    if (empty_db.has_value() || empty_db.error().type() != MongoErrorType::kInvalidParam) {
+        if (auto closed = co_await client.close(); !closed && !client.is_closed()) {
+            co_return false;
+        }
+        co_return false;
+    }
+
+    MongoDocument get_big;
+    get_big.append("getBig", int32_t(1));
+    auto big_res = mongo_test::unwrap_mongo_task_result(
+        co_await client.command("testdb", std::move(get_big)));
+    if (!big_res.has_value() ||
+        big_res->document().get_string("blob") != big_payload ||
+        client.is_closed()) {
+        if (auto closed = co_await client.close(); !closed && !client.is_closed()) {
+            co_return false;
+        }
+        co_return false;
+    }
+
+    auto bad_ping = mongo_test::unwrap_mongo_task_result(co_await client.ping("admin"));
+    const bool closed_on_framing_error = !bad_ping.has_value() && client.is_closed();
+    auto closed = co_await client.close();
+    co_return closed_on_framing_error && (closed.has_value() || client.is_closed());
+}
+
 bool test_async_large_op_msg_and_error_close()
 {
     std::cout << "Testing async >16 KB OP_MSG reply & error close state..." << std::endl;
@@ -435,50 +481,7 @@ bool test_async_large_op_msg_and_error_close()
         return fail_case("mongo runtime start failed");
     }
     auto* scheduler = runtime.get_io_scheduler(0);
-    auto join = runtime.spawn_io([&]() -> galay::kernel::Task<bool> {
-        auto client = AsyncMongoClientBuilder()
-            .scheduler(scheduler)
-            .buffer_size(4096)
-            .build();
-        auto connected = mongo_test::unwrap_mongo_task_result(
-            co_await client.connect("127.0.0.1", port, "admin"));
-        if (!connected.has_value() || !*connected || client.is_closed()) {
-            if (auto closed = co_await client.close(); !closed && !client.is_closed()) {
-                co_return false;
-            }
-            co_return false;
-        }
-
-        // Empty database validation
-        MongoDocument dummy_cmd;
-        dummy_cmd.append("ping", int32_t(1));
-        auto empty_db = mongo_test::unwrap_mongo_task_result(
-            co_await client.command("", std::move(dummy_cmd)));
-        if (empty_db.has_value() || empty_db.error().type() != MongoErrorType::kInvalidParam) {
-            if (auto closed = co_await client.close(); !closed && !client.is_closed()) {
-                co_return false;
-            }
-            co_return false;
-        }
-
-        MongoDocument get_big;
-        get_big.append("getBig", int32_t(1));
-        auto big_res = mongo_test::unwrap_mongo_task_result(
-            co_await client.command("testdb", std::move(get_big)));
-        if (!big_res.has_value() ||
-            big_res->document().get_string("blob") != big_payload ||
-            client.is_closed()) {
-            if (auto closed = co_await client.close(); !closed && !client.is_closed()) {
-                co_return false;
-            }
-            co_return false;
-        }
-
-        auto bad_ping = mongo_test::unwrap_mongo_task_result(co_await client.ping("admin"));
-        const bool closed_on_framing_error = !bad_ping.has_value() && client.is_closed();
-        auto closed = co_await client.close();
-        co_return closed_on_framing_error && (closed.has_value() || client.is_closed());
-    }());
+    auto join = runtime.spawn_io(check_large_reply(scheduler, port, big_payload));
 
     bool client_ok = false;
     if (join) {

@@ -1177,7 +1177,9 @@ public:
                 }
 
                 if (control_opcode == WsOpcode::Pong) {
-                    awaiting_pong = false;
+                    if (control_payload == config.ping_payload) {
+                        awaiting_pong = false;
+                    }
                     continue;
                 }
 

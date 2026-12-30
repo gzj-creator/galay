@@ -207,31 +207,19 @@ void test_session_rejects_oversized_response_body()
           "oversized response body should return kRequestEntityTooLarge");
 }
 
-uint16_t reserve_free_port()
+uint16_t bind_loopback(int fd)
 {
-    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) {
-        fail("socket() failed while reserving port");
-    }
-
+    check(fd >= 0, "socket() failed while reserving port");
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = 0;
-    if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-        ::close(fd);
-        fail("bind() failed while reserving port");
-    }
-
+    check(::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0,
+          "bind() failed while reserving port");
     socklen_t len = sizeof(addr);
-    if (::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
-        ::close(fd);
-        fail("getsockname() failed while reserving port");
-    }
-
-    const uint16_t port = ntohs(addr.sin_port);
-    ::close(fd);
-    return port;
+    check(::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) == 0,
+          "getsockname() failed while reserving port");
+    return ntohs(addr.sin_port);
 }
 
 int connect_with_retry(uint16_t port)
@@ -301,17 +289,29 @@ void test_static_head_does_not_send_body()
         std::ofstream file(dir / "head.txt", std::ios::binary);
         file << "STATIC-BODY";
     }
+    check(fs::copy_file(dir / "head.txt", dir / "gone.txt"), "failed to create hard mount fixture");
 
     StaticFileSetting setting;
     setting.set_transfer_mode(FileTransferMode::MEMORY);
 
     HttpRouter router;
     router.mount("/static", dir.string(), setting);
+    router.mount_hardly("/hard", dir.string(), setting);
+    check(fs::remove(dir / "gone.txt"), "failed to remove hard mount fixture");
 
-    const uint16_t port = reserve_free_port();
+    // Keep the port reserved so no other listener can handle the proxy requests.
+    const int upstream = ::socket(AF_INET, SOCK_STREAM, 0);
+    router.proxy("/proxy", "127.0.0.1", bind_loopback(upstream));
+
+    const int reservation = ::socket(AF_INET, SOCK_STREAM, 0);
+    const uint16_t port = bind_loopback(reservation);
+    check(::close(reservation) == 0, "failed to release server port");
+    HttpServerPolicy policy;
+    policy.proxy.connect_timeout = std::chrono::milliseconds(100);
     HttpServer server(HttpServerBuilder<>()
         .host("127.0.0.1")
         .port(port)
+        .policy(policy)
         .io_scheduler_count(1)
         .parallel_scheduler_count(1)
         .build_config());
@@ -321,7 +321,29 @@ void test_static_head_does_not_send_body()
         "HEAD /static/head.txt HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
     std::string multipart = request_static(port,
         "GET /static/head.txt HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=0-2,8-10\r\nConnection: close\r\n\r\n");
+    const auto check_head_error = [port](const std::string& target, int status) {
+        auto wire = request_static(port,
+            "HEAD " + target + " HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+            "GET " + target + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        const std::string expected = "HTTP/1.1 " + std::to_string(status);
+        HttpResponse head;
+        const auto [error, consumed] = head.from_io_vec(one_iovec(wire), 4096, HttpMethod::HEAD);
+        check(error == kNoError && head.is_complete() && wire.starts_with(expected),
+              target + " unexpected HEAD status");
+        const std::string_view get = std::string_view(wire).substr(consumed);
+        const auto get_end = get.find("\r\n\r\n");
+        check(get.starts_with(expected) && get_end != std::string_view::npos,
+              target + " GET response must follow HEAD headers immediately");
+        const auto size = get.size() - get_end - 4;
+        check(size > 0 && head.header().header_pairs().get_value("Content-Length") == std::to_string(size),
+              target + " HEAD Content-Length must match the GET error body");
+    };
+    check_head_error("/static/missing.txt", 404);
+    check_head_error("/hard/gone.txt", 404);
+    check_head_error("/static/../outside", 403);
+    check_head_error("/proxy", 502);
     server.stop();
+    check(::close(upstream) == 0, "failed to release upstream port");
     fs::remove_all(dir);
 
     const auto split = response.find("\r\n\r\n");

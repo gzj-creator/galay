@@ -512,6 +512,49 @@ void test_ws_conn_from_http_conn_preserves_buffered_frames()
 }
 
 // 真实 socket 上的端到端批量读取
+galay::kernel::Task<bool> read_socket_batch(int fd, std::string big_payload)
+{
+    AsyncTcpSocket sock(::GHandle{.fd = fd});
+    if (!sock.option().handle_non_block()) {
+        auto closed = co_await sock.close();
+        check(closed.has_value(), "close after handle_non_block failure");
+        co_return false;
+    }
+
+    WsConn conn(std::move(sock), WsRingBuffer(4096), true);
+
+    std::vector<std::string> payloads;
+    // First batch delivers the 3 small frames and stops before streaming the >4KB oversized frame
+    {
+        auto op = conn.get_reader().get_frames([&](const WsFrameView& view) {
+            payloads.emplace_back(view.payload);
+        });
+        auto first_res = co_await std::move(op);
+        if (!first_res || *first_res != 3) {
+            check((co_await conn.close()).has_value(), "conn cleanup failed");
+            co_return false;
+        }
+    }
+    // Second operation created from a temporary WsReader (destroyed before co_await!) streams the 12KB frame safely
+    {
+        auto op = conn.get_reader().get_frames([&](const WsFrameView& view) {
+            payloads.emplace_back(view.payload);
+        });
+        auto second_res = co_await std::move(op);
+        if (!second_res || *second_res != 1) {
+            check((co_await conn.close()).has_value(), "conn cleanup failed");
+            co_return false;
+        }
+    }
+    auto closed = co_await conn.close();
+    co_return closed.has_value() &&
+              payloads.size() == 4 &&
+              payloads[0] == "socket-a" &&
+              payloads[1] == "socket-b" &&
+              payloads[2] == "socket-c" &&
+              payloads[3] == big_payload;
+}
+
 void test_socket_end_to_end()
 {
     int fds[2]{-1, -1};
@@ -556,49 +599,7 @@ void test_socket_end_to_end()
                                          .build();
     check(runtime.start().has_value(), "runtime start failed");
 
-    auto read_fn = [fd = fds[0], &big_payload]() -> galay::kernel::Task<bool> {
-        AsyncTcpSocket sock(::GHandle{.fd = fd});
-        if (!sock.option().handle_non_block()) {
-            auto closed = co_await sock.close();
-            check(closed.has_value(), "close after handle_non_block failure");
-            co_return false;
-        }
-
-        WsConn conn(std::move(sock), WsRingBuffer(4096), true);
-
-        std::vector<std::string> payloads;
-        // First batch delivers the 3 small frames and stops before streaming the >4KB oversized frame
-        {
-            auto op = conn.get_reader().get_frames([&](const WsFrameView& view) {
-                payloads.emplace_back(view.payload);
-            });
-            auto first_res = co_await std::move(op);
-            if (!first_res || *first_res != 3) {
-                (void)co_await conn.close();
-                co_return false;
-            }
-        }
-        // Second operation created from a temporary WsReader (destroyed before co_await!) streams the 12KB frame safely
-        {
-            auto op = conn.get_reader().get_frames([&](const WsFrameView& view) {
-                payloads.emplace_back(view.payload);
-            });
-            auto second_res = co_await std::move(op);
-            if (!second_res || *second_res != 1) {
-                (void)co_await conn.close();
-                co_return false;
-            }
-        }
-        auto closed = co_await conn.close();
-        co_return closed.has_value() &&
-                  payloads.size() == 4 &&
-                  payloads[0] == "socket-a" &&
-                  payloads[1] == "socket-b" &&
-                  payloads[2] == "socket-c" &&
-                  payloads[3] == big_payload;
-    };
-
-    auto join = runtime.spawn_io(read_fn());
+    auto join = runtime.spawn_io(read_socket_batch(fds[0], big_payload));
     check(join.has_value(), "spawn_io failed");
     auto joined = join->join();
     peer.join();
@@ -680,6 +681,92 @@ void test_writer_view_and_batch_zero_copy_and_move()
     ::close(fds[1]);
 }
 
+galay::kernel::Task<bool> run_batch_client(int fd, std::string large_payload)
+{
+    AsyncTcpSocket sock(::GHandle{.fd = fd});
+    if (!sock.option().handle_non_block()) {
+        check((co_await sock.close()).has_value(), "sock cleanup failed");
+        co_return false;
+    }
+    WsConn client_conn(std::move(sock), WsRingBuffer(8192), false);
+    auto writer = client_conn.get_writer(WsWriterSetting::by_client());
+    auto reader = client_conn.get_reader();
+
+    std::array<WsFrameView, 3> out_batch{{
+        {WsOpcode::Text, true, "cli-batch-1"},
+        {WsOpcode::Binary, true, large_payload},
+        {WsOpcode::Ping, true, "hb"},
+    }};
+    auto s1 = co_await writer.send_frames(std::span<const WsFrameView>(out_batch));
+    if (!s1 || !*s1) {
+        check((co_await client_conn.close()).has_value(), "client_conn cleanup failed");
+        co_return false;
+    }
+    auto s2 = co_await writer.send_text(std::string_view("cli-single-view"));
+    auto s3 = co_await writer.send_close(WsCloseCode::Normal, std::string_view("bye"));
+    if (!s2 || !*s2 || !s3 || !*s3) {
+        check((co_await client_conn.close()).has_value(), "client_conn cleanup failed");
+        co_return false;
+    }
+
+    std::vector<std::string> server_replies;
+    while (server_replies.size() < 3) {
+        auto r = co_await reader.get_frames([&](const WsFrameView& view) {
+            server_replies.emplace_back(view.payload);
+        });
+        if (!r) {
+            check((co_await client_conn.close()).has_value(), "client_conn cleanup failed");
+            co_return false;
+        }
+    }
+    auto closed = co_await client_conn.close();
+    co_return closed.has_value() &&
+              server_replies.size() == 3 &&
+              server_replies[0] == "srv-1" &&
+              server_replies[1] == large_payload &&
+              server_replies[2] == "srv-3";
+}
+
+galay::kernel::Task<bool> run_batch_server(int fd, std::string large_payload)
+{
+    AsyncTcpSocket sock(::GHandle{.fd = fd});
+    if (!sock.option().handle_non_block()) {
+        check((co_await sock.close()).has_value(), "sock cleanup failed");
+        co_return false;
+    }
+    WsConn server_conn(std::move(sock), WsRingBuffer(8192), true);
+    auto reader = server_conn.get_reader();
+    auto writer = server_conn.get_writer(WsWriterSetting::by_server());
+
+    std::vector<std::pair<WsOpcode, std::string>> received;
+    while (received.size() < 5) {
+        auto r = co_await reader.get_frames([&](const WsFrameView& view) {
+            received.emplace_back(view.opcode, std::string(view.payload));
+        });
+        if (!r) {
+            check((co_await server_conn.close()).has_value(), "server_conn cleanup failed");
+            co_return false;
+        }
+    }
+
+    std::array<WsFrameView, 3> reply_batch{{
+        {WsOpcode::Text, true, "srv-1"},
+        {WsOpcode::Binary, true, large_payload},
+        {WsOpcode::Text, true, "srv-3"},
+    }};
+    auto sent = co_await writer.send_frames(std::span<const WsFrameView>(reply_batch));
+    auto closed = co_await server_conn.close();
+    co_return sent.has_value() && *sent &&
+              closed.has_value() &&
+              received.size() == 5 &&
+              received[0].first == WsOpcode::Text && received[0].second == "cli-batch-1" &&
+              received[1].first == WsOpcode::Binary && received[1].second == large_payload &&
+              received[2].first == WsOpcode::Ping && received[2].second == "hb" &&
+              received[3].first == WsOpcode::Text && received[3].second == "cli-single-view" &&
+              received[4].first == WsOpcode::Close && received[4].second.size() == 5 &&
+              received[4].second.substr(2) == "bye";
+}
+
 void test_socket_batch_send_and_view_roundtrip()
 {
     int fds[2]{-1, -1};
@@ -693,92 +780,8 @@ void test_socket_batch_send_and_view_roundtrip()
 
     const std::string large_payload(2048, 'B');
 
-    auto client_task = [fd = fds[0], &large_payload]() -> galay::kernel::Task<bool> {
-        AsyncTcpSocket sock(::GHandle{.fd = fd});
-        if (!sock.option().handle_non_block()) {
-            (void)co_await sock.close();
-            co_return false;
-        }
-        WsConn client_conn(std::move(sock), WsRingBuffer(8192), false);
-        auto writer = client_conn.get_writer(WsWriterSetting::by_client());
-        auto reader = client_conn.get_reader();
-
-        std::array<WsFrameView, 3> out_batch{{
-            {WsOpcode::Text, true, "cli-batch-1"},
-            {WsOpcode::Binary, true, large_payload},
-            {WsOpcode::Ping, true, "hb"},
-        }};
-        auto s1 = co_await writer.send_frames(std::span<const WsFrameView>(out_batch));
-        if (!s1 || !*s1) {
-            (void)co_await client_conn.close();
-            co_return false;
-        }
-        auto s2 = co_await writer.send_text(std::string_view("cli-single-view"));
-        auto s3 = co_await writer.send_close(WsCloseCode::Normal, std::string_view("bye"));
-        if (!s2 || !*s2 || !s3 || !*s3) {
-            (void)co_await client_conn.close();
-            co_return false;
-        }
-
-        std::vector<std::string> server_replies;
-        while (server_replies.size() < 3) {
-            auto r = co_await reader.get_frames([&](const WsFrameView& view) {
-                server_replies.emplace_back(view.payload);
-            });
-            if (!r) {
-                (void)co_await client_conn.close();
-                co_return false;
-            }
-        }
-        auto closed = co_await client_conn.close();
-        co_return closed.has_value() &&
-                  server_replies.size() == 3 &&
-                  server_replies[0] == "srv-1" &&
-                  server_replies[1] == large_payload &&
-                  server_replies[2] == "srv-3";
-    };
-
-    auto server_task = [fd = fds[1], &large_payload]() -> galay::kernel::Task<bool> {
-        AsyncTcpSocket sock(::GHandle{.fd = fd});
-        if (!sock.option().handle_non_block()) {
-            (void)co_await sock.close();
-            co_return false;
-        }
-        WsConn server_conn(std::move(sock), WsRingBuffer(8192), true);
-        auto reader = server_conn.get_reader();
-        auto writer = server_conn.get_writer(WsWriterSetting::by_server());
-
-        std::vector<std::pair<WsOpcode, std::string>> received;
-        while (received.size() < 5) {
-            auto r = co_await reader.get_frames([&](const WsFrameView& view) {
-                received.emplace_back(view.opcode, std::string(view.payload));
-            });
-            if (!r) {
-                (void)co_await server_conn.close();
-                co_return false;
-            }
-        }
-
-        std::array<WsFrameView, 3> reply_batch{{
-            {WsOpcode::Text, true, "srv-1"},
-            {WsOpcode::Binary, true, large_payload},
-            {WsOpcode::Text, true, "srv-3"},
-        }};
-        auto sent = co_await writer.send_frames(std::span<const WsFrameView>(reply_batch));
-        auto closed = co_await server_conn.close();
-        co_return sent.has_value() && *sent &&
-                  closed.has_value() &&
-                  received.size() == 5 &&
-                  received[0].first == WsOpcode::Text && received[0].second == "cli-batch-1" &&
-                  received[1].first == WsOpcode::Binary && received[1].second == large_payload &&
-                  received[2].first == WsOpcode::Ping && received[2].second == "hb" &&
-                  received[3].first == WsOpcode::Text && received[3].second == "cli-single-view" &&
-                  received[4].first == WsOpcode::Close && received[4].second.size() == 5 &&
-                  received[4].second.substr(2) == "bye";
-    };
-
-    auto j1 = runtime.spawn_io(client_task());
-    auto j2 = runtime.spawn_io(server_task());
+    auto j1 = runtime.spawn_io(run_batch_client(fds[0], large_payload));
+    auto j2 = runtime.spawn_io(run_batch_server(fds[1], large_payload));
     check(j1.has_value() && j2.has_value(), "spawn_io failed");
     auto r1 = j1->join();
     auto r2 = j2->join();

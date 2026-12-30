@@ -16,6 +16,7 @@
 #include <serde/json/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cmath>
 #include <tuple>
@@ -362,17 +363,6 @@ InputBinding<Input>& InputBinding<Input>::add(ParameterSource source, std::strin
                                 return;
                             }
                         }
-                        std::optional<ApiError> omitted_default_error;
-                        if (optional_param) {
-                            if constexpr (std::is_default_constructible_v<Input>) {
-                                const Input default_probe{};
-                                if (auto checked = binding_detail::validate_member(
-                                        descriptor, descriptor.get(default_probe), true);
-                                    !checked) {
-                                    omitted_default_error = std::move(checked.error());
-                                }
-                            }
-                        }
                         members_.push_back(MemberBinding{
                             source, name, field_name,
                             [descriptor, source, name, field_name, optional_param]() -> ApiResult<Parameter> {
@@ -383,14 +373,11 @@ InputBinding<Input>& InputBinding<Input>::add(ParameterSource source, std::strin
                                 return Parameter{source, name, field_name, schema->description,
                                     source == ParameterSource::path || !optional_param, std::move(*schema)};
                             },
-                            [descriptor, name, optional_param, omitted_default_error = std::move(omitted_default_error)](
+                            [descriptor, name, optional_param](
                                 Input& input, std::optional<std::string_view> text) -> ApiResult<void> {
                                 if (!text) {
                                     if (optional_param) {
-                                        if (omitted_default_error) {
-                                            return std::unexpected(*omitted_default_error);
-                                        }
-                                        return {};
+                                        return binding_detail::validate_member(descriptor, descriptor.get(input), true);
                                     }
                                     return std::unexpected(binding_detail::bad_request("missing parameter '" + name + "'"));
                                 }
@@ -469,34 +456,9 @@ ApiResult<BindingPlan<Input>> InputBinding<Input>::prepare(http::HttpMethod meth
             }
         }
 
-        std::vector<std::pair<std::string, ApiError>> body_default_errors;
-        if constexpr (reflect::StaticReflectable<Input>) {
-            if (plan.body_schema.has_value()) {
-                const Input default_probe{};
-                reflect::for_each_field(default_probe, [&](const auto& descriptor, const auto& object) {
-                    using Value = std::remove_cvref_t<decltype(descriptor.get(object))>;
-                    if (reflect::is_optional_v<Value> || binding_detail::has_optional_wire_policy(descriptor)) {
-                        const bool is_body_field = std::none_of(
-                            members_.begin(), members_.end(), [&descriptor](const auto& member) {
-                                return member.field_name == descriptor.name;
-                            });
-                        if (is_body_field) {
-                            if (auto checked = binding_detail::validate_member(
-                                    descriptor, descriptor.get(object), true);
-                                !checked) {
-                                body_default_errors.emplace_back(
-                                    std::string(descriptor.name), std::move(checked.error()));
-                            }
-                        }
-                    }
-                });
-            }
-        }
-
         auto runtime_members = members_;
         for (auto& member : runtime_members) member.describe = {};
         plan.decode = [members = std::move(runtime_members),
-                       body_default_errors = std::move(body_default_errors),
                        has_body = plan.body_schema.has_value(),
                        required = plan.body_required](http::HttpRequest& request) -> ApiResult<Input> {
             Input input{};
@@ -552,24 +514,58 @@ ApiResult<BindingPlan<Input>> InputBinding<Input>::prepare(http::HttpMethod meth
                         parsed_body.emplace(std::move(*body));
                     }
                     const json::Json& body_ref = absent ? json::empty_object() : *parsed_body;
+                    // 复用 serde 的静态字段索引，先排除文本参数，再标记 JSON 中出现的字段。
+                    constexpr auto& names = json::detail::staticFieldNames<Input>;
+                    std::array<bool, names.size()> bound{};
+                    const auto slot_for = [&](std::string_view key) {
+                        return json::detail::staticFieldLookup<Input>.find(key, names);
+                    };
+                    for (const auto& member : members) {
+                        const auto slot = slot_for(member.field_name);
+                        if (slot == names.size()) {
+                            return std::unexpected(binding_detail::invalid("bound member is absent from the static serde contract"));
+                        }
+                        bound[slot] = true;
+                    }
+                    const auto unbound = [&](const auto& descriptor) {
+                        const auto slot = slot_for(descriptor.name);
+                        return slot < names.size() && !bound[slot];
+                    };
+                    constexpr auto fields = reflect::static_fields<Input>();
                     if (members.empty()) {
                         if (auto decoded = json::decode_fields_into(body_ref, input, json::detail::AllFields{}, options); !decoded) {
                             return std::unexpected(binding_detail::bad_request(std::move(decoded.error())));
                         }
                     } else {
-                        const auto selected = [&members](const auto& descriptor) {
-                            return std::none_of(members.begin(), members.end(), [&descriptor](const auto& member) {
-                                return member.field_name == descriptor.name;
-                            });
-                        };
-                        if (auto decoded = json::decode_fields_into(body_ref, input, selected, options); !decoded) {
+                        // 文本参数已写入 input，serde 解码请求体前会重新读取实例描述符。
+                        if constexpr (schema_detail::HasInstanceReflectFields<Input>) {
+                            if (!schema_detail::same_fields(fields, reflect::fields(input))) {
+                                return std::unexpected(binding_detail::invalid(
+                                    "text parameters changed the input DTO's field descriptors"));
+                            }
+                        }
+                        if (auto decoded = json::decode_fields_into(body_ref, input, unbound, options); !decoded) {
                             return std::unexpected(binding_detail::bad_request(std::move(decoded.error())));
                         }
                     }
-                    for (const auto& [field_name, err] : body_default_errors) {
-                        if (!body_ref.contains(field_name)) {
-                            return std::unexpected(err);
-                        }
+                    // 解码已拒绝重复键、未知字段和缺失的必填字段，只有部分请求体会保留默认值。
+                    if (body_ref.size() + members.size() < names.size()) {
+                        auto marked = body_ref.for_each_member([&](std::string_view key, const json::Json&) -> json::result<void> {
+                            const auto slot = slot_for(key);
+                            if (slot == names.size()) return std::unexpected("unknown JSON field '" + std::string(key) + "'");
+                            bound[slot] = true;
+                            return {};
+                        });
+                        if (!marked) return std::unexpected(binding_detail::bad_request(std::move(marked.error())));
+                        ApiResult<void> defaults;
+                        // 请求值可能改变实例描述符，校验默认值只使用注册时的静态契约。
+                        const auto validate_default = [&](const auto& descriptor) {
+                            if (defaults && unbound(descriptor)) {
+                                defaults = binding_detail::validate_member(descriptor, descriptor.get(input), true);
+                            }
+                        };
+                        std::apply([&](const auto&... field) { (validate_default(field), ...); }, fields);
+                        if (!defaults) return std::unexpected(std::move(defaults.error()));
                     }
                 }
                 if (auto checked = binding_detail::stable_descriptors(input); !checked) {

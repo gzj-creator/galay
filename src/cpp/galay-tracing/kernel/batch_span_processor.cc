@@ -158,7 +158,12 @@ struct BatchSpanProcessor::WorkerControl {
     std::atomic<bool> signalPending{false};
 
     void set_shutdown_deadline(Clock::time_point deadline) noexcept {
-        shutdownDeadlineTicks.store(deadline.time_since_epoch().count(), std::memory_order_release);
+        // A later shutdown caller may wait longer, but cannot restart an expired drain.
+        const auto ticks = deadline.time_since_epoch().count();
+        auto current = shutdownDeadlineTicks.load(std::memory_order_relaxed);
+        while (ticks < current &&
+               !shutdownDeadlineTicks.compare_exchange_weak(current, ticks, std::memory_order_release)) {
+        }
     }
 
     [[nodiscard]] Clock::time_point shutdown_deadline() const noexcept {
@@ -378,32 +383,28 @@ void BatchSpanProcessor::worker_loop() {
 
     auto drain_until_idle = [this, &batch, &clear_batch_slots](std::chrono::steady_clock::time_point deadline) {
         bool ok = true;
-        while (std::chrono::steady_clock::now() <= deadline) {
-            bool exportedAny = false;
-            while (true) {
-                const auto count = drain_queue(batch, m_config.max_batch_size);
-                if (count == 0) {
-                    break;
-                }
-                exportedAny = true;
+        while (std::chrono::steady_clock::now() < std::min(deadline, m_control->shutdown_deadline())) {
+            const auto count = drain_queue(batch, m_config.max_batch_size);
+            if (count != 0) {
                 ok = export_batch(std::span<const Span>(batch.data(), count)) && ok;
                 clear_batch_slots(count);
-            }
-            if (m_queue->empty()) {
-                break;
-            }
-            if (!exportedAny && m_control->wait_for(std::chrono::milliseconds(1))) {
+            } else if (m_queue->empty()) {
+                return ok;
+            } else if (m_control->wait_for(std::chrono::milliseconds(1))) {
                 continue;
             }
         }
-        return ok && std::chrono::steady_clock::now() <= deadline;
+        return false;
     };
 
     auto complete_flush_request = [this, &drain_until_idle, &remaining_timeout](
                                     const std::shared_ptr<WorkerControl::FlushRequest>& request) {
         bool ok = drain_until_idle(request->deadline);
-        if (m_exporter) {
-            ok = m_exporter->force_flush(remaining_timeout(request->deadline)) && ok;
+        const auto deadline = std::min(request->deadline, m_control->shutdown_deadline());
+        if (std::chrono::steady_clock::now() >= deadline) {
+            ok = false;
+        } else if (m_exporter) {
+            ok = m_exporter->force_flush(remaining_timeout(deadline)) && ok;
         }
         request->ok.store(ok, std::memory_order_release);
         request->done.release();
@@ -421,19 +422,15 @@ void BatchSpanProcessor::worker_loop() {
 
     while (true) {
         const bool intervalElapsed = !m_control->wait_for(m_config.flush_interval);
+        const bool flushed = complete_flush_requests();
         const bool shutdownRequested = m_control->shutdownRequested.load(std::memory_order_acquire);
 
-        if (complete_flush_requests()) {
-            continue;
-        }
-
         if (shutdownRequested) {
-            const auto shutdownDeadline = m_control->shutdown_deadline();
-            bool shutdownOk = drain_until_idle(shutdownDeadline);
+            bool shutdownOk = drain_until_idle(m_control->shutdown_deadline());
             complete_flush_requests();
+            const auto shutdownDeadline = m_control->shutdown_deadline();
             const bool deadlineExpired = std::chrono::steady_clock::now() >= shutdownDeadline;
-            if (shutdownRequested &&
-                m_control->activeFlushCallers.load(std::memory_order_acquire) == 0 &&
+            if (m_control->activeFlushCallers.load(std::memory_order_acquire) == 0 &&
                 (m_queue->empty() || deadlineExpired) &&
                 !complete_flush_requests()) {
                 if (m_exporter && !deadlineExpired) {
@@ -442,6 +439,9 @@ void BatchSpanProcessor::worker_loop() {
                 m_control->shutdownDrainOk.store(shutdownOk && m_queue->empty(), std::memory_order_release);
                 break;
             }
+            continue;
+        }
+        if (flushed) {
             continue;
         }
 

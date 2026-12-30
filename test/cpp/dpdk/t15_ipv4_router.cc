@@ -120,6 +120,21 @@ int main() {
     CHECK(!duplicate && duplicate.error().code() == dpdk::DpdkErrorCode::kRingCreateFailed);
     CHECK(duplicate.error().rte_errno_value() == EEXIST);
     stack::ArpResolver resolver{fixture::kLocalIp, fixture::kLocalMac, rte_get_tsc_hz(), &*fanout};
+    stack::Ipv4Router<> receiver{fixture::kLocalIp, fixture::kLocalMac, rte_get_tsc_hz(), nullptr, &*fanout};
+    // RingPair 的两个端口都只有队列 0，用独立的队列 1 环转交两侧的更新。
+    const auto relay_update = [&]() {
+        const auto update = fanout->receive(1);
+        return update && fanout->publish(1, *update) == 0;
+    };
+    auto reply = peer->allocate(0, 60);
+    CHECK(reply && net::write_ethernet(reply->data(), fixture::kLocalMac, fixture::kPeerMac, net::kEtherTypeArp));
+    CHECK(arp::write_arp(reply->data().subspan(14), {arp::ArpOperation::kReply, fixture::kPeerMac,
+                                                     fixture::kPeerIp, fixture::kLocalMac, fixture::kLocalIp}));
+    // 请求前到达的应答，即使在本队列发起请求之后才从环内取出，也不得学习。
+    local->set_now_tsc(1000);
+    receiver.on_packets(*local, std::span{&*reply, 1});
+    CHECK(!receiver.arp().lookup(fixture::kPeerIp, local->now_tsc()));
+    local->set_now_tsc(1100);
     auto queued = local->allocate(0, 60);
     CHECK(queued && resolver.transmit(*local, fixture::kPeerIp, std::move(*queued)) && !*queued);
     CHECK(local->flush().sent == 1);
@@ -129,8 +144,20 @@ int main() {
         const auto parsed = arp::parse_arp(request[0].data().subspan(14));
         CHECK(parsed && parsed->operation == arp::ArpOperation::kRequest && parsed->target_ip == fixture::kPeerIp);
     }
-    CHECK(fanout->publish(1, {fixture::kPeerIp, fixture::kPeerMac}) == 0);
+    CHECK(relay_update());
     resolver.on_tick(*local);
+    CHECK(!resolver.lookup(fixture::kPeerIp, local->now_tsc()) && resolver.has_pending());
+    CHECK(local->flush().sent == 0 && !fanout->receive(1));
+    local->set_now_tsc(1200);
+    receiver.on_packets(*local, std::span{&*reply, 1});
+    CHECK(!receiver.arp().lookup(fixture::kPeerIp, local->now_tsc()));
+    CHECK(relay_update());
+    resolver.on_tick(*local);
+    CHECK(resolver.lookup(fixture::kPeerIp, local->now_tsc()) == fixture::kPeerMac && !resolver.has_pending());
+    CHECK(relay_update());
+    receiver.on_tick(*local, local->now_tsc());
+    CHECK(receiver.arp().lookup(fixture::kPeerIp, local->now_tsc()) == fixture::kPeerMac && !fanout->receive(1));
+    *reply = dpdk::Mbuf{};
     CHECK(local->flush().sent == 1);
     {
         std::array<dpdk::Mbuf, 1> released;

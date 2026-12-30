@@ -59,31 +59,31 @@ namespace {
     });
 }
 
-[[nodiscard]] std::string_view otlp_span_kind_name(SpanKind kind) noexcept {
+[[nodiscard]] int otlp_span_kind(SpanKind kind) noexcept {
     switch (kind) {
     case SpanKind::kServer:
-        return "SPAN_KIND_SERVER";
+        return 2;
     case SpanKind::kClient:
-        return "SPAN_KIND_CLIENT";
+        return 3;
     case SpanKind::kProducer:
-        return "SPAN_KIND_PRODUCER";
+        return 4;
     case SpanKind::kConsumer:
-        return "SPAN_KIND_CONSUMER";
+        return 5;
     case SpanKind::kInternal:
     default:
-        return "SPAN_KIND_INTERNAL";
+        return 1;
     }
 }
 
-[[nodiscard]] std::string_view otlp_status_code_name(SpanStatusCode code) noexcept {
+[[nodiscard]] int otlp_status_code(SpanStatusCode code) noexcept {
     switch (code) {
     case SpanStatusCode::kOk:
-        return "STATUS_CODE_OK";
+        return 1;
     case SpanStatusCode::kError:
-        return "STATUS_CODE_ERROR";
+        return 2;
     case SpanStatusCode::kUnset:
     default:
-        return "STATUS_CODE_UNSET";
+        return 0;
     }
 }
 
@@ -224,9 +224,8 @@ void append_status(std::string& out, const SpanStatus& status) {
     if (status.code == SpanStatusCode::kUnset && status.message.empty()) {
         return;
     }
-    out.append(",\"status\":{\"code\":\"");
-    out.append(otlp_status_code_name(status.code));
-    out.push_back('"');
+    out.append(",\"status\":{\"code\":");
+    detail::append_number(out, otlp_status_code(status.code));
     if (!status.message.empty()) {
         out.append(",\"message\":");
         detail::append_json_string(out, status.message);
@@ -306,9 +305,8 @@ void add_attribute_estimate(std::size_t& size, std::span<const SpanAttribute> at
         detail::append_hex_id(body, context.span_id());
         body.append("\",\"name\":");
         detail::append_json_string(body, span.name());
-        body.append(",\"kind\":\"");
-        body.append(otlp_span_kind_name(span.kind()));
-        body.push_back('"');
+        body.append(",\"kind\":");
+        detail::append_number(body, otlp_span_kind(span.kind()));
         if (context.parent_span_id().has_value()) {
             body.append(",\"parentSpanId\":\"");
             detail::append_hex_id(body, *context.parent_span_id());

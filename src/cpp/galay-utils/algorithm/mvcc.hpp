@@ -256,7 +256,9 @@ public:
     void clear() {
         std::unique_lock<std::shared_mutex> lock(m_mutex);
         m_versions.clear();
-        m_currentVersion.store(0, std::memory_order_release);
+        // Invalidate transactions opened before clear, even before the next write.
+        m_currentVersion.store(m_currentVersion.load(std::memory_order_relaxed) + 1,
+                               std::memory_order_release);
     }
 
 private:

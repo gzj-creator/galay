@@ -4,12 +4,15 @@
  */
 
 #include "ws_upgrade.h"
+#include "../../galay-http/protoc/parse_utils.h"
 #include "../utils/ws_helper.h"
 #include "../../galay-utils/crypto/sha1.hpp"
 #include "../../galay-utils/encoding/base64.hpp"
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 namespace galay::websocket
@@ -46,23 +49,26 @@ bool is_web_socket_key16_byte_base64(std::string_view key)
     return tail == 'A' || tail == 'Q' || tail == 'g' || tail == 'w';
 }
 
-std::vector<std::string_view> split_subprotocol_tokens(std::string_view raw)
+bool parse_subprotocols(const HeaderPair& headers, std::vector<std::string_view>& tokens)
 {
-    std::vector<std::string_view> tokens;
-    size_t pos = 0;
-    while (pos < raw.size()) {
-        const size_t comma = raw.find(',', pos);
-        const size_t end = (comma == std::string_view::npos) ? raw.size() : comma;
-        const std::string_view token = detail::trim_ws_header_ascii(raw.substr(pos, end - pos));
-        if (!token.empty()) {
+    std::unordered_set<std::string_view> seen;
+    for (auto raw : headers.get_values("Sec-WebSocket-Protocol")) {
+        while (true) {
+            const auto comma = raw.find(',');
+            const auto token = detail::trim_ws_header_ascii(raw.substr(0, comma));
+            if (token.empty() || !std::ranges::all_of(token, [](char ch) {
+                    return galay::http::detail::is_tchar(ch);
+                }) || !seen.insert(token).second) {
+                return false;
+            }
             tokens.push_back(token);
+            if (comma == std::string_view::npos) {
+                break;
+            }
+            raw.remove_prefix(comma + 1);
         }
-        if (comma == std::string_view::npos) {
-            break;
-        }
-        pos = comma + 1;
     }
-    return tokens;
+    return true;
 }
 
 } // namespace
@@ -205,13 +211,18 @@ WsUpgradeResult WsUpgrade::handle_upgrade(HttpRequest& request,
 
     // RFC 6455 §4.2.2：绝不能将逗号分隔的多候选子协议原样回显
     std::string subprotocol;
-    if (const auto* raw_proto = headers.get_value_ptr("Sec-WebSocket-Protocol");
-        raw_proto != nullptr) {
-        const auto candidates = split_subprotocol_tokens(*raw_proto);
-        if (selector) {
-            subprotocol = selector(candidates);
-        } else if (!candidates.empty()) {
-            subprotocol.assign(candidates.front().data(), candidates.front().size());
+    std::vector<std::string_view> candidates;
+    if (!parse_subprotocols(headers, candidates)) {
+        result.error_message = "Invalid Sec-WebSocket-Protocol list";
+        result.response = Http1_1ResponseBuilder::bad_request().text(result.error_message).build_move();
+        return result;
+    }
+    if (!candidates.empty()) {
+        subprotocol = selector ? selector(candidates) : std::string(candidates.front());
+        if (!subprotocol.empty() && std::ranges::find(candidates, subprotocol) == candidates.end()) {
+            result.error_message = "Selected WebSocket subprotocol was not offered";
+            result.response = Http1_1ResponseBuilder::bad_request().text(result.error_message).build_move();
+            return result;
         }
     }
 

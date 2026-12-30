@@ -112,6 +112,47 @@ galay::etcd::EtcdProductionConfig make_production(uint16_t port)
     return production;
 }
 
+galay::kernel::Task<galay::etcd::EtcdBoolResult> retry_async(
+    galay::etcd::AsyncEtcdClient& client, galay::etcd::AsyncEtcdClient*& first)
+{
+    if (!first) {
+        first = &client;
+        co_return std::unexpected(galay::etcd::EtcdError(galay::etcd::EtcdErrorType::kServer, "retry"));
+    }
+    co_return first == &client;
+}
+
+bool test_same_endpoint_retry(
+    galay::kernel::Runtime& runtime, uint16_t first_port, uint16_t second_port)
+{
+    using namespace galay::etcd;
+    auto production = make_production(first_port);
+    production.endpoints.push_back(endpoint_for(second_port));
+    production.endpoint_policy = EtcdEndpointPolicy::RoundRobin;
+    production.retry.attempts = 2;
+    production.retry.initial_backoff = std::chrono::milliseconds(0);
+
+    auto sync_pool = EtcdClusterClientBuilder().production_config(production).build();
+    EtcdClient* first_sync = nullptr;
+    auto sync = sync_pool.with_client([&](EtcdClient& client) -> EtcdBoolResult {
+        if (!first_sync) {
+            first_sync = &client;
+            return std::unexpected(EtcdError(EtcdErrorType::kServer, "retry"));
+        }
+        return first_sync == &client;
+    });
+    auto async_pool = AsyncEtcdClusterClientBuilder()
+        .scheduler(runtime.get_io_scheduler(0))
+        .production_config(production)
+        .build();
+    AsyncEtcdClient* first_async = nullptr;
+    auto async = runtime.block_on_io(async_pool.with_client([&](AsyncEtcdClient& client) {
+        return retry_async(client, first_async);
+    }));
+    return sync && *sync && async && *async && **async &&
+           sync_pool.get_stats().retries == 1 && async_pool.get_stats().retries == 1;
+}
+
 int run_sync_cases(uint16_t port)
 {
     using galay::etcd::EtcdError;
@@ -330,6 +371,11 @@ int main()
     if (scheduler == nullptr) {
         runtime.stop();
         return fail("runtime did not provide an IO scheduler");
+    }
+
+    if (!test_same_endpoint_retry(runtime, sync_listener.port(), async_listener.port())) {
+        runtime.stop();
+        return fail("RoundRobin must keep server-error retries on the original endpoint");
     }
 
     std::atomic<bool> done{false};

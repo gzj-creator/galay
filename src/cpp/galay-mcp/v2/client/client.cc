@@ -282,8 +282,6 @@ kernel::Task<void> send_and_consume_sse_stream(
         http::ChunkParser chunk_parser;
         std::string chunk;
         std::string sse_buffer;
-        std::size_t read_offset = 0;
-        std::size_t scan_offset = 0;
         bool acknowledged = false;
         bool completed = false;
         bool stream_failed = false;
@@ -355,46 +353,26 @@ kernel::Task<void> send_and_consume_sse_stream(
                     }
                 }
             }
-            const std::size_t unread_before = sse_buffer.size() - read_offset;
-            if (max_sse_event_bytes > 0 &&
-                chunk.size() > max_sse_event_bytes - std::min(unread_before, max_sse_event_bytes)) {
-                result = std::unexpected(McpError::payload_too_large("SSE event exceeds configured limit"));
-                stream_failed = true;
-                break;
-            }
-            sse_buffer.append(chunk);
-            for (;;) {
-                const std::size_t search_from = std::max(read_offset, scan_offset);
-                std::size_t delimiter = sse_buffer.find("\n\n", search_from);
-                std::size_t delimiter_size = 2;
-                const std::size_t crlf = sse_buffer.find("\r\n\r\n", search_from);
-                if (crlf != std::string::npos && (delimiter == std::string::npos || crlf < delimiter)) {
-                    delimiter = crlf;
-                    delimiter_size = 4;
-                }
-                if (delimiter == std::string::npos) {
-                    const std::size_t unread_now = sse_buffer.size() - read_offset;
-                    if (max_sse_event_bytes > 0 && unread_now > max_sse_event_bytes) {
-                        result = std::unexpected(McpError::payload_too_large("SSE event exceeds configured limit"));
-                        stream_failed = true;
-                    }
-                    scan_offset = sse_buffer.size() > read_offset + 3
-                        ? (sse_buffer.size() - 3)
-                        : read_offset;
-                    break;
-                }
-                const std::size_t event_end = delimiter + delimiter_size;
-                const std::string_view event_view(
-                    sse_buffer.data() + read_offset, event_end - read_offset);
-                auto event_data = extract_sse_event_data(event_view);
-                read_offset = event_end;
-                scan_offset = read_offset;
-                if (!event_data) continue;
-                if (max_sse_event_bytes > 0 && event_data->size() > max_sse_event_bytes) {
+            // Scan each incoming byte once. The buffer only holds the current
+            // event, including a possible partial line from an earlier chunk.
+            std::string_view remaining = chunk;
+            while (!remaining.empty()) {
+                const auto newline = remaining.find('\n');
+                const auto count = newline == std::string_view::npos ? remaining.size() : newline + 1;
+                if (max_sse_event_bytes > 0 && count > max_sse_event_bytes - sse_buffer.size()) {
                     result = std::unexpected(McpError::payload_too_large("SSE event exceeds configured limit"));
                     stream_failed = true;
                     break;
                 }
+                sse_buffer.append(remaining.substr(0, count));
+                remaining.remove_prefix(count);
+                if (sse_buffer != "\n" && sse_buffer != "\r\n" &&
+                    !sse_buffer.ends_with("\n\n") && !sse_buffer.ends_with("\n\r\n")) {
+                    continue;
+                }
+                auto event_data = extract_sse_event_data(sse_buffer);
+                sse_buffer.clear();
+                if (!event_data) continue;
                 auto parsed_doc = json::parse_borrowed(*event_data);
                 if (!parsed_doc) {
                     result = std::unexpected(McpError::invalid_response(parsed_doc.error()));
@@ -425,17 +403,6 @@ kernel::Task<void> send_and_consume_sse_stream(
                     break;
                 }
                 if (completed) break;
-            }
-            if (!completed && !stream_failed) {
-                if (read_offset == sse_buffer.size()) {
-                    sse_buffer.clear();
-                    read_offset = 0;
-                    scan_offset = 0;
-                } else if (read_offset >= 4096 && read_offset >= sse_buffer.size() / 2) {
-                    sse_buffer.erase(0, read_offset);
-                    scan_offset = (scan_offset >= read_offset) ? (scan_offset - read_offset) : 0;
-                    read_offset = 0;
-                }
             }
             if (!completed && !stream_failed && is_last_chunk) {
                 result = std::unexpected(McpError::connection_closed(

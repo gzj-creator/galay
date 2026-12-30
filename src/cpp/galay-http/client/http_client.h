@@ -45,8 +45,8 @@ struct HttpUrl {
     std::string scheme;    ///< 协议（http/https）
     std::string host;      ///< 主机名
     std::string path;      ///< 路径
-    int port;              ///< 端口号
-    bool is_secure;        ///< 是否为安全连接（HTTPS）
+    int port = 0;          ///< 端口号
+    bool is_secure = false; ///< 是否为安全连接（HTTPS）
 
     /**
      * @brief 从 URL 字符串解析各组成部分

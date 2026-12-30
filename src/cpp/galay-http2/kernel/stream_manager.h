@@ -934,7 +934,10 @@ private:
         m_discard_continuation_stream_id = 0;
         m_discard_continuation_rst_code = Http2ErrorCode::kNoError;
         m_discard_header_block.clear();
-        m_last_frame_recv_at = std::chrono::steady_clock::now();
+        // Starting the manager is not peer activity after the initial SETTINGS.
+        m_last_frame_recv_at = conn().is_settings_ack_pending()
+            ? conn().settings_sent_at()
+            : std::chrono::steady_clock::now();
         m_waiting_ping_ack = false;
         m_static_response_batch.clear();
         conn().ensure_ring_buffer_capacity_for_local_settings();
@@ -1171,12 +1174,16 @@ private:
         }
     }
 
-    void notify_waiters(std::vector<Http2OutgoingFrame::WaiterPtr>& waiters) {
+    void complete_outgoing_batch(std::vector<Http2OutgoingFrame>& outgoing_batch,
+                                 std::vector<Http2OutgoingFrame::WaiterPtr>& waiters) {
+        // Release payloads before waking senders or suspending on an idle connection.
+        outgoing_batch.clear();
         for (auto& waiter : waiters) {
             if (waiter) {
                 waiter->notify();
             }
         }
+        waiters.clear();
     }
 
     void close_all_stream_queues() {
@@ -1543,9 +1550,6 @@ private:
         }
 
         while (true) {
-            outgoing_batch.clear();
-            waiters.clear();
-
             drain_outgoing_channel(outgoing_batch, waiters);
 
             if (!outgoing_batch.empty()) {
@@ -1557,7 +1561,7 @@ private:
                     co_return;
                 }
             }
-            notify_waiters(waiters);
+            complete_outgoing_batch(outgoing_batch, waiters);
 
             bool exit_loop = false;
             while (!exit_loop) {
@@ -1612,17 +1616,16 @@ private:
             if (exit_loop) {
                 // Finish accepting sends before taking the final batch, including GOAWAY.
                 m_send_channel.close();
-                outgoing_batch.clear();
-                waiters.clear();
                 drain_outgoing_channel(outgoing_batch, waiters);
                 if (!outgoing_batch.empty()) {
                     const auto sent =
                         co_await send_ssl_outgoing_batch(outgoing_batch, coalesced_buffer);
                     if (!sent || !*sent) {
                         handle_send_transport_failure(waiters);
+                        break;
                     }
                 }
-                notify_waiters(waiters);
+                complete_outgoing_batch(outgoing_batch, waiters);
                 if (m_fatal_connection_error) {
                     conn().initiate_close();
                 }
@@ -1880,11 +1883,6 @@ private:
                 break;
             }
 
-            outgoing_batch.clear();
-            flattened_buffers.clear();
-            write_state.clear();
-            waiters.clear();
-
             collect_outgoing_frame(std::move(item_result.value()), outgoing_batch, waiters);
             drain_outgoing_channel(outgoing_batch, waiters);
 
@@ -1920,6 +1918,8 @@ private:
                             co_return;
                         }
                     }
+                    write_state.clear();
+                    flattened_buffers.clear();
                 } else {
                     const auto sent = co_await send_ssl_outgoing_batch(
                         outgoing_batch, ssl_coalesced_buffer);
@@ -1930,7 +1930,7 @@ private:
                 }
             }
 
-            notify_waiters(waiters);
+            complete_outgoing_batch(outgoing_batch, waiters);
         }
     }
 

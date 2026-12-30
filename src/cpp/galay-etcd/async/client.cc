@@ -304,7 +304,8 @@ struct EtcdWatchRegistry
     mutable std::atomic_flag lock = ATOMIC_FLAG_INIT;
     std::vector<std::shared_ptr<EtcdWatchWorkerState>> workers;
     std::shared_ptr<std::atomic<bool>> watch_alive = std::make_shared<std::atomic<bool>>(true);
-    std::atomic<bool> has_workers{false};
+    std::weak_ptr<EtcdWatchDrainState> active_drain;
+    uint64_t close_generation = 0;
     std::atomic<bool> destroying{false};
 
     void prune_exited_locked()
@@ -312,7 +313,6 @@ struct EtcdWatchRegistry
         std::erase_if(workers, [](const std::shared_ptr<EtcdWatchWorkerState>& w) {
             return w == nullptr || w->is_exited();
         });
-        has_workers.store(!workers.empty(), std::memory_order_release);
     }
 
     [[nodiscard]] bool try_register_worker(
@@ -323,7 +323,7 @@ struct EtcdWatchRegistry
             return false;
         }
         SpinFlagGuard guard(lock);
-        if (destroying.load(std::memory_order_acquire)) {
+        if (destroying.load(std::memory_order_acquire) || !active_drain.expired()) {
             return false;
         }
         if (expected_alive != nullptr) {
@@ -334,8 +334,8 @@ struct EtcdWatchRegistry
             }
         }
         prune_exited_locked();
+        worker->close_generation = close_generation;
         workers.push_back(std::move(worker));
-        has_workers.store(true, std::memory_order_release);
         return true;
     }
 };
@@ -537,9 +537,8 @@ galay::kernel::Task<void> AsyncEtcdClusterClient::probe_due_endpoints()
 }
 
 AsyncEtcdClientAcquireResult AsyncEtcdClusterClient::acquire_for_attempt(
-    bool is_retry,
-    std::optional<size_t> excluded_endpoint,
-    size_t& out_endpoint_index)
+    std::optional<EtcdRetryDecision> retry,
+    size_t& endpoint_index)
 {
     if (m_state == nullptr) {
         return std::unexpected(
@@ -547,14 +546,14 @@ AsyncEtcdClientAcquireResult AsyncEtcdClusterClient::acquire_for_attempt(
     }
     auto slot_res = m_state->acquire_slot(
         true,
-        is_retry,
-        excluded_endpoint,
+        retry,
+        endpoint_index,
         "async client pool queue failed",
         "no idle AsyncEtcdClient");
     if (!slot_res.has_value()) {
         return std::unexpected(slot_res.error());
     }
-    out_endpoint_index = (*slot_res)->endpoint_index;
+    endpoint_index = (*slot_res)->endpoint_index;
     return AsyncEtcdClientLease(m_state, *slot_res);
 }
 
@@ -585,8 +584,8 @@ AsyncEtcdClientAcquireResult AsyncEtcdClusterClient::try_acquire()
     }
     auto slot_res = m_state->acquire_slot(
         false,
-        false,
         std::nullopt,
+        0,
         "async client pool queue failed",
         "no idle AsyncEtcdClient");
     if (!slot_res.has_value()) {
@@ -602,12 +601,12 @@ AsyncEtcdClusterClient::acquire_connected()
         (void)co_await probe_due_endpoints();
     }
     const size_t attempts = max_retry_attempts();
-    std::optional<size_t> excluded_endpoint = std::nullopt;
+    std::optional<EtcdRetryDecision> retry;
+    size_t endpoint_index = 0;
     EtcdError last_error(EtcdErrorType::kConnection, "async connect failed");
 
     for (size_t attempt = 0; attempt < attempts; ++attempt) {
-        size_t endpoint_index = 0;
-        auto lease_result = acquire_for_attempt(attempt > 0, excluded_endpoint, endpoint_index);
+        auto lease_result = acquire_for_attempt(retry, endpoint_index);
         if (!lease_result.has_value()) {
             co_return std::unexpected(lease_result.error());
         }
@@ -626,15 +625,12 @@ AsyncEtcdClusterClient::acquire_connected()
 
         last_error = connected.error();
         const bool unhealthy = is_endpoint_unhealthy_error(last_error);
-        const auto decision = record_attempt_failure(
+        retry = record_attempt_failure(
             endpoint_index, last_error, unhealthy, attempt);
         lease.release();
-        if (decision == EtcdRetryDecision::FailFast) {
+        if (retry == EtcdRetryDecision::FailFast) {
             co_return std::unexpected(last_error);
         }
-        excluded_endpoint = (decision == EtcdRetryDecision::RetryNextEndpoint)
-            ? std::optional<size_t>(endpoint_index)
-            : std::nullopt;
         const auto backoff = retry_backoff_for_attempt(attempt);
         if (backoff.count() > 0) {
             co_await galay::kernel::sleep(backoff);
@@ -873,17 +869,6 @@ std::shared_ptr<std::atomic<bool>> AsyncEtcdClient::ensure_watch_alive_gate()
         m_watch_registry->watch_alive = std::make_shared<std::atomic<bool>>(true);
     }
     return m_watch_registry->watch_alive;
-}
-
-bool AsyncEtcdClient::has_active_watch_workers() noexcept
-{
-    if (m_watch_registry == nullptr ||
-        !m_watch_registry->has_workers.load(std::memory_order_acquire)) {
-        return false;
-    }
-    SpinFlagGuard lock(m_watch_registry->lock);
-    m_watch_registry->prune_exited_locked();
-    return !m_watch_registry->workers.empty();
 }
 
 bool AsyncEtcdClient::register_watch_worker(std::shared_ptr<WatchWorkerState> worker)
@@ -1726,13 +1711,18 @@ EtcdBoolResult AsyncEtcdClient::watch(const std::string& key,
                 return;
             }
             auto task_worker = std::make_shared<WatchWorkerState>();
+            auto wrapped = run_watch_task_handler(
+                alive, handler, std::move(response), DrainToken(task_worker));
+            if (!wrapped.is_valid()) {
+                ETCD_LOG_WARN("[async] [watch]", "create watch task handler failed");
+                return;
+            }
+            task_worker->handler_root_id = reinterpret_cast<uintptr_t>(
+                galay::kernel::detail::TaskAccess::task_ref(wrapped).state());
             if (!registry->try_register_worker(task_worker, alive.get())) {
                 return;
             }
-            auto wrapped = run_watch_task_handler(
-                alive, handler, std::move(response), DrainToken(task_worker));
-            if (!wrapped.is_valid() ||
-                !galay::kernel::schedule_task(scheduler, std::move(wrapped))) {
+            if (!galay::kernel::schedule_task(scheduler, std::move(wrapped))) {
                 ETCD_LOG_WARN("[async] [watch]", "schedule watch task handler failed");
             }
         });
@@ -2483,7 +2473,6 @@ void AsyncEtcdClient::stop_watch_workers()
     if (m_watch_registry != nullptr) {
         SpinFlagGuard lock(m_watch_registry->lock);
         workers.swap(m_watch_registry->workers);
-        m_watch_registry->has_workers.store(false, std::memory_order_release);
     }
 
     for (const auto& worker : workers) {
@@ -2506,20 +2495,16 @@ void AsyncEtcdClient::stop_watch_workers()
     }
 }
 
-std::shared_ptr<AsyncEtcdClient::WatchDrainState> AsyncEtcdClient::begin_close_and_watch_drain()
+void AsyncEtcdClient::begin_close_and_watch_drain(const std::shared_ptr<WatchDrainState>& drain)
 {
-    disable_watch_callbacks();
-
     std::vector<std::shared_ptr<WatchWorkerState>> workers;
     if (m_watch_registry != nullptr) {
         SpinFlagGuard lock(m_watch_registry->lock);
-        m_watch_registry->prune_exited_locked();
         workers.swap(m_watch_registry->workers);
-        m_watch_registry->has_workers.store(false, std::memory_order_release);
     }
 
-    auto drain = std::make_shared<WatchDrainState>();
-    drain->remaining.store(1, std::memory_order_relaxed);
+    // 启动阶段也持有一个计数，避免 worker 在 socket 关闭任务注册前发出排空通知。
+    DrainToken setup_token(drain);
 
     for (const auto& worker : workers) {
         if (worker == nullptr) {
@@ -2566,11 +2551,6 @@ std::shared_ptr<AsyncEtcdClient::WatchDrainState> AsyncEtcdClient::begin_close_a
             (void)local_cl; // 无调度器场景直接释放句柄。
         }
     }
-
-    if (drain->remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-        return nullptr;
-    }
-    return drain;
 }
 
 EtcdBoolResult AsyncEtcdClient::current_bool_result() const

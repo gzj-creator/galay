@@ -1074,22 +1074,21 @@ PostgresBatchResult PostgresClient::batch(std::span<const protocol::PostgresComm
     std::vector<struct iovec> iovecs;
     iovecs.reserve(commands.size());
     size_t expected_ready = 0;
+    protocol::detail::BatchBoundary boundary;
     for (const auto& command : commands) {
         if (command.encoded.empty() ||
-            command.encoded.size() > m_max_packet_size + protocol::kMessageHeaderSize) {
+            command.encoded.size() > m_max_packet_size + protocol::kMessageHeaderSize ||
+            !boundary.accept(command.kind)) {
             return std::unexpected(PostgresError(PostgresErrorType::kInvalidParam,
                                                  "Batch contains an invalid command"));
         }
-        if (command.kind == protocol::PostgresCommandKind::Query ||
-            command.kind == protocol::PostgresCommandKind::Sync) {
+        if (!boundary.needs_sync) {
             ++expected_ready;
         }
         iovecs.push_back({.iov_base = const_cast<char*>(command.encoded.data()),
                           .iov_len = command.encoded.size()});
     }
-    if (expected_ready == 0 ||
-        (commands.back().kind != protocol::PostgresCommandKind::Query &&
-         commands.back().kind != protocol::PostgresCommandKind::Sync)) {
+    if (boundary.needs_sync) {
         return std::unexpected(PostgresError(
             PostgresErrorType::kInvalidParam,
             "Batch must terminate with a Query or Sync ReadyForQuery boundary"));

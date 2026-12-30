@@ -277,12 +277,13 @@ void test_localhost_async_dns_client_server()
 
 void test_p0_header_token_limits_writer_and_plugin_stop_order()
 {
+    using namespace std::string_literals;
     // P0-21: Reject non-tchar header names (space, '@', control char) and bare '\n' or '\0' in values
     for (std::string bad_req : {
              std::string("GET / HTTP/1.1\r\nHost: a.com\r\nBad Key: 1\r\n\r\n"),
              std::string("GET / HTTP/1.1\r\nHost: a.com\r\nBad@Key: 1\r\n\r\n"),
              std::string("GET / HTTP/1.1\r\nHost: a.com\r\nX-Test: line1\nline2\r\n\r\n"),
-             std::string("GET / HTTP/1.1\r\nHost: a.com\r\nX-Nul: a\0b\r\n\r\n", 48),
+             "GET / HTTP/1.1\r\nHost: a.com\r\nX-Nul: a\0b\r\n\r\n"s,
          }) {
         HttpRequest req;
         const auto [err, _] = req.from_io_vec(single_iov(bad_req));
@@ -883,6 +884,8 @@ void test_p2_http_router_url_and_response_status_regressions()
 {
     // P2-18: HttpUrl::parse strips #fragment and rejects control characters / whitespace
     {
+        HttpUrl empty_url;
+        check(empty_url.host_header_value().empty(), "an unconfigured client has no Host header");
         auto u1 = HttpUrl::parse("https://example.com:8443/a/b?k=1#sec2");
         check(u1.has_value() && u1->host == "example.com" && u1->port == 8443 && u1->path == "/a/b?k=1",
               "P2-18: HttpUrl::parse must strip #fragment from path/query");
