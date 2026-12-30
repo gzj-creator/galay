@@ -5,19 +5,16 @@
 
 #include <galay/cpp/galay-http2/server/h2_static_file.h>
 #include <galay/cpp/galay-http2/client/h2c_client.h>
-#include <galay/cpp/galay-http2/server/http2_server.h>
+#include "../common/h2c_test_server.h"
 #include <galay/cpp/galay-http/server/http_router.h>
 #include <galay/cpp/galay-kernel/core/runtime.h>
 
-#include <arpa/inet.h>
 #include <atomic>
 #include <cassert>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
-#include <netinet/in.h>
 #include <string>
-#include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
 
@@ -269,33 +266,6 @@ Task<void> run_integration_client(uint16_t port)
     g_ok = true;
     g_done = true;
     co_return;
-}
-
-uint16_t pick_free_port()
-{
-    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) {
-        return 0;
-    }
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = 0;
-    if (::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) != 1) {
-        ::close(fd);
-        return 0;
-    }
-    if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-        ::close(fd);
-        return 0;
-    }
-    socklen_t len = sizeof(addr);
-    if (::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
-        ::close(fd);
-        return 0;
-    }
-    const auto p = static_cast<uint16_t>(ntohs(addr.sin_port));
-    ::close(fd);
-    return p;
 }
 
 std::atomic<bool> g_fast_route_done{false};
@@ -633,10 +603,9 @@ int main()
     std::ofstream(root / "large.bin") << std::string(200 * 1024, 'L');
     std::ofstream(root / "large_cached.bin") << std::string(96 * 1024, 'C');
 
-    const uint16_t port = static_cast<uint16_t>(23000 + (::getpid() % 10000));
-    H2cServer server(H2cServerBuilder<>()
+    galay::test::H2cTestServer server(H2cServerBuilder<>()
         .host("127.0.0.1")
-        .port(port)
+        .port(0)
         .io_scheduler_count(1)
         .parallel_scheduler_count(0)
         .static_files("/files", H2StaticFileConfig{
@@ -645,16 +614,24 @@ int main()
         })
         .active_conn_handler(fallback_active_handler)
         .build_config());
-    if (const auto started = server.start(); !started) {
-        std::cerr << "Server startup failed: " << started.error().message << '\n';
+    const auto port = server.start_on_loopback();
+    if (!port) {
+        std::cerr << "Server startup failed: " << port.error() << '\n';
+        return 1;
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
     Runtime runtime = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
-    runtime.start();
+    if (auto started = runtime.start(); !started) {
+        std::cerr << "Runtime startup failed: " << started.error().message() << '\n';
+        return 1;
+    }
     auto* scheduler = runtime.get_next_io_scheduler();
     assert(scheduler != nullptr);
-    schedule_task(scheduler, run_integration_client(port));
+    if (!schedule_task(scheduler, run_integration_client(*port))) {
+        runtime.stop();
+        return 1;
+    }
     for (int i = 0; i < 100; ++i) {
         if (g_done.load(std::memory_order_acquire)) {
             break;
@@ -669,8 +646,6 @@ int main()
     assert(g_fallback_requests.load(std::memory_order_acquire) == 0);
 
     // Verify HTTP/2 HttpFastHandler receives query parameters (including percent-decoded path targets)
-    const uint16_t router_port = pick_free_port();
-    assert(router_port != 0);
     galay::http::HttpRouter fast_router;
     fast_router.add_fast_handler<galay::http::HttpMethod::GET>(
         "/fast/:id",
@@ -686,16 +661,17 @@ int main()
             }
             w.write_text(galay::http::HttpStatusCode::OK_200, out);
         });
-    H2cServer router_server(
+    galay::test::H2cTestServer router_server(
         H2cServerBuilder<>()
             .host("127.0.0.1")
-            .port(router_port)
+            .port(0)
             .io_scheduler_count(1)
             .parallel_scheduler_count(0)
             .build_config(),
         std::move(fast_router));
-    if (const auto started = router_server.start(); !started) {
-        std::cerr << "Router server startup failed: " << started.error().message << '\n';
+    const auto router_port = router_server.start_on_loopback();
+    if (!router_port) {
+        std::cerr << "Router server startup failed: " << router_port.error() << '\n';
         return 1;
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(80));
@@ -705,7 +681,7 @@ int main()
     assert(router_rt_started.has_value());
     auto* router_sched = router_rt.get_next_io_scheduler();
     assert(router_sched != nullptr);
-    const bool router_scheduled = schedule_task(router_sched, run_fast_router_query_client(router_port));
+    const bool router_scheduled = schedule_task(router_sched, run_fast_router_query_client(*router_port));
     assert(router_scheduled);
     for (int i = 0; i < 100; ++i) {
         if (g_fast_route_done.load(std::memory_order_acquire)) {

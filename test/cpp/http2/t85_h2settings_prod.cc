@@ -4,13 +4,12 @@
 #include <atomic>
 #include <chrono>
 #include <thread>
-#include <unistd.h>
 
 #define private public
 #include <galay/cpp/galay-http2/client/h2_client.h>
 #include <galay/cpp/galay-http2/client/h2c_client.h>
 #include <galay/cpp/galay-http2/kernel/stream_manager.h>
-#include <galay/cpp/galay-http2/server/http2_server.h>
+#include "../common/h2c_test_server.h"
 #include <galay/cpp/galay-kernel/core/runtime.h>
 #undef private
 
@@ -287,10 +286,9 @@ bool assert_h2c_upgrade_applies_peer_settings() {
     g_upgrade_done = false;
     g_upgrade_ok = false;
 
-    const uint16_t port = static_cast<uint16_t>(22000 + (::getpid() % 10000));
-    H2cServer server(H2cServerBuilder<>()
+    galay::test::H2cTestServer server(H2cServerBuilder<>()
         .host("127.0.0.1")
-        .port(port)
+        .port(0)
         .io_scheduler_count(1)
         .parallel_scheduler_count(0)
         .max_concurrent_streams(17)
@@ -301,15 +299,18 @@ bool assert_h2c_upgrade_applies_peer_settings() {
         .stream_handler(noop_stream_handler)
         .build_config());
 
-    if (const auto started = server.start(); !started) {
-
-        std::cerr << "Server startup failed: " << started.error().message << '\n';
-
+    const auto port = server.start_on_loopback();
+    if (!port) {
+        std::cerr << "Server startup failed: " << port.error() << '\n';
+        return false;
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
     Runtime runtime = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
-    runtime.start();
+    if (auto started = runtime.start(); !started) {
+        std::cerr << "Runtime startup failed: " << started.error().message() << '\n';
+        return false;
+    }
     auto* scheduler = runtime.get_next_io_scheduler();
     if (scheduler == nullptr) {
         runtime.stop();
@@ -317,7 +318,7 @@ bool assert_h2c_upgrade_applies_peer_settings() {
         return false;
     }
 
-    if (!schedule_task(scheduler, run_h2c_upgrade_client(port))) {
+    if (!schedule_task(scheduler, run_h2c_upgrade_client(*port))) {
         runtime.stop();
         server.stop();
         return false;

@@ -8,6 +8,7 @@
 | 上一候选版 | `v11.0.0-rc.2`，`3053e01212e5052ea367576fc5554f184302dd0b` |
 | 源码修复 | `23a2883a5c3821a370ae89aa2806f3b23e6a1119`、`21469d7aafde623afef01cfacc5813ae27175538` |
 | 先前候选 | `9d48ddf92959f0af9706ff3aa3aa94915c05fdce` 未通过。GCC 16 模块示例 `e4_ws_client` 读取 `SslSocket` 的共享指针实例失败；外部共享库消费者缺少 libaio 符号版本，io_uring 链接被强制改为静态。改用独立翻译单元、共享链接版本脚本和显式 liburing 归档后重新冻结。 |
+| 第二次预检 | `6df1b95ac1e9e9e2f0f9d3a3f6eec5c1f6afbefa` 未通过。macOS 的 HTTP/2 测试选中了 MongoDB 的 27019 端口，两个内核测试竞争 9091。Linux GCC 的动态消毒器同时加载了另一份 libstdc++。已在端口占用条件和消毒器构建中复核修正。 |
 | 候选提交 | 每次从远端递归克隆后用 `git rev-parse HEAD` 写入独立结果文件。发布后由 `git rev-parse 'v11.0.0^{commit}'` 核对。 |
 | 子模块 | `thirdparty/serde` 通过 `../serde` 获取，`v1.0.0` 解引用为 `eb869b6f5d1596cb7ea975d7148732608ceba7b7` |
 | Linux full | `mcpp.lock` SHA-256 `d7dc6866722e3bf133ccc40130844f291ea16aaf4e851b34f9902029cc8587a0`，libaio 0.3.113、OpenSSL 3.5.1 |

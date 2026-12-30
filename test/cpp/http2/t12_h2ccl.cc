@@ -1,4 +1,4 @@
-#include <galay/cpp/galay-http2/server/http2_server.h>
+#include "../common/h2c_test_server.h"
 #include <galay/cpp/galay-http2/client/h2c_client.h>
 #include <galay/cpp/galay-kernel/core/runtime.h>
 #include <atomic>
@@ -6,7 +6,6 @@
 #include <cstdlib>
 #include <iostream>
 #include <thread>
-#include <unistd.h>
 
 using namespace galay::http2;
 using namespace galay::kernel;
@@ -114,17 +113,17 @@ Task<void> run_client(uint16_t port) {
 
 int main() {
 
-    const uint16_t port = static_cast<uint16_t>(21000 + (::getpid() % 10000));
-
-    H2cServer server(H2cServerBuilder<>()
+    galay::test::H2cTestServer server(H2cServerBuilder<>()
         .host("127.0.0.1")
-        .port(port)
+        .port(0)
         .io_scheduler_count(1)
         .parallel_scheduler_count(0)
         .stream_handler(handle_stream)
         .build_config());
-    if (const auto started = server.start(); !started) {
-        std::cerr << "Server startup failed: " << started.error().message << '\n';
+    const auto port = server.start_on_loopback();
+    if (!port) {
+        std::cerr << "Server startup failed: " << port.error() << '\n';
+        return 1;
     }
     const bool listener_ready = wait_for_server_ready(server, std::chrono::seconds(5));
     if (!listener_ready) {
@@ -148,7 +147,7 @@ int main() {
         server.stop();
         return 1;
     }
-    const bool scheduled = schedule_task(scheduler, run_client(port));
+    const bool scheduled = schedule_task(scheduler, run_client(*port));
     if (!scheduled) {
         std::cerr << "[T43] failed to schedule client task\n";
         runtime.stop();

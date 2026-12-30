@@ -36,7 +36,7 @@ using VectorRingBuffer =
     RingBuffer<galay::utils::RingBufferBackendStrategy::Vector,
                std::dynamic_extent>;
 
-std::atomic<bool> g_server_ready{false};
+std::atomic<uint16_t> g_server_port{0};
 std::atomic<bool> g_test_passed{false};
 
 // ============ 单元测试 ============
@@ -243,7 +243,7 @@ Task<void> ring_buffer_server([[maybe_unused]] IOScheduler* scheduler) {
         co_return;
     }
 
-    Host bindHost(IPType::IPV4, "127.0.0.1", 9091);
+    Host bindHost(IPType::IPV4, "127.0.0.1", 0);
     auto bindResult = listener.bind(bindHost);
     if (!bindResult) {
         LogError("[Server] Failed to bind: {}", bindResult.error().message());
@@ -256,8 +256,12 @@ Task<void> ring_buffer_server([[maybe_unused]] IOScheduler* scheduler) {
         co_return;
     }
 
-    LogInfo("[Server] Listening on 127.0.0.1:9091");
-    g_server_ready = true;
+    const auto address = listener.local_addr();
+    if (!address) {
+        LogError("[Server] local_addr failed: {}", address.error().message());
+        co_return;
+    }
+    g_server_port.store(address->port(), std::memory_order_release);
 
     Host clientHost;
     auto acceptResult = co_await listener.accept(&clientHost);
@@ -344,8 +348,10 @@ Task<void> ring_buffer_server([[maybe_unused]] IOScheduler* scheduler) {
 // 客户端协程 - 使用 RingBuffer + writev 发送数据
 Task<void> ring_buffer_client([[maybe_unused]] IOScheduler* scheduler) {
     // 等待服务器就绪
-    while (!g_server_ready) {
+    auto port = g_server_port.load(std::memory_order_acquire);
+    while (port == 0) {
         co_await galay::kernel::sleep(std::chrono::milliseconds(10));
+        port = g_server_port.load(std::memory_order_acquire);
     }
 
     LogInfo("[Client] Starting...");
@@ -356,7 +362,7 @@ Task<void> ring_buffer_client([[maybe_unused]] IOScheduler* scheduler) {
         co_return;
     }
 
-    Host serverHost(IPType::IPV4, "127.0.0.1", 9091);
+    Host serverHost(IPType::IPV4, "127.0.0.1", port);
     auto connectResult = co_await client.connect(serverHost);
     if (!connectResult) {
         LogError("[Client] Failed to connect: {}", connectResult.error().message());

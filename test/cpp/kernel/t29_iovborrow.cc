@@ -33,7 +33,7 @@ using namespace galay::kernel;
 
 namespace {
 
-std::atomic<bool> g_server_ready{false};
+std::atomic<uint16_t> g_server_port{0};
 std::atomic<bool> g_test_passed{false};
 
 Task<void> borrowed_server([[maybe_unused]] IOScheduler* scheduler) {
@@ -51,7 +51,7 @@ Task<void> borrowed_server([[maybe_unused]] IOScheduler* scheduler) {
         co_return;
     }
 
-    Host bindHost(IPType::IPV4, "127.0.0.1", 9091);
+    Host bindHost(IPType::IPV4, "127.0.0.1", 0);
     auto bindResult = listener.bind(bindHost);
     if (!bindResult) {
         LogError("[Server] bind failed: {}", bindResult.error().message());
@@ -64,7 +64,12 @@ Task<void> borrowed_server([[maybe_unused]] IOScheduler* scheduler) {
         co_return;
     }
 
-    g_server_ready.store(true, std::memory_order_release);
+    const auto address = listener.local_addr();
+    if (!address) {
+        LogError("[Server] local_addr failed: {}", address.error().message());
+        co_return;
+    }
+    g_server_port.store(address->port(), std::memory_order_release);
 
     Host clientHost;
     auto acceptResult = co_await listener.accept(&clientHost);
@@ -125,8 +130,10 @@ Task<void> borrowed_server([[maybe_unused]] IOScheduler* scheduler) {
 }
 
 Task<void> borrowed_client([[maybe_unused]] IOScheduler* scheduler) {
-    while (!g_server_ready.load(std::memory_order_acquire)) {
+    auto port = g_server_port.load(std::memory_order_acquire);
+    while (port == 0) {
         co_await galay::kernel::sleep(std::chrono::milliseconds(10));
+        port = g_server_port.load(std::memory_order_acquire);
     }
 
     AsyncTcpSocket client;
@@ -136,7 +143,7 @@ Task<void> borrowed_client([[maybe_unused]] IOScheduler* scheduler) {
         co_return;
     }
 
-    Host serverHost(IPType::IPV4, "127.0.0.1", 9091);
+    Host serverHost(IPType::IPV4, "127.0.0.1", port);
     auto connectResult = co_await client.connect(serverHost);
     if (!connectResult) {
         LogError("[Client] connect failed: {}", connectResult.error().message());

@@ -48,8 +48,8 @@ std::string query_pkg_config(const char* arguments) {
 int main() {
     const std::string_view target_os = mcpp::target_os();
     const bool linux_target = target_os == "linux";
+    const std::string_view profile = mcpp::profile();
     if (target_os == "macos") {
-        const std::string_view profile = mcpp::profile();
         if (profile == "asan") {
             // LLVM 23 的 LLD 构建下，spawn_blocking 无法捕获用户回调抛出的异常。
             mcpp::link_flag("-fuse-ld=ld");
@@ -57,6 +57,10 @@ int main() {
             // TSan 需要拦截动态 libc++abi 的 __cxa_guard_* 才能观察局部静态变量初始化。
             mcpp::link_flag("-lc++abi");
         }
+    } else if (linux_target && profile == "asan" && std::string_view{mcpp::compiler()} == "gcc") {
+        // 测试程序静态链接 libstdc++，消毒器也须共用这份运行库。
+        mcpp::link_flag("-static-libasan");
+        mcpp::link_flag("-static-libubsan");
     }
     const bool uring = mcpp::has_feature("backend-io-uring");
     const bool epoll = mcpp::has_feature("backend-epoll");

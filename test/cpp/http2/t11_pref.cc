@@ -1,4 +1,4 @@
-#include <galay/cpp/galay-http2/server/http2_server.h>
+#include "../common/h2c_test_server.h"
 #include <galay/cpp/galay-http2/client/h2c_client.h>
 #include <galay/cpp/galay-kernel/core/runtime.h>
 #include <atomic>
@@ -6,7 +6,6 @@
 #include <cstdlib>
 #include <iostream>
 #include <thread>
-#include <unistd.h>
 
 using namespace galay::http2;
 using namespace galay::kernel;
@@ -102,26 +101,27 @@ Task<void> run_client(uint16_t port) {
 
 int main() {
 
-    const uint16_t port = static_cast<uint16_t>(20000 + (::getpid() % 10000));
-
-    H2cServer server(H2cServerBuilder<>()
+    galay::test::H2cTestServer server(H2cServerBuilder<>()
         .host("127.0.0.1")
-        .port(port)
+        .port(0)
         .io_scheduler_count(1)
         .parallel_scheduler_count(0)
         .stream_handler(legacy_stream_handler)
         .active_conn_handler(active_conn_handler)
         .build_config());
 
-    if (const auto started = server.start(); !started) {
-
-        std::cerr << "Server startup failed: " << started.error().message << '\n';
-
+    const auto port = server.start_on_loopback();
+    if (!port) {
+        std::cerr << "Server startup failed: " << port.error() << '\n';
+        return 1;
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
     Runtime runtime = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
-    runtime.start();
+    if (auto started = runtime.start(); !started) {
+        std::cerr << "Runtime startup failed: " << started.error().message() << '\n';
+        return 1;
+    }
     auto* scheduler = runtime.get_next_io_scheduler();
     if (!scheduler) {
         std::cerr << "[T42] missing IO scheduler\n";
@@ -129,7 +129,10 @@ int main() {
         return 1;
     }
 
-    schedule_task(scheduler, run_client(port));
+    if (!schedule_task(scheduler, run_client(*port))) {
+        runtime.stop();
+        return 1;
+    }
 
     for (int i = 0; i < 100; ++i) {
         if (g_client_done.load(std::memory_order_acquire)) {
