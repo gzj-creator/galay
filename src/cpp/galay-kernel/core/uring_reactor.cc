@@ -2636,7 +2636,6 @@ void IOUringReactor::process_recv_completion(IOController* controller,
                 ready_cqe.res = ready_res;
                 const auto progress = sequence->on_active_event(&ready_cqe, controller->m_handle);
                 if (progress == SequenceProgress::kCompleted) {
-                    controller->m_recv_result_assigned = true;
                     sequence->on_completed();
                     sequence->m_waker.wake_up();
                 } else if (more) {

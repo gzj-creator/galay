@@ -14,6 +14,7 @@
 #include <atomic>
 #include <cstring>
 #include <fcntl.h>
+#include <format>
 #include <unistd.h>
 #include <thread>
 #include <chrono>
@@ -97,7 +98,7 @@ bool create_benchmark_file(size_t size) {
         }
         return false;
     }
-    LogInfo("Created benchmark file: {} bytes", size);
+    LogInfo(std::format("Created benchmark file: {} bytes", size));
     return true;
 }
 
@@ -214,7 +215,7 @@ Task<void> benchmark_client(AsyncTcpSocket socket, size_t file_size) {
 
 // 运行基准测试
 BenchmarkResult run_benchmark(bool use_sendfile, size_t file_size, const char* method_name) {
-    LogInfo("\n=== Benchmark: {} ({} MB) ===", method_name, file_size / (1024.0 * 1024.0));
+    LogInfo(std::format("\n=== Benchmark: {} ({:.2f} MB) ===", method_name, file_size / (1024.0 * 1024.0)));
 
     completion.reset(2);
     g_bytes_received = 0;
@@ -262,9 +263,9 @@ BenchmarkResult run_benchmark(bool use_sendfile, size_t file_size, const char* m
     result.throughput_mbps = throughput_mbps;
     result.cpu_usage = 0.0; // TODO: 实现 CPU 使用率监控
 
-    LogInfo("Duration: {:.2f} ms", duration_ms);
-    LogInfo("Throughput: {:.2f} MB/s", throughput_mbps);
-    LogInfo("Bytes received: {}", g_bytes_received.load());
+    LogInfo(std::format("Duration: {:.2f} ms", duration_ms));
+    LogInfo(std::format("Throughput: {:.2f} MB/s", throughput_mbps));
+    LogInfo(std::format("Bytes received: {}", g_bytes_received.load()));
 
     return result;
 }
@@ -274,15 +275,15 @@ void print_results() {
     LogInfo("\n========================================");
     LogInfo("Performance Comparison Results");
     LogInfo("========================================");
-    LogInfo("{:<20} {:<15} {:<15} {:<15}", "Method", "File Size", "Duration(ms)", "Throughput(MB/s)");
+    LogInfo(std::format("{:<20} {:<15} {:<15} {:<15}", "Method", "File Size", "Duration(ms)", "Throughput(MB/s)"));
     LogInfo("------------------------------------------------------------------------");
 
     for (const auto& result : g_results) {
-        LogInfo("{:<20} {:<15.2f} {:<15.2f} {:<15.2f}",
-                result.method,
-                result.file_size / (1024.0 * 1024.0),
-                result.duration_ms,
-                result.throughput_mbps);
+        LogInfo(std::format("{:<20} {:<15.2f} {:<15.2f} {:<15.2f}",
+                            result.method,
+                            result.file_size / (1024.0 * 1024.0),
+                            result.duration_ms,
+                            result.throughput_mbps));
     }
 
     LogInfo("========================================\n");
@@ -292,9 +293,9 @@ void print_results() {
         for (size_t i = 0; i < g_results.size(); i += 2) {
             if (i + 1 < g_results.size()) {
                 double improvement = (g_results[i].throughput_mbps / g_results[i + 1].throughput_mbps - 1.0) * 100.0;
-                LogInfo("sendfile vs read+send ({:.0f}MB): {:.1f}% faster",
-                        g_results[i].file_size / (1024.0 * 1024.0),
-                        improvement);
+                LogInfo(std::format("sendfile vs read+send ({:.0f}MB): {:.1f}% faster",
+                                    g_results[i].file_size / (1024.0 * 1024.0),
+                                    improvement));
             }
         }
     }

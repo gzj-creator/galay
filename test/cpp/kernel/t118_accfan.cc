@@ -32,11 +32,11 @@ using galay::async::AsyncTcpSocket;
 
 namespace {
 
-constexpr uint16_t kPort = 19447;
 constexpr int kConnections = 16;
 
 struct TestState {
     std::atomic<bool> server_ready{false};
+    std::atomic<uint16_t> server_port{0};
     std::atomic<int> accepted{0};
     std::atomic<int> connected{0};
     std::atomic<int> client_done{0};
@@ -67,7 +67,7 @@ Task<void> run_server(TestState* state)
     listener.option().handle_reuse_addr();
     listener.option().handle_non_block();
 
-    if (!listener.bind(Host(IPType::IPV4, "127.0.0.1", kPort))) {
+    if (!listener.bind(Host(IPType::IPV4, "127.0.0.1", 0))) {
         fail(state, "bind failed");
         co_return;
     }
@@ -76,6 +76,13 @@ Task<void> run_server(TestState* state)
         co_return;
     }
 
+    const auto local_addr = listener.local_addr();
+    if (!local_addr || local_addr->port() == 0) {
+        fail(state, "local_addr failed");
+        (void)co_await listener.close();
+        co_return;
+    }
+    state->server_port.store(local_addr->port(), std::memory_order_release);
     state->server_ready.store(true, std::memory_order_release);
 
     for (int i = 0; i < kConnections; ++i) {
@@ -99,7 +106,8 @@ Task<void> run_client(TestState* state)
     AsyncTcpSocket socket(IPType::IPV4);
     socket.option().handle_non_block();
 
-    auto connected = co_await socket.connect(Host(IPType::IPV4, "127.0.0.1", kPort));
+    const uint16_t port = state->server_port.load(std::memory_order_acquire);
+    auto connected = co_await socket.connect(Host(IPType::IPV4, "127.0.0.1", port));
     if (!connected) {
         fail(state, "connect failed");
     } else {

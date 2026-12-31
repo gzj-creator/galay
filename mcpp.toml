@@ -230,6 +230,7 @@ implies = ["kernel"]
 sources = [
     "src/cpp/galay-rpc/common/*.cc",
     "src/cpp/galay-rpc/config/*.cc",
+    "src/cpp/galay-rpc/kernel/*.cc",
     "src/cpp/galay-rpc/module/galay_rpc.cppm",
 ]
 implies = ["kernel", "serde"]

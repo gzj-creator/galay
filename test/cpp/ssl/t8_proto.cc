@@ -15,8 +15,10 @@
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <netinet/in.h>
 #include <stdexcept>
 #include <string>
+#include <sys/socket.h>
 #include <thread>
 
 #ifdef USE_KQUEUE
@@ -36,7 +38,6 @@ using ::galay::utils::ByteQueueView;
 
 namespace {
 
-constexpr uint16_t kPort = 19447;
 using BuilderResult = std::expected<std::string, SslError>;
 
 uint32_t read_big_endian32(const ByteQueueView& queue)
@@ -155,6 +156,7 @@ struct BuilderFlow {
 
 struct TestState {
     std::atomic<bool> serverReady{false};
+    std::atomic<uint16_t> serverPort{0};
     std::atomic<bool> serverDone{false};
     std::atomic<bool> clientDone{false};
     std::atomic<bool> failed{false};
@@ -184,7 +186,7 @@ Task<void> run_server(IOScheduler* scheduler, SslContext* ctx, TestState* state)
     listener.option().handle_reuse_addr();
     listener.option().handle_non_block();
 
-    if (!listener.bind(Host(IPType::IPV4, "127.0.0.1", kPort))) {
+    if (!listener.bind(Host(IPType::IPV4, "127.0.0.1", 0))) {
         fail(state, "bind failed");
         state->serverDone.store(true, std::memory_order_relaxed);
         co_return;
@@ -195,7 +197,17 @@ Task<void> run_server(IOScheduler* scheduler, SslContext* ctx, TestState* state)
         co_return;
     }
 
-    state->serverReady.store(true, std::memory_order_relaxed);
+    sockaddr_in bound{};
+    socklen_t bound_len = sizeof(bound);
+    if (::getsockname(listener.handle().fd, reinterpret_cast<sockaddr*>(&bound), &bound_len) != 0 ||
+        bound.sin_port == 0) {
+        fail(state, "getsockname failed");
+        co_await listener.close();
+        state->serverDone.store(true, std::memory_order_relaxed);
+        co_return;
+    }
+    state->serverPort.store(ntohs(bound.sin_port), std::memory_order_release);
+    state->serverReady.store(true, std::memory_order_release);
 
     Host client_host;
     auto accept_result = co_await listener.accept(&client_host);
@@ -262,7 +274,8 @@ Task<void> run_client(SslContext* ctx, TestState* state)
         co_return;
     }
 
-    auto connect_result = co_await socket.connect(Host(IPType::IPV4, "127.0.0.1", kPort));
+    const uint16_t port = state->serverPort.load(std::memory_order_acquire);
+    auto connect_result = co_await socket.connect(Host(IPType::IPV4, "127.0.0.1", port));
     if (!connect_result) {
         fail(state, "connect failed");
         co_await socket.close();

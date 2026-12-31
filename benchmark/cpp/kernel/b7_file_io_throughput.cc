@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <format>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -201,13 +202,13 @@ bool run_benchmark(const BenchConfig& config) {
     const double mib = operations * config.block_size / 1048576.0;
     const double iops = operations / seconds;
     LogInfo("=== Benchmark Results ===");
-    LogInfo("Duration: {:.2f} seconds", seconds);
-    LogInfo("Total Reads: {}, Total Writes: {}", operations, operations);
-    LogInfo("Total Bytes Read: {} MB, Total Bytes Written: {} MB", mib, mib);
-    LogInfo("Read IOPS: {:.2f}, Write IOPS: {:.2f}", iops, iops);
-    LogInfo("Read Throughput: {:.2f} MB/s, Write Throughput: {:.2f} MB/s",
-            mib / seconds, mib / seconds);
-    LogInfo("Total Errors: {}", 0);
+    LogInfo(std::format("Duration: {:.2f} seconds", seconds));
+    LogInfo(std::format("Total Reads: {}, Total Writes: {}", operations, operations));
+    LogInfo(std::format("Total Bytes Read: {:.2f} MB, Total Bytes Written: {:.2f} MB", mib, mib));
+    LogInfo(std::format("Read IOPS: {:.2f}, Write IOPS: {:.2f}", iops, iops));
+    LogInfo(std::format("Read Throughput: {:.2f} MB/s, Write Throughput: {:.2f} MB/s",
+                        mib / seconds, mib / seconds));
+    LogInfo(std::format("Total Errors: {}", 0));
     return true;
 }
 
@@ -255,7 +256,7 @@ int main(int argc, char* argv[]) {
         LogError("File size or byte count overflow");
         return 2;
     }
-    LogInfo("Workers: {}, Operations per worker: {}, Block size: {}, AIO batch size: {}",
-            config.num_workers, config.operations_per_worker, config.block_size, config.batch_size);
+    LogInfo(std::format("Workers: {}, Operations per worker: {}, Block size: {}, AIO batch size: {}",
+                        config.num_workers, config.operations_per_worker, config.block_size, config.batch_size));
     return run_benchmark(config) ? 0 : 1;
 }
