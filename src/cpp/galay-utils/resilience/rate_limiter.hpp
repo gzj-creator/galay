@@ -11,7 +11,7 @@
 #ifndef GALAY_UTILS_RATE_LIMITER_HPP
 #define GALAY_UTILS_RATE_LIMITER_HPP
 
-#include "../common/cache_line.hpp"
+#include "../common/defn.hpp"
 
 #include <algorithm>
 #include <array>
@@ -20,12 +20,6 @@
 #include <cstdint>
 #include <limits>
 #include <thread>
-
-#if defined(_MSC_VER)
-#include <intrin.h>
-#elif defined(__x86_64__) || defined(__i386__)
-#include <emmintrin.h>
-#endif
 
 namespace galay::utils {
 
@@ -43,15 +37,7 @@ static_assert(std::atomic<uint64_t>::is_always_lock_free,
     "Rate limiter requires lock-free uint64_t atomics.");
 
 inline void rate_limiter_cpu_pause() noexcept {
-#if defined(_MSC_VER)
-    YieldProcessor();
-#elif defined(__x86_64__) || defined(__i386__)
-    _mm_pause();
-#elif defined(__APPLE__) && defined(__aarch64__)
-    __asm__ __volatile__("isb" ::: "memory");
-#elif defined(__aarch64__) || defined(__arm__)
-    __asm__ __volatile__("yield" ::: "memory");
-#endif
+    ::galay::utils::cpu_pause();
 }
 
 inline int64_t saturating_add_ns(int64_t a, int64_t b) noexcept {

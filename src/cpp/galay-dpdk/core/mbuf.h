@@ -8,6 +8,7 @@
 #define GALAY_DPDK_CORE_MBUF_H
 
 #include "../common/error.h"
+#include "../../galay-utils/common/defn.hpp"
 
 #include <cerrno>
 #include <cstddef>
@@ -23,11 +24,7 @@ namespace galay::dpdk {
 namespace detail {
 
 inline void cpu_pause() noexcept {
-#if defined(__x86_64__) || defined(__i386__)
-    __builtin_ia32_pause();
-#elif defined(__aarch64__)
-    asm volatile("yield" ::: "memory");
-#endif
+    ::galay::utils::cpu_pause();
 }
 
 uint64_t read_tsc_fallback() noexcept;

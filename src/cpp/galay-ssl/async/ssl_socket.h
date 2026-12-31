@@ -399,4 +399,10 @@ static_assert(galay::async::AsyncBatchByteStream<SslSocket>);
 
 } // namespace galay::ssl
 
+namespace galay::utils
+{
+template<>
+struct IsSslSocket<galay::ssl::SslSocket> : std::true_type {};
+} // namespace galay::utils
+
 #endif // GALAY_SSL_SOCKET_H

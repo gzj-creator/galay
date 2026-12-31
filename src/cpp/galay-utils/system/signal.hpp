@@ -12,12 +12,6 @@
 #include <thread>
 #include <utility>
 
-#if defined(_MSC_VER)
-#include <intrin.h>
-#elif defined(__x86_64__) || defined(__i386__)
-#include <emmintrin.h>
-#endif
-
 /**
  * @file signal.hpp
  * @brief 异步信号安全的免锁信号处理工具
@@ -233,15 +227,7 @@ private:
     };
 
     static void cpu_pause() noexcept {
-#if defined(_MSC_VER)
-        YieldProcessor();
-#elif defined(__x86_64__) || defined(__i386__)
-        _mm_pause();
-#elif defined(__APPLE__) && defined(__aarch64__)
-        __asm__ __volatile__("isb" ::: "memory");
-#elif defined(__aarch64__) || defined(__arm__)
-        __asm__ __volatile__("yield" ::: "memory");
-#endif
+        ::galay::utils::cpu_pause();
     }
 
     class ControlLockGuard {

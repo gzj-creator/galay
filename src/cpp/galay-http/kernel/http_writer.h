@@ -74,12 +74,7 @@ inline constexpr bool is_tcp_socket_v = is_tcp_socket<T>::value;
  * @brief SSL Socket 类型判断特征（用于 writer）
  */
 template<typename T>
-struct is_http_writer_ssl_socket : std::false_type {};
-
-#ifdef GALAY_SSL_FEATURE_ENABLED
-template<>
-struct is_http_writer_ssl_socket<galay::ssl::SslSocket> : std::true_type {};
-#endif
+using is_http_writer_ssl_socket = galay::utils::IsSslSocket<T>;
 
 /**
  * @brief 判断 T 是否为 SSL Socket 的内联常量（用于 writer）

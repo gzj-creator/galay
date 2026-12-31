@@ -63,15 +63,10 @@ template<typename T>
 inline constexpr bool is_tcp_socket_v = is_tcp_socket<T>::value;
 
 template<typename T>
-struct is_ws_writer_ssl_socket : std::false_type {};
-
-#ifdef GALAY_SSL_FEATURE_ENABLED
-template<>
-struct is_ws_writer_ssl_socket<galay::ssl::SslSocket> : std::true_type {};
-#endif
+using is_ws_writer_ssl_socket = galay::utils::IsSslSocket<T>;
 
 template<typename T>
-inline constexpr bool is_ws_writer_ssl_socket_v = is_ws_writer_ssl_socket<T>::value;
+inline constexpr bool is_ws_writer_ssl_socket_v = galay::utils::is_ssl_socket_v<T>;
 
 namespace detail {
 

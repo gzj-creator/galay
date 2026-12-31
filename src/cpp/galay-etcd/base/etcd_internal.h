@@ -272,38 +272,7 @@ inline std::string normalize_api_prefix(std::string prefix)
 
 inline void append_base64_bytes(std::string& out, const uint8_t* bytes, size_t len)
 {
-    static constexpr char kAlphabet[] =
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-    size_t i = 0;
-    while (i + 3 <= len) {
-        const uint32_t triple =
-            (static_cast<uint32_t>(bytes[i]) << 16) |
-            (static_cast<uint32_t>(bytes[i + 1]) << 8) |
-            static_cast<uint32_t>(bytes[i + 2]);
-        out.push_back(kAlphabet[(triple >> 18) & 0x3Fu]);
-        out.push_back(kAlphabet[(triple >> 12) & 0x3Fu]);
-        out.push_back(kAlphabet[(triple >> 6) & 0x3Fu]);
-        out.push_back(kAlphabet[triple & 0x3Fu]);
-        i += 3;
-    }
-
-    const size_t rem = len - i;
-    if (rem == 1) {
-        const uint32_t triple = static_cast<uint32_t>(bytes[i]) << 16;
-        out.push_back(kAlphabet[(triple >> 18) & 0x3Fu]);
-        out.push_back(kAlphabet[(triple >> 12) & 0x3Fu]);
-        out.push_back('=');
-        out.push_back('=');
-    } else if (rem == 2) {
-        const uint32_t triple =
-            (static_cast<uint32_t>(bytes[i]) << 16) |
-            (static_cast<uint32_t>(bytes[i + 1]) << 8);
-        out.push_back(kAlphabet[(triple >> 18) & 0x3Fu]);
-        out.push_back(kAlphabet[(triple >> 12) & 0x3Fu]);
-        out.push_back(kAlphabet[(triple >> 6) & 0x3Fu]);
-        out.push_back('=');
-    }
+    galay::utils::Base64Util::base64_encode_append(out, bytes, len, false);
 }
 
 inline void append_base64_raw(std::string& out, std::string_view data)

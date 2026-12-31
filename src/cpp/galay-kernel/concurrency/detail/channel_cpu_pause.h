@@ -6,11 +6,7 @@
 #ifndef GALAY_KERNEL_CONCURRENCY_DETAIL_CHANNEL_CPU_PAUSE_H
 #define GALAY_KERNEL_CONCURRENCY_DETAIL_CHANNEL_CPU_PAUSE_H
 
-#if defined(_MSC_VER)
-#include <intrin.h>
-#elif defined(__x86_64__) || defined(__i386__)
-#include <emmintrin.h>
-#endif
+#include "../../../galay-utils/common/defn.hpp"
 
 namespace galay::kernel::detail
 {
@@ -23,17 +19,7 @@ namespace galay::kernel::detail
  */
 inline void channel_cpu_pause() noexcept
 {
-#if defined(_MSC_VER)
-    YieldProcessor();
-#elif defined(__x86_64__) || defined(__i386__)
-    _mm_pause();
-#elif defined(__APPLE__) && defined(__aarch64__)
-    __asm__ __volatile__("isb" ::: "memory");
-#elif defined(__aarch64__) || defined(__arm__)
-    __asm__ __volatile__("yield" ::: "memory");
-#else
-    // 未提供平台 pause 指令时，退避窗口仍然只有数条指令。
-#endif
+    ::galay::utils::cpu_pause();
 }
 
 /**

@@ -38,11 +38,7 @@ constexpr int64_t kDnsPositiveTtlNs = 60'000'000'000LL;  // 60s
 
 inline void cpu_pause() noexcept
 {
-#if defined(__x86_64__) || defined(__i386__)
-    _mm_pause();
-#elif defined(__aarch64__) || defined(__arm__)
-    asm volatile("yield" ::: "memory");
-#endif
+    ::galay::utils::cpu_pause();
 }
 
 inline int64_t steady_now_ns() noexcept

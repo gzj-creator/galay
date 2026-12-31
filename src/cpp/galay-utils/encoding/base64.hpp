@@ -82,6 +82,45 @@ namespace galay::utils
     {
     public:
         /**
+         * @brief 直接向已有字符串追加 Base64 编码结果（单缓冲区零额外分配）
+         */
+        static void base64_encode_append(std::string& out,
+                                         const unsigned char* bytes,
+                                         size_t len,
+                                         bool url = false)
+        {
+            const char* alphabet = base64_chars[url ? 1 : 0];
+            size_t i = 0;
+            while (i + 3 <= len) {
+                const uint32_t triple =
+                    (static_cast<uint32_t>(bytes[i]) << 16) |
+                    (static_cast<uint32_t>(bytes[i + 1]) << 8) |
+                    static_cast<uint32_t>(bytes[i + 2]);
+                out.push_back(alphabet[(triple >> 18) & 0x3Fu]);
+                out.push_back(alphabet[(triple >> 12) & 0x3Fu]);
+                out.push_back(alphabet[(triple >> 6) & 0x3Fu]);
+                out.push_back(alphabet[triple & 0x3Fu]);
+                i += 3;
+            }
+            const size_t rem = len - i;
+            if (rem == 1) {
+                const uint32_t triple = static_cast<uint32_t>(bytes[i]) << 16;
+                out.push_back(alphabet[(triple >> 18) & 0x3Fu]);
+                out.push_back(alphabet[(triple >> 12) & 0x3Fu]);
+                out.push_back('=');
+                out.push_back('=');
+            } else if (rem == 2) {
+                const uint32_t triple =
+                    (static_cast<uint32_t>(bytes[i]) << 16) |
+                    (static_cast<uint32_t>(bytes[i + 1]) << 8);
+                out.push_back(alphabet[(triple >> 18) & 0x3Fu]);
+                out.push_back(alphabet[(triple >> 12) & 0x3Fu]);
+                out.push_back(alphabet[(triple >> 6) & 0x3Fu]);
+                out.push_back('=');
+            }
+        }
+
+        /**
          * @brief 对字符串进行 Base64 编码
          * @param s 待编码的字符串
          * @param url 是否使用 URL 安全字符集（- 和 _ 替换 + 和 /）

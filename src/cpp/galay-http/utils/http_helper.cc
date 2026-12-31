@@ -1,7 +1,7 @@
 #include "http_helper.h"
 #include "../builder/http_builder.h"
 
-namespace galay::http 
+namespace galay::http
 {
 namespace {
 
@@ -25,6 +25,41 @@ HttpResponse build_bodiless_response(HttpStatusCode code, bool with_zero_content
     return builder.build_move();
 }
 
+HttpResponse build_default_status_response(HttpStatusCode code)
+{
+    const int numeric = static_cast<int>(code);
+    if ((numeric >= 100 && numeric < 200) ||
+        code == HttpStatusCode::NoContent_204 ||
+        code == HttpStatusCode::NotModified_304) {
+        return build_bodiless_response(code);
+    }
+    if (code == HttpStatusCode::ResetContent_205) {
+        return build_bodiless_response(code, true);
+    }
+    std::string_view reason = http_status_code_to_string_view(code);
+    if (reason.empty()) {
+        code = HttpStatusCode::InternalServerError_500;
+        reason = http_status_code_to_string_view(code);
+    }
+    std::string body;
+    body.reserve(32 + reason.size());
+    body.append("<html><body><h1>");
+    body.append(std::to_string(static_cast<int>(code)));
+    body.push_back(' ');
+    body.append(reason);
+    body.append("</h1></body></html>");
+    return build_html_response(code, std::move(body));
+}
+
+HttpRequest build_body_request(Http1_1RequestBuilder builder, std::string&& body)
+{
+    builder.user_agent(SERVER_NAME).header("Accept", "*/*");
+    if (!body.empty()) {
+        builder.content_type("application/x-www-form-urlencoded").body(std::move(body));
+    }
+    return builder.build_move();
+}
+
 } // namespace
 
     HttpRequest HttpHelper::default_get(std::string_view uri)
@@ -37,22 +72,12 @@ HttpResponse build_bodiless_response(HttpStatusCode code, bool with_zero_content
 
     HttpRequest HttpHelper::default_post(std::string_view uri, std::string&& body)
     {
-        auto builder = Http1_1RequestBuilder::post(uri);
-        builder.user_agent(SERVER_NAME).header("Accept", "*/*");
-        if (!body.empty()) {
-            builder.content_type("application/x-www-form-urlencoded").body(std::move(body));
-        }
-        return builder.build_move();
+        return build_body_request(Http1_1RequestBuilder::post(uri), std::move(body));
     }
 
     HttpRequest HttpHelper::default_put(std::string_view uri, std::string&& body)
     {
-        auto builder = Http1_1RequestBuilder::put(uri);
-        builder.user_agent(SERVER_NAME).header("Accept", "*/*");
-        if (!body.empty()) {
-            builder.content_type("application/x-www-form-urlencoded").body(std::move(body));
-        }
-        return builder.build_move();
+        return build_body_request(Http1_1RequestBuilder::put(uri), std::move(body));
     }
 
     HttpRequest HttpHelper::default_delete(std::string_view uri)
@@ -65,12 +90,7 @@ HttpResponse build_bodiless_response(HttpStatusCode code, bool with_zero_content
 
     HttpRequest HttpHelper::default_patch(std::string_view uri, std::string&& body)
     {
-        auto builder = Http1_1RequestBuilder::patch(uri);
-        builder.user_agent(SERVER_NAME).header("Accept", "*/*");
-        if (!body.empty()) {
-            builder.content_type("application/x-www-form-urlencoded").body(std::move(body));
-        }
-        return builder.build_move();
+        return build_body_request(Http1_1RequestBuilder::patch(uri), std::move(body));
     }
 
     HttpRequest HttpHelper::default_head(std::string_view uri)
@@ -89,315 +109,314 @@ HttpResponse build_bodiless_response(HttpStatusCode code, bool with_zero_content
             .build_move();
     }
 
-    HttpResponse HttpHelper::default_bad_request()
-    {
-        return build_html_response(HttpStatusCode::BadRequest_400, "<html><body><h1>400 Bad Request</h1></body></html>");
-    }
-
-    
-    HttpResponse HttpHelper::default_internal_server_error()
-    {
-        return build_html_response(HttpStatusCode::InternalServerError_500, "<html><body><h1>500 Internal Server Error</h1></body></html>");
-    }
-
-    HttpResponse HttpHelper::default_not_found()
-    {
-        return build_html_response(HttpStatusCode::NotFound_404, "<html><body><h1>404 Not Found</h1></body></html>");
-    }
-
-    HttpResponse HttpHelper::default_method_not_allowed()
-    {
-        return build_html_response(HttpStatusCode::MethodNotAllowed_405, "<html><body><h1>405 Method Not Allowed</h1></body></html>");
-    }
-
-    HttpResponse HttpHelper::default_request_timeout()
-    {
-        return build_html_response(HttpStatusCode::RequestTimeout_408, "<html><body><h1>408 Request Timeout</h1></body></html>");
-    }
-
-    HttpResponse HttpHelper::default_too_many_requests()
-    {
-        return build_html_response(HttpStatusCode::TooManyRequests_429, "<html><body><h1>429 Too Many Requests</h1></body></html>");
-    }
-
-    HttpResponse HttpHelper::default_not_implemented()
-    {
-        return build_html_response(HttpStatusCode::NotImplemented_501, "<html><body><h1>501 Not Implemented</h1></body></html>");
-    }
-
-    HttpResponse HttpHelper::default_service_unavailable()
-    {
-        return build_html_response(HttpStatusCode::ServiceUnavailable_503, "<html><body><h1>503 Service Unavailable</h1></body></html>");
-    }
-
     HttpResponse HttpHelper::default_continue()
     {
-        return build_bodiless_response(HttpStatusCode::Continue_100);
+        return build_default_status_response(HttpStatusCode::Continue_100);
     }
 
     HttpResponse HttpHelper::default_switching_protocol()
     {
-        return build_bodiless_response(HttpStatusCode::SwitchingProtocol_101);
+        return build_default_status_response(HttpStatusCode::SwitchingProtocol_101);
     }
 
     HttpResponse HttpHelper::default_processing()
     {
-        return build_bodiless_response(HttpStatusCode::Processing_102);
+        return build_default_status_response(HttpStatusCode::Processing_102);
     }
 
     HttpResponse HttpHelper::default_early_hints()
     {
-        return build_bodiless_response(HttpStatusCode::EarlyHints_103);
+        return build_default_status_response(HttpStatusCode::EarlyHints_103);
     }
 
     HttpResponse HttpHelper::default_created()
     {
-        return build_html_response(HttpStatusCode::Created_201, "<html><body><h1>201 Created</h1></body></html>");
+        return build_default_status_response(HttpStatusCode::Created_201);
     }
 
     HttpResponse HttpHelper::default_accepted()
     {
-        return build_html_response(HttpStatusCode::Accepted_202, "<html><body><h1>202 Accepted</h1></body></html>");
+        return build_default_status_response(HttpStatusCode::Accepted_202);
     }
 
     HttpResponse HttpHelper::default_non_authoritative_information()
     {
-        return build_html_response(HttpStatusCode::NonAuthoritativeInformation_203, "<html><body><h1>203 Non-Authoritative Information</h1></body></html>");
+        return build_default_status_response(HttpStatusCode::NonAuthoritativeInformation_203);
     }
 
     HttpResponse HttpHelper::default_no_content()
     {
-        return build_bodiless_response(HttpStatusCode::NoContent_204);
+        return build_default_status_response(HttpStatusCode::NoContent_204);
     }
 
     HttpResponse HttpHelper::default_reset_content()
     {
-        return build_bodiless_response(HttpStatusCode::ResetContent_205, true);
+        return build_default_status_response(HttpStatusCode::ResetContent_205);
     }
 
     HttpResponse HttpHelper::default_partial_content()
     {
-        return build_html_response(HttpStatusCode::PartialContent_206, "<html><body><h1>206 Partial Content</h1></body></html>");
+        return build_default_status_response(HttpStatusCode::PartialContent_206);
     }
 
     HttpResponse HttpHelper::default_multi_status()
     {
-        return build_html_response(HttpStatusCode::MultiStatus_207, "<html><body><h1>207 Multi-Status</h1></body></html>");
+        return build_default_status_response(HttpStatusCode::MultiStatus_207);
     }
 
     HttpResponse HttpHelper::default_already_reported()
     {
-        return build_html_response(HttpStatusCode::AlreadyReported_208, "<html><body><h1>208 Already Reported</h1></body></html>");
+        return build_default_status_response(HttpStatusCode::AlreadyReported_208);
     }
 
     HttpResponse HttpHelper::default_im_used()
     {
-        return build_html_response(HttpStatusCode::IMUsed_226, "<html><body><h1>226 IM Used</h1></body></html>");
+        return build_default_status_response(HttpStatusCode::IMUsed_226);
     }
 
     HttpResponse HttpHelper::default_multiple_choices()
     {
-        return build_html_response(HttpStatusCode::MultipleChoices_300, "<html><body><h1>300 Multiple Choices</h1></body></html>");
+        return build_default_status_response(HttpStatusCode::MultipleChoices_300);
     }
 
     HttpResponse HttpHelper::default_moved_permanently()
     {
-        return build_html_response(HttpStatusCode::MovedPermanently_301, "<html><body><h1>301 Moved Permanently</h1></body></html>");
+        return build_default_status_response(HttpStatusCode::MovedPermanently_301);
     }
 
     HttpResponse HttpHelper::default_found()
     {
-        return build_html_response(HttpStatusCode::Found_302, "<html><body><h1>302 Found</h1></body></html>");
+        return build_default_status_response(HttpStatusCode::Found_302);
     }
 
     HttpResponse HttpHelper::default_see_other()
     {
-        return build_html_response(HttpStatusCode::SeeOther_303, "<html><body><h1>303 See Other</h1></body></html>");
+        return build_default_status_response(HttpStatusCode::SeeOther_303);
     }
 
     HttpResponse HttpHelper::default_not_modified()
     {
-        return build_bodiless_response(HttpStatusCode::NotModified_304);
+        return build_default_status_response(HttpStatusCode::NotModified_304);
     }
 
     HttpResponse HttpHelper::default_use_proxy()
     {
-        return build_html_response(HttpStatusCode::UseProxy_305, "<html><body><h1>305 Use Proxy</h1></body></html>");
+        return build_default_status_response(HttpStatusCode::UseProxy_305);
     }
 
     HttpResponse HttpHelper::default_unused()
     {
-        return build_html_response(HttpStatusCode::Unused_306, "<html><body><h1>306 unused</h1></body></html>");
+        return build_default_status_response(HttpStatusCode::Unused_306);
     }
 
     HttpResponse HttpHelper::default_temporary_redirect()
     {
-        return build_html_response(HttpStatusCode::TemporaryRedirect_307, "<html><body><h1>307 Temporary Redirect</h1></body></html>");
+        return build_default_status_response(HttpStatusCode::TemporaryRedirect_307);
     }
 
     HttpResponse HttpHelper::default_permanent_redirect()
     {
-        return build_html_response(HttpStatusCode::PermanentRedirect_308, "<html><body><h1>308 Permanent Redirect</h1></body></html>");
+        return build_default_status_response(HttpStatusCode::PermanentRedirect_308);
+    }
+
+    HttpResponse HttpHelper::default_bad_request()
+    {
+        return build_default_status_response(HttpStatusCode::BadRequest_400);
     }
 
     HttpResponse HttpHelper::default_unauthorized()
     {
-        return build_html_response(HttpStatusCode::Unauthorized_401, "<html><body><h1>401 Unauthorized</h1></body></html>");
+        return build_default_status_response(HttpStatusCode::Unauthorized_401);
     }
 
     HttpResponse HttpHelper::default_payment_required()
     {
-        return build_html_response(HttpStatusCode::PaymentRequired_402, "<html><body><h1>402 Payment Required</h1></body></html>");
+        return build_default_status_response(HttpStatusCode::PaymentRequired_402);
     }
 
     HttpResponse HttpHelper::default_forbidden()
     {
-        return build_html_response(HttpStatusCode::Forbidden_403, "<html><body><h1>403 Forbidden</h1></body></html>");
+        return build_default_status_response(HttpStatusCode::Forbidden_403);
     }
 
-    HttpResponse HttpHelper::default_conflict()
+    HttpResponse HttpHelper::default_not_found()
     {
-        return build_html_response(HttpStatusCode::Conflict_409, "<html><body><h1>409 Conflict</h1></body></html>");
+        return build_default_status_response(HttpStatusCode::NotFound_404);
+    }
+
+    HttpResponse HttpHelper::default_method_not_allowed()
+    {
+        return build_default_status_response(HttpStatusCode::MethodNotAllowed_405);
     }
 
     HttpResponse HttpHelper::default_not_acceptable()
     {
-        return build_html_response(HttpStatusCode::NotAcceptable_406, "<html><body><h1>406 Not Acceptable</h1></body></html>");
+        return build_default_status_response(HttpStatusCode::NotAcceptable_406);
     }
 
     HttpResponse HttpHelper::default_proxy_authentication_required()
     {
-        return build_html_response(HttpStatusCode::ProxyAuthenticationRequired_407, "<html><body><h1>407 Proxy Authentication Required</h1></body></html>");
+        return build_default_status_response(HttpStatusCode::ProxyAuthenticationRequired_407);
+    }
+
+    HttpResponse HttpHelper::default_request_timeout()
+    {
+        return build_default_status_response(HttpStatusCode::RequestTimeout_408);
+    }
+
+    HttpResponse HttpHelper::default_conflict()
+    {
+        return build_default_status_response(HttpStatusCode::Conflict_409);
     }
 
     HttpResponse HttpHelper::default_gone()
     {
-        return build_html_response(HttpStatusCode::Gone_410, "<html><body><h1>410 Gone</h1></body></html>");
+        return build_default_status_response(HttpStatusCode::Gone_410);
     }
 
     HttpResponse HttpHelper::default_length_required()
     {
-        return build_html_response(HttpStatusCode::LengthRequired_411, "<html><body><h1>411 Length Required</h1></body></html>");
+        return build_default_status_response(HttpStatusCode::LengthRequired_411);
     }
 
     HttpResponse HttpHelper::default_precondition_failed()
     {
-        return build_html_response(HttpStatusCode::PreconditionFailed_412, "<html><body><h1>412 Precondition Failed</h1></body></html>");
+        return build_default_status_response(HttpStatusCode::PreconditionFailed_412);
     }
 
     HttpResponse HttpHelper::default_payload_too_large()
     {
-        return build_html_response(HttpStatusCode::PayloadTooLarge_413, "<html><body><h1>413 Payload Too Large</h1></body></html>");
+        return build_default_status_response(HttpStatusCode::PayloadTooLarge_413);
     }
 
     HttpResponse HttpHelper::default_uri_too_long()
     {
-        return build_html_response(HttpStatusCode::UriTooLong_414, "<html><body><h1>414 URI Too Long</h1></body></html>");
+        return build_default_status_response(HttpStatusCode::UriTooLong_414);
     }
 
     HttpResponse HttpHelper::default_unsupported_media_type()
     {
-        return build_html_response(HttpStatusCode::UnsupportedMediaType_415, "<html><body><h1>415 Unsupported Media Type</h1></body></html>");
+        return build_default_status_response(HttpStatusCode::UnsupportedMediaType_415);
     }
 
     HttpResponse HttpHelper::default_range_not_satisfiable()
     {
-        return build_html_response(HttpStatusCode::RangeNotSatisfiable_416, "<html><body><h1>416 Range Not Satisfiable</h1></body></html>");
+        return build_default_status_response(HttpStatusCode::RangeNotSatisfiable_416);
     }
 
     HttpResponse HttpHelper::default_expectation_failed()
     {
-        return build_html_response(HttpStatusCode::ExpectationFailed_417, "<html><body><h1>417 Expectation Failed</h1></body></html>");
+        return build_default_status_response(HttpStatusCode::ExpectationFailed_417);
     }
 
     HttpResponse HttpHelper::default_im_a_teapot()
     {
-        return build_html_response(HttpStatusCode::ImATeapot_418, "<html><body><h1>418 I'm a teapot</h1></body></html>");
+        return build_default_status_response(HttpStatusCode::ImATeapot_418);
     }
 
     HttpResponse HttpHelper::default_misdirected_request()
     {
-        return build_html_response(HttpStatusCode::MisdirectedRequest_421, "<html><body><h1>421 Misdirected Request</h1></body></html>");
+        return build_default_status_response(HttpStatusCode::MisdirectedRequest_421);
     }
 
     HttpResponse HttpHelper::default_unprocessable_content()
     {
-        return build_html_response(HttpStatusCode::UnprocessableContent_422, "<html><body><h1>422 Unprocessable Content</h1></body></html>");
+        return build_default_status_response(HttpStatusCode::UnprocessableContent_422);
     }
 
     HttpResponse HttpHelper::default_locked()
     {
-        return build_html_response(HttpStatusCode::Locked_423, "<html><body><h1>423 Locked</h1></body></html>");
+        return build_default_status_response(HttpStatusCode::Locked_423);
     }
 
     HttpResponse HttpHelper::default_failed_dependency()
     {
-        return build_html_response(HttpStatusCode::FailedDependency_424, "<html><body><h1>424 Failed Dependency</h1></body></html>");
+        return build_default_status_response(HttpStatusCode::FailedDependency_424);
     }
 
     HttpResponse HttpHelper::default_too_early()
     {
-        return build_html_response(HttpStatusCode::TooEarly_425, "<html><body><h1>425 Too Early</h1></body></html>");
+        return build_default_status_response(HttpStatusCode::TooEarly_425);
     }
 
     HttpResponse HttpHelper::default_upgrade_required()
     {
-        return build_html_response(HttpStatusCode::UpgradeRequired_426, "<html><body><h1>426 Upgrade Required</h1></body></html>");
+        return build_default_status_response(HttpStatusCode::UpgradeRequired_426);
     }
 
     HttpResponse HttpHelper::default_precondition_required()
     {
-        return build_html_response(HttpStatusCode::PreconditionRequired_428, "<html><body><h1>428 Precondition Required</h1></body></html>");
+        return build_default_status_response(HttpStatusCode::PreconditionRequired_428);
+    }
+
+    HttpResponse HttpHelper::default_too_many_requests()
+    {
+        return build_default_status_response(HttpStatusCode::TooManyRequests_429);
     }
 
     HttpResponse HttpHelper::default_request_header_fields_too_large()
     {
-        return build_html_response(HttpStatusCode::RequestHeaderFieldsTooLarge_431, "<html><body><h1>431 Request Header Fields Too Large</h1></body></html>");
+        return build_default_status_response(HttpStatusCode::RequestHeaderFieldsTooLarge_431);
     }
 
     HttpResponse HttpHelper::default_unavailable_for_legal_reasons()
     {
-        return build_html_response(HttpStatusCode::UnavailableForLegalReasons_451, "<html><body><h1>451 Unavailable For Legal Reasons</h1></body></html>");
+        return build_default_status_response(HttpStatusCode::UnavailableForLegalReasons_451);
+    }
+
+    HttpResponse HttpHelper::default_internal_server_error()
+    {
+        return build_default_status_response(HttpStatusCode::InternalServerError_500);
+    }
+
+    HttpResponse HttpHelper::default_not_implemented()
+    {
+        return build_default_status_response(HttpStatusCode::NotImplemented_501);
     }
 
     HttpResponse HttpHelper::default_bad_gateway()
     {
-        return build_html_response(HttpStatusCode::BadGateway_502, "<html><body><h1>502 Bad Gateway</h1></body></html>");
+        return build_default_status_response(HttpStatusCode::BadGateway_502);
+    }
+
+    HttpResponse HttpHelper::default_service_unavailable()
+    {
+        return build_default_status_response(HttpStatusCode::ServiceUnavailable_503);
     }
 
     HttpResponse HttpHelper::default_gateway_timeout()
     {
-        return build_html_response(HttpStatusCode::GatewayTimeout_504, "<html><body><h1>504 Gateway Timeout</h1></body></html>");
+        return build_default_status_response(HttpStatusCode::GatewayTimeout_504);
     }
 
     HttpResponse HttpHelper::default_http_version_not_supported()
     {
-        return build_html_response(HttpStatusCode::HttpVersionNotSupported_505, "<html><body><h1>505 HTTP Version Not Supported</h1></body></html>");
+        return build_default_status_response(HttpStatusCode::HttpVersionNotSupported_505);
     }
 
     HttpResponse HttpHelper::default_variant_also_negotiates()
     {
-        return build_html_response(HttpStatusCode::VariantAlsoNegotiates_506, "<html><body><h1>506 Variant Also Negotiates</h1></body></html>");
+        return build_default_status_response(HttpStatusCode::VariantAlsoNegotiates_506);
     }
 
     HttpResponse HttpHelper::default_insufficient_storage()
     {
-        return build_html_response(HttpStatusCode::InsufficientStorage_507, "<html><body><h1>507 Insufficient Storage</h1></body></html>");
+        return build_default_status_response(HttpStatusCode::InsufficientStorage_507);
     }
 
     HttpResponse HttpHelper::default_loop_detected()
     {
-        return build_html_response(HttpStatusCode::LoopDetected_508, "<html><body><h1>508 Loop Detected</h1></body></html>");
+        return build_default_status_response(HttpStatusCode::LoopDetected_508);
     }
 
     HttpResponse HttpHelper::default_not_extended()
     {
-        return build_html_response(HttpStatusCode::NotExtended_510, "<html><body><h1>510 Not Extended</h1></body></html>");
+        return build_default_status_response(HttpStatusCode::NotExtended_510);
     }
 
     HttpResponse HttpHelper::default_network_authentication_required()
     {
-        return build_html_response(HttpStatusCode::NetworkAuthenticationRequired_511, "<html><body><h1>511 Network Authentication Required</h1></body></html>");
+        return build_default_status_response(HttpStatusCode::NetworkAuthenticationRequired_511);
     }
 
     // 成功响应
@@ -414,139 +433,9 @@ HttpResponse build_bodiless_response(HttpStatusCode code, bool with_zero_content
         return builder.build_move();
     }
 
-
     HttpResponse HttpHelper::default_http_response(HttpStatusCode code)
     {
-        switch (code)
-        {
-            case HttpStatusCode::Continue_100:
-                return default_continue();
-            case HttpStatusCode::SwitchingProtocol_101:
-                return default_switching_protocol();
-            case HttpStatusCode::Processing_102:
-                return default_processing();
-            case HttpStatusCode::EarlyHints_103:
-                return default_early_hints();
-            case HttpStatusCode::OK_200:
-                return default_ok("html", "<html><body><h1>200 OK</h1></body></html>");
-            case HttpStatusCode::Created_201:
-                return default_created();
-            case HttpStatusCode::Accepted_202:
-                return default_accepted();
-            case HttpStatusCode::NonAuthoritativeInformation_203:
-                return default_non_authoritative_information();
-            case HttpStatusCode::NoContent_204:
-                return default_no_content();
-            case HttpStatusCode::ResetContent_205:
-                return default_reset_content();
-            case HttpStatusCode::PartialContent_206:
-                return default_partial_content();
-            case HttpStatusCode::MultiStatus_207:
-                return default_multi_status();
-            case HttpStatusCode::AlreadyReported_208:
-                return default_already_reported();
-            case HttpStatusCode::IMUsed_226:
-                return default_im_used();
-            case HttpStatusCode::MultipleChoices_300:
-                return default_multiple_choices();
-            case HttpStatusCode::MovedPermanently_301:
-                return default_moved_permanently();
-            case HttpStatusCode::Found_302:
-                return default_found();
-            case HttpStatusCode::SeeOther_303:
-                return default_see_other();
-            case HttpStatusCode::NotModified_304:
-                return default_not_modified();
-            case HttpStatusCode::UseProxy_305:
-                return default_use_proxy();
-            case HttpStatusCode::Unused_306:
-                return default_unused();
-            case HttpStatusCode::TemporaryRedirect_307:
-                return default_temporary_redirect();
-            case HttpStatusCode::PermanentRedirect_308:
-                return default_permanent_redirect();
-            case HttpStatusCode::BadRequest_400:
-                return default_bad_request();
-            case HttpStatusCode::Unauthorized_401:
-                return default_unauthorized();
-            case HttpStatusCode::PaymentRequired_402:
-                return default_payment_required();
-            case HttpStatusCode::Forbidden_403:
-                return default_forbidden();
-            case HttpStatusCode::NotFound_404:
-                return default_not_found();
-            case HttpStatusCode::MethodNotAllowed_405:
-                return default_method_not_allowed();
-            case HttpStatusCode::NotAcceptable_406:
-                return default_not_acceptable();
-            case HttpStatusCode::ProxyAuthenticationRequired_407:
-                return default_proxy_authentication_required();
-            case HttpStatusCode::RequestTimeout_408:
-                return default_request_timeout();
-            case HttpStatusCode::Conflict_409:
-                return default_conflict();
-            case HttpStatusCode::Gone_410:
-                return default_gone();
-            case HttpStatusCode::LengthRequired_411:
-                return default_length_required();
-            case HttpStatusCode::PreconditionFailed_412:
-                return default_precondition_failed();
-            case HttpStatusCode::PayloadTooLarge_413:
-                return default_payload_too_large();
-            case HttpStatusCode::UriTooLong_414:
-                return default_uri_too_long();
-            case HttpStatusCode::UnsupportedMediaType_415:
-                return default_unsupported_media_type();
-            case HttpStatusCode::RangeNotSatisfiable_416:
-                return default_range_not_satisfiable();
-            case HttpStatusCode::ExpectationFailed_417:
-                return default_expectation_failed();
-            case HttpStatusCode::ImATeapot_418:
-                return default_im_a_teapot();
-            case HttpStatusCode::MisdirectedRequest_421:
-                return default_misdirected_request();
-            case HttpStatusCode::UnprocessableContent_422:
-                return default_unprocessable_content();
-            case HttpStatusCode::Locked_423:
-                return default_locked();
-            case HttpStatusCode::FailedDependency_424:
-                return default_failed_dependency();
-            case HttpStatusCode::TooEarly_425:
-                return default_too_early();
-            case HttpStatusCode::UpgradeRequired_426:
-                return default_upgrade_required();
-            case HttpStatusCode::PreconditionRequired_428:
-                return default_precondition_required();
-            case HttpStatusCode::TooManyRequests_429:
-                return default_too_many_requests();
-            case HttpStatusCode::RequestHeaderFieldsTooLarge_431:
-                return default_request_header_fields_too_large();
-            case HttpStatusCode::UnavailableForLegalReasons_451:
-                return default_unavailable_for_legal_reasons();
-            case HttpStatusCode::InternalServerError_500:
-                return default_internal_server_error();
-            case HttpStatusCode::NotImplemented_501:
-                return default_not_implemented();
-            case HttpStatusCode::BadGateway_502:
-                return default_bad_gateway();
-            case HttpStatusCode::ServiceUnavailable_503:
-                return default_service_unavailable();
-            case HttpStatusCode::GatewayTimeout_504:
-                return default_gateway_timeout();
-            case HttpStatusCode::HttpVersionNotSupported_505:
-                return default_http_version_not_supported();
-            case HttpStatusCode::VariantAlsoNegotiates_506:
-                return default_variant_also_negotiates();
-            case HttpStatusCode::InsufficientStorage_507:
-                return default_insufficient_storage();
-            case HttpStatusCode::LoopDetected_508:
-                return default_loop_detected();
-            case HttpStatusCode::NotExtended_510:
-                return default_not_extended();
-            case HttpStatusCode::NetworkAuthenticationRequired_511:
-                return default_network_authentication_required();
-            default:
-                return default_internal_server_error();
-        }
+        return build_default_status_response(code);
     }
-}
+
+} // namespace galay::http

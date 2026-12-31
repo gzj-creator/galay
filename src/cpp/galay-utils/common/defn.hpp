@@ -49,6 +49,26 @@ using Func = std::function<T>;
 using String = std::string;
 using StringView = std::string_view;
 
+/// 平台相关的短时 CPU 自旋提示（不阻塞线程、不主动让出时间片）
+inline void cpu_pause() noexcept {
+#if defined(_MSC_VER)
+    YieldProcessor();
+#elif defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#elif defined(__APPLE__) && defined(__aarch64__)
+    __asm__ __volatile__("isb" ::: "memory");
+#elif defined(__aarch64__) || defined(__arm__)
+    __asm__ __volatile__("yield" ::: "memory");
+#endif
+}
+
+/// 统一的 SSL Socket 类型特征（由 galay-ssl 头文件按需特化，避免 HTTP/HTTP2/WS 重复定义）
+template<typename T>
+struct IsSslSocket : std::false_type {};
+
+template<typename T>
+inline constexpr bool is_ssl_socket_v = IsSslSocket<T>::value;
+
 } // namespace galay::utils
 
 #endif // GALAY_UTILS_DEFN_HPP
