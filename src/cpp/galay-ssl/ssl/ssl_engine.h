@@ -68,13 +68,13 @@ public:
      * @brief 检查引擎是否有效
      * @return 有效时返回 true，否则返回 false
      */
-    bool is_valid() const { return m_ssl != nullptr; }
+    bool is_valid() const noexcept { return m_ssl != nullptr; }
 
     /**
      * @brief 获取底层 SSL 指针
      * @return SSL* 指针
      */
-    SSL* native() const { return m_ssl; }
+    SSL* native() const noexcept { return m_ssl; }
 
     /**
      * @brief 设置文件描述符（旧模式，已弃用）
@@ -302,6 +302,16 @@ public:
     bool is_write_corrupted() const noexcept { return m_write_corrupted; }
 
     /**
+     * @brief 标记读方向密文流已因在途 io_uring 读超时而损坏，禁止继续复用读路径
+     */
+    void mark_read_corrupted() noexcept { m_read_corrupted = true; }
+
+    /**
+     * @brief 查询读方向密文流是否已损坏
+     */
+    bool is_read_corrupted() const noexcept { return m_read_corrupted; }
+
+    /**
      * @brief 刷新 TLS 1.3 后握手控制帧（如待回发的 KeyUpdate 响应）到 wbio
      * @param failure_code 失败时使用的错误码
      * @return 成功或无需刷新返回 void，失败返回 SslError
@@ -331,6 +341,7 @@ private:
     std::optional<SslError> m_deferred_read_error; ///< 已交付部分明文后待下次 recv 上报的错误
     bool m_input_eof = false;           ///< 底层网络是否已到达读方向 EOF
     bool m_write_corrupted = false;     ///< 写路径超时取消后禁止续写以防密文重复破坏 TLS 记录流
+    bool m_read_corrupted = false;      ///< 读路径在途超时取消后禁止续读以防密文失步与内核 DMA UAF
 };
 
 } // namespace galay::ssl

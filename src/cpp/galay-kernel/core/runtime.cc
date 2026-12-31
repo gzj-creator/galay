@@ -74,38 +74,43 @@ std::expected<void, RuntimeError> Runtime::start()
         return fail_start(RuntimeError(RuntimeErrorCode::kInvalidConfig));
     }
 
-    if (m_io_schedulers.empty() && m_parallel_schedulers.empty()) {
-        create_default_schedulers();
-    }
+    try {
+        if (m_io_schedulers.empty() && m_parallel_schedulers.empty()) {
+            create_default_schedulers();
+        }
 
-    auto blocking_started = m_blockingExecutor.start();
-    if (!blocking_started.has_value()) {
+        auto blocking_started = m_blockingExecutor.start();
+        if (!blocking_started.has_value()) {
+            return fail_start(RuntimeError(RuntimeErrorCode::kSchedulerStartFailed));
+        }
+
+        apply_affinity_config();
+        const std::vector<unsigned> scheduler_cpus = scheduler_affinity_cpus();
+        auto timer_started =
+            TimerScheduler::get_instance()->start(m_config.timer_scheduler, scheduler_cpus);
+        if (!timer_started) {
+            m_blockingExecutor.stop();
+            return fail_start(
+                RuntimeError(RuntimeErrorCode::kTimerSchedulerStartFailed, timer_started.error()));
+        }
+        m_timer_scheduler_acquired = true;
+        for (auto& scheduler : m_io_schedulers) {
+            auto started = scheduler->start();
+            if (!started.has_value()) {
+                stop_started_components();
+                return fail_start(RuntimeError(RuntimeErrorCode::kSchedulerStartFailed));
+            }
+        }
+        for (auto& scheduler : m_parallel_schedulers) {
+            auto started = scheduler->start();
+            if (!started.has_value()) {
+                stop_started_components();
+                return fail_start(RuntimeError(RuntimeErrorCode::kSchedulerStartFailed));
+            }
+        }
+    } catch (...) {
+        stop_started_components();
         return fail_start(RuntimeError(RuntimeErrorCode::kSchedulerStartFailed));
-    }
-
-    apply_affinity_config();
-    const std::vector<unsigned> scheduler_cpus = scheduler_affinity_cpus();
-    auto timer_started =
-        TimerScheduler::get_instance()->start(m_config.timer_scheduler, scheduler_cpus);
-    if (!timer_started) {
-        m_blockingExecutor.stop();
-        return fail_start(
-            RuntimeError(RuntimeErrorCode::kTimerSchedulerStartFailed, timer_started.error()));
-    }
-    m_timer_scheduler_acquired = true;
-    for (auto& scheduler : m_io_schedulers) {
-        auto started = scheduler->start();
-        if (!started.has_value()) {
-            stop_started_components();
-            return fail_start(RuntimeError(RuntimeErrorCode::kSchedulerStartFailed));
-        }
-    }
-    for (auto& scheduler : m_parallel_schedulers) {
-        auto started = scheduler->start();
-        if (!started.has_value()) {
-            stop_started_components();
-            return fail_start(RuntimeError(RuntimeErrorCode::kSchedulerStartFailed));
-        }
     }
 
     m_transition_thread.store(std::thread::id{}, std::memory_order_release);

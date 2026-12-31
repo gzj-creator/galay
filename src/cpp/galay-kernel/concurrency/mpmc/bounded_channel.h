@@ -1631,7 +1631,7 @@ inline std::expected<T, IOError> BoundedRecvAwaitable<T>::await_resume() noexcep
     if (auto value = m_channel->try_recv(); value.has_value()) {
         return std::move(*value);
     }
-    return std::unexpected(IOError(kTimeout, 0));
+    return std::unexpected(IOError(kNotReady, 0));
 }
 
 template <BoundedValue T>
@@ -1787,7 +1787,7 @@ inline std::expected<std::vector<T>, IOError> BoundedRecvBatchAwaitable<T>::awai
     if (auto values = m_channel->try_recv_batch(m_count); values.has_value()) {
         return std::move(*values);
     }
-    return std::unexpected(IOError(kTimeout, 0));
+    return std::unexpected(IOError(kNotReady, 0));
 }
 
 template <BoundedValue T>

@@ -66,11 +66,14 @@
     do {                                                                         \
         auto* const _galay_log_ptr = getter();                                   \
         if (_galay_log_ptr && _galay_log_ptr->min_level() <= (level)) [[unlikely]] { \
-            std::string _galay_log_msg =                                         \
-                std::format(fmt __VA_OPT__(,) __VA_ARGS__);                      \
-            _galay_log_ptr->log(level, tag, _galay_log_msg,                      \
-                                 __builtin_FILE(), __builtin_LINE(),             \
-                                 __builtin_FUNCTION());                          \
+            try {                                                                \
+                std::string _galay_log_msg =                                     \
+                    std::format(fmt __VA_OPT__(,) __VA_ARGS__);                  \
+                _galay_log_ptr->log(level, tag, _galay_log_msg,                  \
+                                     __builtin_FILE(), __builtin_LINE(),         \
+                                     __builtin_FUNCTION());                      \
+            } catch (...) {                                                      \
+            }                                                                    \
         }                                                                        \
     } while (0)
 

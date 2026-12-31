@@ -649,18 +649,29 @@ private:
             }
             maybe_rehash_before_insert();
             const size_type slot_idx = allocate_slot();
-            Slot& slot = slot_at(slot_idx);
-            slot.hash = h;
-            slot.payload.emplace(Payload{
-                Key(std::forward<K>(key)),
-                Value(std::forward<V>(value)),
-                std::nullopt,
-                std::nullopt
-            });
+            try {
+                Slot& slot = slot_at(slot_idx);
+                slot.hash = h;
+                slot.payload.emplace(Payload{
+                    Key(std::forward<K>(key)),
+                    Value(std::forward<V>(value)),
+                    std::nullopt,
+                    std::nullopt
+                });
+                update_expiration(slot_idx, expiration, /*compact=*/false);
+            } catch (...) {
+                release_slot(slot_idx);
+                throw;
+            }
             link_front(slot_idx);
             ++m_size;
             insert_bucket_for_slot(slot_idx, h);
-            update_expiration(slot_idx, expiration);
+            if (expiration.expiresAt.has_value()) {
+                try {
+                    compact_expirations_if_needed();
+                } catch (...) {
+                }
+            }
             record_insert();
             enforce_capacity();
             return true;
@@ -695,18 +706,29 @@ private:
             }
             maybe_rehash_before_insert();
             const size_type slot_idx = allocate_slot();
-            Slot& slot = slot_at(slot_idx);
-            slot.hash = h;
-            slot.payload.emplace(Payload{
-                Key(std::forward<K>(key)),
-                Value(std::forward<Args>(args)...),
-                std::nullopt,
-                std::nullopt
-            });
+            try {
+                Slot& slot = slot_at(slot_idx);
+                slot.hash = h;
+                slot.payload.emplace(Payload{
+                    Key(std::forward<K>(key)),
+                    Value(std::forward<Args>(args)...),
+                    std::nullopt,
+                    std::nullopt
+                });
+                update_expiration(slot_idx, expiration, /*compact=*/false);
+            } catch (...) {
+                release_slot(slot_idx);
+                throw;
+            }
             link_front(slot_idx);
             ++m_size;
             insert_bucket_for_slot(slot_idx, h);
-            update_expiration(slot_idx, expiration);
+            if (expiration.expiresAt.has_value()) {
+                try {
+                    compact_expirations_if_needed();
+                } catch (...) {
+                }
+            }
             record_insert();
             enforce_capacity();
             return true;
@@ -738,7 +760,7 @@ private:
             ExpireCompare{}, std::move(active_nodes));
     }
 
-    void update_expiration(size_type slot_idx, const Expiration& expiration) {
+    void update_expiration(size_type slot_idx, const Expiration& expiration, bool compact = true) {
         Slot& slot = slot_at(slot_idx);
         slot.payload->expiresAt = expiration.expiresAt;
         slot.payload->ttl = expiration.ttl;
@@ -746,7 +768,9 @@ private:
 
         if (expiration.expiresAt.has_value()) {
             m_expirations.push(ExpireNode{*expiration.expiresAt, slot_idx, slot.version});
-            compact_expirations_if_needed();
+            if (compact) {
+                compact_expirations_if_needed();
+            }
         }
     }
 

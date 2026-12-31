@@ -430,6 +430,34 @@ void test_lru_cache() {
         assert(cache.get("alpha") == nullptr);
     }
 
+    // 回归测试：新插入带 TTL 条目恰好触发过期堆压缩时，新条目不得从过期堆中丢失
+    {
+        using Cache = LruCache<std::string, int, std::hash<std::string>,
+                               std::equal_to<std::string>, ManualClock, true>;
+
+        ManualClock::reset();
+        Cache cache(4);
+
+        // 通过重复更新同一键，让 m_expirations 堆积到刚好达到压缩阈值 (64)
+        for (int i = 0; i < 64; ++i) {
+            cache.put_for("hot", i, ManualClock::duration{1000});
+        }
+        // 第 65 次 push 由新键触发压缩，新键的过期记录必须保留在重建后的堆中
+        cache.put_for("fresh_put", 1, ManualClock::duration{5});
+
+        for (int i = 0; i < 64; ++i) {
+            cache.put_for("hot", i + 100, ManualClock::duration{1000});
+        }
+        cache.emplace_for("fresh_emplace", ManualClock::duration{5}, 2);
+
+        ManualClock::advance(ManualClock::duration{6});
+        assert(cache.purge_expired() == 2);
+        assert(cache.size() == 1);
+        assert(cache.get("fresh_put") == nullptr);
+        assert(cache.get("fresh_emplace") == nullptr);
+        assert(cache.get("hot") != nullptr);
+    }
+
     std::cout << "LruCache tests passed!" << std::endl;
 }
 

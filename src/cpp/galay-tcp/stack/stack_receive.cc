@@ -359,10 +359,41 @@ void TcpStack::receive_data(Control& connection, TcpSegment& segment) {
         return segment.payload.slice(static_cast<size_t>(start - first), static_cast<size_t>(end - start));
     };
     if (position == 0 && limit > 0) {
-        const auto in_order = queued.empty() ? limit : std::min<int64_t>(limit, queued.front().sequence - base);
-        if (in_order > 0) {
-            deliver(connection, slice(0, in_order));
-            position = in_order;
+        size_t delivered = 0;
+        while (position < limit) {
+            while (delivered < queued.size() && queued[delivered].end() - base <= position) {
+                connection.ooo_bytes -= static_cast<uint32_t>(queued[delivered].payload.size());
+                connection.ooo_truesize -= std::min(connection.ooo_truesize, queued[delivered].payload.truesize());
+                ++delivered;
+            }
+            if (delivered < queued.size() && queued[delivered].sequence - base <= position) {
+                const auto overlap = static_cast<size_t>(position - (queued[delivered].sequence - base));
+                const auto end_off = queued[delivered].end() - base;
+                auto payload = std::move(queued[delivered].payload);
+                connection.ooo_bytes -= static_cast<uint32_t>(payload.size());
+                connection.ooo_truesize -= std::min(connection.ooo_truesize, payload.truesize());
+                ++delivered;
+                if (overlap == 0) {
+                    deliver(connection, std::move(payload));
+                } else if (overlap < payload.size()) {
+                    deliver(connection, payload.slice(overlap, payload.size() - overlap));
+                }
+                position = end_off;
+                continue;
+            }
+            const auto next = delivered < queued.size()
+                ? std::min<int64_t>(limit, queued[delivered].sequence - base)
+                : limit;
+            deliver(connection, slice(position, next));
+            position = next;
+        }
+        while (delivered < queued.size() && queued[delivered].sequence == connection.receive_next) {
+            connection.ooo_bytes -= static_cast<uint32_t>(queued[delivered].payload.size());
+            connection.ooo_truesize -= std::min(connection.ooo_truesize, queued[delivered].payload.truesize());
+            deliver(connection, std::move(queued[delivered++].payload));
+        }
+        if (delivered > 0) {
+            queued.erase(queued.begin(), queued.begin() + delivered);
         }
     }
     size_t index = 0;

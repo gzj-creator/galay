@@ -115,8 +115,8 @@ SslContext::SslContext(SslMethod method)
 
     // 设置默认选项
     SSL_CTX_set_options(m_ctx, SSL_OP_NO_SSLv2 | SSL_OP_NO_SSLv3);
-    // 空闲连接自动释放 OpenSSL 读写缓冲，显著降低高并发空闲 TLS 连接常驻内存
-    SSL_CTX_set_mode(m_ctx, SSL_MODE_RELEASE_BUFFERS);
+    // 空闲连接自动释放 OpenSSL 读写缓冲，并允许 SSL_write 重试时缓冲地址变化
+    SSL_CTX_set_mode(m_ctx, SSL_MODE_RELEASE_BUFFERS | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
 
     // 仅在服务端启用 Session 缓存（保留自动过期清理）；客户端不被动入表
     const long target_cache_mode = m_is_server
@@ -133,6 +133,7 @@ SslContext::SslContext(SslMethod method)
     // while initializing session_id_context so stateful session resumption works out of the box.
     if (m_is_server) {
         static constexpr unsigned char kDefaultSessionIdCtx[] = "galay-ssl";
+        ERR_clear_error();
         if (SSL_CTX_set_session_id_context(
                 m_ctx, kDefaultSessionIdCtx, sizeof(kDefaultSessionIdCtx) - 1) != 1) {
             m_error = SslError::from_open_ssl(SslErrorCode::kContextCreateFailed);
@@ -318,38 +319,44 @@ void SslContext::set_verify_mode(SslVerifyMode mode,
     if (callback) {
         auto* state = get_or_create_callback_state(m_ctx);
         if (state == nullptr) {
-            SSL_CTX_set_verify(m_ctx, static_cast<int>(mode), nullptr);
+            // 回调状态分配失败时 fail-closed，绝不静默降级为跳过自定义校验
+            SSL_CTX_set_verify(m_ctx, static_cast<int>(mode),
+                [](int, X509_STORE_CTX*) -> int { return 0; });
             return;
         }
         state->verify_callback = std::move(callback);
         // 设置带回调的验证；回调状态与 SSL_CTX 同生命周期，避免 SslContext 析构/移动悬空
         SSL_CTX_set_verify(m_ctx, static_cast<int>(mode),
             [](int preverify_ok, X509_STORE_CTX* ctx) -> int {
-                SSL* ssl = static_cast<SSL*>(X509_STORE_CTX_get_ex_data(
-                    ctx, SSL_get_ex_data_X509_STORE_CTX_idx()));
-                if (!ssl) return preverify_ok;
+                try {
+                    SSL* ssl = static_cast<SSL*>(X509_STORE_CTX_get_ex_data(
+                        ctx, SSL_get_ex_data_X509_STORE_CTX_idx()));
+                    if (!ssl) return preverify_ok;
 
-                SSL_CTX* ssl_ctx = SSL_get_SSL_CTX(ssl);
-                if (!ssl_ctx) return preverify_ok;
+                    SSL_CTX* ssl_ctx = SSL_get_SSL_CTX(ssl);
+                    if (!ssl_ctx) return preverify_ok;
 
-                const int ex_idx = ssl_ctx_ex_data_index();
-                if (ex_idx < 0) return preverify_ok;
-                auto* cb_state = static_cast<SslContextCallbackState*>(
-                    SSL_CTX_get_ex_data(ssl_ctx, ex_idx));
-                if (!cb_state || !cb_state->verify_callback) return preverify_ok;
+                    const int ex_idx = ssl_ctx_ex_data_index();
+                    if (ex_idx < 0) return preverify_ok;
+                    auto* cb_state = static_cast<SslContextCallbackState*>(
+                        SSL_CTX_get_ex_data(ssl_ctx, ex_idx));
+                    if (!cb_state || !cb_state->verify_callback) return preverify_ok;
 
-                if (preverify_ok == 0) {
-                    int depth = X509_STORE_CTX_get_error_depth(ctx);
-                    int err = X509_STORE_CTX_get_error(ctx);
-                    X509* cert = X509_STORE_CTX_get_current_cert(ctx);
-                    char subject[256] = {};
-                    if (cert) {
-                        X509_NAME_oneline(X509_get_subject_name(cert), subject, sizeof(subject));
+                    if (preverify_ok == 0) {
+                        int depth = X509_STORE_CTX_get_error_depth(ctx);
+                        int err = X509_STORE_CTX_get_error(ctx);
+                        X509* cert = X509_STORE_CTX_get_current_cert(ctx);
+                        char subject[256] = {};
+                        if (cert) {
+                            X509_NAME_oneline(X509_get_subject_name(cert), subject, sizeof(subject));
+                        }
+                        SSL_LOG_WARN("[verify]", "depth={} err={} subject={}", depth, err, subject);
                     }
-                    SSL_LOG_WARN("[verify]", "depth={} err={} subject={}", depth, err, subject);
-                }
 
-                return cb_state->verify_callback(preverify_ok != 0, ctx) ? 1 : 0;
+                    return cb_state->verify_callback(preverify_ok != 0, ctx) ? 1 : 0;
+                } catch (...) {
+                    return 0;
+                }
             });
     } else {
         const int ex_idx = ssl_ctx_ex_data_index();
@@ -376,6 +383,7 @@ std::expected<void, SslError> SslContext::set_ciphers(const std::string& ciphers
         return std::unexpected(SslError(SslErrorCode::kContextCreateFailed));
     }
 
+    ERR_clear_error();
     if (SSL_CTX_set_cipher_list(m_ctx, ciphers.c_str()) != 1) {
         return std::unexpected(SslError::from_open_ssl(SslErrorCode::kUnknown));
     }
@@ -389,6 +397,7 @@ std::expected<void, SslError> SslContext::set_ciphersuites(const std::string& ci
         return std::unexpected(SslError(SslErrorCode::kContextCreateFailed));
     }
 
+    ERR_clear_error();
     if (SSL_CTX_set_ciphersuites(m_ctx, ciphersuites.c_str()) != 1) {
         return std::unexpected(SslError::from_open_ssl(SslErrorCode::kUnknown));
     }
@@ -404,6 +413,7 @@ std::expected<void, SslError> SslContext::set_session_id_context(std::string_vie
     if (context.empty() || context.size() > SSL_MAX_SSL_SESSION_ID_LENGTH) {
         return std::unexpected(SslError(SslErrorCode::kUnknown));
     }
+    ERR_clear_error();
     if (SSL_CTX_set_session_id_context(
             m_ctx,
             reinterpret_cast<const unsigned char*>(context.data()),
@@ -420,6 +430,7 @@ std::expected<void, SslError> SslContext::set_session_ticket_keys(std::span<cons
     }
     unsigned char mutable_copy[48]{};
     std::memcpy(mutable_copy, keys.data(), sizeof(mutable_copy));
+    ERR_clear_error();
     const int rc = SSL_CTX_set_tlsext_ticket_keys(m_ctx, mutable_copy, sizeof(mutable_copy));
     OPENSSL_cleanse(mutable_copy, sizeof(mutable_copy));
     if (rc != 1) {

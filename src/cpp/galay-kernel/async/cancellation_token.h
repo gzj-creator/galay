@@ -256,7 +256,10 @@ private:
                 auto cb = std::move(curr->callback);
                 auto waker = std::move(curr->waker);
                 if (cb) {
-                    cb();
+                    try {
+                        cb();
+                    } catch (...) {
+                    }
                     cb = {};
                 }
                 curr->state.store(CancellationNode::kInactive, std::memory_order_release);
@@ -608,17 +611,20 @@ public:
             return child;
         }
         std::weak_ptr<detail::CancellationState> weak_child = child.m_state;
-        auto* node = new (std::nothrow) detail::CancellationNode{};
-        if (node == nullptr) {
+        std::unique_ptr<detail::CancellationNode> owned_node;
+        try {
+            owned_node = std::make_unique<detail::CancellationNode>();
+            owned_node->callback = [weak_child = std::move(weak_child)]() noexcept {
+                if (auto locked = weak_child.lock(); locked && !locked->is_cancelled()) {
+                    if (!locked->cancel() && !locked->is_cancelled()) {
+                        locked.reset();
+                    }
+                }
+            };
+        } catch (...) {
             return child;
         }
-        node->callback = [weak_child = std::move(weak_child)]() noexcept {
-            if (auto locked = weak_child.lock(); locked && !locked->is_cancelled()) {
-                if (!locked->cancel() && !locked->is_cancelled()) {
-                    locked.reset();
-                }
-            }
-        };
+        auto* node = owned_node.release();
         node->has_callback = true;
         node->retain(); // 1 份引用归父栈，1 份引用归 child->m_parent_node
         child.m_state->bind_parent(parent.m_state, node);

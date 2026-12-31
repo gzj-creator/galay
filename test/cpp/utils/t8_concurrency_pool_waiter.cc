@@ -546,6 +546,27 @@ void test_p1_utils_regressions() {
         assert(short_dec.has_value() && short_dec->size() == 4);
         assert(short_dec->capacity() <= 16);
     }
+
+    // 7. ObjectPool Deleter 在池满且 destroyer 抛异常时不得二次调用 destroyer
+    {
+        std::atomic<int> destroy_calls{0};
+        ObjectPool<int> pool(
+            0,
+            1,
+            []() { return new int(42); },
+            [&destroy_calls](int* p) {
+                destroy_calls.fetch_add(1, std::memory_order_relaxed);
+                delete p;
+                throw std::runtime_error("destroyer failure");
+            });
+
+        auto first = pool.acquire();
+        auto second = pool.acquire();
+        assert(first != nullptr && second != nullptr);
+        first.reset();   // 归还到池中 (pool.size() == maxSize == 1)
+        second.reset();  // 池已满，仅调用一次 destroyer，不得因异常触发 double-destroy
+        assert(destroy_calls.load(std::memory_order_relaxed) == 1);
+    }
 }
 
 // ==================== Main ====================

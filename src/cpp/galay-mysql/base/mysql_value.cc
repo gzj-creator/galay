@@ -139,7 +139,11 @@ const std::optional<std::string>* MysqlRow::try_at(size_t index) const noexcept
     if (index >= size()) {
         return nullptr;
     }
-    ensure_materialized();
+    try {
+        ensure_materialized();
+    } catch (...) {
+        return nullptr;
+    }
     return &m_values[index];
 }
 

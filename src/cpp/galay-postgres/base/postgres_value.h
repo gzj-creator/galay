@@ -96,7 +96,7 @@ public:
         return m_arena != nullptr ? static_cast<size_t>(m_col_count) : m_values.size();
     }
     [[nodiscard]] bool empty() const noexcept { return size() == 0; }
-    [[nodiscard]] const std::optional<std::string>& operator[](size_t index) const noexcept;
+    [[nodiscard]] const std::optional<std::string>& operator[](size_t index) const;
     [[nodiscard]] bool is_null(size_t index) const noexcept;
     [[nodiscard]] std::optional<std::string_view> get_string_view(size_t index) const noexcept;
     [[nodiscard]] std::string get_string(size_t index,
@@ -104,7 +104,7 @@ public:
     [[nodiscard]] int64_t get_int64(size_t index, int64_t default_value = 0) const noexcept;
     [[nodiscard]] uint64_t get_uint64(size_t index, uint64_t default_value = 0) const noexcept;
     [[nodiscard]] double get_double(size_t index, double default_value = 0.0) const noexcept;
-    [[nodiscard]] const std::vector<std::optional<std::string>>& values() const noexcept;
+    [[nodiscard]] const std::vector<std::optional<std::string>>& values() const;
 
 private:
     friend class PostgresResultSet;
@@ -119,7 +119,7 @@ private:
     {
     }
 
-    void ensure_materialized() const noexcept;
+    void ensure_materialized() const;
 
     const galay::utils::ResultArena* m_arena = nullptr;
     uint32_t m_cell_offset = 0;

@@ -992,6 +992,34 @@ private:
             co_return;
         }
 
+        if (!preface_possible) {
+            // 若首包分段不足以判断 HTTP/1.1 方法（如仅到达 "GE"），仅在首字节符合方法特征时补读，
+            // 避免非 HTTP 畸形短包无超时挂起。
+            while (rb.readable() < 8) {
+                const size_t avail = rb.readable();
+                peek_ring_buffer(rb, peek_buf, avail);
+                if (!looks_like_http_method(peek_buf)) {
+                    break;
+                }
+                bool has_delim = false;
+                for (size_t i = 0; i < avail; ++i) {
+                    if (peek_buf[i] == ' ' || peek_buf[i] == '\r' || peek_buf[i] == '\n') {
+                        has_delim = true;
+                        break;
+                    }
+                }
+                if (has_delim) {
+                    break;
+                }
+                auto write_iovecs = borrow_write_iovecs(rb);
+                auto result = co_await conn.socket().readv(write_iovecs.storage(), write_iovecs.size());
+                if (!result || result.value() == 0) {
+                    co_return;
+                }
+                rb.produce(result.value());
+            }
+        }
+
         const size_t peek_len = std::min<size_t>(rb.readable(), kHttp2ConnectionPrefaceLength);
         peek_ring_buffer(rb, peek_buf, peek_len);
 

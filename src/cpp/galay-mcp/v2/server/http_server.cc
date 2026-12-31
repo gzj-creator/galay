@@ -664,6 +664,7 @@ galay::kernel::Task<McpHttpServer::HttpResult> McpHttpServer::dispatch(
         if (!arguments) co_return error(id, arguments.error());
         auto it = m_tools.find(name.value());
         if (it == m_tools.end()) co_return error(id, ErrorCodes::METHOD_NOT_FOUND, "Method not found", name.value(), 404);
+        if (!it->second.handler) co_return error(id, ErrorCodes::INTERNAL_ERROR, "Tool handler not configured", name.value(), 500);
         std::expected<std::string, McpError> value;
         if (!(co_await it->second.handler(arguments.value(), value))) {
             co_return error(id, ErrorCodes::INTERNAL_ERROR, "Internal error", std::nullopt, 500);
@@ -679,6 +680,7 @@ galay::kernel::Task<McpHttpServer::HttpResult> McpHttpServer::dispatch(
         if (!uri) co_return error(id, uri.error());
         auto it = m_resources.find(uri.value());
         if (it == m_resources.end()) co_return error(id, ErrorCodes::INVALID_PARAMS, "Resource not found", uri.value());
+        if (!it->second.reader) co_return error(id, ErrorCodes::INTERNAL_ERROR, "Resource reader not configured", uri.value(), 500);
         std::expected<std::string, McpError> value;
         if (!(co_await it->second.reader(uri.value(), value))) {
             co_return error(id, ErrorCodes::INTERNAL_ERROR, "Internal error", std::nullopt, 500);
@@ -696,6 +698,7 @@ galay::kernel::Task<McpHttpServer::HttpResult> McpHttpServer::dispatch(
         if (!arguments) co_return error(id, arguments.error());
         auto it = m_prompts.find(name.value());
         if (it == m_prompts.end()) co_return error(id, ErrorCodes::METHOD_NOT_FOUND, "Method not found", name.value(), 404);
+        if (!it->second.getter) co_return error(id, ErrorCodes::INTERNAL_ERROR, "Prompt getter not configured", name.value(), 500);
         std::expected<std::string, McpError> value;
         if (!(co_await it->second.getter(name.value(), arguments.value(), value))) {
             co_return error(id, ErrorCodes::INTERNAL_ERROR, "Internal error", std::nullopt, 500);
@@ -846,8 +849,13 @@ galay::kernel::Task<void> McpHttpServer::listen(
             "send_response");
         co_return;
     }
-    auto subscription = std::shared_ptr<Subscription>(new (std::nothrow) Subscription{
-        request.request.id, accepted_filter(requested.value())});
+    std::shared_ptr<Subscription> subscription;
+    try {
+        subscription = std::make_shared<Subscription>(
+            request.request.id, accepted_filter(requested.value()));
+    } catch (...) {
+        subscription.reset();
+    }
     if (!subscription) {
         detail::log_task_status(
             co_await send_response(

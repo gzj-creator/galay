@@ -245,6 +245,10 @@ std::expected<Port, DpdkError> Port::start(const PortConfig& config, const Mempo
             rte_delay_us_sleep(10000);
         }
         if (!up) {
+            // link_wait 超时仅停止端口，不调用 rte_eth_dev_close() 永久卸载设备，允许调用方重试。
+            (void)rte_eth_dev_stop(id);
+            port.m_started = false;
+            port.m_configured = false;
             return std::unexpected(DpdkError{DpdkErrorCode::kLinkDown, ENETDOWN});
         }
     }

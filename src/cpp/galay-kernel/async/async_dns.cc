@@ -137,13 +137,15 @@ bool probe_dns_slot(const DnsCacheSlot& slot,
     if (seq1 == 0 || (seq1 & 1ULL) != 0) {
         return false;
     }
-    if (slot.key_hash.load(std::memory_order_relaxed) != expected_hash) {
-        return false;
-    }
-    if (slot.expire_ns.load(std::memory_order_relaxed) <= now_ns) {
-        return false;
-    }
 
+    const uint64_t key_hash = slot.key_hash.load(std::memory_order_relaxed);
+    if (key_hash != expected_hash) {
+        return false;
+    }
+    const int64_t expire_ns = slot.expire_ns.load(std::memory_order_relaxed);
+    if (expire_ns <= now_ns) {
+        return false;
+    }
     alignas(uint64_t) DnsPayloadSnapshot snap{};
     uint64_t raw_words[kPayloadWordCount];
     for (size_t i = 0; i < kPayloadWordCount; ++i) {
@@ -221,6 +223,7 @@ void store_dns_cache(std::string_view lower_host,
             std::memory_order_relaxed)) {
         return;
     }
+    std::atomic_thread_fence(std::memory_order_release);
 
     alignas(uint64_t) DnsPayloadSnapshot snap{};
     snap.hint = static_cast<uint8_t>(hint);
@@ -492,9 +495,25 @@ void clear_dns_cache() noexcept
 {
     auto& table = dns_cache_table();
     for (auto& slot : table) {
+        uint64_t seq = slot.seq.load(std::memory_order_acquire);
+        for (;;) {
+            if ((seq & 1ULL) != 0) {
+                cpu_pause();
+                seq = slot.seq.load(std::memory_order_acquire);
+                continue;
+            }
+            if (slot.seq.compare_exchange_weak(
+                    seq,
+                    seq + 1,
+                    std::memory_order_acq_rel,
+                    std::memory_order_acquire)) {
+                break;
+            }
+        }
+        std::atomic_thread_fence(std::memory_order_release);
         slot.expire_ns.store(0, std::memory_order_relaxed);
         slot.key_hash.store(0, std::memory_order_relaxed);
-        slot.seq.fetch_add(2, std::memory_order_release);
+        slot.seq.store(seq + 2, std::memory_order_release);
     }
 }
 

@@ -348,6 +348,7 @@ bool UdpRecvBatchAwaitable::await_ready()
     if (controller->m_inline_udp_receives >= IOController::kInlineUdpReceiveLimit) {
         return false;
     }
+    errno = 0;
     const size_t got = drain_nonblocking_udp_recv(controller->m_handle.fd, m_packets);
     if (got > 0) {
         controller->m_inline_udp_receives = static_cast<uint8_t>(std::min<size_t>(
@@ -355,7 +356,7 @@ bool UdpRecvBatchAwaitable::await_ready()
         m_immediate_result = got;
         return true;
     }
-    if (errno != EAGAIN && errno != EWOULDBLOCK) {
+    if (errno != 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
         m_immediate_result = std::unexpected(
             IOError(kRecvFailed, static_cast<uint32_t>(errno)));
         return true;

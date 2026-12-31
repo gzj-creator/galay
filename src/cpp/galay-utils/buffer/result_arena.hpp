@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -49,7 +50,14 @@ struct ResultArena
             cells.push_back(ResultArenaCell{0, 0, 0, false});
             return;
         }
-        if (blocks.empty() || blocks.back().size() + len > blocks.back().capacity()) {
+        if (len > std::numeric_limits<uint32_t>::max()) {
+            // 保持 cells 数量与行列布局一致，避免静默漏写导致后续所有单元格错位。
+            append_null();
+            return;
+        }
+        if (blocks.empty() ||
+            blocks.back().size() > std::numeric_limits<uint32_t>::max() - len ||
+            blocks.back().size() + len > blocks.back().capacity()) {
             const size_t cap = len > next_block_capacity ? len : next_block_capacity;
             std::string block;
             block.reserve(cap);

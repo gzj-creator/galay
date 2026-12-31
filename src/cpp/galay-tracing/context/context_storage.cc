@@ -185,8 +185,7 @@ SavedContextToken push_context_state(CurrentContextState next) noexcept {
         }
         if (!next.spanContext.has_value()) {
             galay::kernel::detail::adopt_task_context(task_state, nullptr);
-        } else {
-            auto* node = t_contextPool.acquire(std::move(next));
+        } else if (auto* node = t_contextPool.acquire(std::move(next)); node != nullptr) {
             galay::kernel::detail::adopt_task_context(task_state, node);
         }
         uint32_t epoch = task_state->m_context_owner_epoch;

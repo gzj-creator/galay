@@ -224,6 +224,8 @@ public:
             if (node->state.load(std::memory_order_acquire) ==
                 detail::AsyncMutexWaitNode::kGranted) {
                 m_result = {};
+            } else if (m_result.has_value()) {
+                m_result = std::unexpected(IOError(kDisconnectError, ECANCELED));
             }
             detail::release_mutex_wait_node_ref(node);
         }

@@ -87,6 +87,7 @@ void SslSocket::release_controller() noexcept
         return;
     }
 
+    bool shutdown_issued = false;
 #if defined(USE_IOURING)
     if (m_controller->m_buffer_recv_handle != nullptr || m_controller->m_accept_multishot_armed) {
         if (auto* uring_owner = m_controller->m_uring_multishot_scheduler;
@@ -103,9 +104,17 @@ void SslSocket::release_controller() noexcept
             const auto error = IOError(kDisconnectError, errno);
             SSL_LOG_WARN("[socket] [shutdown]", "fd={} error={}", fd, error.message());
         }
+        shutdown_issued = true;
     }
 #endif
-    // Never leave an owner slot or an SQE pointing to the controller across close.
+    // 跨调度器销毁前先 shutdown 踢醒在途内核读写，避免句柄悬停。
+    if (owner != nullptr && !shutdown_issued) {
+        if (::shutdown(fd, SHUT_RDWR) != 0 && errno != ENOTCONN && errno != EINVAL) {
+            const auto error = IOError(kDisconnectError, errno);
+            SSL_LOG_WARN("[socket] [shutdown]", "fd={} error={}", fd, error.message());
+        }
+    }
+    m_controller->m_handle = GHandle::invalid();
     m_controller.reset();
     if (::close(fd) != 0) {
         const auto error = IOError(kDisconnectError, errno);

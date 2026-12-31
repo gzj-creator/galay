@@ -930,7 +930,7 @@ private:
 
         bool freshly_allocated = false;
         if (block == nullptr) {
-            block = ::galay::utils::make_raw_nothrow<Block>();
+            block = new (std::nothrow) Block();
             if (block == nullptr) {
                 return nullptr;
             }
@@ -977,7 +977,7 @@ private:
         // 2. 锁外分配新块并初始化 4,096 个 sequence 槽位。
         bool freshly_allocated = false;
         if (candidate == nullptr) {
-            candidate = ::galay::utils::make_raw_nothrow<Block>();
+            candidate = new (std::nothrow) Block();
             if (candidate == nullptr) {
                 return nullptr;
             }
@@ -1175,7 +1175,7 @@ private:
         if (existing != nullptr) [[likely]] {
             return existing;
         }
-        auto* candidate = ::galay::utils::make_raw_nothrow<DefaultProducerLifetime>();
+        auto* candidate = new (std::nothrow) DefaultProducerLifetime();
         if (candidate == nullptr) {
             return nullptr;
         }
@@ -1221,7 +1221,7 @@ private:
         if (lifetime == nullptr) {
             return nullptr;
         }
-        auto* entry = ::galay::utils::make_raw_nothrow<DefaultProducerCacheEntry>();
+        auto* entry = new (std::nothrow) DefaultProducerCacheEntry();
         if (entry == nullptr) {
             return nullptr;
         }

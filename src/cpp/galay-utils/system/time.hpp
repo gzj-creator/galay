@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <ctime>
@@ -386,11 +387,17 @@ private:
         return duration(m_initial.count() + static_cast<duration::rep>(step_ns * m_attempts));
     }
 
-    duration exponential_value() const {
+    duration exponential_value() const noexcept {
+        if (m_initial <= duration::zero()) {
+            return duration::zero();
+        }
+        if (!(m_multiplier > 0.0) || !std::isfinite(m_multiplier)) {
+            return m_attempts == 0 ? m_initial : m_max;
+        }
         long double ticks = static_cast<long double>(m_initial.count());
         for (std::size_t i = 0; i < m_attempts; ++i) {
             ticks *= m_multiplier;
-            if (ticks >= static_cast<long double>(m_max.count())) {
+            if (!std::isfinite(ticks) || ticks >= static_cast<long double>(m_max.count())) {
                 return m_max;
             }
         }

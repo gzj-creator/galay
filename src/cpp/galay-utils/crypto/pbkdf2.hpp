@@ -89,8 +89,12 @@ inline std::vector<uint8_t> PBKDF2::hmac_sha256(const uint8_t* password,
         const size_t copy_len = std::min(kDigestSize, remaining);
         output.insert(output.end(), t.begin(), t.begin() + static_cast<std::ptrdiff_t>(copy_len));
 
-        std::fill(u.begin(), u.end(), uint8_t{0});
-        std::fill(t.begin(), t.end(), uint8_t{0});
+        for (volatile uint8_t& b : u) {
+            b = 0;
+        }
+        for (volatile uint8_t& b : t) {
+            b = 0;
+        }
     }
 
     return output;

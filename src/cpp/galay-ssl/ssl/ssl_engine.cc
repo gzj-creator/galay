@@ -297,10 +297,16 @@ std::expected<void, SslError> SslEngine::set_hostname(const std::string& hostnam
     std::string normalized_ip;
     if (is_ip_literal(hostname, normalized_ip)) {
         X509_VERIFY_PARAM* param = SSL_get0_param(m_ssl);
-        if (!param || X509_VERIFY_PARAM_set1_ip_asc(param, normalized_ip.c_str()) != 1) {
+        if (!param || SSL_set1_host(m_ssl, nullptr) != 1 ||
+            SSL_set_tlsext_host_name(m_ssl, nullptr) != 1 ||
+            X509_VERIFY_PARAM_set1_ip_asc(param, normalized_ip.c_str()) != 1) {
             return std::unexpected(SslError::from_open_ssl(SslErrorCode::kSNISetFailed));
         }
         return {};
+    }
+
+    if (X509_VERIFY_PARAM* param = SSL_get0_param(m_ssl)) {
+        (void)X509_VERIFY_PARAM_set1_ip(param, nullptr, 0);
     }
 
     // 设置 SNI

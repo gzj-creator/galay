@@ -624,11 +624,15 @@ private:
     }
 
     void reset_if_active(galay::tcp::TcpStack& stack, galay::tcp::ConnectionId id) noexcept {
-        const auto res = stack.reset(id);
-        if (res) {
-            ++m_stats.connections_reset;
-        } else if (res.error() != galay::tcp::TcpErrorCode::kNoConnection &&
-                   res.error() != galay::tcp::TcpErrorCode::kInvalidState) {
+        try {
+            const auto res = stack.reset(id);
+            if (res) {
+                ++m_stats.connections_reset;
+            } else if (res.error() != galay::tcp::TcpErrorCode::kNoConnection &&
+                       res.error() != galay::tcp::TcpErrorCode::kInvalidState) {
+                ++m_stats.reset_errors;
+            }
+        } catch (...) {
             ++m_stats.reset_errors;
         }
     }

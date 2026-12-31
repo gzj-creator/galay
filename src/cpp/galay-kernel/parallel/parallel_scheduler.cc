@@ -41,16 +41,22 @@ std::expected<void, IOError> ParallelScheduler::start_impl()
     }
 
     m_worker_active.store(false, std::memory_order_relaxed);
-    m_thread = std::thread([this]() {
-        detail::SchedulerThreadScope scheduler_thread_scope(this);
-        m_threadId = std::this_thread::get_id();
-        m_running.store(true, std::memory_order_release);
-        m_worker_active.store(true, std::memory_order_release);
-        m_worker_active.notify_one();
-        (void)apply_configured_affinity();
-        worker_loop();
-        m_worker_active.store(false, std::memory_order_release);
-    });
+    try {
+        m_thread = std::thread([this]() {
+            detail::SchedulerThreadScope scheduler_thread_scope(this);
+            m_threadId = std::this_thread::get_id();
+            m_running.store(true, std::memory_order_release);
+            m_worker_active.store(true, std::memory_order_release);
+            m_worker_active.notify_one();
+            (void)apply_configured_affinity();
+            worker_loop();
+            m_worker_active.store(false, std::memory_order_release);
+        });
+    } catch (...) {
+        m_resumeQueue.close();
+        TimerScheduler::get_instance()->stop();
+        return std::unexpected(IOError(kNotReady, ENOMEM));
+    }
     m_worker_active.wait(false, std::memory_order_acquire);
     return {};
 }

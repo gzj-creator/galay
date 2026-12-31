@@ -7,6 +7,7 @@
 #include <galay/cpp/galay-utils/system/numa.hpp>
 
 #include <cerrno>
+#include <optional>
 #include <utility>
 #include <vector>
 #include <rte_errno.h>
@@ -161,12 +162,12 @@ std::expected<void, DpdkError> PollThread::close() noexcept
     if (!rte_thread_equal(m_owner, rte_thread_self())) {
         return std::unexpected(DpdkError{DpdkErrorCode::kWrongThread, EPERM});
     }
+    std::optional<DpdkError> restore_error;
     if (m_bound) {
         if (const auto status = rte_thread_set_affinity_by_id(m_owner, &m_previous); status != 0) {
-            return std::unexpected(DpdkError{DpdkErrorCode::kAffinitySetFailed, status});
-        }
-        if (rte_thread_set_affinity(&m_previous) != 0) {
-            return std::unexpected(DpdkError{DpdkErrorCode::kAffinitySetFailed, EIO});
+            restore_error = DpdkError{DpdkErrorCode::kAffinitySetFailed, status};
+        } else if (rte_thread_set_affinity(&m_previous) != 0) {
+            restore_error = DpdkError{DpdkErrorCode::kAffinitySetFailed, EIO};
         }
         m_bound = false;
     }
@@ -176,6 +177,9 @@ std::expected<void, DpdkError> PollThread::close() noexcept
     const int released = std::exchange(m_cpu, -1);
     if (released >= 0) {
         utils::CPU::release_claim(static_cast<unsigned>(released));
+    }
+    if (restore_error) {
+        return std::unexpected(*restore_error);
     }
     return {};
 }

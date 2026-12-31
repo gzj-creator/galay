@@ -159,16 +159,21 @@ public:
             return std::nullopt;
         }
 
-        std::string result(static_cast<const char*>(data), length);
+        struct MmapGuard {
+            void* ptr;
+            size_t len;
+            int fd;
+            ~MmapGuard() noexcept {
+                if (ptr != nullptr && ptr != MAP_FAILED) {
+                    (void)munmap(ptr, len);
+                }
+                if (fd >= 0) {
+                    (void)close(fd);
+                }
+            }
+        } guard{data, length, fd};
 
-        if (munmap(data, length) != 0) {
-            // Read-only mapping copy already materialized into result.
-        }
-        if (close(fd) != 0) {
-            // Read-only descriptor cleanup after copy completion.
-        }
-
-        return result;
+        return std::string(static_cast<const char*>(data), length);
 #endif
     }
 
@@ -261,15 +266,20 @@ public:
 #else
         DIR* dir = opendir(path.c_str());
         if (dir) {
+            struct DirGuard {
+                DIR* handle;
+                ~DirGuard() noexcept {
+                    if (handle != nullptr) {
+                        (void)closedir(handle);
+                    }
+                }
+            } dir_guard{dir};
             struct dirent* entry;
             while ((entry = readdir(dir)) != nullptr) {
                 std::string name = entry->d_name;
                 if (name != "." && name != "..") {
                     result.push_back(name);
                 }
-            }
-            if (closedir(dir) != 0) {
-                // Directory listing already collected from read-only handle.
             }
         }
 #endif

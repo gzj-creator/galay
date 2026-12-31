@@ -664,7 +664,8 @@ private:
                 }
                 const auto sel = galay::ssl::detail::select_ssl_coalesced_chunk(
                     std::span<const struct iovec>(iov_data, iov_count),
-                    std::span<char>(m_echo_coalesce_buf.get(), galay::ssl::detail::kSslBatchCoalesceCap));
+                    std::span<char>(m_echo_coalesce_buf.get(),
+                                    m_echo_coalesce_buf ? galay::ssl::detail::kSslBatchCoalesceCap : 0));
                 if (sel.invalid_segment) {
                     release_echo_coalesce_buf();
                     release_echo_write_lock();

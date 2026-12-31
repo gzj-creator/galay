@@ -1181,9 +1181,10 @@
             return false;
         }
 
-        auto live_token = std::shared_ptr<std::atomic<bool>>(
-            new (std::nothrow) std::atomic<bool>(true));
-        if (!live_token) {
+        std::shared_ptr<std::atomic<bool>> live_token;
+        try {
+            live_token = std::make_shared<std::atomic<bool>>(true);
+        } catch (...) {
             Traits::on_cold_dns_error(*m_cold_params);
             m_ready_result = std::unexpected(
                 RedisError(RedisErrorType::kInternal, "Out of memory starting async DNS"));

@@ -206,6 +206,7 @@ public:
     void swap(FileDescriptor& other) noexcept
     {
         std::swap(m_fd, other.m_fd);
+        std::swap(m_last_error, other.m_last_error);
     }
 
     /**

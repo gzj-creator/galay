@@ -1031,7 +1031,11 @@ namespace galay::http
             return kHeaderTooLarge;
         }
 
-        if (m_parseHeaderKey == "content-length") {
+        const bool is_content_length =
+            (m_headerPairs.mode() == HeaderPair::Mode::ServerSide)
+                ? (m_currentCommonHeaderIdx == CommonHeaderIndex::ContentLength)
+                : equals_ignore_case_ascii(m_parseHeaderKey, "content-length");
+        if (is_content_length) {
             auto parsed_length = detail::parse_size_t_strict(m_parseHeaderValue);
             if (!parsed_length.has_value()) {
                 return kBadRequest;
@@ -1648,7 +1652,16 @@ namespace galay::http
     bool HttpResponseHeader::is_chunked() const
     {
         if (const auto* te = m_headerPairs.get_value_ptr("transfer-encoding"); te != nullptr) {
-            return contains_comma_separated_header_value(*te, "chunked");
+            std::string_view view(*te);
+            while (!view.empty() && (view.back() == ' ' || view.back() == '\t' || view.back() == ',')) {
+                view.remove_suffix(1);
+            }
+            const size_t comma = view.rfind(',');
+            std::string_view last = (comma == std::string_view::npos) ? view : view.substr(comma + 1);
+            while (!last.empty() && (last.front() == ' ' || last.front() == '\t')) {
+                last.remove_prefix(1);
+            }
+            return equals_ignore_case_ascii(last, "chunked");
         }
         return false;
     }

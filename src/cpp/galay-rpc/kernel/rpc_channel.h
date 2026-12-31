@@ -2755,19 +2755,23 @@ private:
         }
         node->refs.fetch_add(1, std::memory_order_acq_rel);
         bool should_wake = false;
-        bool already_closed = false;
+        bool release_node = false;
         {
             CleanupSpinGuard lock(m_cleanup_lock);
             if (m_writer_closed.load(std::memory_order_acquire)) {
-                already_closed = true;
+                release_node = true;
             } else {
-                m_pending_call_cleanups.push_back(node);
-                if (!m_cleanup_wakeup_queued.exchange(true, std::memory_order_acq_rel)) {
-                    should_wake = true;
+                try {
+                    m_pending_call_cleanups.push_back(node);
+                    if (!m_cleanup_wakeup_queued.exchange(true, std::memory_order_acq_rel)) {
+                        should_wake = true;
+                    }
+                } catch (...) {
+                    release_node = true;
                 }
             }
         }
-        if (already_closed) {
+        if (release_node) {
             release_pending_node(node);
             return;
         }
@@ -2793,7 +2797,14 @@ private:
         bool should_wake = false;
         {
             CleanupSpinGuard lock(m_cleanup_lock);
-            m_pending_hb_cleanups.push_back(hb_id);
+            if (m_writer_closed.load(std::memory_order_acquire)) {
+                return;
+            }
+            try {
+                m_pending_hb_cleanups.push_back(hb_id);
+            } catch (...) {
+                return;
+            }
             if (!m_cleanup_wakeup_queued.exchange(true, std::memory_order_acq_rel)) {
                 should_wake = true;
             }

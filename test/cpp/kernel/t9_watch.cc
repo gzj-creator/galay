@@ -323,6 +323,21 @@ int main()
 
     op_thread.join();
 
+    // 验证 moved-from AsyncFileWatcher 调用 add_watch/remove_watch 安全返回错误而非空指针解引用
+    {
+        AsyncFileWatcher src;
+        AsyncFileWatcher dst(std::move(src));
+        auto add_res = src.add_watch(testFile1, FileWatchEvent::Modify);
+        auto rm_res = src.remove_watch(0);
+        g_total++;
+        if (!add_res.has_value() && !rm_res.has_value()) {
+            g_passed++;
+        } else {
+            LogError("[MovedFrom] FAILED: expected error on moved-from AsyncFileWatcher");
+            g_failed++;
+        }
+    }
+
     // 评估测试结果
     evaluate_results();
 

@@ -566,9 +566,13 @@ template <typename T>
 class WhenAnyAwaitable
 {
 public:
-    explicit WhenAnyAwaitable(std::vector<Task<T>>&& tasks)
-        : m_state(::galay::utils::make_raw_nothrow<WhenAnySharedState<T>>(std::move(tasks)))
+    explicit WhenAnyAwaitable(std::vector<Task<T>>&& tasks) noexcept
     {
+        try {
+            m_state = new WhenAnySharedState<T>(std::move(tasks));
+        } catch (...) {
+            m_state = nullptr;
+        }
     }
 
     ~WhenAnyAwaitable()

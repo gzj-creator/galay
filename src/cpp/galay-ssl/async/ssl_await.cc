@@ -107,7 +107,10 @@ void SslOperationDriver::release_read_buffer(bool completed_cleanly) noexcept
         return;
     }
     if (!completed_cleanly && m_read_in_flight && m_socket != nullptr) {
-        m_socket->m_retired_read_buffer = std::move(m_read_scratch);
+        m_socket->m_engine.mark_read_corrupted();
+        if (!m_socket->m_retired_read_buffer) {
+            m_socket->m_retired_read_buffer = std::move(m_read_scratch);
+        }
     } else {
         t_cipher_read_pool.release(std::move(m_read_scratch));
     }
@@ -276,7 +279,8 @@ void SslOperationDriver::start_recv(char* buffer, size_t length)
     m_recv.plain_buffer = buffer;
     m_recv.plain_length = length;
 
-    if (m_socket == nullptr || !m_socket->is_valid() || !m_socket->m_engineInitialized) {
+    if (m_socket == nullptr || !m_socket->is_valid() || !m_socket->m_engineInitialized ||
+        m_socket->m_engine.is_read_corrupted()) {
         set_recv_failure(SslError(SslErrorCode::kReadFailed));
         return;
     }
@@ -323,6 +327,9 @@ void SslOperationDriver::start_shutdown()
 
 bool SslOperationDriver::prepare_read_buffer()
 {
+    if (m_socket == nullptr || m_socket->m_engine.is_read_corrupted()) {
+        return false;
+    }
 #ifndef USE_IOURING
     m_recv_context.m_buffer = t_ready_cipher_read_scratch;
     m_recv_context.m_length = kCipherBufSize;
@@ -334,9 +341,6 @@ bool SslOperationDriver::prepare_read_buffer()
         if (!m_read_scratch) {
             return false;
         }
-    }
-    if (m_socket != nullptr) {
-        m_socket->m_retired_read_buffer.reset();
     }
     m_recv_context.m_buffer = m_read_scratch.get();
     m_recv_context.m_length = kCipherBufSize;

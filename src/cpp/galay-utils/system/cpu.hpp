@@ -255,7 +255,7 @@ public:
     {
         if (this != &other) {
             if (const auto res = restore(); !res) {
-                // Best-effort RAII move-assignment rollback; explicit callers inspect restore().
+                release_claimed_on_destroy();
             }
             m_owner = other.m_owner;
             m_bound_cpus = std::move(other.m_bound_cpus);
@@ -271,7 +271,7 @@ public:
     ~CpuAffinityGuard()
     {
         if (const auto res = restore(); !res) {
-            // Best-effort RAII destructor rollback; explicit callers inspect restore().
+            release_claimed_on_destroy();
         }
     }
 
@@ -285,9 +285,13 @@ public:
     [[nodiscard]] std::expected<void, std::error_code> restore() noexcept;
 
     /**
-     * @brief 取消析构时的亲和性自动回滚（注意：若持有独占核认领仍需显式释放，故仅释放回滚责任）。
+     * @brief 取消析构时的亲和性自动回滚与独占核自动归还（调用方接管后续释放责任）。
      */
-    void dismiss_restore() noexcept { m_active = false; }
+    void dismiss_restore() noexcept
+    {
+        m_active = false;
+        m_claimed_cpu.reset();
+    }
 
 private:
     friend class CPU;
@@ -301,6 +305,8 @@ private:
           m_active(true),
           m_previous(std::move(previous)) {}
 #endif
+
+    void release_claimed_on_destroy() noexcept;
 
     std::thread::id m_owner{};
     std::vector<unsigned> m_bound_cpus{};
@@ -610,6 +616,15 @@ public:
 #endif
     }
 };
+
+inline void CpuAffinityGuard::release_claimed_on_destroy() noexcept
+{
+    if (const auto claimed = std::exchange(m_claimed_cpu, std::nullopt)) {
+        CPU::release_claim(*claimed);
+    }
+    m_bound_cpus.clear();
+    m_active = false;
+}
 
 inline std::expected<void, std::error_code> CpuAffinityGuard::restore() noexcept
 {

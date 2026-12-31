@@ -91,7 +91,7 @@ AsyncFileWatcher::AsyncFileWatcher()
 AsyncFileWatcher::~AsyncFileWatcher()
 {
 #if defined(USE_IOURING) || defined(USE_EPOLL)
-    if (m_controller->m_handle.fd >= 0) {
+    if (m_controller && m_controller->m_handle.fd >= 0) {
         for (const auto& [wd, path] : m_watches) {
             (void)inotify_rm_watch(m_controller->m_handle.fd, wd);
         }
@@ -100,7 +100,10 @@ AsyncFileWatcher::~AsyncFileWatcher()
 #else
     if (m_controller) {
         m_controller->m_vnode_watch = nullptr;
-        m_controller->release_registration_owner_slot();
+        if (m_vnode_state.armed_scheduler == nullptr ||
+            detail::current_scheduler() == m_vnode_state.armed_scheduler) {
+            m_controller->release_registration_owner_slot();
+        }
         m_controller->m_handle = GHandle::invalid();
     }
     m_vnode_state = KqueueVnodeWatchState{};
@@ -126,12 +129,9 @@ AsyncFileWatcher::AsyncFileWatcher(AsyncFileWatcher&& other) noexcept
 #endif
 {
     other.m_watch_fd = -1;
-    // FIX: 创建新的 controller 给 moved-from 对象
-    other.m_controller = std::make_unique<IOController>(GHandle::invalid());
 #ifdef USE_KQUEUE
     other.m_vnode_state = KqueueVnodeWatchState{};
     sync_vnode_controller();
-    other.sync_vnode_controller();
 #endif
 }
 
@@ -145,7 +145,7 @@ AsyncFileWatcher& AsyncFileWatcher::operator=(AsyncFileWatcher&& other) noexcept
     if (this != &other) {
         // 清理当前资源
 #if defined(USE_IOURING) || defined(USE_EPOLL)
-        if (m_controller->m_handle.fd >= 0) {
+        if (m_controller && m_controller->m_handle.fd >= 0) {
             for (const auto& [wd, path] : m_watches) {
                 (void)inotify_rm_watch(m_controller->m_handle.fd, wd);
             }
@@ -154,7 +154,10 @@ AsyncFileWatcher& AsyncFileWatcher::operator=(AsyncFileWatcher&& other) noexcept
 #else
         if (m_controller) {
             m_controller->m_vnode_watch = nullptr;
-            m_controller->release_registration_owner_slot();
+            if (m_vnode_state.armed_scheduler == nullptr ||
+                detail::current_scheduler() == m_vnode_state.armed_scheduler) {
+                m_controller->release_registration_owner_slot();
+            }
             m_controller->m_handle = GHandle::invalid();
         }
         m_vnode_state = KqueueVnodeWatchState{};
@@ -169,14 +172,11 @@ AsyncFileWatcher& AsyncFileWatcher::operator=(AsyncFileWatcher&& other) noexcept
         m_watches = std::move(other.m_watches);
         m_watch_fd = other.m_watch_fd;
         other.m_watch_fd = -1;
-        // FIX: 创建新的 controller 给 moved-from 对象
-        other.m_controller = std::make_unique<IOController>(GHandle::invalid());
 #ifdef USE_KQUEUE
         m_watch_events = std::move(other.m_watch_events);
         m_vnode_state = std::move(other.m_vnode_state);
         other.m_vnode_state = KqueueVnodeWatchState{};
         sync_vnode_controller();
-        other.sync_vnode_controller();
 #endif
     }
     return *this;
@@ -194,6 +194,9 @@ AsyncFileWatcher& AsyncFileWatcher::operator=(AsyncFileWatcher&& other) noexcept
  */
 std::expected<int, IOError> AsyncFileWatcher::add_watch(const std::string& path, FileWatchEvent events)
 {
+    if (!m_controller) {
+        return std::unexpected(IOError(kOpenFailed, EBADF));
+    }
 #if defined(USE_IOURING) || defined(USE_EPOLL)
     if (m_controller->m_handle.fd < 0) {
         return std::unexpected(IOError(kOpenFailed, EBADF));
@@ -239,6 +242,9 @@ std::expected<int, IOError> AsyncFileWatcher::add_watch(const std::string& path,
  */
 std::expected<void, IOError> AsyncFileWatcher::remove_watch(int wd)
 {
+    if (!m_controller) {
+        return std::unexpected(IOError(kOpenFailed, EBADF));
+    }
 #if defined(USE_IOURING) || defined(USE_EPOLL)
     if (m_controller->m_handle.fd < 0) {
         return std::unexpected(IOError(kOpenFailed, EBADF));

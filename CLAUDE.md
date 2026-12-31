@@ -27,12 +27,20 @@
 - 清理由本次修改产生的未使用代码；每一行改动都应能追溯到需求。
 - 修复缺陷先写能复现问题的测试；新增行为写对应测试；重构前后测试必须通过。
 
-## 5. 显式错误与结果处理
+## 5. 异常与显式错误处理（Runtime No-Exception & Startup Fail-Fast）
 
-- 不用异常隐藏或控制可恢复错误。C++ 生产代码不得新增 `throw`、`try`、`catch`；可恢复错误用 `std::expected` 显式返回。
-- 调用系统或第三方接口时，立即转换 errno、系统错误或 typed error，保留失败原因。
-- 所有非 `void` 返回值必须使用、检查或显式向上传播；清理和回滚返回值同样必须处理。
-- 仅在接口明确允许时才能忽略返回值，并用简短注释说明原因。
+1. **运行期与用户接口严禁异常（Zero Runtime Exceptions）**：
+   - **运行期路径**（包括 Reactor / 协程调度与通道数据面、网络/协议/数据库 I/O 路径、后台线程池与定时器、连接及服务控制面运行期操作）**严禁抛出或逃逸任何 C++ 异常**；库内不编写业务 `throw`，所有可恢复/预期错误统一通过 `std::expected` 显式传播。
+   - **暴露给用户的公开接口绝不抛异常**：对外公开 API 必须标记 `noexcept` 且确保无异常逃逸到用户侧（协程接口通过 `promise_type::get_return_object_on_allocation_failure()` 与 `unhandled_exception() noexcept` 兜底帧分配失败与未捕获异常；普通公开接口在边界直接使用干净的 `try / catch` 拦截内部异常，无需 `#if defined(__cpp_exceptions)` 宏包裹）。
+   - **内部实现正常使用标准库，边界消化异常**：内部非热路径允许正常使用 `std::vector`、`std::string`、`std::unordered_map`、`std::make_shared`、`std::thread` / `std::jthread` 等标准库设施（**无需重复造自定义 `NoThrow*` / `Nothrow*` 容器、智能指针或函数封装轮子**），但在模块/公开 API 边界内部必须通过 `try / catch` 将 `std::bad_alloc`、`std::system_error`、`std::length_error` 等转换为对应的 `std::expected` 错误码。
+   - **热路径零分配**：Reactor 事件分发、协程唤醒/切换稳态路径、Channel / RingBuffer 稳态收发、DPDK 数据面报文收发等热路径严禁动态堆内存分配。
+2. **启动前阶段允许抛出/终止以 Fail-Fast（Startup Fail-Fast Judgment）**：
+   - 切忌不区分阶段地机械套用规则，需结合调用时机自主判断：**在进入正式运行期之前的启动准备阶段**（如 CLI / 示例 / 测试 / Benchmark 的命令行参数解析、环境与配置校验、Worker 启动期 `fork` / 信号 / CPU 绑核、一次性启动自检等），**允许直接抛出异常或立即终止以 Fail-Fast**，无需为了传递启动期致命错误而强行将启动辅助函数层层改造成错误码返回链路。
+   - 一旦初始化完成、进入运行期循环或处于 Galay 对外公开库接口内，则严格执行运行期零异常铁律。
+3. **显式错误转换与返回值处理**：
+   - 调用系统或第三方接口时，立即转换 `errno`、系统错误或 typed error，保留失败原因。
+   - 所有非 `void` 返回值必须使用、检查或显式向上传播；清理和回滚返回值同样必须处理。
+   - 仅在接口明确允许时才能忽略返回值，并用简短注释说明原因。
 
 ## 6. 协程生命周期与并发阻塞操作
 

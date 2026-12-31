@@ -175,10 +175,11 @@ public:
             return false;
         }
 
-        auto state = std::shared_ptr<detail::DnsAsyncState>(
-            new (std::nothrow) detail::DnsAsyncState{});
-        if (!state) {
-            m_result = std::unexpected(IOError(kOutOfMemory, 0));
+        std::shared_ptr<detail::DnsAsyncState> state;
+        try {
+            state = std::make_shared<detail::DnsAsyncState>();
+        } catch (...) {
+            m_result = std::unexpected(IOError(kOutOfMemory, ENOMEM));
             m_resolved = true;
             return false;
         }

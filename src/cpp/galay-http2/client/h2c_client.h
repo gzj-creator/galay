@@ -672,6 +672,8 @@ inline Http2Stream::ptr H2cClient::post(const std::string& path,
         return nullptr;
     }
     if (has_body && !stream->try_send_data(body, true)) {
+        stream->send_rst_stream(Http2ErrorCode::kInternalError);
+        stream->close_frame_queue();
         m_conn->remove_stream(stream->stream_id());
         return nullptr;
     }

@@ -179,7 +179,20 @@ public:
             return make_open_result<Result>();
         }
 
+        struct ProbeGuard {
+            BasicCircuitBreaker* self;
+            uint16_t epoch;
+            bool is_probe;
+            bool committed = false;
+            ~ProbeGuard() noexcept {
+                if (!committed) {
+                    self->record_failure(true, is_probe, epoch);
+                }
+            }
+        } guard{this, epoch, is_probe, false};
+
         auto result = std::invoke(std::forward<F>(f));
+        guard.committed = true;
         if (result.has_value()) {
             record_success(true, is_probe, epoch);
         } else {
@@ -200,7 +213,20 @@ public:
             return std::invoke(std::forward<Fallback>(fallback));
         }
 
+        struct ProbeGuard {
+            BasicCircuitBreaker* self;
+            uint16_t epoch;
+            bool is_probe;
+            bool committed = false;
+            ~ProbeGuard() noexcept {
+                if (!committed) {
+                    self->record_failure(true, is_probe, epoch);
+                }
+            }
+        } guard{this, epoch, is_probe, false};
+
         auto result = std::invoke(std::forward<F>(f));
+        guard.committed = true;
         if (result.has_value()) {
             record_success(true, is_probe, epoch);
             return result;
@@ -214,7 +240,7 @@ public:
      * @brief 获取当前熔断器状态
      * @return 当前状态枚举值
      */
-    CircuitState state() const {
+    CircuitState state() const noexcept {
         return unpack_state(m_packed.load(std::memory_order_acquire));
     }
 
@@ -222,7 +248,7 @@ public:
      * @brief 获取当前状态的可读字符串
      * @return 状态字符串（"CLOSED"、"OPEN"、"HALF_OPEN"）
      */
-    const char* state_string() const {
+    const char* state_string() const noexcept {
         switch (state()) {
             case CircuitState::Closed: return "CLOSED";
             case CircuitState::Open: return "OPEN";
@@ -235,7 +261,7 @@ public:
      * @brief 获取失败计数
      * @return 当前失败次数
      */
-    size_t failure_count() const {
+    size_t failure_count() const noexcept {
         const uint64_t word = m_packed.load(std::memory_order_acquire);
         return unpack_state(word) == CircuitState::Closed ? unpack_count(word) : 0;
     }

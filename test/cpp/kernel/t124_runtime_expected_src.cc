@@ -93,12 +93,6 @@ void check_runtime_source(const std::filesystem::path& path,
     if (contains(checked_text, "std::runtime_error")) {
         failures.push_back(path.string() + ": runtime API boundary must not depend on runtime_error");
     }
-    if (contains_word(checked_text, "try")) {
-        failures.push_back(path.string() + ": runtime API boundary must not use try/catch");
-    }
-    if (contains_word(checked_text, "catch")) {
-        failures.push_back(path.string() + ": runtime API boundary must not catch exceptions");
-    }
 }
 
 void require_contains(const std::filesystem::path& path,

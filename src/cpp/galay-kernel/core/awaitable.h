@@ -621,6 +621,7 @@ struct AcceptIOContext: public IOContextBase {
 
     Host* m_host;  ///< 输出客户端地址；允许为 nullptr
     std::expected<GHandle, IOError> m_result;  ///< 接受连接的结果句柄
+    bool m_consumed = false;  ///< 结果是否已被 await_resume() 接管
 };
 
 /**
@@ -708,6 +709,49 @@ struct AcceptAwaitable: public AcceptIOContext, public TimeoutSupport<AcceptAwai
 
     AcceptAwaitable(IOController* controller, Host* host)
         : AcceptIOContext(host), m_controller(controller) {}
+
+    AcceptAwaitable(const AcceptAwaitable&) = delete;
+    AcceptAwaitable& operator=(const AcceptAwaitable&) = delete;
+
+    AcceptAwaitable(AcceptAwaitable&& other) noexcept
+        : AcceptIOContext(other.m_host)
+        , TimeoutSupport<AcceptAwaitable>(std::move(other))
+        , m_controller(std::exchange(other.m_controller, nullptr))
+        , m_waker(std::move(other.m_waker))
+    {
+        m_result = std::move(other.m_result);
+        m_consumed = std::exchange(other.m_consumed, true);
+        other.m_result = GHandle::invalid();
+    }
+
+    AcceptAwaitable& operator=(AcceptAwaitable&& other) noexcept {
+        if (this != &other) {
+            if (m_controller != nullptr && m_controller->m_awaitable[IOController::READ] == this) {
+                m_controller->remove_awaitable(ACCEPT);
+            }
+            if (!m_consumed && m_result.has_value() && m_result->fd >= 0) {
+                (void)galay_close(m_result->fd);
+            }
+            TimeoutSupport<AcceptAwaitable>::operator=(std::move(other));
+            m_host = other.m_host;
+            m_result = std::move(other.m_result);
+            m_consumed = std::exchange(other.m_consumed, true);
+            other.m_result = GHandle::invalid();
+            m_controller = std::exchange(other.m_controller, nullptr);
+            m_waker = std::move(other.m_waker);
+        }
+        return *this;
+    }
+
+    ~AcceptAwaitable() noexcept {
+        if (m_controller != nullptr && m_controller->m_awaitable[IOController::READ] == this) {
+            m_controller->remove_awaitable(ACCEPT);
+        }
+        if (!m_consumed && m_result.has_value() && m_result->fd >= 0) {
+            (void)galay_close(m_result->fd);
+            m_result = GHandle::invalid();
+        }
+    }
 
     bool await_ready() { return false; }
     template <typename Promise>
@@ -2484,20 +2528,28 @@ public:
         const ActiveKind active_kind = m_active_kind;
         clear_active_task();
 
-        switch (active_kind) {
-        case ActiveKind::kRead:
-        case ActiveKind::kReadv:
-            m_machine.on_read(std::unexpected(timeout_error));
-            break;
-        case ActiveKind::kWrite:
-        case ActiveKind::kWritev:
-            m_machine.on_write(std::unexpected(timeout_error));
-            break;
-        case ActiveKind::kConnect:
-            deliver_connect(std::unexpected(timeout_error));
-            break;
-        case ActiveKind::kNone:
-            break;
+        try {
+            switch (active_kind) {
+            case ActiveKind::kRead:
+            case ActiveKind::kReadv:
+                m_machine.on_read(std::unexpected(timeout_error));
+                break;
+            case ActiveKind::kWrite:
+            case ActiveKind::kWritev:
+                m_machine.on_write(std::unexpected(timeout_error));
+                break;
+            case ActiveKind::kConnect:
+                deliver_connect(std::unexpected(timeout_error));
+                break;
+            case ActiveKind::kNone:
+                break;
+            }
+        } catch (const std::bad_alloc&) {
+            m_error = IOError(kOutOfMemory, ENOMEM);
+            return;
+        } catch (...) {
+            m_error = timeout_error;
+            return;
         }
 
         (void)pump();
@@ -2676,61 +2728,71 @@ public:
     }
 
     SequenceProgress on_active_event(GHandle handle) override {
-        if (!m_has_active_task) {
-            return prepare_for_submit(handle);
-        }
-        if (m_active_kind == ActiveKind::kRead) {
-            auto* ctx = std::get_if<RecvIOContext>(&m_io_context);
-            if (!ctx || !ctx->handle_complete(handle)) {
-                return ctx ? SequenceProgress::kNeedWait : SequenceProgress::kCompleted;
+        try {
+            if (!m_has_active_task) {
+                return prepare_for_submit(handle);
             }
-            auto io_result = std::move(ctx->m_result);
-            clear_active_task();
-            m_machine.on_read(std::move(io_result));
-            return prepare_for_submit(handle);
-        }
-        if (m_active_kind == ActiveKind::kReadv) {
-            auto* ctx = std::get_if<ReadvIOContext>(&m_io_context);
-            if (!ctx || !ctx->handle_complete(handle)) {
-                return ctx ? SequenceProgress::kNeedWait : SequenceProgress::kCompleted;
+            if (m_active_kind == ActiveKind::kRead) {
+                auto* ctx = std::get_if<RecvIOContext>(&m_io_context);
+                if (!ctx || !ctx->handle_complete(handle)) {
+                    return ctx ? SequenceProgress::kNeedWait : SequenceProgress::kCompleted;
+                }
+                auto io_result = std::move(ctx->m_result);
+                clear_active_task();
+                m_machine.on_read(std::move(io_result));
+                return prepare_for_submit(handle);
             }
-            auto io_result = std::move(ctx->m_result);
-            clear_active_task();
-            m_machine.on_read(std::move(io_result));
-            return prepare_for_submit(handle);
-        }
-        if (m_active_kind == ActiveKind::kWrite) {
-            auto* ctx = std::get_if<SendIOContext>(&m_io_context);
-            if (!ctx || !ctx->handle_complete(handle)) {
-                return ctx ? SequenceProgress::kNeedWait : SequenceProgress::kCompleted;
+            if (m_active_kind == ActiveKind::kReadv) {
+                auto* ctx = std::get_if<ReadvIOContext>(&m_io_context);
+                if (!ctx || !ctx->handle_complete(handle)) {
+                    return ctx ? SequenceProgress::kNeedWait : SequenceProgress::kCompleted;
+                }
+                auto io_result = std::move(ctx->m_result);
+                clear_active_task();
+                m_machine.on_read(std::move(io_result));
+                return prepare_for_submit(handle);
             }
-            auto io_result = std::move(ctx->m_result);
-            clear_active_task();
-            m_machine.on_write(std::move(io_result));
-            return prepare_for_submit(handle);
-        }
-        if (m_active_kind == ActiveKind::kWritev) {
-            auto* ctx = std::get_if<WritevIOContext>(&m_io_context);
-            if (!ctx || !ctx->handle_complete(handle)) {
-                return ctx ? SequenceProgress::kNeedWait : SequenceProgress::kCompleted;
+            if (m_active_kind == ActiveKind::kWrite) {
+                auto* ctx = std::get_if<SendIOContext>(&m_io_context);
+                if (!ctx || !ctx->handle_complete(handle)) {
+                    return ctx ? SequenceProgress::kNeedWait : SequenceProgress::kCompleted;
+                }
+                auto io_result = std::move(ctx->m_result);
+                clear_active_task();
+                m_machine.on_write(std::move(io_result));
+                return prepare_for_submit(handle);
             }
-            auto io_result = std::move(ctx->m_result);
-            clear_active_task();
-            m_machine.on_write(std::move(io_result));
-            return prepare_for_submit(handle);
-        }
-        if (m_active_kind == ActiveKind::kConnect) {
-            auto* ctx = std::get_if<ConnectIOContext>(&m_io_context);
-            if (!ctx || !ctx->handle_complete(handle)) {
-                return ctx ? SequenceProgress::kNeedWait : SequenceProgress::kCompleted;
+            if (m_active_kind == ActiveKind::kWritev) {
+                auto* ctx = std::get_if<WritevIOContext>(&m_io_context);
+                if (!ctx || !ctx->handle_complete(handle)) {
+                    return ctx ? SequenceProgress::kNeedWait : SequenceProgress::kCompleted;
+                }
+                auto io_result = std::move(ctx->m_result);
+                clear_active_task();
+                m_machine.on_write(std::move(io_result));
+                return prepare_for_submit(handle);
             }
-            auto io_result = std::move(ctx->m_result);
+            if (m_active_kind == ActiveKind::kConnect) {
+                auto* ctx = std::get_if<ConnectIOContext>(&m_io_context);
+                if (!ctx || !ctx->handle_complete(handle)) {
+                    return ctx ? SequenceProgress::kNeedWait : SequenceProgress::kCompleted;
+                }
+                auto io_result = std::move(ctx->m_result);
+                clear_active_task();
+                deliver_connect(std::move(io_result));
+                return prepare_for_submit(handle);
+            }
+            m_error = IOError(kParamInvalid, 0);
+            return SequenceProgress::kCompleted;
+        } catch (const std::bad_alloc&) {
             clear_active_task();
-            deliver_connect(std::move(io_result));
-            return prepare_for_submit(handle);
+            m_error = IOError(kOutOfMemory, ENOMEM);
+            return SequenceProgress::kCompleted;
+        } catch (...) {
+            clear_active_task();
+            m_error = IOError(kNotReady, 0);
+            return SequenceProgress::kCompleted;
         }
-        m_error = IOError(kParamInvalid, 0);
-        return SequenceProgress::kCompleted;
     }
 #endif
 
@@ -2875,6 +2937,20 @@ private:
     }
 
     SequenceProgress pump() {
+        try {
+            return pump_impl();
+        } catch (const std::bad_alloc&) {
+            clear_active_task();
+            m_error = IOError(kOutOfMemory, ENOMEM);
+            return SequenceProgress::kCompleted;
+        } catch (...) {
+            clear_active_task();
+            m_error = IOError(kNotReady, 0);
+            return SequenceProgress::kCompleted;
+        }
+    }
+
+    SequenceProgress pump_impl() {
         for (size_t i = 0; i < kInlineTransitionCap; ++i) {
             if (m_result_set || m_error.has_value()) {
                 return SequenceProgress::kCompleted;

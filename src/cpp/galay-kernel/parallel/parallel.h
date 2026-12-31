@@ -28,6 +28,7 @@
 #include <string_view>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 namespace galay::kernel
 {
@@ -105,91 +106,6 @@ private:
 
 namespace detail
 {
-
-/**
- * @brief 元素类型固定、可增长且增长过程不会抛异常的存储。
- * @details 图中只存储指针和节点 ID，因此使用可平凡复制的缓冲区即可。
- *          容量不足时由 `push_back` 报告失败，不让错误逃逸出返回
- *          `expected` 的图 API。
- */
-template <typename T>
-class NoThrowVector
-{
-    static_assert(std::is_trivially_copyable_v<T>);
-
-public:
-    NoThrowVector() noexcept = default;
-    NoThrowVector(const NoThrowVector&) = delete;
-    NoThrowVector& operator=(const NoThrowVector&) = delete;
-
-    NoThrowVector(NoThrowVector&& other) noexcept
-        : m_data(std::move(other.m_data)),
-          m_size(other.m_size),
-          m_capacity(other.m_capacity)
-    {
-        other.m_size = 0;
-        other.m_capacity = 0;
-    }
-
-    NoThrowVector& operator=(NoThrowVector&& other) noexcept
-    {
-        if (this != &other) {
-            m_data = std::move(other.m_data);
-            m_size = other.m_size;
-            m_capacity = other.m_capacity;
-            other.m_size = 0;
-            other.m_capacity = 0;
-        }
-        return *this;
-    }
-
-    bool push_back(const T& value) noexcept
-    {
-        if (m_size == m_capacity && !grow()) {
-            return false;
-        }
-        m_data[m_size++] = value;
-        return true;
-    }
-
-    std::size_t size() const noexcept { return m_size; }
-    bool empty() const noexcept { return m_size == 0; }
-
-    T& operator[](std::size_t index) noexcept { return m_data[index]; }
-    const T& operator[](std::size_t index) const noexcept { return m_data[index]; }
-
-    T* begin() noexcept { return m_data ? m_data.get() : nullptr; }
-    T* end() noexcept { return m_data ? m_data.get() + m_size : nullptr; }
-    const T* begin() const noexcept { return m_data ? m_data.get() : nullptr; }
-    const T* end() const noexcept { return m_data ? m_data.get() + m_size : nullptr; }
-
-private:
-    bool grow() noexcept
-    {
-        const auto max = std::numeric_limits<std::size_t>::max();
-        const auto next_capacity = m_capacity == 0
-            ? std::size_t{4}
-            : (m_capacity > max / 2 ? max : m_capacity * 2);
-        if (next_capacity <= m_capacity || next_capacity > max / sizeof(T)) {
-            return false;
-        }
-
-        std::unique_ptr<T[]> next(new (std::nothrow) T[next_capacity]);
-        if (!next) {
-            return false;
-        }
-        if (m_size != 0) {
-            std::copy_n(m_data.get(), m_size, next.get());
-        }
-        m_data = std::move(next);
-        m_capacity = next_capacity;
-        return true;
-    }
-
-    std::unique_ptr<T[]> m_data;
-    std::size_t m_size = 0;
-    std::size_t m_capacity = 0;
-};
 
 class ParallelState;
 class ParallelAwaitable;
@@ -306,7 +222,7 @@ public:
             };
             return result;
         } else {
-            auto* model = ::galay::utils::make_raw_nothrow<Model>(Fn(std::forward<F>(function)));
+            auto* model = new (std::nothrow) Model(Fn(std::forward<F>(function)));
             if (model == nullptr) {
                 return {};
             }
@@ -388,8 +304,8 @@ class ParallelGraph
 public:
     static constexpr ParallelNodeId kInvalidNode = ParallelError::kNoNode;
 
-    ParallelGraph() = default;
-    ~ParallelGraph() { clear(); }
+    ParallelGraph() noexcept = default;
+    ~ParallelGraph() = default;
     ParallelGraph(const ParallelGraph&) = delete;
     ParallelGraph& operator=(const ParallelGraph&) = delete;
     ParallelGraph(ParallelGraph&& other) noexcept
@@ -402,7 +318,6 @@ public:
     ParallelGraph& operator=(ParallelGraph&& other) noexcept
     {
         if (this != &other) {
-            clear();
             m_nodes = std::move(other.m_nodes);
             m_sealed = other.m_sealed;
             other.m_sealed = false;
@@ -419,13 +334,13 @@ public:
             return std::unexpected(ParallelError(ParallelErrorCode::kAllocationFailed));
         }
 
-        const auto id = m_nodes.size();
-        auto* node = new (std::nothrow) Node(std::move(work));
-        if (node == nullptr || !m_nodes.push_back(node)) {
-            delete node;
+        try {
+            const auto id = m_nodes.size();
+            m_nodes.push_back(std::make_unique<Node>(std::move(work)));
+            return id;
+        } catch (...) {
             return std::unexpected(ParallelError(ParallelErrorCode::kAllocationFailed));
         }
-        return id;
     }
 
     template <typename F>
@@ -449,7 +364,9 @@ public:
             return std::unexpected(ParallelError(ParallelErrorCode::kDuplicateDependency));
         }
 
-        if (!successors.push_back(successor)) {
+        try {
+            successors.push_back(successor);
+        } catch (...) {
             return std::unexpected(ParallelError(ParallelErrorCode::kAllocationFailed));
         }
         ++m_nodes[successor]->predecessor_count;
@@ -476,7 +393,7 @@ private:
         }
 
         ParallelWork work;
-        detail::NoThrowVector<ParallelNodeId> successors;
+        std::vector<ParallelNodeId> successors;
         std::size_t predecessor_count = 0;
         std::atomic<std::size_t> pending_predecessors{0};
         std::atomic<NodeState> state{NodeState::kPending};
@@ -515,7 +432,8 @@ private:
             ready_tail = node;
         };
 
-        for (auto* node : m_nodes) {
+        for (auto& node_ptr : m_nodes) {
+            auto* node = node_ptr.get();
             node->pending_predecessors.store(node->predecessor_count,
                                              std::memory_order_relaxed);
             node->state.store(NodeState::kPending, std::memory_order_relaxed);
@@ -537,7 +455,7 @@ private:
             node->state.store(NodeState::kSucceeded, std::memory_order_relaxed);
             ++visited;
             for (const auto successor : node->successors) {
-                auto* next = m_nodes[successor];
+                auto* next = m_nodes[successor].get();
                 if (next->pending_predecessors.fetch_sub(
                         1, std::memory_order_relaxed) == 1) {
                     enqueue_ready(next);
@@ -546,7 +464,8 @@ private:
         }
 
         // 临时字段不属于图的公开状态。在返回环错误或封存图之前先将其重置。
-        for (auto* node : m_nodes) {
+        for (auto& node_ptr : m_nodes) {
+            auto* node = node_ptr.get();
             node->state.store(NodeState::kPending, std::memory_order_relaxed);
             node->pending_predecessors.store(0, std::memory_order_relaxed);
             node->validation_next = nullptr;
@@ -558,14 +477,7 @@ private:
         return {};
     }
 
-    void clear() noexcept
-    {
-        for (auto* node : m_nodes) {
-            delete node;
-        }
-    }
-
-    detail::NoThrowVector<Node*> m_nodes;
+    std::vector<std::unique_ptr<Node>> m_nodes;
     bool m_sealed = false;
 };
 
@@ -586,7 +498,7 @@ public:
           m_remaining(m_graph.size() + 1)
     {
         m_graph.m_sealed = true;
-        for (auto* node : m_graph.m_nodes) {
+        for (auto& node : m_graph.m_nodes) {
             node->pending_predecessors.store(node->predecessor_count,
                                              std::memory_order_relaxed);
         }

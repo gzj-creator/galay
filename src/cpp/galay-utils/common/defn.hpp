@@ -49,22 +49,6 @@ using Func = std::function<T>;
 using String = std::string;
 using StringView = std::string_view;
 
-inline void* allocate_nothrow_storage(std::size_t size, std::size_t alignment) noexcept {
-    if (alignment > __STDCPP_DEFAULT_NEW_ALIGNMENT__) {
-        return ::operator new(size, std::align_val_t{alignment}, std::nothrow);
-    }
-    return ::operator new(size, std::nothrow);
-}
-
-template<typename T, typename... Args>
-[[nodiscard]] T* make_raw_nothrow(Args&&... args) noexcept(std::is_nothrow_constructible_v<T, Args...>) {
-    void* storage = allocate_nothrow_storage(sizeof(T), alignof(T));
-    if (storage == nullptr) {
-        return nullptr;
-    }
-    return std::construct_at(static_cast<T*>(storage), std::forward<Args>(args)...);
-}
-
 } // namespace galay::utils
 
 #endif // GALAY_UTILS_DEFN_HPP

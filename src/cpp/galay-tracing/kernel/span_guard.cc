@@ -143,10 +143,13 @@ void SpanGuard::restore() noexcept {
     if (m_savedToken.engaged) {
         detail::pop_context_state(m_savedToken);
     } else {
-        detail::set_current_context_state(detail::CurrentContextState{
-            .tracestate = std::move(m_previousTracestate),
-            .spanContext = std::move(m_previousContext),
-        });
+        try {
+            detail::set_current_context_state(detail::CurrentContextState{
+                .tracestate = std::move(m_previousTracestate),
+                .spanContext = std::move(m_previousContext),
+            });
+        } catch (...) {
+        }
     }
     m_active = false;
 }

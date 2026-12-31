@@ -174,7 +174,7 @@ inline bool tag_invalidates_prepared_cache(std::string_view tag) noexcept
         }
         return text.size() == prefix.size() || text[prefix.size()] == ' ';
     };
-    return starts_ci(tag, "DEALLOCATE") || starts_ci(tag, "DISCARD");
+    return starts_ci(tag, "DEALLOCATE") || starts_ci(tag, "DISCARD") || starts_ci(tag, "PREPARE");
 }
 
 #if defined(GALAY_SSL_FEATURE_ENABLED)

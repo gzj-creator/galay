@@ -87,8 +87,12 @@ public:
         return connect_common(
             std::move(url),
             false,
-            [](galay::kernel::IPType ip_type) {
-                return ::galay::utils::make_raw_nothrow<SocketType>(ip_type);
+            [](galay::kernel::IPType ip_type) -> SocketType* {
+                try {
+                    return new SocketType(ip_type);
+                } catch (...) {
+                    return nullptr;
+                }
             });
     }
 

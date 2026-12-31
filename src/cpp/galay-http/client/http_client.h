@@ -366,7 +366,11 @@ protected:
     virtual std::unique_ptr<SocketType> create_socket(IPType ip_type)
     {
         if constexpr (std::is_constructible_v<SocketType, IPType>) {
-            return std::unique_ptr<SocketType>(::galay::utils::make_raw_nothrow<SocketType>(ip_type));
+            try {
+                return std::make_unique<SocketType>(ip_type);
+            } catch (...) {
+                return nullptr;
+            }
         } else {
             return nullptr;
         }
@@ -519,7 +523,7 @@ struct HttpsClientConfig
     // SSL 配置
     std::string ca_path;            // CA 证书路径（可选，用于验证服务器）
     int verify_depth = 4;           // 证书链验证深度
-    bool verify_peer = false;       // 是否验证服务器证书
+    bool verify_peer = true;        // 是否验证服务器证书（默认开启）
     bool tcp_no_delay = true;       ///< 是否为底层 TCP 连接启用 TCP_NODELAY
 };
 
@@ -582,7 +586,8 @@ public:
         std::optional<std::chrono::milliseconds> connect_timeout = std::nullopt) {
         auto parsed_url = m_ssl_context_ready ? HttpUrl::parse(url) : std::nullopt;
         if (parsed_url && !parsed_url->is_secure) {
-            HTTP_LOG_WARN("[connect] [scheme]", "non-secure URL used with HttpsClient");
+            HTTP_LOG_ERROR("[connect] [scheme]", "non-secure URL rejected by HttpsClient");
+            parsed_url.reset();
         }
 
         return this->connect_common(std::move(parsed_url), connect_timeout);
@@ -609,8 +614,11 @@ public:
 
 protected:
     std::unique_ptr<galay::ssl::SslSocket> create_socket(IPType ip_type) override {
-        return std::unique_ptr<galay::ssl::SslSocket>(
-            new (std::nothrow) galay::ssl::SslSocket(&m_ssl_ctx, ip_type));
+        try {
+            return std::make_unique<galay::ssl::SslSocket>(&m_ssl_ctx, ip_type);
+        } catch (...) {
+            return nullptr;
+        }
     }
 
     std::expected<void, IOError> prepare_socket(galay::ssl::SslSocket& sock) override {

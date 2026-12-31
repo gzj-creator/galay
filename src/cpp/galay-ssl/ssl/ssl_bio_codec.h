@@ -180,6 +180,15 @@ struct SslMemoryBioSession
                 offset += written;
                 continue;
             }
+            if (res == SslIOResult::WantWrite) {
+                const size_t before = cipher.size();
+                if (auto drained = drain_wbio(cipher); !drained) {
+                    return drained;
+                }
+                if (cipher.size() > before) {
+                    continue;
+                }
+            }
             const auto err = SslError::from_open_ssl(SslErrorCode::kWriteFailed);
             (void)drain_wbio(cipher); // 错误已捕获，尽力清理残留 wbio 输出
             return std::unexpected(err);

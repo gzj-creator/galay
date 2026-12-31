@@ -78,23 +78,20 @@ private:
                 to_destroy.swap(pool);
             }
             for (T* obj : to_destroy) {
-                destroyer(obj);
+                try {
+                    destroyer(obj);
+                } catch (...) {
+                }
             }
         }
 
-        void release(T* obj) {
-            bool should_destroy = false;
-            {
-                std::lock_guard<std::mutex> lock(mutex);
-                if (maxSize == 0 || pool.size() < maxSize) {
-                    pool.push_back(obj);
-                } else {
-                    should_destroy = true;
-                }
+        bool try_release(T* obj) {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (maxSize == 0 || pool.size() < maxSize) {
+                pool.push_back(obj);
+                return true;
             }
-            if (should_destroy) {
-                destroyer(obj);
-            }
+            return false;
         }
 
         mutable std::mutex mutex;
@@ -112,10 +109,21 @@ public:
 
         void operator()(T* p) const noexcept {
             if (p != nullptr && state != nullptr) {
-                if constexpr (IsPoolable<T>) {
-                    p->reset();
+                bool recycled = false;
+                try {
+                    if constexpr (IsPoolable<T>) {
+                        p->reset();
+                    }
+                    recycled = state->try_release(p);
+                } catch (...) {
+                    recycled = false;
                 }
-                state->release(p);
+                if (!recycled) {
+                    try {
+                        state->destroyer(p);
+                    } catch (...) {
+                    }
+                }
             }
         }
     };
@@ -237,9 +245,12 @@ public:
         std::vector<T*> to_destroy;
         {
             std::lock_guard<std::mutex> lock(m_state->mutex);
-            while (m_state->pool.size() > targetSize) {
-                to_destroy.push_back(m_state->pool.back());
-                m_state->pool.pop_back();
+            if (m_state->pool.size() > targetSize) {
+                to_destroy.reserve(m_state->pool.size() - targetSize);
+                while (m_state->pool.size() > targetSize) {
+                    to_destroy.push_back(m_state->pool.back());
+                    m_state->pool.pop_back();
+                }
             }
         }
         for (T* obj : to_destroy) {
@@ -280,7 +291,10 @@ private:
             }
             cv.notify_all();
             for (T* obj : to_destroy) {
-                destroyer(obj);
+                try {
+                    destroyer(obj);
+                } catch (...) {
+                }
             }
         }
 

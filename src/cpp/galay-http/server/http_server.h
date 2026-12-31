@@ -757,7 +757,11 @@ protected:
                                 : static_cast<int>(std::min<int64_t>(
                                       write_timeout_ms, std::numeric_limits<int>::max())));
                         owned_request.populate_from_view(req_view, route_params_view);
-                        HttpConnImpl<AsyncTcpSocket> conn(std::move(socket));
+                        const size_t rem_bytes = read_pos < read_len ? (read_len - read_pos) : 0;
+                        HttpConnImpl<AsyncTcpSocket> conn(
+                            std::move(socket),
+                            RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>(
+                                std::max<size_t>(65536, rem_bytes)));
                         conn.set_connection_id(conn_id);
                         conn.set_default_writer_setting(writer_setting);
                         if (read_pos < read_len) {

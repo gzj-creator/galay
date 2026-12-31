@@ -832,13 +832,17 @@ public:
      * @return 成功时返回 RingBuffer；容量非法时返回 RingBufferError::kInvalidCapacity
      * @note 该工厂不使用异常表达可恢复的容量校验失败；mmap 资源创建失败仍按构造函数语义降级到 vector 后端。
      */
-    [[nodiscard]] static std::expected<RingBuffer, RingBufferError> create(size_t capacity)
+    [[nodiscard]] static std::expected<RingBuffer, RingBufferError> create(size_t capacity) noexcept
         requires (Capacity == std::dynamic_extent)
     {
         if (capacity == 0) {
             return std::unexpected(RingBufferError::kInvalidCapacity);
         }
-        return RingBuffer(make_impl(capacity));
+        try {
+            return RingBuffer(make_impl(capacity));
+        } catch (...) {
+            return std::unexpected(RingBufferError::kMappingFail);
+        }
     }
 
     /**
@@ -1003,8 +1007,8 @@ public:
      * @param length 请求写入字节数
      * @return 实际写入字节数
      */
-    [[nodiscard]] size_t try_write_batch(const void* data, size_t length) {
-        return detail::visit_ring_buffer_impl(m_impl, [data, length](auto& impl) {
+    [[nodiscard]] size_t try_write_batch(const void* data, size_t length) noexcept {
+        return detail::visit_ring_buffer_impl(m_impl, [data, length](auto& impl) noexcept {
             return impl.try_write_batch(data, length);
         });
     }
@@ -1014,7 +1018,7 @@ public:
      * @param bytes 调用方拥有且在调用期间有效的只读字节区间。
      * @return 实际写入字节数，范围为 [0, bytes.size()]。
      */
-    [[nodiscard]] size_t try_write_batch(std::span<const std::byte> bytes) {
+    [[nodiscard]] size_t try_write_batch(std::span<const std::byte> bytes) noexcept {
         return try_write_batch(bytes.data(), bytes.size());
     }
 
@@ -1023,7 +1027,7 @@ public:
      * @param bytes 字节视图
      * @return 实际写入字节数
      */
-    [[nodiscard]] size_t try_write_batch(std::string_view bytes) {
+    [[nodiscard]] size_t try_write_batch(std::string_view bytes) noexcept {
         return try_write_batch(bytes.data(), bytes.size());
     }
 
@@ -1033,8 +1037,8 @@ public:
      * @param length 请求读取字节数
      * @return 实际读取字节数
      */
-    [[nodiscard]] size_t try_read_batch(void* data, size_t length) {
-        return detail::visit_ring_buffer_impl(m_impl, [data, length](auto& impl) {
+    [[nodiscard]] size_t try_read_batch(void* data, size_t length) noexcept {
+        return detail::visit_ring_buffer_impl(m_impl, [data, length](auto& impl) noexcept {
             return impl.try_read_batch(data, length);
         });
     }
@@ -1044,7 +1048,7 @@ public:
      * @param output 调用方拥有且在调用期间有效的可写字节区间。
      * @return 实际读取字节数，范围为 [0, output.size()]。
      */
-    [[nodiscard]] size_t try_read_batch(std::span<std::byte> output) {
+    [[nodiscard]] size_t try_read_batch(std::span<std::byte> output) noexcept {
         return try_read_batch(output.data(), output.size());
     }
 

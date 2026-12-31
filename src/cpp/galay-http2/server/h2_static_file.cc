@@ -267,6 +267,10 @@ H2StaticFileCache::H2StaticFileCache(H2StaticFileConfig config)
     if (ec) {
         m_root = std::filesystem::absolute(m_config.root, ec);
     }
+    m_root = m_root.lexically_normal();
+    while (m_root.has_relative_path() && m_root.filename().empty()) {
+        m_root = m_root.parent_path();
+    }
 }
 
 H2StaticFileCache::~H2StaticFileCache()

@@ -19,7 +19,7 @@ namespace galay::utils
          * @param length Number of bytes to hash.
          * @return 20-byte SHA-1 digest.
          */
-        static std::array<uint8_t, 20> hash(const uint8_t* data, size_t length)
+        static std::array<uint8_t, 20> hash(const uint8_t* data, size_t length) noexcept
         {
             Context ctx;
             init(ctx);
@@ -72,8 +72,11 @@ namespace galay::utils
             ctx.buffer_size = 0;
         }
 
-        static inline void update(Context& ctx, const uint8_t* data, size_t length)
+        static inline void update(Context& ctx, const uint8_t* data, size_t length) noexcept
         {
+            if (data == nullptr || length == 0) {
+                return;
+            }
             ctx.bit_count += static_cast<uint64_t>(length) * 8U;
 
             size_t offset = 0;

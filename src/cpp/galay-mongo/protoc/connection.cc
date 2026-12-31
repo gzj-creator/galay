@@ -303,18 +303,19 @@ std::expected<void, MongoError> Connection::send(const std::string& data)
                 auto ready = wait_for_socket_ready(
                     m_socket_fd, POLLOUT, m_op_timeout_ms, MongoErrorType::kSend, "Send timeout");
                 if (!ready.has_value()) {
-                    m_connected = false;
+                    disconnect();
                     return std::unexpected(ready.error());
                 }
                 continue;
             }
-            m_connected = false;
+            const int send_errno = errno;
+            disconnect();
             return std::unexpected(MongoError(MongoErrorType::kSend,
-                                              "Send failed: " + std::string(std::strerror(errno))));
+                                              "Send failed: " + std::string(std::strerror(send_errno))));
         }
 
         if (n == 0) {
-            m_connected = false;
+            disconnect();
             return std::unexpected(MongoError(MongoErrorType::kConnectionClosed,
                                               "Connection closed during send"));
         }
@@ -356,19 +357,20 @@ std::expected<void, MongoError> Connection::ensure_data(size_t n)
                 auto ready = wait_for_socket_ready(
                     m_socket_fd, POLLIN, m_op_timeout_ms, MongoErrorType::kRecv, "Recv timeout");
                 if (!ready.has_value()) {
-                    m_connected = false;
+                    disconnect();
                     return std::unexpected(ready.error());
                 }
                 continue;
             }
 
-            m_connected = false;
+            const int recv_errno = errno;
+            disconnect();
             return std::unexpected(MongoError(MongoErrorType::kRecv,
-                                              "Recv failed: " + std::string(std::strerror(errno))));
+                                              "Recv failed: " + std::string(std::strerror(recv_errno))));
         }
 
         if (received == 0) {
-            m_connected = false;
+            disconnect();
             return std::unexpected(MongoError(MongoErrorType::kConnectionClosed,
                                               "Connection closed during recv"));
         }
@@ -469,17 +471,18 @@ std::expected<std::string, MongoError> Connection::recv_bytes(size_t expected_le
                 auto ready = wait_for_socket_ready(
                     m_socket_fd, POLLIN, m_op_timeout_ms, MongoErrorType::kRecv, "Recv timeout");
                 if (!ready.has_value()) {
-                    m_connected = false;
+                    disconnect();
                     return std::unexpected(ready.error());
                 }
                 continue;
             }
-            m_connected = false;
+            const int recv_errno = errno;
+            disconnect();
             return std::unexpected(MongoError(MongoErrorType::kRecv,
-                                              "Recv failed: " + std::string(std::strerror(errno))));
+                                              "Recv failed: " + std::string(std::strerror(recv_errno))));
         }
         if (received == 0) {
-            m_connected = false;
+            disconnect();
             return std::unexpected(MongoError(MongoErrorType::kConnectionClosed,
                                               "Connection closed during recv"));
         }

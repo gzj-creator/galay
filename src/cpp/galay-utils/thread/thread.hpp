@@ -64,8 +64,13 @@ public:
         }
 
         m_workers.reserve(numThreads);
-        for (size_t i = 0; i < numThreads; ++i) {
-            m_workers.emplace_back([this] { worker_loop(); });
+        try {
+            for (size_t i = 0; i < numThreads; ++i) {
+                m_workers.emplace_back([this] { worker_loop(); });
+            }
+        } catch (...) {
+            stop_now();
+            throw;
         }
     }
 
@@ -81,7 +86,7 @@ public:
      * @return 成功返回 std::future，失败返回 ThreadPoolError
      */
     template<typename F, typename... Args>
-    [[nodiscard]] auto add_task(F&& f, Args&&... args)
+    [[nodiscard]] auto add_task(F&& f, Args&&... args) noexcept
         -> std::expected<std::future<std::invoke_result_t<F, Args...>>, ThreadPoolError> {
         using ReturnType = std::invoke_result_t<F, Args...>;
 
@@ -89,25 +94,29 @@ public:
             return std::unexpected(ThreadPoolError::kStopped);
         }
 
-        std::packaged_task<ReturnType()> task = [&]() {
-            if constexpr (sizeof...(Args) == 0) {
-                return std::packaged_task<ReturnType()>(std::forward<F>(f));
-            } else {
-                return std::packaged_task<ReturnType()>(
-                    [fn = std::forward<F>(f), ...bound = std::forward<Args>(args)]() mutable -> ReturnType {
-                        return std::invoke(std::forward<F>(fn), std::forward<Args>(bound)...);
-                    });
+        try {
+            std::packaged_task<ReturnType()> task = [&]() {
+                if constexpr (sizeof...(Args) == 0) {
+                    return std::packaged_task<ReturnType()>(std::forward<F>(f));
+                } else {
+                    return std::packaged_task<ReturnType()>(
+                        [fn = std::forward<F>(f), ...bound = std::forward<Args>(args)]() mutable -> ReturnType {
+                            return std::invoke(std::forward<F>(fn), std::forward<Args>(bound)...);
+                        });
+                }
+            }();
+
+            std::future<ReturnType> result = task.get_future();
+
+            auto enqueued = enqueue_task(TaskFn(std::move(task)));
+            if (!enqueued) {
+                return std::unexpected(enqueued.error());
             }
-        }();
 
-        std::future<ReturnType> result = task.get_future();
-
-        auto enqueued = enqueue_task(TaskFn(std::move(task)));
-        if (!enqueued) {
-            return std::unexpected(enqueued.error());
+            return result;
+        } catch (...) {
+            return std::unexpected(ThreadPoolError::kEnqueueFailed);
         }
-
-        return result;
     }
 
     /**
@@ -115,7 +124,7 @@ public:
      * @return 入队成功返回 true，线程池已停止或入队失败返回 false
      */
     template<typename F>
-    bool execute(F&& f) {
+    bool execute(F&& f) noexcept {
         return submit(std::forward<F>(f)).has_value();
     }
 
@@ -123,11 +132,15 @@ public:
      * @brief 提交无返回值的异步任务并返回显式错误原因
      */
     template<typename F>
-    [[nodiscard]] std::expected<void, ThreadPoolError> submit(F&& f) {
+    [[nodiscard]] std::expected<void, ThreadPoolError> submit(F&& f) noexcept {
         if (!m_accepting.load(std::memory_order_acquire)) {
             return std::unexpected(ThreadPoolError::kStopped);
         }
-        return enqueue_task(TaskFn(std::forward<F>(f)));
+        try {
+            return enqueue_task(TaskFn(std::forward<F>(f)));
+        } catch (...) {
+            return std::unexpected(ThreadPoolError::kEnqueueFailed);
+        }
     }
 
     size_t thread_count() const noexcept { return m_workers.size(); }
@@ -320,7 +333,9 @@ private:
         }
 
         void operator()() {
-            m_ops->call(m_storage);
+            if (m_ops != nullptr) {
+                m_ops->call(m_storage);
+            }
         }
 
     private:
@@ -464,7 +479,11 @@ private:
             m_pendingTasks.fetch_sub(1, std::memory_order_acq_rel);
 
             if (item.fn) {
-                item.fn();
+                try {
+                    item.fn();
+                } catch (...) {
+                    // 后台线程绝不逃逸用户回调异常；保证完成计数归还。
+                }
                 item.fn.reset();
             }
             finish_queued_task();
@@ -540,14 +559,19 @@ public:
 
             m_state->timed_waiters.fetch_add(1, std::memory_order_seq_cst);
             if (m_state->count.load(std::memory_order_seq_cst) == 0) {
-                m_state->cancel_or_drain_timed_waiter();
+                m_state->cancel_timed_waiter();
                 return true;
             }
 
             if (!m_state->sem.try_acquire_until(deadline)) {
-                m_state->cancel_or_drain_timed_waiter();
+                m_state->cancel_timed_waiter(/*drain_permit=*/true);
                 return m_state->count.load(std::memory_order_acquire) == 0;
             }
+            if (m_state->count.load(std::memory_order_acquire) == 0) {
+                return true;
+            }
+            // 消费到残留许可或跨批次重入，先撤销本次计数再重新注册，避免 timed_waiters 重复累加。
+            m_state->cancel_timed_waiter(/*drain_permit=*/false);
         }
         return true;
     }
@@ -568,7 +592,7 @@ private:
             }
         }
 
-        void cancel_or_drain_timed_waiter() noexcept {
+        void cancel_timed_waiter(bool drain_permit = true) noexcept {
             size_t observed = timed_waiters.load(std::memory_order_acquire);
             while (observed > 0) {
                 if (timed_waiters.compare_exchange_weak(
@@ -578,9 +602,10 @@ private:
                     return;
                 }
             }
-            // observed == 0: concurrent finish_one() already claimed this waiter via exchange(0)
-            // and is releasing its corresponding permit; consume it so 0 stale permits remain.
-            sem.acquire();
+            // finish_one() 已将 timed_waiters 清零并释放许可；仅做非阻塞回收，避免并发超时阻塞卡死。
+            if (drain_permit) {
+                (void)sem.try_acquire();
+            }
         }
     };
 

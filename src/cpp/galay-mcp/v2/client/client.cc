@@ -158,8 +158,11 @@ bool has_sse_content_type(http::HttpResponseHeader& header)
     constexpr std::string_view expected = "text/event-stream";
     if (value.size() < expected.size()) return false;
     for (std::size_t i = 0; i < expected.size(); ++i) {
-        const char actual = value[i];
-        if (actual != expected[i] && actual != expected[i] - ('a' - 'A')) return false;
+        const unsigned char actual = static_cast<unsigned char>(value[i]);
+        const char lower = (actual >= 'A' && actual <= 'Z')
+            ? static_cast<char>(actual + ('a' - 'A'))
+            : static_cast<char>(actual);
+        if (lower != expected[i]) return false;
     }
     return value.size() == expected.size() || value[expected.size()] == ';' ||
            value[expected.size()] == ' ' || value[expected.size()] == '\t';

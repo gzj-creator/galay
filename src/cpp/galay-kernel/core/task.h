@@ -982,7 +982,9 @@ class TaskPromise : public detail::TaskPromiseBase<T, TaskPromise<T>>
 {
 public:
     template <typename U>
-    void return_value(U&& value) noexcept(std::is_nothrow_constructible_v<T, U&&>)  ///< 写入协程返回值（完成发布由 final_suspend 执行）
+    void return_value(U&& value) noexcept(
+        detail::TaskResultStorageTraits<T>::kInline &&
+        std::is_nothrow_constructible_v<T, U&&>)  ///< 写入协程返回值（完成发布由 final_suspend 执行）
     {
         auto* state = this->task_state();
         if (!detail::store_task_result<T>(state, std::forward<U>(value))) {

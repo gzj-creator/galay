@@ -263,6 +263,10 @@ inline std::string normalize_api_prefix(std::string prefix)
 
 [[nodiscard]] constexpr size_t base64_encoded_size(size_t raw_len) noexcept
 {
+    constexpr size_t kMaxRaw = (std::numeric_limits<size_t>::max() / 4) * 3 - 2;
+    if (raw_len > kMaxRaw) {
+        return 0;
+    }
     return ((raw_len + 2) / 3) * 4;
 }
 

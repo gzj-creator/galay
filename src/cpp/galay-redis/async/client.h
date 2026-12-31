@@ -128,7 +128,7 @@ namespace galay::redis
         std::string ca_path;       ///< CA 证书路径
         std::string server_name;   ///< SNI 服务器名称
         int verify_depth = 4;      ///< 证书链验证深度
-        bool verify_peer = false;  ///< 是否验证对端证书
+        bool verify_peer = true;   ///< 是否验证对端证书（默认开启）
     };
 #endif
 

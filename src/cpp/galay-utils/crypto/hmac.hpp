@@ -202,8 +202,13 @@ namespace galay::utils
 
         std::array<uint8_t, 64> block{};
         size_t buffered = 0;
+        uint64_t total_bytes = 0;
 
         const auto append = [&](const uint8_t* data, size_t length) {
+            if (data == nullptr || length == 0) {
+                return;
+            }
+            total_bytes += static_cast<uint64_t>(length);
             if (buffered != 0) {
                 const size_t available = 64 - buffered;
                 const size_t copied = length < available ? length : available;
@@ -243,9 +248,7 @@ namespace galay::utils
             std::memset(block.data() + buffered, 0, 56 - buffered);
         }
 
-        const uint64_t total_bits =
-            (static_cast<uint64_t>(first_length) << 3) +
-            (static_cast<uint64_t>(second_length) << 3);
+        const uint64_t total_bits = total_bytes << 3;
         for (int i = 0; i < 8; ++i)
         {
             block[63 - i] = static_cast<uint8_t>((total_bits >> (i * 8)) & 0xFF);

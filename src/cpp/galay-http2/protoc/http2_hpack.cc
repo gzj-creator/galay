@@ -5514,6 +5514,7 @@ std::expected<void, Http2ErrorCode> HpackDecoder::decode_fields_impl(
 
     const uint8_t* end = data + length;
     size_t header_list_size = 0;
+    size_t table_size_updates = 0;
     bool seen_header_field = false;
     bool list_size_exceeded = false;
     auto check_and_account_size = [&](size_t field_size) noexcept {
@@ -5548,8 +5549,8 @@ std::expected<void, Http2ErrorCode> HpackDecoder::decode_fields_impl(
                 on_field(*field);
             }
         } else if ((byte & 0xE0) == 0x20) {
-            // 动态表大小更新: 001xxxxx（RFC 7541 §4.2: 必须位于头部块开头）
-            if (seen_header_field) {
+            // 动态表大小更新: 001xxxxx（RFC 7541 §4.2: 必须位于头部块开头且最多两次）
+            if (seen_header_field || ++table_size_updates > 2) {
                 return std::unexpected(Http2ErrorCode::kCompressionError);
             }
             auto size_result = decode_integer(data, end, 5);

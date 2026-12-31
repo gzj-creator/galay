@@ -519,8 +519,10 @@ galay::kernel::Task<PostgresVoidResult>
 AsyncPostgresClient::close_off_owner(galay::kernel::IOScheduler* owner)
 {
     using Waiter = galay::kernel::AsyncWaiter<PostgresVoidResult>;
-    auto waiter = std::shared_ptr<Waiter>(new (std::nothrow) Waiter());
-    if (waiter == nullptr) {
+    std::shared_ptr<Waiter> waiter;
+    try {
+        waiter = std::make_shared<Waiter>();
+    } catch (...) {
         co_return std::unexpected(PostgresError(
             PostgresErrorType::kInternal,
             "Failed to allocate waiter for off-owner PostgreSQL close"));

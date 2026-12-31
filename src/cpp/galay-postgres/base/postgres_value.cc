@@ -70,7 +70,7 @@ PostgresRow& PostgresRow::operator=(PostgresRow&& other) noexcept
     return *this;
 }
 
-void PostgresRow::ensure_materialized() const noexcept
+void PostgresRow::ensure_materialized() const
 {
     if (m_values_materialized) {
         return;
@@ -107,13 +107,13 @@ PostgresRow PostgresRow::clone() const
     return PostgresRow(std::move(copied));
 }
 
-const std::vector<std::optional<std::string>>& PostgresRow::values() const noexcept
+const std::vector<std::optional<std::string>>& PostgresRow::values() const
 {
     ensure_materialized();
     return m_values;
 }
 
-const std::optional<std::string>& PostgresRow::operator[](size_t index) const noexcept
+const std::optional<std::string>& PostgresRow::operator[](size_t index) const
 {
     ensure_materialized();
     return m_values[index];

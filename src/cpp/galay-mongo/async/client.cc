@@ -1429,8 +1429,10 @@ MongoCloseAwaitable AsyncMongoClient::close() noexcept
         return MongoCloseAwaitable(AsyncMongoClientInternals::close_on_owner(*m_session));
     }
 
-    std::shared_ptr<detail::MongoCloseWaiter> waiter(new (std::nothrow) detail::MongoCloseWaiter());
-    if (!waiter) {
+    std::shared_ptr<detail::MongoCloseWaiter> waiter;
+    try {
+        waiter = std::make_shared<detail::MongoCloseWaiter>();
+    } catch (...) {
         return MongoCloseAwaitable(std::unexpected(IOError(galay::kernel::kOutOfMemory, ENOMEM)));
     }
     if (auto submitted = AsyncMongoClientInternals::submit_close(m_session, owner, waiter); !submitted) {

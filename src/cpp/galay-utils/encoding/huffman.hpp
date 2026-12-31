@@ -107,6 +107,22 @@ public:
             return std::unexpected(HuffmanError::kInvalidCode);
         }
 
+        if (auto existing = m_encodeTable.find(symbol); existing != m_encodeTable.end()) {
+            const auto old_code = existing->second;
+            m_decodeTable.erase({old_code.code, old_code.length});
+            if (old_code.length <= 8 && m_fastDecodeTable) {
+                const uint8_t old_shift = static_cast<uint8_t>(8 - old_code.length);
+                const uint16_t old_start = static_cast<uint16_t>(old_code.code << old_shift);
+                const uint16_t old_count = static_cast<uint16_t>(uint16_t{1} << old_shift);
+                for (uint16_t i = 0; i < old_count; ++i) {
+                    auto& entry = (*m_fastDecodeTable)[old_start + i];
+                    if (entry.length == old_code.length && entry.symbol == symbol) {
+                        entry.length = 0;
+                    }
+                }
+            }
+        }
+
         m_encodeTable[symbol] = HuffmanCode(code, length);
         m_decodeTable[{code, length}] = symbol;
         if (length < m_minCodeLen) {

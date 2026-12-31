@@ -128,7 +128,10 @@ struct AsyncLogSink::State {
             while (queue.try_dequeue(item)) {
                 item.record->source.file = item.file_copy.empty() ? nullptr : item.file_copy.c_str();
                 item.record->source.function = item.func_copy.empty() ? nullptr : item.func_copy.c_str();
-                target->write(*item.record);
+                try {
+                    target->write(*item.record);
+                } catch (...) {
+                }
                 complete(item.ticket);
             }
             // 已取得容量的写入者可能仍在复制日志，完成入队或回滚后会唤醒这里。
@@ -179,19 +182,32 @@ void AsyncLogSink::write(const LogRecord& record) {
     State::QueuedRecord item;
     item.ticket = m_state->reserve();
     if (!item.ticket) return;
-    item.record.emplace(record.clone());
-    if (record.source.file != nullptr) {
-        item.file_copy.assign(record.source.file);
+    struct TicketGuard {
+        State* state;
+        std::uint64_t ticket;
+        bool active = true;
+        ~TicketGuard() noexcept {
+            if (active) {
+                state->dropped.fetch_add(1, std::memory_order_relaxed);
+                state->complete(ticket);
+                state->wake();
+            }
+        }
+    } guard{m_state.get(), item.ticket, true};
+    try {
+        item.record.emplace(record.clone());
+        if (record.source.file != nullptr) {
+            item.file_copy.assign(record.source.file);
+        }
+        if (record.source.function != nullptr) {
+            item.func_copy.assign(record.source.function);
+        }
+        if (m_state->queue.enqueue(std::move(item))) {
+            guard.active = false;
+            m_state->wake();
+        }
+    } catch (...) {
     }
-    if (record.source.function != nullptr) {
-        item.func_copy.assign(record.source.function);
-    }
-    const auto ticket = item.ticket;
-    if (!m_state->queue.enqueue(std::move(item))) {
-        m_state->dropped.fetch_add(1, std::memory_order_relaxed);
-        m_state->complete(ticket);
-    }
-    m_state->wake();
 }
 
 void AsyncLogSink::flush() noexcept {

@@ -889,33 +889,39 @@ public:
      */
     void mark_timeout()
     {
-        // 若超时发生在密文 SEND 在途阶段，内核可能已发出部分密文但未回调 consume_encrypted_output，
-        // 必须立即将 TLS 写流标记为损坏，避免后续写重复发送密文破坏记录流。
-        if (m_has_active_task && m_active_task.type == SEND) {
+        // 若超时发生在密文 SEND 在途阶段，或 SSL_write 因重协商停在 WANT_READ 阶段，
+        // 必须立即将 TLS 写流标记为损坏，避免后续写重复发送密文或触发 SSL_R_BAD_WRITE_RETRY。
+        if ((m_has_active_task && m_active_task.type == SEND) ||
+            m_running_signal == SslMachineSignal::kSend) {
             m_driver.mark_send_timed_out();
         }
         clear_active_task();
         const auto timeout = std::unexpected(SslError(SslErrorCode::kTimeout));
-        switch (m_running_signal) {
-        case SslMachineSignal::kHandshake:
-            m_machine.on_handshake(std::expected<void, SslError>(timeout));
-            break;
-        case SslMachineSignal::kRecv:
-            m_machine.on_recv(std::expected<size_t, SslError>(timeout));
-            break;
-        case SslMachineSignal::kSend:
-            m_machine.on_send(std::expected<size_t, SslError>(timeout));
-            break;
-        case SslMachineSignal::kShutdown:
-            m_machine.on_shutdown(std::expected<void, SslError>(timeout));
-            break;
-        case SslMachineSignal::kContinue:
-        case SslMachineSignal::kComplete:
-        case SslMachineSignal::kFail:
-            break;
+        try {
+            switch (m_running_signal) {
+            case SslMachineSignal::kHandshake:
+                m_machine.on_handshake(std::expected<void, SslError>(timeout));
+                break;
+            case SslMachineSignal::kRecv:
+                m_machine.on_recv(std::expected<size_t, SslError>(timeout));
+                break;
+            case SslMachineSignal::kSend:
+                m_machine.on_send(std::expected<size_t, SslError>(timeout));
+                break;
+            case SslMachineSignal::kShutdown:
+                m_machine.on_shutdown(std::expected<void, SslError>(timeout));
+                break;
+            case SslMachineSignal::kContinue:
+            case SslMachineSignal::kComplete:
+            case SslMachineSignal::kFail:
+                break;
+            }
+            m_running_signal = SslMachineSignal::kContinue;
+            (void)pump();
+        } catch (...) {
+            set_failure(SslError(SslErrorCode::kTimeout));
+            return;
         }
-        m_running_signal = SslMachineSignal::kContinue;
-        (void)pump();
         if (!m_result_set) {
             set_failure(SslError(SslErrorCode::kTimeout));
         }

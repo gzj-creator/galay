@@ -204,6 +204,7 @@ std::expected<GHandle, IOError> AcceptAwaitable::await_resume() {
     }
     return result->value().release();
 #else
+    m_consumed = true;
     return detail::resume_io_awaitable<ACCEPT>(*this);
 #endif
 }

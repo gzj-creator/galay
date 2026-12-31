@@ -283,10 +283,15 @@ struct MongoScramConversation
         ParsedServerFirst out;
         out.server_first_message = std::move(*server_first_or_err);
         const auto kv = parse_scram_kv_payload(out.server_first_message);
+        if (kv.find("m") != kv.end()) {
+            return std::unexpected(MongoError(MongoErrorType::kAuth,
+                                              "Unsupported mandatory SCRAM extension"));
+        }
         const auto nonce_it = kv.find("r");
         const auto salt_it = kv.find("s");
         const auto iter_it = kv.find("i");
-        if (nonce_it == kv.end() || salt_it == kv.end() || iter_it == kv.end()) {
+        if (nonce_it == kv.end() || salt_it == kv.end() || iter_it == kv.end() ||
+            salt_it->second.empty()) {
             return std::unexpected(MongoError(MongoErrorType::kAuth,
                                               "Invalid SCRAM server-first-message"));
         }
@@ -303,14 +308,12 @@ struct MongoScramConversation
         }
         out.iterations = *iterations_or_err;
 
-        if (!salt_it->second.empty()) {
-            auto decoded_salt = galay::utils::Base64Util::base64_decode_expected(salt_it->second);
-            if (!decoded_salt) {
-                return std::unexpected(MongoError(MongoErrorType::kAuth,
-                                                  "Invalid SCRAM salt: base64 decode failed"));
-            }
-            out.salt.assign(decoded_salt->begin(), decoded_salt->end());
+        auto decoded_salt = galay::utils::Base64Util::base64_decode_expected(salt_it->second);
+        if (!decoded_salt || decoded_salt->empty()) {
+            return std::unexpected(MongoError(MongoErrorType::kAuth,
+                                              "Invalid SCRAM salt: base64 decode failed"));
         }
+        out.salt.assign(decoded_salt->begin(), decoded_salt->end());
         return out;
     }
 

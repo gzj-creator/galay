@@ -106,9 +106,15 @@ public:
 
     SmallBytesBlock* allocate_slab_and_fill(std::span<uint32_t, kTlsCacheCapacity> cache_slots,
                                             size_t& cache_count) noexcept {
-        const uint32_t slab_idx = m_slab_count.fetch_add(1, std::memory_order_relaxed);
-        if (slab_idx >= kMaxSmallSlabs) {
-            return nullptr;
+        uint32_t slab_idx = m_slab_count.load(std::memory_order_relaxed);
+        for (;;) {
+            if (slab_idx >= kMaxSmallSlabs) {
+                return nullptr;
+            }
+            if (m_slab_count.compare_exchange_weak(
+                    slab_idx, slab_idx + 1, std::memory_order_relaxed, std::memory_order_relaxed)) {
+                break;
+            }
         }
         auto* slab = new (std::nothrow) SmallBytesBlock[kBlocksPerSlab];
         if (!slab) {

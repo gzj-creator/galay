@@ -14,8 +14,12 @@ galay::kernel::Task<std::expected<void, WsError>> WssClient::connect(std::string
     return connect_common(
         std::move(url),
         true,
-        [ctx = &m_ssl_ctx](galay::kernel::IPType ip_type) {
-            return ::galay::utils::make_raw_nothrow<galay::ssl::SslSocket>(ctx, ip_type);
+        [ctx = &m_ssl_ctx](galay::kernel::IPType ip_type) -> galay::ssl::SslSocket* {
+            try {
+                return new galay::ssl::SslSocket(ctx, ip_type);
+            } catch (...) {
+                return nullptr;
+            }
         },
         std::move(preflight_error));
 }
