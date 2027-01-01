@@ -10,6 +10,7 @@
 #include <iostream>
 #include <atomic>
 #include <chrono>
+#include <format>
 #include <vector>
 #include <thread>
 #include <set>
@@ -110,7 +111,7 @@ void multi_producer(galay::mpsc::UnboundedChannel<int64_t>* channel, int64_t sta
     for (int64_t i = 0; i < count; ++i) {
         if (!channel->send(start + i)) {
             g_benchmark_failed.store(true, std::memory_order_release);
-            LogError("  producer starting at {} send failed after {} messages", start, sent);
+            LogError(std::format("  producer starting at {} send failed after {} messages", start, sent));
             if (!channel->close() && !channel->is_closed()) {
                 LogError("  channel close failed after multi-producer send failure");
             }
@@ -125,8 +126,8 @@ void multi_producer(galay::mpsc::UnboundedChannel<int64_t>* channel, int64_t sta
 
 // 1. 多生产者吞吐量测试
 void bench_multi_producer_throughput(int producer_count, int64_t total_messages) {
-    LogInfo("--- Multi Producer Throughput Test ({} producers, {} messages) ---",
-            producer_count, total_messages);
+    LogInfo(std::format("--- Multi Producer Throughput Test ({} producers, {} messages) ---",
+                        producer_count, total_messages));
     std::vector<ThroughputSample> samples;
     samples.reserve(PRODUCER_THROUGHPUT_SAMPLE_COUNT);
 
@@ -202,17 +203,17 @@ void bench_multi_producer_throughput(int producer_count, int64_t total_messages)
             return lhs.throughput < rhs.throughput;
         });
 
-    LogInfo("  sent={}, received={}, time={}ms, throughput={:.0f} msg/s",
-            total_messages,
-            median_sample.received,
-            median_sample.elapsed_ms,
-            median_sample.throughput);
+    LogInfo(std::format("  sent={}, received={}, time={:.2f}ms, throughput={:.0f} msg/s",
+                        total_messages,
+                        median_sample.received,
+                        median_sample.elapsed_ms,
+                        median_sample.throughput));
 }
 
 // 2. 正确性验证测试
 void bench_correctness(int producer_count, int64_t total_messages) {
-    LogInfo("--- Correctness Test ({} producers, {} messages) ---",
-            producer_count, total_messages);
+    LogInfo(std::format("--- Correctness Test ({} producers, {} messages) ---",
+                        producer_count, total_messages));
     reset_counters();
 
     galay::mpsc::UnboundedChannel<int64_t> channel;
@@ -245,7 +246,7 @@ void bench_correctness(int producer_count, int64_t total_messages) {
     }
 
     if (!galay::benchmark::wait_for_flag(g_consumer_done, CORRECTNESS_WAIT_TIMEOUT, 1ms)) {
-        LogError("  correctness consumer timed out after {}s", CORRECTNESS_WAIT_TIMEOUT.count());
+        LogError(std::format("  correctness consumer timed out after {}s", CORRECTNESS_WAIT_TIMEOUT.count()));
     }
 
     scheduler.stop();
@@ -265,12 +266,12 @@ void bench_correctness(int producer_count, int64_t total_messages) {
 
     bool all_received = (g_received_set == expected_set);
 
-    LogInfo("  sent={}, received={}, unique={}",
-            g_sent.load(), g_received.load(), g_received_set.size());
-    LogInfo("  no_loss={}, no_duplicate={}, all_correct={}",
-            no_loss ? "YES" : "NO",
-            no_duplicate ? "YES" : "NO",
-            all_received ? "YES" : "NO");
+    LogInfo(std::format("  sent={}, received={}, unique={}",
+                        g_sent.load(), g_received.load(), g_received_set.size()));
+    LogInfo(std::format("  no_loss={}, no_duplicate={}, all_correct={}",
+                        no_loss ? "YES" : "NO",
+                        no_duplicate ? "YES" : "NO",
+                        all_received ? "YES" : "NO"));
 
     if (!all_received) {
         LogError("  CORRECTNESS FAILED!");
@@ -279,7 +280,7 @@ void bench_correctness(int producer_count, int64_t total_messages) {
 
 // 3. 持续压力测试
 void bench_sustained(int duration_sec) {
-    LogInfo("--- Sustained Load Test ({}s) ---", duration_sec);
+    LogInfo(std::format("--- Sustained Load Test ({}s) ---", duration_sec));
     reset_counters();
 
     galay::mpsc::UnboundedChannel<int64_t> channel;
@@ -332,7 +333,7 @@ void bench_sustained(int duration_sec) {
                 if (!channel.send(id)) {
                     g_benchmark_failed.store(true, std::memory_order_release);
                     running.store(false, std::memory_order_release);
-                    LogError("  sustained producer send failed after {} messages", id);
+                    LogError(std::format("  sustained producer send failed after {} messages", id));
                     if (!channel.close() && !channel.is_closed()) {
                         LogError("  channel close failed after sustained send failure");
                     }
@@ -351,8 +352,8 @@ void bench_sustained(int duration_sec) {
         std::this_thread::sleep_for(1s);
         int64_t current = g_received.load();
         recent_receive_rate = current - last_received;
-        LogInfo("  throughput: {}/s, total sent: {}, received: {}",
-                recent_receive_rate, g_sent.load(), current);
+        LogInfo(std::format("  throughput: {}/s, total sent: {}, received: {}",
+                            recent_receive_rate, g_sent.load(), current));
         last_received = current;
     }
 
@@ -378,9 +379,9 @@ void bench_sustained(int duration_sec) {
     const auto drain_timeout = std::chrono::seconds(drain_timeout_seconds);
     if (!galay::benchmark::wait_for_flag(g_consumer_done, drain_timeout, 10ms)) {
         g_benchmark_failed.store(true, std::memory_order_release);
-        LogError("  consumer drain timed out after {}s with {} queued messages remaining",
-                 drain_timeout.count(),
-                 channel.size());
+        LogError(std::format("  consumer drain timed out after {}s with {} queued messages remaining",
+                             drain_timeout.count(),
+                             channel.size()));
     }
 
     scheduler.stop();
@@ -392,13 +393,13 @@ void bench_sustained(int duration_sec) {
     if (g_sent.load(std::memory_order_relaxed) !=
         g_received.load(std::memory_order_relaxed)) {
         g_benchmark_failed.store(true, std::memory_order_release);
-        LogError("  sustained benchmark lost messages: sent={}, received={}",
-                 g_sent.load(std::memory_order_relaxed),
-                 g_received.load(std::memory_order_relaxed));
+        LogError(std::format("  sustained benchmark lost messages: sent={}, received={}",
+                             g_sent.load(std::memory_order_relaxed),
+                             g_received.load(std::memory_order_relaxed)));
     }
 
-    LogInfo("  total: sent={}, received={}, avg throughput: {:.0f}/s",
-            g_sent.load(), g_received.load(), avg_throughput);
+    LogInfo(std::format("  total: sent={}, received={}, avg throughput: {:.0f}/s",
+                        g_sent.load(), g_received.load(), avg_throughput));
 }
 
 int main() {

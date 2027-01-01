@@ -320,7 +320,25 @@ bool RecvAwaitable::await_ready() {
         return false;
     }
 #ifdef USE_IOURING
-    return m_controller->try_consume_ready_recv(m_buffer, m_length, m_result);
+    if (m_controller->try_consume_ready_recv(m_buffer, m_length, m_result)) {
+        return true;
+    }
+    if (m_controller->m_ready_recvs.empty() && m_controller->m_buffer_recv_handle == nullptr) {
+        const ssize_t received = ::recv(m_controller->m_handle.fd,
+                                        m_buffer,
+                                        m_length,
+                                        MSG_DONTWAIT);
+        if (received >= 0) {
+            m_result = static_cast<size_t>(received);
+            return true;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+            return false;
+        }
+        m_result = std::unexpected(IOError(kRecvFailed, static_cast<uint32_t>(errno)));
+        return true;
+    }
+    return false;
 #else
     if (handle_complete(m_controller->m_handle)) {
         return true;
@@ -615,7 +633,9 @@ bool SendFileAwaitable::await_ready() {
         return false;
     }
 #ifdef USE_IOURING
-    return false;
+    struct io_uring_cqe dummy_cqe{};
+    dummy_cqe.res = 0;
+    return handle_complete(&dummy_cqe, m_controller->m_handle);
 #else
     if (handle_complete(m_controller->m_handle)) {
         return true;

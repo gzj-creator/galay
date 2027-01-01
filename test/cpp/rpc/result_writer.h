@@ -1,6 +1,7 @@
 #ifndef RESULT_WRITER_H
 #define RESULT_WRITER_H
 
+#include <filesystem>
 #include <fstream>
 #include <string>
 #include <chrono>
@@ -12,8 +13,19 @@ namespace test
 
 class TestResultWriter {
 public:
-    explicit TestResultWriter(const std::string& filename)
-        : m_file(filename, std::ios::out | std::ios::trunc) {
+    explicit TestResultWriter(const std::string& filename) {
+        std::filesystem::path path(filename);
+        std::error_code ec;
+        if (path.is_relative()) {
+            const auto base = std::filesystem::temp_directory_path(ec) / "galay_test_results";
+            if (!ec) {
+                std::filesystem::create_directories(base, ec);
+                if (!ec) {
+                    path = base / path;
+                }
+            }
+        }
+        m_file.open(path, std::ios::out | std::ios::trunc);
         if (m_file.is_open()) {
             m_file << "# Test Results\n";
             m_file << "# Generated at: " << current_time() << "\n\n";

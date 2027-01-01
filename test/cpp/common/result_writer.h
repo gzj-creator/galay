@@ -2,6 +2,7 @@
 #define GALAY_TEST_RESULT_WRITER_H
 
 #include <string>
+#include <filesystem>
 #include <fstream>
 #include <chrono>
 #include <iomanip>
@@ -37,18 +38,25 @@ public:
         m_failed++;
     }
 
-    void write_result(const std::string& output_dir = "test_results") {
+    void write_result(const std::string& output_dir = "") {
         auto end_time = std::chrono::steady_clock::now();
         auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(
             end_time - m_start_time).count();
 
-        // 创建输出目录
-        std::string mkdir_cmd = "mkdir -p " + output_dir;
-        if (system(mkdir_cmd.c_str()) != 0) {}
+        std::error_code ec;
+        std::filesystem::path dir = output_dir.empty()
+            ? (std::filesystem::temp_directory_path(ec) / "galay_test_results")
+            : std::filesystem::path(output_dir);
+        if (ec || dir.empty()) {
+            return;
+        }
+        std::filesystem::create_directories(dir, ec);
+        if (ec) {
+            return;
+        }
 
         // 写入结果文件
-        std::string filename = output_dir + "/" + m_test_name + ".result";
-        std::ofstream ofs(filename);
+        std::ofstream ofs(dir / (m_test_name + ".result"));
 
         if (!ofs.is_open()) {
             return;

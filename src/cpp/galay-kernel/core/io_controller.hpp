@@ -1106,7 +1106,6 @@ struct IOController {
     Scheduler* m_uring_multishot_scheduler = nullptr;  ///< 挂载 multishot 请求的所属 IO 调度器
     bool m_accept_multishot_armed = false;  ///< listener 当前是否已挂上 multishot accept SQE
     bool m_recvfrom_multishot_armed = false;  ///< UDP socket 当前是否已挂上 multishot recvmsg SQE
-    bool m_recv_result_assigned = false;  ///< 当前 suspended recv awaitable 是否已写入一个结果
     bool m_recvfrom_result_assigned = false;  ///< 当前 suspended recvfrom awaitable 是否已写入一个结果
     bool m_recv_buffer_exhausted = false;  ///< 最近一次 multishot recv 因 -ENOBUFS 终止时置位，回退到单次读
 #endif
@@ -1132,7 +1131,6 @@ private:
         m_uring_multishot_scheduler = nullptr;
         m_accept_multishot_armed = false;
         m_recvfrom_multishot_armed = false;
-        m_recv_result_assigned = false;
         m_recvfrom_result_assigned = false;
         m_recv_buffer_exhausted = false;
         for (auto* state : m_sqe_state) {
@@ -1236,9 +1234,6 @@ inline bool IOController::fill_awaitable(IOEventType type, void* awaitable) {
             (static_cast<uint32_t>(m_type) & ~kReadSlotMask) |
             static_cast<uint32_t>(type));
         m_awaitable[READ] = awaitable;
-#ifdef USE_IOURING
-        m_recv_result_assigned = false;
-#endif
         break;
     case IOEventType::READV:
         m_type = static_cast<IOEventType>(
@@ -1249,7 +1244,6 @@ inline bool IOController::fill_awaitable(IOEventType type, void* awaitable) {
         if (m_buffer_recv_handle == nullptr) {
             advance_sqe_generation(READ);
         }
-        m_recv_result_assigned = false;
 #endif
         break;
     case IOEventType::FILEREAD:
@@ -1315,9 +1309,6 @@ inline void IOController::remove_awaitable(IOEventType type) {
     switch (type) {
     case IOEventType::RECV:
         m_awaitable[READ] = nullptr;
-#ifdef USE_IOURING
-        m_recv_result_assigned = false;
-#endif
         break;
     case IOEventType::READV:
         m_awaitable[READ] = nullptr;
@@ -1325,7 +1316,6 @@ inline void IOController::remove_awaitable(IOEventType type) {
         if (m_buffer_recv_handle == nullptr) {
             advance_sqe_generation(READ);
         }
-        m_recv_result_assigned = false;
 #endif
         break;
     case IOEventType::FILEREAD:

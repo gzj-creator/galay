@@ -8,7 +8,10 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <format>
+#include <netinet/in.h>
 #include <string_view>
+#include <sys/socket.h>
 #include <thread>
 #include <galay/cpp/galay-kernel/async/async_udp.h>
 #include <galay/cpp/galay-kernel/core/task.h>
@@ -38,7 +41,7 @@ using namespace std::chrono_literals;
 namespace {
 
 uint16_t udp_test_port() {
-    return galay::test::resolve_port_from_env("GALAY_TEST_UDP_PORT", 8080);
+    return galay::test::resolve_port_from_env("GALAY_TEST_UDP_PORT", 0);
 }
 
 bool wait_for_flag(const std::atomic<bool>& flag, std::chrono::milliseconds timeout)
@@ -58,6 +61,7 @@ bool wait_for_flag(const std::atomic<bool>& flag, std::chrono::milliseconds time
 std::atomic<int> g_passed{0};
 std::atomic<int> g_failed{0};
 std::atomic<int> g_total{0};
+std::atomic<uint16_t> g_server_port{0};
 std::atomic<bool> g_server_ready{false};
 std::atomic<bool> g_test_done{false};
 
@@ -66,12 +70,13 @@ Task<void> udp_echo_client() {
     g_total++;
     LogInfo("UDP Client starting...");
     AsyncUdpSocket socket;
-    LogDebug("Client socket created, fd={}", socket.handle().fd);
+    LogDebug(std::format("Client socket created, fd={}", socket.handle().fd));
 
     socket.option().handle_non_block();
 
     // 服务器地址
-    Host serverHost(IPType::IPV4, "127.0.0.1", udp_test_port());
+    const uint16_t port = g_server_port.load(std::memory_order_acquire);
+    Host serverHost(IPType::IPV4, "127.0.0.1", port);
 
     // 发送3条消息并验证回显
     const char* messages[] = {
@@ -83,36 +88,36 @@ Task<void> udp_echo_client() {
     int success_count = 0;
     for (int i = 0; i < 3; ++i) {
         // 发送消息
-        LogDebug("Client sending message {}...", i + 1);
+        LogDebug(std::format("Client sending message {}...", i + 1));
         auto sendResult = co_await socket.sendto(messages[i], strlen(messages[i]), serverHost);
         if (!sendResult) {
-            LogError("Client: Sendto failed for message {}", i + 1);
+            LogError(std::format("Client: Sendto failed for message {}", i + 1));
             g_failed++;
             continue;
         }
 
-        LogInfo("Client: Sent message {}: {}", i + 1, messages[i]);
+        LogInfo(std::format("Client: Sent message {}: {}", i + 1, messages[i]));
 
         // 接收回复
         char buffer[1024];
         Host from;
         auto recvResult = co_await socket.recvfrom(buffer, sizeof(buffer), &from);
         if (!recvResult) {
-            LogError("Client: Recvfrom failed for message {}", i + 1);
+            LogError(std::format("Client: Recvfrom failed for message {}", i + 1));
             g_failed++;
             continue;
         }
 
         size_t bytes = recvResult.value();
         auto payload = std::string_view(buffer, bytes);
-        LogInfo("Client: Received echo from {}:{}: {}", from.ip(), from.port(), payload);
+        LogInfo(std::format("Client: Received echo from {}:{}: {}", from.ip(), from.port(), payload));
 
         // 验证回显内容
         if (payload == messages[i]) {
-            LogInfo("Client: Message {} echo verified", i + 1);
+            LogInfo(std::format("Client: Message {} echo verified", i + 1));
             success_count++;
         } else {
-            LogError("Client: Message {} echo mismatch", i + 1);
+            LogError(std::format("Client: Message {} echo mismatch", i + 1));
             g_failed++;
         }
     }
@@ -121,7 +126,7 @@ Task<void> udp_echo_client() {
         LogInfo("Test PASSED: All 3 messages echoed correctly");
         g_passed++;
     } else {
-        LogError("Test FAILED: Only {} messages echoed correctly", success_count);
+        LogError(std::format("Test FAILED: Only {} messages echoed correctly", success_count));
         if (g_failed == 0) g_failed++;
     }
 
@@ -145,7 +150,17 @@ Task<void> peer_udp_server() {
         co_return;
     }
 
-    g_server_ready = true;
+    sockaddr_in bound{};
+    socklen_t bound_len = sizeof(bound);
+    if (::getsockname(socket.handle().fd, reinterpret_cast<sockaddr*>(&bound), &bound_len) != 0) {
+        LogError("Peer UDP server getsockname failed");
+        g_failed++;
+        g_test_done = true;
+        (void)co_await socket.close();
+        co_return;
+    }
+    g_server_port.store(ntohs(bound.sin_port), std::memory_order_release);
+    g_server_ready.store(true, std::memory_order_release);
 
     char buffer[1024];
     for (int i = 0; i < 3; ++i) {
@@ -224,7 +239,8 @@ int main() {
     writer.write_result();
 
     LogInfo("========================================");
-    LogInfo("Test Results: Total={}, Passed={}, Failed={}", g_total.load(), g_passed.load(), g_failed.load());
+    LogInfo(std::format("Test Results: Total={}, Passed={}, Failed={}",
+                        g_total.load(), g_passed.load(), g_failed.load()));
     LogInfo("========================================");
 
     return g_failed > 0 ? 1 : 0;
