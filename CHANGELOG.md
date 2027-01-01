@@ -11,9 +11,9 @@
 
 ## [Unreleased]
 
-## [v11.0.0] - 2026-12-31
+## [v11.0.0-rc.3] - 2027-01-01
 
-计划于 2026-12-31 完成稳定版验收。构建系统、客户端类型和配置接口有破坏性变更，升级时请重编全部消费者，参见[迁移说明](docs/release_note.md#v1100)和[验收记录](docs/release-acceptance-v11.0.0.md)。
+候选版本（计划用于 `v11.0.0` 稳定版验收）。构建系统、客户端类型和配置接口有破坏性变更，升级时请重编全部消费者，参见[迁移说明](docs/release_note.md#v1100)和[验收记录](docs/release-acceptance-v11.0.0.md)。
 
 ### Changed
 
@@ -27,6 +27,7 @@
 
 ### Fixed
 
+- 修复 `io_uring` 下 `SslOperationDriver::prepare_read_buffer()` / `release_read_buffer()` 在取消或超时等待读时误触发 `mark_read_corrupted()` 导致 HTTP/2 TLS 连接中断的问题，统一所有后端复用线程局部密文读暂存缓冲。
 - HTTP/2 与内核向量读写回环测试改用系统分配的监听端口，修复并行测试和本机服务占用端口时的误连。Linux GCC 的 `asan` 配置静态链接 ASan 与 UBSan，消除测试程序重复加载 C++ 运行库的问题。
 - 修复 Linux GCC 16 下 WebSocket 模块客户端读取 TLS 套接字模板失败、共享库缺少 libaio 符号版本节点及 io_uring 消费者请求共享链接时被强制切换到静态库的问题。外部工程脚本覆盖两种链接方式。
 - MySQL、Redis 和 Rediss 将跨调度器关闭交给套接字所属调度器执行，重复提交返回 `kNotReady` 和 `EALREADY`。etcd 拒绝从当前 Watch 回调等待自身退出，并阻止关闭前完成的连接和认证请求在关闭后恢复旧套接字。

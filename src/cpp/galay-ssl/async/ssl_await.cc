@@ -13,36 +13,10 @@ namespace {
 
 constexpr size_t kCipherBufSize = 16384;
 
-struct CipherReadPool {
-    static constexpr size_t kMaxCached = 128;
-    std::unique_ptr<char[]> slots[kMaxCached]{};
-    size_t count = 0;
-
-    std::unique_ptr<char[]> acquire() noexcept
-    {
-        if (count > 0) {
-            return std::move(slots[--count]);
-        }
-        return std::unique_ptr<char[]>(new (std::nothrow) char[kCipherBufSize]);
-    }
-
-    void release(std::unique_ptr<char[]> buf) noexcept
-    {
-        if (!buf) {
-            return;
-        }
-        if (count < kMaxCached) {
-            slots[count++] = std::move(buf);
-        }
-    }
-};
-
-thread_local CipherReadPool t_cipher_read_pool;
-#ifndef USE_IOURING
-// epoll/kqueue 后端在可读就绪回调（handle_complete -> on_read）同一单线程栈帧内同步读取并喂给 rbio，
-// 空闲挂起期间内核不持有缓冲区指针，因此每 IO 线程共享单个 16KB 密文接收缓冲即可实现连接空闲 0 字节驻留。
+// epoll/kqueue 与 io_uring（Sequence 非 exact RECV 走 POLLIN one-shot + 回调同步 ::recv）
+// 均在可读就绪回调同一单线程栈帧内同步读取并喂给 rbio，空闲挂起期间内核不持有缓冲区指针，
+// 因此每 IO 线程共享单个 16KB 密文接收缓冲即可实现连接空闲 0 字节驻留，且超时/取消读不会破坏 TLS 密文流。
 alignas(64) thread_local char t_ready_cipher_read_scratch[kCipherBufSize];
-#endif
 
 } // namespace
 
@@ -98,22 +72,10 @@ SslOperationDriver& SslOperationDriver::operator=(SslOperationDriver&& other) no
     return *this;
 }
 
-void SslOperationDriver::release_read_buffer(bool completed_cleanly) noexcept
+void SslOperationDriver::release_read_buffer([[maybe_unused]] bool completed_cleanly) noexcept
 {
     m_recv_context.m_buffer = nullptr;
     m_recv_context.m_length = 0;
-    if (!m_read_scratch) {
-        m_read_in_flight = false;
-        return;
-    }
-    if (!completed_cleanly && m_read_in_flight && m_socket != nullptr) {
-        m_socket->m_engine.mark_read_corrupted();
-        if (!m_socket->m_retired_read_buffer) {
-            m_socket->m_retired_read_buffer = std::move(m_read_scratch);
-        }
-    } else {
-        t_cipher_read_pool.release(std::move(m_read_scratch));
-    }
     m_read_in_flight = false;
 }
 
@@ -330,23 +292,10 @@ bool SslOperationDriver::prepare_read_buffer()
     if (m_socket == nullptr || m_socket->m_engine.is_read_corrupted()) {
         return false;
     }
-#ifndef USE_IOURING
     m_recv_context.m_buffer = t_ready_cipher_read_scratch;
     m_recv_context.m_length = kCipherBufSize;
     m_read_in_flight = false;
     return true;
-#else
-    if (!m_read_scratch) {
-        m_read_scratch = t_cipher_read_pool.acquire();
-        if (!m_read_scratch) {
-            return false;
-        }
-    }
-    m_recv_context.m_buffer = m_read_scratch.get();
-    m_recv_context.m_length = kCipherBufSize;
-    m_read_in_flight = true;
-    return true;
-#endif
 }
 
 void SslOperationDriver::mark_send_timed_out() noexcept
