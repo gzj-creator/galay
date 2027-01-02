@@ -71,7 +71,7 @@ void AsyncTcpSocket::release_shared_ownership() noexcept
     if (m_controller.use_count() == 1 && m_controller->m_handle != GHandle::invalid()) {
         const int fd = m_controller->m_handle.fd;
 #ifdef USE_IOURING
-        if (m_controller->m_buffer_recv_handle != nullptr || m_controller->m_accept_multishot_armed) {
+        if (m_controller->m_buffer_recv_token.valid() || m_controller->m_accept_multishot_armed) {
             if (auto* owner = m_controller->m_uring_multishot_scheduler;
                 owner != nullptr && detail::current_scheduler() == owner) {
                 const int rc = detail::register_io_scheduler_close(owner, m_controller.get());

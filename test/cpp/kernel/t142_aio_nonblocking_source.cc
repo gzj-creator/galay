@@ -24,7 +24,7 @@ std::string read_all(const std::filesystem::path& path)
 int main()
 {
     const std::filesystem::path source_root = GALAY_SOURCE_ROOT;
-    const auto reactor_path = source_root / "galay-kernel" / "core" / "epoll_reactor.cc";
+    const auto reactor_path = source_root / "galay-kernel" / "core" / "io_engine.cc";
     const std::string content = read_all(reactor_path);
     if (content.empty()) {
         std::cerr << "failed to read " << reactor_path << "\n";

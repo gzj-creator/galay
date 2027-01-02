@@ -72,7 +72,7 @@ using IOSchedulerBackend = EpollSchedulerBackend;
 #endif
 
 template <typename Derived, SchedulerType Type> class SchedulerBase;
-template <typename Derived, typename Reactor> class IOSchedulerBase;
+template <typename Derived> class IOSchedulerBase;
 #ifdef GALAY_KERNEL_TEST_SCHEDULER
 namespace detail {
 struct SchedulerTestHooks;
@@ -297,7 +297,7 @@ protected:
 
 private:
     friend Derived;
-    template <typename, typename> friend class IOSchedulerBase;
+    template <typename> friend class IOSchedulerBase;
     SchedulerBase() noexcept : Scheduler(Type) {}
     Derived& derived() noexcept { return static_cast<Derived&>(*this); }
 };

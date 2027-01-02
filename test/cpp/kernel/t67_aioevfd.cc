@@ -54,7 +54,7 @@ Task<bool> abandon_on_foreign_thread(galay::async::AsyncAio& file, char* buffer)
     while (controller->m_awaitable[IOController::READ]) {
         co_await sleep(std::chrono::milliseconds(1));
     }
-    co_return still_registered && busy && !resumed && controller->m_registered_events == 0;
+    co_return still_registered && busy && !resumed && !controller->has_active_registration();
 }
 
 Task<void> aio_write_then_read(std::atomic<bool>* done, std::atomic<bool>* passed)

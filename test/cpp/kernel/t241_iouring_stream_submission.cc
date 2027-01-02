@@ -14,38 +14,56 @@
 #include <unistd.h>
 
 #ifdef USE_IOURING
-#include <galay/cpp/galay-kernel/core/uring_reactor.h>
+#include <galay/cpp/galay-kernel/core/io_engine.h>
 
 using namespace galay::kernel;
 using galay::async::AsyncTcpSocket;
 
+namespace galay::poller {
+struct PollerTestAccess {
+    static io_uring& ring(IoUringPoller& poller) { return poller.m_ring; }
+    static int submit(IoUringPoller& poller) { return poller.submit_ring_internal(); }
+    static const io_uring_sqe* pending(const IoUringPoller& poller) {
+        const auto& sq = poller.m_ring.sq;
+        return sq.sqe_tail == sq.sqe_head ? nullptr : &sq.sqes[(sq.sqe_tail - 1) & sq.ring_mask];
+    }
+    template <typename Visitor>
+    static void deliver_cqe(IoUringPoller& poller, const io_uring_cqe& cqe, Visitor&& on_event) {
+        PollWaitResult dummy{};
+        poller.dispatch_cqe_inline(cqe, std::forward<Visitor>(on_event), dummy);
+    }
+};
+}  // namespace galay::poller
+
 namespace galay::kernel {
 
-struct IOUringReactorTestAccess {
-    static bool dispatch_next(IOUringReactor& reactor)
+struct IoEngineTestAccess {
+    static bool dispatch_next(IoEngine& engine)
     {
+        auto& ring = poller::PollerTestAccess::ring(engine.m_poller);
         io_uring_cqe* entry = nullptr;
         __kernel_timespec timeout{1, 0};
-        const int rc = io_uring_submit_and_wait_timeout(&reactor.m_ring, &entry, 1, &timeout, nullptr);
+        const int rc = io_uring_submit_and_wait_timeout(&ring, &entry, 1, &timeout, nullptr);
         if (rc < 0 || !entry) {
             std::cerr << "waiting for completion failed " << rc << '\n';
             return false;
         }
         io_uring_cqe copy = *entry;
-        io_uring_cqe_seen(&reactor.m_ring, entry);
-        reactor.process_completion(&copy);
+        io_uring_cqe_seen(&ring, entry);
+        poller::PollerTestAccess::deliver_cqe(engine.m_poller, copy, [&](const poller::PollEvent& ev) noexcept {
+            engine.dispatch_uring_event(ev);
+        });
         return true;
     }
 
-    static int submit(IOUringReactor& reactor)
+    static int submit(IoEngine& engine)
     {
-        return reactor.submit_ring();
+        return poller::PollerTestAccess::submit(engine.m_poller);
     }
 
-    static const io_uring_sqe* pending(const IOUringReactor& reactor)
+    static const io_uring_sqe* pending(const IoEngine& engine)
     {
-        const auto& sq = reactor.m_ring.sq;
-        return sq.sqe_tail == sq.sqe_head ? nullptr : &sq.sqes[(sq.sqe_tail - 1) & sq.ring_mask];
+        return poller::PollerTestAccess::pending(engine.m_poller);
     }
 };
 
@@ -53,10 +71,10 @@ struct IOUringReactorTestAccess {
 
 namespace {
 
-using Access = IOUringReactorTestAccess;
+using Access = IoEngineTestAccess;
 constexpr std::string_view kPayload = "frame-0123456789";
 
-bool enqueue(IOUringReactor& reactor, SequenceAwaitableBase& op)
+bool enqueue(IoEngine& reactor, SequenceAwaitableBase& op)
 {
     return op.claim_requested_domain() &&
            op.prepare_for_submit() == SequenceProgress::kNeedWait &&
@@ -78,7 +96,7 @@ bool receive_frame(int fd)
            std::string_view(data.data(), data.size()) == kPayload && would_block(fd);
 }
 
-bool direct_send(IOUringReactor& reactor, AsyncTcpSocket& socket, int peer)
+bool direct_send(IoEngine& reactor, AsyncTcpSocket& socket, int peer)
 {
     auto op = socket.write_all(kPayload);
     if (!enqueue(reactor, op)) return false;
@@ -94,7 +112,7 @@ bool direct_send(IOUringReactor& reactor, AsyncTcpSocket& socket, int peer)
     return sent && *sent == kPayload.size() && receive_frame(peer);
 }
 
-bool bounded_receive(IOUringReactor& reactor, AsyncTcpSocket& socket, int peer)
+bool bounded_receive(IoEngine& reactor, AsyncTcpSocket& socket, int peer)
 {
     std::array<char, kPayload.size()> data{};
     auto op = socket.read_exact(data);
@@ -128,7 +146,7 @@ bool bounded_receive(IOUringReactor& reactor, AsyncTcpSocket& socket, int peer)
            std::string_view(data.data(), data.size()) == kPayload && receive_frame(socket.handle().fd);
 }
 
-bool replace_pending_reader(IOUringReactor& reactor, AsyncTcpSocket& socket, int peer)
+bool replace_pending_reader(IoEngine& reactor, AsyncTcpSocket& socket, int peer)
 {
     std::array<char, kPayload.size()> original{};
     auto first = socket.read_exact(original);
@@ -164,7 +182,7 @@ bool replace_pending_reader(IOUringReactor& reactor, AsyncTcpSocket& socket, int
            std::string_view(suffix.data(), suffix.size()) == kPayload.substr(prefix.size());
 }
 
-bool backpressure(IOUringReactor& reactor, AsyncTcpSocket& socket, int peer)
+bool backpressure(IoEngine& reactor, AsyncTcpSocket& socket, int peer)
 {
     constexpr int kCapacity = 4096;
     const int fd = socket.handle().fd;
@@ -191,7 +209,7 @@ bool backpressure(IOUringReactor& reactor, AsyncTcpSocket& socket, int peer)
     return sent && *sent == kPayload.size() && receive_frame(peer);
 }
 
-bool cancel_before_submit(IOUringReactor& reactor, AsyncTcpSocket& socket, int peer)
+bool cancel_before_submit(IoEngine& reactor, AsyncTcpSocket& socket, int peer)
 {
     auto op = socket.write_all(kPayload);
     if (!enqueue(reactor, op) || reactor.remove(socket.controller(), IOController::WRITE) != 0) {
@@ -212,7 +230,7 @@ bool cancel_before_submit(IOUringReactor& reactor, AsyncTcpSocket& socket, int p
     return sent && *sent == kPayload.size() && receive_frame(peer);
 }
 
-bool stop_before_submit(IOUringReactor& reactor, AsyncTcpSocket& socket, int peer)
+bool stop_before_submit(IoEngine& reactor, AsyncTcpSocket& socket, int peer)
 {
     auto op = socket.write_all(kPayload);
     if (!enqueue(reactor, op)) return false;
@@ -222,7 +240,7 @@ bool stop_before_submit(IOUringReactor& reactor, AsyncTcpSocket& socket, int pee
     return !sent && IOError::contains(sent.error().code(), kClosed) && would_block(peer);
 }
 
-bool close_before_submit(IOUringReactor& reactor, AsyncTcpSocket& socket, int peer)
+bool close_before_submit(IoEngine& reactor, AsyncTcpSocket& socket, int peer)
 {
     auto op = socket.write_all(kPayload);
     if (!enqueue(reactor, op) || reactor.add_close(socket.controller()) != 0 || !op.m_completed) {
@@ -240,7 +258,7 @@ bool close_before_submit(IOUringReactor& reactor, AsyncTcpSocket& socket, int pe
     return ::recv(peer, &byte, 1, MSG_DONTWAIT) == 0;
 }
 
-bool run(std::string_view name, bool (*test)(IOUringReactor&, AsyncTcpSocket&, int))
+bool run(std::string_view name, bool (*test)(IoEngine&, AsyncTcpSocket&, int))
 {
     int fds[2]{};
     if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, fds) != 0) {
@@ -248,7 +266,7 @@ bool run(std::string_view name, bool (*test)(IOUringReactor&, AsyncTcpSocket&, i
     }
     std::atomic<uint64_t> error{};
     AsyncTcpSocket socket(GHandle{fds[0]});
-    IOUringReactor reactor(32, error);
+    IoEngine reactor(32, error);
     const bool passed = reactor.start().has_value() && test(reactor, socket, fds[1]);
     const bool closed = ::close(fds[1]) == 0;
     if (!passed || !closed || error.load() != 0) {

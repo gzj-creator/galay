@@ -23,7 +23,7 @@
 #if defined(USE_IOURING) || defined(USE_EPOLL)
 #include <sys/inotify.h>
 #elif defined(USE_KQUEUE)
-#include "../core/kqueue_reactor.h"
+#include "../core/io_engine.h"
 #endif
 
 namespace galay::async
@@ -99,11 +99,13 @@ AsyncFileWatcher::~AsyncFileWatcher()
     }
 #else
     if (m_controller) {
-        m_controller->m_vnode_watch = nullptr;
-        if (m_vnode_state.armed_scheduler == nullptr ||
+        if (m_vnode_state.armed_engine != nullptr &&
             detail::current_scheduler() == m_vnode_state.armed_scheduler) {
+            m_vnode_state.armed_engine->unbind_all_vnode_watches(m_controller.get());
+        } else if (m_vnode_state.armed_scheduler == nullptr) {
             m_controller->release_registration_owner_slot();
         }
+        m_controller->m_vnode_watch = nullptr;
         m_controller->m_handle = GHandle::invalid();
     }
     m_vnode_state = KqueueVnodeWatchState{};
@@ -153,11 +155,13 @@ AsyncFileWatcher& AsyncFileWatcher::operator=(AsyncFileWatcher&& other) noexcept
         }
 #else
         if (m_controller) {
-            m_controller->m_vnode_watch = nullptr;
-            if (m_vnode_state.armed_scheduler == nullptr ||
+            if (m_vnode_state.armed_engine != nullptr &&
                 detail::current_scheduler() == m_vnode_state.armed_scheduler) {
+                m_vnode_state.armed_engine->unbind_all_vnode_watches(m_controller.get());
+            } else if (m_vnode_state.armed_scheduler == nullptr) {
                 m_controller->release_registration_owner_slot();
             }
+            m_controller->m_vnode_watch = nullptr;
             m_controller->m_handle = GHandle::invalid();
         }
         m_vnode_state = KqueueVnodeWatchState{};
@@ -219,7 +223,6 @@ std::expected<int, IOError> AsyncFileWatcher::add_watch(const std::string& path,
 
     m_watches[fd] = path;
     m_watch_events[fd] = events;
-    m_vnode_state.armed_events.erase(fd);
 
     // 设置第一个监控的 fd 作为主锚点 watch_fd
     if (m_controller->m_handle.fd < 0) {
@@ -269,12 +272,13 @@ std::expected<void, IOError> AsyncFileWatcher::remove_watch(int wd)
     }
 
     const bool removed_anchor = (wd == m_controller->m_handle.fd);
-    m_vnode_state.armed_events.erase(wd);
-    if (removed_anchor) {
+    if (m_vnode_state.armed_engine != nullptr &&
+        detail::current_scheduler() == m_vnode_state.armed_scheduler) {
+        m_vnode_state.armed_engine->unbind_vnode_watch_fd(m_controller.get(), wd);
+    }
+    if (removed_anchor && (m_vnode_state.armed_scheduler == nullptr ||
+                           detail::current_scheduler() == m_vnode_state.armed_scheduler)) {
         m_controller->release_registration_owner_slot();
-        m_vnode_state.armed_events.clear();
-        m_vnode_state.armed_generation = 0;
-        m_vnode_state.armed_anchor_fd = -1;
     }
 
     const int close_rc = close(wd);
@@ -288,18 +292,18 @@ std::expected<void, IOError> AsyncFileWatcher::remove_watch(int wd)
         if (!m_watches.empty()) {
             m_controller->m_handle.fd = m_watches.begin()->first;
             m_watch_fd = m_controller->m_handle.fd;
-            if (m_vnode_state.armed_reactor != nullptr) {
+            if (m_vnode_state.armed_engine != nullptr) {
                 if (detail::current_scheduler() == m_vnode_state.armed_scheduler) {
-                    rebind_rc = m_vnode_state.armed_reactor->rebind_vnode_watches(m_controller.get());
+                    rebind_rc = m_vnode_state.armed_engine->rebind_vnode_watches(m_controller.get());
                 } else {
-                    m_vnode_state.armed_reactor = nullptr;
+                    m_vnode_state.armed_engine = nullptr;
                     m_vnode_state.armed_scheduler = nullptr;
                 }
             }
         } else {
             m_controller->m_handle.fd = -1;
             m_watch_fd = -1;
-            m_vnode_state.armed_reactor = nullptr;
+            m_vnode_state.armed_engine = nullptr;
             m_vnode_state.armed_scheduler = nullptr;
         }
     }

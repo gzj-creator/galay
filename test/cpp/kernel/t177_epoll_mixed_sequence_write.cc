@@ -38,7 +38,7 @@ public:
     bool init_manual() {
         this->m_threadId = std::this_thread::get_id();
         this->m_timer_manager.bind_current_thread();
-        if (!m_reactor.start()) {
+        if (!m_io_engine.start()) {
             return false;
         }
         return m_worker.reopen_resume_admission();
@@ -53,12 +53,12 @@ public:
                     m_wake_coordinator.on_remote_collected(drained);
                 });
         }
-        (void)m_reactor.flush_pending_changes();
+        (void)m_io_engine.flush_pending_changes();
     }
 
     bool poll_once_manual() {
         detail::SchedulerThreadScope scope(this);
-        m_reactor.poll(timespec{}, m_wake_coordinator);
+        m_io_engine.poll(0, m_wake_coordinator);
         return true;
     }
 
@@ -72,7 +72,7 @@ public:
                         m_wake_coordinator.on_remote_collected(drained);
                     });
             }
-            m_reactor.poll(timespec{}, m_wake_coordinator);
+            m_io_engine.poll(0, m_wake_coordinator);
         }
     }
 };

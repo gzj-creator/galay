@@ -47,8 +47,6 @@
 
     inline int galay_close(int fd) { return ::close(fd); }
 
-    #include <sys/epoll.h>
-
 #elif defined(__APPLE__)
     #include <sys/socket.h>
     #include <netinet/in.h>
@@ -75,8 +73,6 @@
     };
 
     inline int galay_close(int fd) { return ::close(fd); }
-
-    #include <sys/event.h>
 
 #elif defined(WIN32) || defined(_WIN32) || defined(_WIN32_) || defined(WIN64) || defined(_WIN64) || defined(_WIN64_)
     #include <WinSock2.h>

@@ -70,6 +70,14 @@ int main() {
     }
     if (linux_target && mcpp::has_feature("kernel") && !uring && !epoll) {
         mcpp::define("USE_EPOLL");
+        mcpp::define("POLLER_DISABLE_URING");
+        mcpp::define("POLLER_DISABLE_KQUEUE");
+    } else if (linux_target && uring) {
+        mcpp::define("POLLER_DISABLE_EPOLL");
+        mcpp::define("POLLER_DISABLE_KQUEUE");
+    } else if (linux_target && epoll) {
+        mcpp::define("POLLER_DISABLE_URING");
+        mcpp::define("POLLER_DISABLE_KQUEUE");
     }
     // mcpp 把依赖的链接参数也传给最终程序。仅在构建共享库时声明 libaio 的版本节点，
     // 避免可执行文件与动态库同时定义这些符号。

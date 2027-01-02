@@ -123,7 +123,7 @@ int main()
 {
     SslContext context(SslMethod::TLS_Client);
     require(context.is_valid(), "context creation");
-    IOController* registration_owner = nullptr;
+    void* registration_owner = nullptr;
     SslSocket destination(&context, GHandle::invalid());
     int transferred_fd = -1;
     {
@@ -133,9 +133,7 @@ int main()
         auto* const engine = source.engine()->native();
         transferred_fd = source.handle().fd;
         auto close_before_move = source.close();
-#if defined(USE_EPOLL) || defined(USE_KQUEUE)
         controller->bind_registration_owner_slot(&registration_owner);
-#endif
 
         SslSocket moved(std::move(source));
         require(moved.controller() == controller, "move construction preserves controller address");
@@ -157,9 +155,7 @@ int main()
         check_moved_from(moved);
     }
     require(::fcntl(transferred_fd, F_GETFD) >= 0, "source destruction preserves transferred fd");
-#if defined(USE_EPOLL) || defined(USE_KQUEUE)
     require(registration_owner == destination.controller(), "reactor registration survives source destruction");
-#endif
     auto& self = destination;
     auto& assigned = (destination = std::move(self));
     require(&assigned == &destination && destination.is_valid(), "self-move preserves socket");

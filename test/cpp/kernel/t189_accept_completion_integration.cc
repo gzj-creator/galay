@@ -33,20 +33,51 @@ using namespace std::chrono_literals;
 static_assert(!std::is_move_constructible_v<IOController>);
 static_assert(!std::is_move_assignable_v<IOController>);
 
-namespace galay::kernel {
-struct EpollReactorTestAccess {
-    static epoll_event event(EpollReactor& reactor, int fd) {
+namespace galay::poller {
+struct PollerTestAccess {
+    static epoll_event event(EpollPoller& poller, int fd) {
         epoll_event result{};
         result.events = EPOLLIN;
-        auto* entry = reactor.find_entry(fd);
+        auto* entry = poller.find_entry(fd);
         result.data.u64 = entry != nullptr
-            ? EpollReactor::encode_event_token(fd, entry->generation)
+            ? EpollPoller::encode_event_token(fd, entry->generation)
             : 0;
         return result;
     }
-    static void deliver(EpollReactor& reactor, epoll_event event) { reactor.process_event(event); }
-    static void generation(EpollReactor& reactor, uint32_t value) {
-        reactor.m_next_accept_generation = value;
+    static uint32_t registered_epoll_events(const EpollPoller& poller, int fd) {
+        const auto* entry = poller.find_entry(fd);
+        if (entry == nullptr || (entry->reg_bits & EpollPoller::kRegBitRegistered) == 0) {
+            return 0;
+        }
+        uint32_t ev = 0;
+        if (entry->reg_bits & EpollPoller::kRegBitRead) ev |= EPOLLIN;
+        if (entry->reg_bits & EpollPoller::kRegBitWrite) ev |= EPOLLOUT;
+        if (entry->reg_bits & EpollPoller::kRegBitEdge) ev |= EPOLLET;
+        return ev;
+    }
+    template <typename Visitor>
+    static void deliver(EpollPoller& poller, epoll_event ev, Visitor&& on_event) {
+        PollWaitResult res{};
+        poller.dispatch_raw_event(ev, std::forward<Visitor>(on_event), res);
+    }
+};
+}  // namespace galay::poller
+
+namespace galay::kernel {
+struct IoEngineTestAccess {
+    static epoll_event event(IoEngine& engine, int fd) {
+        return poller::PollerTestAccess::event(engine.m_poller, fd);
+    }
+    static void deliver(IoEngine& engine, epoll_event ev) {
+        poller::PollerTestAccess::deliver(engine.m_poller, ev, [&](const poller::PollEvent& pev) noexcept {
+            engine.dispatch_readiness_event(pev);
+        });
+    }
+    static uint32_t registered_epoll_events(const IoEngine& engine, int fd) {
+        return poller::PollerTestAccess::registered_epoll_events(engine.m_poller, fd);
+    }
+    static void generation(IoEngine& engine, uint32_t value) {
+        engine.m_next_accept_generation = value;
     }
 };
 }
@@ -59,7 +90,7 @@ using AcceptResult = std::expected<GHandle, IOError>;
 class ManualScheduler final : public EpollScheduler {
 public:
     bool initialize() {
-        const auto started = m_reactor.start();
+        const auto started = m_io_engine.start();
         if (!started || !m_worker.reopen_resume_admission()) {
             return false;
         }
@@ -67,17 +98,20 @@ public:
         return true;
     }
 
-    bool flush() { return m_reactor.flush_pending_changes() == 0; }
-    void stop_accepts() { m_reactor.stop_accepts(); }
+    bool flush() { return m_io_engine.flush_pending_changes() == 0; }
+    void stop_accepts() { m_io_engine.stop_accepts(); }
 
     bool poll_once() {
-        m_reactor.poll(timespec{}, m_wake_coordinator);
+        m_io_engine.poll(0, m_wake_coordinator);
         return !last_error();
     }
-    GHandle poll_handle() const { return m_reactor.get_poll_handle(); }
-    epoll_event event(int fd) { return EpollReactorTestAccess::event(m_reactor, fd); }
-    void deliver(epoll_event event) { EpollReactorTestAccess::deliver(m_reactor, event); }
-    void generation(uint32_t value) { EpollReactorTestAccess::generation(m_reactor, value); }
+    GHandle poll_handle() const { return m_io_engine.get_poll_handle(); }
+    epoll_event event(int fd) { return IoEngineTestAccess::event(m_io_engine, fd); }
+    void deliver(epoll_event event) { IoEngineTestAccess::deliver(m_io_engine, event); }
+    uint32_t registered_events(int fd) const {
+        return IoEngineTestAccess::registered_epoll_events(m_io_engine, fd);
+    }
+    void generation(uint32_t value) { IoEngineTestAccess::generation(m_io_engine, value); }
     size_t timers() const { return m_timer_manager.size(); }
     void tick() { m_timer_manager.tick(); }
 
@@ -230,14 +264,14 @@ bool run_scenario(const Scenario& scenario, bool release_controller) {
         !check(scheduler.dispatch() == 1 && trace.resumes == 0, "one initial suspension") ||
         !check(scheduler.flush(), "register accept in epoll") ||
         !check(trace.awaitable && controller->m_awaitable[IOController::READ] == trace.awaitable &&
-               controller->m_registration_owner_slot && controller->m_registered_events != 0,
+               controller->m_registration_owner_slot && scheduler.registered_events(listener.get()) != 0,
                "accept registration barrier")) {
         return false;
     }
 
     // The reactor owns this stable slot even after controller is freed. It is
     // intentionally observed, not modified or used as a fake operation counter.
-    IOController** registration = controller->m_registration_owner_slot;
+    void** registration = controller->m_registration_owner_slot;
     bool attached = true;
     unsigned observed_detaches = 0;
     const auto observe_detach = [&] {
@@ -472,7 +506,7 @@ bool run_mixed_registration_failure() {
     // 删除失败 ADD 后，swap-and-pop 换入同一索引的有效 ADD 仍必须提交。
     // 成功恢复失败 operation 不能把整个 flush 的失败返回值覆盖为成功。
     const bool flush_failed = !scheduler.flush();
-    const bool registered = (valid.m_registered_events & EPOLLIN) != 0;
+    const bool registered = (scheduler.registered_events(valid.m_handle.fd) & EPOLLIN) != 0;
     const bool failed_once = scheduler.dispatch() == 1 && failure.resumes == 1 &&
         failure.scope_destroys == 1 && failure.result && !*failure.result &&
         IOError::contains(failure.result->error().code(), kAcceptFailed) &&

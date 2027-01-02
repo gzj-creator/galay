@@ -565,6 +565,54 @@ public:
     }
 
     /**
+     * @brief 查询当前线程允许绑定且尚未被本进程独占认领的可用核列表（升序快照）。
+     * @param candidates 候选核列表（为空时取当前线程 cpu_affinity() 允许集合）
+     * @param physical_only 为 true 时每物理核仅保留最小逻辑 CPU ID，消除超线程争抢
+     */
+    [[nodiscard]] static std::expected<std::vector<unsigned>, std::error_code>
+    available_cpus([[maybe_unused]] std::span<const unsigned> candidates = {},
+                   [[maybe_unused]] bool physical_only = true)
+    {
+#if defined(__linux__)
+        const auto allowed = cpu_affinity();
+        if (!allowed) {
+            return std::unexpected(allowed.error());
+        }
+        std::vector<unsigned> pool;
+        if (candidates.empty()) {
+            pool = *allowed;
+        } else {
+            std::vector<unsigned> sorted(candidates.begin(), candidates.end());
+            std::sort(sorted.begin(), sorted.end());
+            sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
+            std::set_intersection(allowed->begin(), allowed->end(),
+                                  sorted.begin(), sorted.end(),
+                                  std::back_inserter(pool));
+        }
+        if (pool.empty()) {
+            return std::vector<unsigned>{};
+        }
+        if (physical_only) {
+            auto primaries = filter_physical_primaries(pool);
+            if (!primaries) {
+                return std::unexpected(primaries.error());
+            }
+            pool = std::move(*primaries);
+        }
+        std::vector<unsigned> result;
+        result.reserve(pool.size());
+        for (const unsigned cpu : pool) {
+            if (cpu < kMaxClaimableCpus && !is_claimed(cpu)) {
+                result.push_back(cpu);
+            }
+        }
+        return result;
+#else
+        return std::unexpected(std::make_error_code(std::errc::operation_not_supported));
+#endif
+    }
+
+    /**
      * @brief 从候选核（为空则取当前线程允许集合）中按升序挑选首个未认领核并绑定；
      *        physical_only=true 时自动剔除同物理核超线程副核。
      */

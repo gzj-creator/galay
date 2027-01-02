@@ -11,7 +11,7 @@
 #include <vector>
 #elif defined(USE_KQUEUE)
 #include <galay/cpp/galay-kernel/async/async_file_watcher.h>
-#include <galay/cpp/galay-kernel/core/kqueue_reactor.h>
+#include <galay/cpp/galay-kernel/core/io_engine.h>
 #include <atomic>
 #include <filesystem>
 #include <fstream>
@@ -150,9 +150,9 @@ bool test_kqueue_anchor_remove_rebind()
     }
 
     std::atomic<uint64_t> last_error{0};
-    galay::kernel::KqueueReactor reactor(16, last_error);
+    galay::kernel::IoEngine reactor(16, last_error);
     if (!reactor.start()) {
-        std::cerr << "failed to start KqueueReactor\n";
+        std::cerr << "failed to start IoEngine\n";
         cleanup();
         return false;
     }
@@ -187,7 +187,7 @@ bool test_kqueue_anchor_remove_rebind()
         std::ofstream out(f2, std::ios::app);
         out << "after_anchor_1_removed\n";
     }
-    reactor.poll(timespec{0, 100'000'000}, wake_coordinator);
+    reactor.poll(100'000'000ULL, wake_coordinator);
     const auto res1 = aw1.await_resume();
     if (!res1 || res1->name != f2.string() || !res1->has(FileWatchEvent::Modify)) {
         std::cerr << "parked watch missed event on f2 after primary anchor removal\n";
@@ -208,7 +208,7 @@ bool test_kqueue_anchor_remove_rebind()
         std::ofstream out(remaining_file, std::ios::app);
         out << "between_watches_after_rebind\n";
     }
-    reactor.poll(timespec{0, 100'000'000}, wake_coordinator);
+    reactor.poll(100'000'000ULL, wake_coordinator);
     auto aw2 = watcher.watch();
     if (!expect_ready_event(aw2, remaining_file.string().c_str(), FileWatchEvent::Modify)) {
         std::cerr << "persistent vnode watch dropped event after anchor rebind\n";

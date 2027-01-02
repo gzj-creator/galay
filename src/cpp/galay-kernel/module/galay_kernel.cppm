@@ -9,6 +9,7 @@ export module galay.kernel;
 export extern "C++" {
 #include "../common/defn.hpp"
 #include "../common/error.h"
+#include "../common/poller/poller.h"
 #include "../common/file_descriptor.h"
 #include "../common/host.hpp"
 #include "../common/handle_option.h"

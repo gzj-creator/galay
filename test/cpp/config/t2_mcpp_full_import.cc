@@ -37,6 +37,15 @@ int main()
 {
     const auto page_size = galay::utils::Memory::page_size();
     assert(page_size && *page_size > 0);
+    {
+        static_assert(galay::poller::PollerConcept<galay::poller::DefaultPoller>);
+        static_assert(std::is_same_v<galay::poller::DefaultPoller, galay::kernel::IoEngine::PollerType>);
+        galay::poller::DefaultPoller imported_poller;
+        assert(imported_poller.open().ok());
+        assert(imported_poller.is_open());
+        imported_poller.close();
+        assert(!imported_poller.is_open());
+    }
     auto ws = galay::websocket::WsClientBuilder().build();
     auto wss = galay::websocket::WssClientBuilder().build();
     assert(ws.get_socket() == nullptr && wss.get_socket() == nullptr);

@@ -148,11 +148,15 @@ bool bench_timer_awaitable_construction(std::size_t iterations)
 #endif
 
 #ifdef USE_IOURING
+        static int dummy_pool = 1;
         ReadyRecvChunk chunk;
-        chunk.owner = std::make_shared<int>(1);
+        chunk.pool_lease.control = &dummy_pool;
+        chunk.pool_lease.recycle_buf_fn = [](void*, uint32_t) noexcept {};
+        chunk.buf_token = 7;
         ReadyRecvChunk moved_chunk(std::move(chunk));
-        if (!moved_chunk.owner || chunk.owner) {
-            std::cerr << "[B21] ReadyRecvChunk move should transfer owner\n";
+        if (!moved_chunk.pool_lease.valid() || chunk.pool_lease.valid() ||
+            moved_chunk.buf_token != 7) {
+            std::cerr << "[B21] ReadyRecvChunk move should transfer pool_lease\n";
             return false;
         }
 #endif

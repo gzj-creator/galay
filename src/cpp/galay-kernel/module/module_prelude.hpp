@@ -84,10 +84,6 @@
 #if __has_include(<deque>)
 #include <deque>
 #endif
-// GCC 的 x86 intrinsic 头从 <emmintrin.h> 引入 <mm_malloc.h>，其 TU-local 辅助函数一旦在 purview 内展开，GCC 报 "exporting declaration ... with internal linkage"。
-#if (defined(__x86_64__) || defined(__i386__)) && __has_include(<emmintrin.h>)
-#include <emmintrin.h>
-#endif
 #if __has_include(<expected>)
 #include <expected>
 #endif
@@ -102,9 +98,6 @@
 #endif
 #if __has_include(<galay/thirdparty/concurrentqueue/moodycamel/concurrentqueue.h>)
 #include <galay/thirdparty/concurrentqueue/moodycamel/concurrentqueue.h>
-#endif
-#if defined(_MSC_VER) && __has_include(<intrin.h>)
-#include <intrin.h>
 #endif
 #if __has_include(<iterator>)
 #include <iterator>
@@ -143,6 +136,9 @@
 #endif
 #if __has_include(<optional>)
 #include <optional>
+#endif
+#if __has_include(<poll.h>)
+#include <poll.h>
 #endif
 #if __has_include(<semaphore>)
 #include <semaphore>

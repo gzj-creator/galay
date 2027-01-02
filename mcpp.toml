@@ -48,7 +48,7 @@ ldflags = ["-fsanitize=thread"]
 ldflags = ["-pthread", "-ldl"]
 
 [target.macos.build]
-defines = ["USE_KQUEUE"]
+defines = ["USE_KQUEUE", "POLLER_DISABLE_URING", "POLLER_DISABLE_EPOLL"]
 
 [target.linux.feature-deps.kernel]
 compat.libaio = "0.3.113"
@@ -56,9 +56,9 @@ compat.libaio = "0.3.113"
 [features]
 default = ["base"]
 base = []
-backend-epoll = { implies = ["kernel"], defines = ["USE_EPOLL"] }
-backend-io-uring = { implies = ["kernel"], defines = ["USE_IOURING"] }
-backend-kqueue = { implies = ["kernel"], defines = ["USE_KQUEUE"] }
+backend-epoll = { implies = ["kernel"], defines = ["USE_EPOLL", "POLLER_DISABLE_URING", "POLLER_DISABLE_KQUEUE"] }
+backend-io-uring = { implies = ["kernel"], defines = ["USE_IOURING", "POLLER_DISABLE_EPOLL", "POLLER_DISABLE_KQUEUE"] }
+backend-kqueue = { implies = ["kernel"], defines = ["USE_KQUEUE", "POLLER_DISABLE_URING", "POLLER_DISABLE_EPOLL"] }
 ws = ["websocket"]
 examples = []
 benchmarks = []
@@ -131,7 +131,7 @@ sources = [
 # kernel sources or resolve libaio.  Every higher-level module opts in below.
 [features.kernel]
 # build.mcpp defines are local. Export the default backend choice to header consumers too.
-defines = ["GALAY_KERNEL_FEATURE_ENABLED"]
+defines = ["GALAY_KERNEL_FEATURE_ENABLED", "POLLER_PREFER_EPOLL"]
 sources = [
     "src/cpp/galay-kernel/**/*.cc",
     "src/cpp/galay-kernel/module/*.cppm",
@@ -426,6 +426,7 @@ benchmark_kernel_parallel_scheduler_throughput = { kind = "bin", main = "benchma
 benchmark_kernel_parallel_work_item = { kind = "bin", main = "benchmark/cpp/kernel/b35_parallel_work_item.cc", required_features = ["benchmarks", "kernel"] }
 benchmark_kernel_ready_entry_wakeup_latency = { kind = "bin", main = "benchmark/cpp/kernel/b18_ready_entry_wakeup_latency.cc", required_features = ["benchmarks", "kernel"] }
 benchmark_kernel_ready_ring_lifecycle = { kind = "bin", main = "benchmark/cpp/kernel/b42_ready_ring_lifecycle.cc", required_features = ["benchmarks", "kernel"] }
+benchmark_kernel_raw_poller_hotpath = { kind = "bin", main = "benchmark/cpp/kernel/b45_raw_poller_hotpath.cc", required_features = ["benchmarks", "kernel"] }
 benchmark_kernel_resource_error_boundaries = { kind = "bin", main = "benchmark/cpp/kernel/b16_resource_error_boundaries.cc", required_features = ["benchmarks", "kernel"] }
 benchmark_kernel_resume_token_waker_ops = { kind = "bin", main = "benchmark/cpp/kernel/b19_resume_token_waker_ops.cc", required_features = ["benchmarks", "kernel"] }
 benchmark_kernel_ring_buffer_throughput = { kind = "bin", main = "benchmark/cpp/kernel/b10_ring_buffer_throughput.cc", required_features = ["benchmarks", "kernel"] }

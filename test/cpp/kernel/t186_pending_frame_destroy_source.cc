@@ -21,14 +21,28 @@ bool contains(const std::string& text, const char* needle)
 }
 
 bool require_contains(const std::string& name,
-                     const std::string& text,
-                     const char* needle)
+                      const std::string& text,
+                      const char* needle)
 {
     if (contains(text, needle)) {
         return true;
     }
     std::cerr << "[T186] " << name << " missing: " << needle << '\n';
     return false;
+}
+
+std::string extract_section(const std::string& content,
+                            const std::string& begin,
+                            const std::string& end) {
+    const auto begin_pos = content.find(begin);
+    if (begin_pos == std::string::npos) {
+        return {};
+    }
+    const auto end_pos = content.find(end, begin_pos);
+    if (end_pos == std::string::npos || end_pos <= begin_pos) {
+        return content.substr(begin_pos);
+    }
+    return content.substr(begin_pos, end_pos - begin_pos);
 }
 
 } // namespace
@@ -43,25 +57,30 @@ int main()
 #endif
     const auto task = read_all(root / "galay-kernel/core/task.cc");
     const auto awaitable = read_all(root / "galay-kernel/core/awaitable.h");
-    const auto epoll = read_all(root / "galay-kernel/core/epoll_reactor.cc");
+    const auto engine = read_all(root / "galay-kernel/core/io_engine.cc");
     const auto runtime = read_all(root / "galay-kernel/core/runtime.cc");
-    if (task.empty() || awaitable.empty() || epoll.empty() || runtime.empty()) {
+    if (task.empty() || awaitable.empty() || engine.empty() || runtime.empty()) {
         std::cerr << "[T186] failed to read lifecycle sources\n";
         return 1;
     }
+
+    const auto epoll_close_branch = extract_section(
+        engine,
+        "#ifdef USE_EPOLL\n    if ((controller->m_type & AIO) != 0)",
+        "#else\n    Waker accept_waker;");
 
     bool ok = true;
     ok = require_contains("task", task, "destroy_task_frame_for_state_teardown(this);") && ok;
     ok = require_contains("task", task, "bool destroy_task_frame(TaskState* state) noexcept") && ok;
     ok = require_contains("awaitable", awaitable,
-                         "awaitable.m_controller->m_awaitable[IOController::READ]") && ok;
+                          "awaitable.m_controller->m_awaitable[IOController::READ]") && ok;
     ok = require_contains("awaitable", awaitable,
-                         "awaitable.m_controller->remove_awaitable(Event)") && ok;
-    ok = require_contains("epoll", epoll, "controller->m_awaitable[IOController::READ] = nullptr;") && ok;
-    ok = require_contains("epoll", epoll, "detach_accept(*awaitable)") && ok;
-    ok = require_contains("epoll", epoll, "std::move(*accept_resume).resume();") && ok;
-    if (contains(epoll, "accept_waker.wake_up();") ||
-        contains(epoll, "awaitable->m_result = std::unexpected(IOError(kClosed, 0))")) {
+                          "awaitable.m_controller->remove_awaitable(Event)") && ok;
+    ok = require_contains("engine", engine, "controller->m_awaitable[IOController::READ] = nullptr;") && ok;
+    ok = require_contains("engine", engine, "detach_accept(*aw)") && ok;
+    ok = require_contains("engine", engine, "std::move(*accept_resume).resume();") && ok;
+    if (contains(epoll_close_branch, "accept_waker.wake_up();") ||
+        contains(epoll_close_branch, "awaitable->m_result = std::unexpected(IOError(kClosed, 0))")) {
         std::cerr << "[T186] epoll accept bypasses OperationCompletion\n";
         ok = false;
     }

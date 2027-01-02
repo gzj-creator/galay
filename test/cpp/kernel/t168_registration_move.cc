@@ -6,10 +6,8 @@
 #include <galay/cpp/galay-kernel/core/awaitable.h>
 #include <galay/cpp/galay-kernel/core/wake_coordinator.h>
 
-#ifdef USE_EPOLL
-#include <galay/cpp/galay-kernel/core/epoll_reactor.h>
-#elif defined(USE_KQUEUE)
-#include <galay/cpp/galay-kernel/core/kqueue_reactor.h>
+#if defined(USE_EPOLL) || defined(USE_KQUEUE)
+#include <galay/cpp/galay-kernel/core/io_engine.h>
 #endif
 
 #include <atomic>
@@ -56,7 +54,7 @@ bool pending_registration_move_can_be_cancelled() {
     }
 
     std::atomic<uint64_t> last_error{0};
-    EpollReactor reactor(8, last_error);
+    IoEngine reactor(8, last_error);
     if (!reactor.start()) {
         const bool first_closed = close_fd(fds[0]);
         const bool second_closed = close_fd(fds[1]);
@@ -98,7 +96,7 @@ bool pending_registration_move_can_be_cancelled() {
     if (remove_result != 0 || flush_result != 0) {
         std::cerr << "[T168] failed to cancel moved pending registration\n";
         passed = false;
-    } else if ((moved->m_registered_events & ~EPOLLET) != moved->m_persistent_events ||
+    } else if (moved->m_persistent_poll_mask != galay::poller::kPollRead ||
                moved->m_awaitable[IOController::READ] != nullptr ||
                moved->m_registration_owner_slot != owner_slot || *owner_slot != stable_controller) {
         std::cerr << "[T168] pending registration survived owner transfer and remove\n";
@@ -154,11 +152,7 @@ int main() {
     }
 
     std::atomic<uint64_t> last_error{0};
-#ifdef USE_EPOLL
-    EpollReactor reactor(8, last_error);
-#else
-    KqueueReactor reactor(8, last_error);
-#endif
+    IoEngine reactor(8, last_error);
     auto start_result = reactor.start();
     if (!start_result) {
         std::cerr << "[T168] reactor start failed\n";
@@ -192,7 +186,7 @@ int main() {
         }
     }
 
-    IOController** owner_slot = nullptr;
+    void** owner_slot = nullptr;
     if (passed) {
         owner_slot = source->m_registration_owner_slot;
         if (owner_slot == nullptr || *owner_slot != source.get()) {
@@ -231,8 +225,7 @@ int main() {
         std::atomic<bool> sleeping{false};
         std::atomic<bool> wakeup_pending{false};
         WakeCoordinator wake_coordinator(sleeping, wakeup_pending);
-        const timespec timeout{0, 0};
-        reactor.poll(timeout, wake_coordinator);
+        reactor.poll(0, wake_coordinator);
         if (*owner_slot != moved.get() || !recv_awaitable.m_result ||
             recv_awaitable.m_result.value() != 1 || recv_buffer != 'x' ||
             moved->m_awaitable[IOController::READ] != nullptr) {

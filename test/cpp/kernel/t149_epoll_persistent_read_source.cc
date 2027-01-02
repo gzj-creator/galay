@@ -1,6 +1,6 @@
 /**
  * @file t149_epoll_persistent_read_source.cc
- * @brief 锁定 epoll RECV/READV 持久 READ 兴趣与关闭清理的源码边界。
+ * @brief 锁定 epoll RECV/READV 持久 READ 兴趣与关闭清理的源码边界（IoEngine）。
  */
 
 #include <filesystem>
@@ -20,8 +20,8 @@ std::string read_all(const std::filesystem::path& path) {
 }
 
 std::string extract_section(const std::string& content,
-                           const std::string& begin,
-                           const std::string& end) {
+                            const std::string& begin,
+                            const std::string& end) {
     const auto begin_pos = content.find(begin);
     if (begin_pos == std::string::npos) {
         return {};
@@ -50,77 +50,77 @@ bool expect_token(const std::string& content, const std::string& token, const ch
 int main() {
     const auto root = std::filesystem::path(GALAY_SOURCE_ROOT) / "galay-kernel" / "core";
     const std::string controller = read_all(root / "io_controller.hpp");
-    const std::string reactor = read_all(root / "epoll_reactor.cc");
-    if (controller.empty() || reactor.empty()) {
-        std::cerr << "[T149] failed to read epoll sources\n";
+    const std::string engine = read_all(root / "io_engine.cc");
+    if (controller.empty() || engine.empty()) {
+        std::cerr << "[T149] failed to read epoll/engine sources\n";
         return 1;
     }
 
     bool passed = true;
     passed = expect_token(controller,
-                         "uint32_t m_persistent_events = 0;",
-                         "IOController") && passed;
+                          "uint8_t m_persistent_poll_mask = 0;",
+                          "IOController") && passed;
 
-    const std::string build_events = extract_section(
-        reactor,
-        "uint32_t EpollReactor::build_events",
-        "int EpollReactor::apply_events");
-    passed = expect_token(build_events,
-                         "controller->m_persistent_events",
-                         "build_events") && passed;
+    const std::string build_mask = extract_section(
+        engine,
+        "uint8_t IoEngine::build_readiness_mask",
+        "int IoEngine::apply_readiness_watch");
+    passed = expect_token(build_mask,
+                          "controller->m_persistent_poll_mask",
+                          "build_readiness_mask") && passed;
 
     const std::string add_recv = extract_section(
-        reactor,
-        "int EpollReactor::add_recv(IOController* controller)",
-        "int EpollReactor::add_send(IOController* controller)");
+        engine,
+        "int IoEngine::add_recv(IOController* controller)",
+        "int IoEngine::add_send(IOController* controller)");
     passed = expect_token(add_recv, "arm_persistent_read(controller)", "add_recv") && passed;
 
     const std::string add_readv = extract_section(
-        reactor,
-        "int EpollReactor::add_readv(IOController* controller)",
-        "int EpollReactor::add_writev(IOController* controller)");
+        engine,
+        "int IoEngine::add_readv(IOController* controller)",
+        "int IoEngine::add_writev(IOController* controller)");
     passed = expect_token(add_readv, "arm_persistent_read(controller)", "add_readv") && passed;
 
     const std::string add_sequence = extract_section(
-        reactor,
-        "int EpollReactor::add_sequence(IOController* controller)",
-        "int EpollReactor::remove(IOController* controller, IOController::Index slot)");
+        engine,
+        "int IoEngine::add_sequence(IOController* controller)",
+        "int IoEngine::remove(IOController* controller, IOController::Index slot)");
     passed = expect_token(add_sequence,
-                         "return arm_persistent_read(controller);",
-                         "add_sequence") && passed;
+                          "controller->m_persistent_poll_mask |= poller::kPollRead;",
+                          "add_sequence") && passed;
 
     const std::string completion = extract_section(
-        reactor,
+        engine,
         "const auto complete_one_shot",
-        "if (ev.events & EPOLLIN)");
+        "if (read_ready)");
     passed = expect_token(completion,
-                         "controller->remove_awaitable(event_type);",
-                         "completion") && passed;
-    if (contains(completion, "controller->m_persistent_events = 0")) {
+                          "controller->remove_awaitable(event_type);",
+                          "completion") && passed;
+    if (contains(completion, "controller->m_persistent_poll_mask = 0")) {
         std::cerr << "[T149] completion path must not disarm persistent READ\n";
         passed = false;
     }
 
     const std::string remove = extract_section(
-        reactor,
-        "int EpollReactor::remove(IOController* controller, IOController::Index slot)",
-        "void EpollReactor::sync_events(IOController* controller)");
+        engine,
+        "int IoEngine::remove(IOController* controller, IOController::Index slot)",
+        "int IoEngine::add_close(IOController* controller)");
     passed = expect_token(remove,
-                         "controller->m_persistent_events & direction",
-                         "remove") && passed;
-    if (contains(remove, "controller->m_persistent_events &= ~direction;") ||
-        contains(remove, "controller->m_persistent_events = 0;")) {
-        std::cerr << "[T149] remove path must keep m_persistent_events armed across timeouts\n";
+                          "controller->m_persistent_poll_mask & dir",
+                          "remove") && passed;
+    if (contains(remove, "controller->m_persistent_poll_mask &= ~dir;") ||
+        contains(remove, "controller->m_persistent_poll_mask = 0;")) {
+        std::cerr << "[T149] remove path must keep m_persistent_poll_mask armed across timeouts\n";
         passed = false;
     }
 
     const std::string close = extract_section(
-        reactor,
-        "int EpollReactor::add_close(IOController* controller)",
-        "int EpollReactor::add_file_read(IOController* controller)");
+        engine,
+        "int IoEngine::add_close(IOController* controller)",
+        "#ifdef USE_EPOLL\nint IoEngine::add_aio");
     passed = expect_token(close,
-                         "controller->m_persistent_events = 0;",
-                         "add_close") && passed;
+                          "controller->m_persistent_poll_mask = 0;",
+                          "add_close") && passed;
 
     if (!passed) {
         return 1;

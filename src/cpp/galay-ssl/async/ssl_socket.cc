@@ -89,7 +89,7 @@ void SslSocket::release_controller() noexcept
 
     bool shutdown_issued = false;
 #if defined(USE_IOURING)
-    if (m_controller->m_buffer_recv_handle != nullptr || m_controller->m_accept_multishot_armed) {
+    if (m_controller->m_buffer_recv_token.valid() || m_controller->m_accept_multishot_armed) {
         if (auto* uring_owner = m_controller->m_uring_multishot_scheduler;
             uring_owner != nullptr && galay::kernel::detail::current_scheduler() == uring_owner) {
             const int result = galay::kernel::detail::register_io_scheduler_close(uring_owner, m_controller.get());

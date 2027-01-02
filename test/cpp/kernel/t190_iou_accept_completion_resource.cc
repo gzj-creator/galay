@@ -1,11 +1,11 @@
 /** @file t190_iou_accept_completion_resource.cc
- *  @brief 确定性 accept CQE 资源测试：有效交付、过期结果、terminal 与 arena 回收。
+ *  @brief 确定性 accept CQE 资源测试：有效交付、过期结果、terminal 与槽位回收。
  *  确定性用例只准备 SQE 并注入 CQE；real_kernel_close 另外收集真实内核 CQE，
  *  再重排交付顺序。单次操作经 submit_accept/await_resume 接入 typed completion；
  *  完成竞争/frame 边界见 T191；本测试不证明 Runtime 全量 drain。
  */
 #include <galay/cpp/galay-kernel/core/awaitable.h>
-#include <galay/cpp/galay-kernel/core/uring_reactor.h>
+#include <galay/cpp/galay-kernel/core/io_engine.h>
 
 #include <atomic>
 #include <cerrno>
@@ -23,45 +23,123 @@
 
 using namespace galay::kernel;
 
-namespace galay::kernel {
-struct IOUringReactorTestAccess {
+namespace galay::poller {
+struct PollerTestAccess {
     struct Completion {
-        SqeRequestHandle* handle;
+        void* slot_ptr;
         int result;
         unsigned flags;
     };
-    static void deliver(IOUringReactor& reactor, SqeRequestHandle* handle,
-                        int result, unsigned flags) {
+    static void* slot_ptr(IoUringPoller& poller, PollReqToken token) {
+        return poller.find_req_slot(token);
+    }
+    static bool slot_active(IoUringPoller& poller, PollReqToken token) {
+        return poller.find_req_slot(token) != nullptr;
+    }
+    static bool slot_persistent(IoUringPoller& poller, PollReqToken token) {
+        auto* s = poller.find_req_slot(token);
+        return s != nullptr && s->has_state(IoUringPoller::kSlotPersistent);
+    }
+    static PollOp slot_op(IoUringPoller& poller, PollReqToken token) {
+        auto* s = poller.find_req_slot(token);
+        return s != nullptr ? s->op : PollOp::kNone;
+    }
+    static void advance_read_gen(IoUringPoller& poller, int fd) {
+        if (auto* entry = poller.find_fd_entry(fd)) {
+            ++entry->slot_gen[0];
+        }
+    }
+    static void clear_owner(IoUringPoller& poller, int fd) {
+        if (auto* entry = poller.find_fd_entry(fd)) {
+            entry->user_data = nullptr;
+        }
+    }
+    template <typename Visitor>
+    static void deliver_cqe(IoUringPoller& poller, void* slot_ptr, int result, unsigned flags,
+                            Visitor&& on_event) {
         io_uring_cqe cqe{};
-        cqe.user_data = reinterpret_cast<uintptr_t>(handle);
+        cqe.user_data = reinterpret_cast<uintptr_t>(slot_ptr);
         cqe.res = result;
         cqe.flags = flags;
-        reactor.process_completion(&cqe);
+        PollWaitResult dummy{};
+        poller.dispatch_cqe_inline(cqe, std::forward<Visitor>(on_event), dummy);
     }
-    static bool leave_one_submission_slot(IOUringReactor& reactor) {
-        while (io_uring_sq_space_left(&reactor.m_ring) > 1) {
-            auto* sqe = io_uring_get_sqe(&reactor.m_ring);
+    static bool leave_one_submission_slot(IoUringPoller& poller) {
+        while (io_uring_sq_space_left(&poller.m_ring) > 1) {
+            auto* sqe = io_uring_get_sqe(&poller.m_ring);
             if (sqe == nullptr) { return false; }
             io_uring_prep_nop(sqe);
             sqe->flags |= IOSQE_CQE_SKIP_SUCCESS;
             io_uring_sqe_set_data(sqe, nullptr);
         }
-        return io_uring_sq_space_left(&reactor.m_ring) == 1;
+        return io_uring_sq_space_left(&poller.m_ring) == 1;
     }
-    // Bounded synchronous test driver only; no coroutine/executor waits here.
-    static std::expected<Completion, int> take_kernel_completion(IOUringReactor& reactor) {
+    static std::expected<Completion, int> take_kernel_completion(IoUringPoller& poller) {
         io_uring_cqe* cqe = nullptr;
         __kernel_timespec deadline{.tv_sec = 1, .tv_nsec = 0};
-        const int ret = io_uring_submit_and_wait_timeout(&reactor.m_ring, &cqe, 1, &deadline, nullptr);
+        const int ret = io_uring_submit_and_wait_timeout(&poller.m_ring, &cqe, 1, &deadline, nullptr);
         if (ret < 0) { return std::unexpected(ret); }
         if (cqe == nullptr) { return std::unexpected(-EIO); }
-        Completion result{static_cast<SqeRequestHandle*>(io_uring_cqe_get_data(cqe)),
-                          cqe->res, cqe->flags};
-        io_uring_cqe_seen(&reactor.m_ring, cqe);
+        Completion result{io_uring_cqe_get_data(cqe), cqe->res, cqe->flags};
+        io_uring_cqe_seen(&poller.m_ring, cqe);
         return result;
     }
+    static void* alloc_test_slot(IoUringPoller& poller, int fd, void* user_data, PollReqToken& out) {
+        auto* entry = poller.ensure_fd_entry(fd);
+        auto* s = poller.acquire_req_slot(fd, 0, entry, PollOp::kNone, 0, user_data);
+        if (s != nullptr) {
+            out = PollReqToken::make(s->slot_id, s->generation);
+        }
+        return s;
+    }
+    static void recycle_test_slot(IoUringPoller& poller, PollReqToken token) {
+        if (auto* s = poller.find_req_slot(token)) {
+            poller.recycle_req_slot(s);
+        }
+    }
 };
-}
+}  // namespace galay::poller
+
+namespace galay::kernel {
+struct IoEngineTestAccess {
+    using Completion = poller::PollerTestAccess::Completion;
+    static void* slot_ptr(IoEngine& engine, poller::PollReqToken tok) {
+        return poller::PollerTestAccess::slot_ptr(engine.m_poller, tok);
+    }
+    static bool slot_active(IoEngine& engine, poller::PollReqToken tok) {
+        return poller::PollerTestAccess::slot_active(engine.m_poller, tok);
+    }
+    static bool slot_persistent(IoEngine& engine, poller::PollReqToken tok) {
+        return poller::PollerTestAccess::slot_persistent(engine.m_poller, tok);
+    }
+    static poller::PollOp slot_op(IoEngine& engine, poller::PollReqToken tok) {
+        return poller::PollerTestAccess::slot_op(engine.m_poller, tok);
+    }
+    static void advance_read_gen(IoEngine& engine, int fd) {
+        poller::PollerTestAccess::advance_read_gen(engine.m_poller, fd);
+    }
+    static void clear_owner(IoEngine& engine, int fd) {
+        poller::PollerTestAccess::clear_owner(engine.m_poller, fd);
+    }
+    static void deliver(IoEngine& engine, void* slot_ptr, int result, unsigned flags) {
+        poller::PollerTestAccess::deliver_cqe(
+            engine.m_poller, slot_ptr, result, flags,
+            [&](const poller::PollEvent& ev) noexcept { engine.dispatch_uring_event(ev); });
+    }
+    static bool leave_one_submission_slot(IoEngine& engine) {
+        return poller::PollerTestAccess::leave_one_submission_slot(engine.m_poller);
+    }
+    static std::expected<Completion, int> take_kernel_completion(IoEngine& engine) {
+        return poller::PollerTestAccess::take_kernel_completion(engine.m_poller);
+    }
+    static void* alloc_test_slot(IoEngine& engine, int fd, void* ud, poller::PollReqToken& out) {
+        return poller::PollerTestAccess::alloc_test_slot(engine.m_poller, fd, ud, out);
+    }
+    static void recycle_test_slot(IoEngine& engine, poller::PollReqToken tok) {
+        poller::PollerTestAccess::recycle_test_slot(engine.m_poller, tok);
+    }
+};
+}  // namespace galay::kernel
 
 namespace {
 unsigned failures = 0;
@@ -109,7 +187,7 @@ const detail::ResumeTokenHooks kHooks{
     },
 };
 
-bool bind(IOUringReactor& reactor, AcceptAwaitable& awaitable, Probe& probe) {
+bool bind(IoEngine& reactor, AcceptAwaitable& awaitable, Probe& probe) {
     probe.header.hooks = &kHooks;
     return reactor.submit_accept(awaitable,
         Waker(detail::ResumeToken::from_non_owning_c_coroutine(&probe)));
@@ -120,34 +198,33 @@ bool is_closed(int fd) {
     return ::fcntl(fd, F_GETFD) == -1 && errno == EBADF;
 }
 
-// On a red run the driver owns cleanup of leaked descriptors, so subsequent
-// scenarios can run and fd leaks are diagnosed independently of LSan.
 void expect_closed(int fd) {
     if (!check(is_closed(fd), "late accept fd must be closed")) {
         check(::close(fd) == 0, "red-run leaked fd cleanup");
     }
 }
 
-// Migration red test: a logical success must release frame entry points and
-// own an unconsumed descriptor independently of the persistent resource.
 void logical_completion_boundary(bool release_controller) {
     std::atomic<uint64_t> error{0};
     TestFd listener(::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
-    IOUringReactor reactor(32, error);
+    IoEngine reactor(32, error);
     if (!check(listener.get() >= 0 && reactor.start().has_value(), "boundary setup")) { return; }
     auto controller = std::make_unique<IOController>(GHandle{listener.get()});
     Probe probe{};
     auto awaitable = std::make_unique<AcceptAwaitable>(controller.get(), nullptr);
     if (!check(bind(reactor, *awaitable, probe), "boundary prepare")) { return; }
-    auto* handle = controller->m_accept_multishot_handle;
+    const auto token = controller->m_accept_multishot_token;
+    void* slot = IoEngineTestAccess::slot_ptr(reactor, token);
     const int accepted = ::dup(listener.get());
-    if (!check(accepted >= 0, "boundary fd")) { return; }
-    IOUringReactorTestAccess::deliver(reactor, handle, accepted, IORING_CQE_F_MORE);
+    if (!check(accepted >= 0 && slot != nullptr, "boundary fd")) { return; }
+    IoEngineTestAccess::deliver(reactor, slot, accepted, IORING_CQE_F_MORE);
     check(probe.wakes == 1, "logical success resumes before original terminal");
     check(controller->m_awaitable[IOController::READ] == nullptr,
           "logical success detaches controller slot before resume");
     check(awaitable->m_controller == nullptr, "logical success ends controller borrow");
-    check(handle->arena && handle->persistent, "logical success retains persistent SQE");
+    check(IoEngineTestAccess::slot_active(reactor, token) &&
+          IoEngineTestAccess::slot_persistent(reactor, token),
+          "logical success retains persistent SQE");
     if (release_controller) {
         controller.reset();
         auto result = awaitable->await_resume();
@@ -158,29 +235,31 @@ void logical_completion_boundary(bool release_controller) {
         expect_closed(accepted);
         controller.reset();
     }
-    IOUringReactorTestAccess::deliver(reactor, handle, -ECANCELED, 0);
-    check(!handle->arena && !handle->state, "boundary original terminal reclaims request");
+    IoEngineTestAccess::deliver(reactor, slot, -ECANCELED, 0);
+    check(!IoEngineTestAccess::slot_active(reactor, token), "boundary original terminal reclaims request");
 }
 
 void live_delivery() {
     std::atomic<uint64_t> error{0};
     TestFd listener(::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
-    IOUringReactor reactor(32, error);
+    IoEngine reactor(32, error);
     if (!check(listener.get() >= 0 && reactor.start().has_value(), "live setup")) { return; }
     IOController controller(GHandle{listener.get()});
     Probe probe{};
     AcceptAwaitable awaitable(&controller, nullptr);
     if (!check(bind(reactor, awaitable, probe), "prepare accept SQE")) { return; }
-    auto* handle = controller.m_accept_multishot_handle;
+    const auto token = controller.m_accept_multishot_token;
+    void* slot = IoEngineTestAccess::slot_ptr(reactor, token);
     TestFd first(::dup(listener.get()));
     TestFd second(::dup(listener.get()));
-    if (!check(first.get() >= 0 && second.get() >= 0, "live fd setup")) { return; }
-    IOUringReactorTestAccess::deliver(reactor, handle, first.get(), IORING_CQE_F_MORE);
+    if (!check(first.get() >= 0 && second.get() >= 0 && slot != nullptr, "live fd setup")) { return; }
+    IoEngineTestAccess::deliver(reactor, slot, first.get(), IORING_CQE_F_MORE);
     check(probe.wakes == 1, "first success wakes once");
     check(awaitable.m_operation->state().completion_reason() == CompletionReason::kReady, "first success delivered");
-    check(handle->arena && handle->persistent, "MORE retains request");
+    check(IoEngineTestAccess::slot_active(reactor, token) &&
+          IoEngineTestAccess::slot_persistent(reactor, token), "MORE retains request");
     const int queued = second.release();
-    IOUringReactorTestAccess::deliver(reactor, handle, queued, IORING_CQE_F_MORE);
+    IoEngineTestAccess::deliver(reactor, slot, queued, IORING_CQE_F_MORE);
     const auto result = awaitable.await_resume();
     check(probe.wakes == 1 && result && result->fd == first.get(),
           "second success preserves first result and wake count");
@@ -192,9 +271,9 @@ void live_delivery() {
           "second success is consumed by next typed operation");
     TestFd consumed(queued);
     // Invalidate before terminal so the synthetic stream does not auto-rearm.
-    controller.advance_sqe_generation(IOController::READ);
-    IOUringReactorTestAccess::deliver(reactor, handle, -ECANCELED, 0);
-    check(!handle->arena && !handle->state, "terminal recycles request");
+    IoEngineTestAccess::advance_read_gen(reactor, listener.get());
+    IoEngineTestAccess::deliver(reactor, slot, -ECANCELED, 0);
+    check(!IoEngineTestAccess::slot_active(reactor, token), "terminal recycles request");
     check(probe.wakes == 1 && error.load() == 0, "terminal does not wake again");
 }
 
@@ -202,44 +281,42 @@ enum class Invalidation { Generation, OwnerNull, Destroyed };
 
 void late_success(Invalidation invalidation, bool terminal_success) {
     const auto before = failures;
-    std::weak_ptr<SqeHandleArena> lifetime;
     {
         std::atomic<uint64_t> error{0};
         TestFd listener(::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
-        IOUringReactor reactor(32, error);
+        IoEngine reactor(32, error);
         if (!check(listener.get() >= 0 && reactor.start().has_value(), "late setup")) { return; }
         auto controller = std::make_unique<IOController>(GHandle{listener.get()});
         Probe probe{};
         AcceptAwaitable awaitable(controller.get(), nullptr);
         if (!check(bind(reactor, awaitable, probe), "prepare late request")) { return; }
-        auto* handle = controller->m_accept_multishot_handle;
-        lifetime = handle->arena;
+        const auto token = controller->m_accept_multishot_token;
+        void* slot = IoEngineTestAccess::slot_ptr(reactor, token);
         if (invalidation == Invalidation::Generation) {
-            controller->advance_sqe_generation(IOController::READ);
+            IoEngineTestAccess::advance_read_gen(reactor, listener.get());
         } else if (invalidation == Invalidation::OwnerNull) {
-            // Isolate the owner-null branch without also changing generation.
-            handle->state->owner.store(nullptr, std::memory_order_release);
+            IoEngineTestAccess::clear_owner(reactor, listener.get());
         } else {
             controller.reset();
         }
         for (unsigned i = 0; i != 3; ++i) {
             const int accepted = ::dup(listener.get());
             if (!check(accepted >= 0, "late fd setup")) { break; }
-            IOUringReactorTestAccess::deliver(reactor, handle, accepted, IORING_CQE_F_MORE);
+            IoEngineTestAccess::deliver(reactor, slot, accepted, IORING_CQE_F_MORE);
             expect_closed(accepted);
-            check(handle->arena && handle->persistent, "late MORE retains physical request");
+            check(IoEngineTestAccess::slot_active(reactor, token) &&
+                  IoEngineTestAccess::slot_persistent(reactor, token),
+                  "late MORE retains physical request");
         }
         const int terminal = terminal_success ? ::dup(listener.get()) : -ECANCELED;
         if (terminal_success && !check(terminal >= 0, "terminal fd setup")) { return; }
-        IOUringReactorTestAccess::deliver(reactor, handle, terminal, 0);
+        IoEngineTestAccess::deliver(reactor, slot, terminal, 0);
         if (terminal_success) { expect_closed(terminal); }
-        check(!handle->arena && !handle->state && !handle->persistent, "late terminal recycles once");
-        check(handle->multishot_type == IOEventType::INVALID, "recycle clears result identity");
+        check(!IoEngineTestAccess::slot_active(reactor, token), "late terminal recycles once");
         check(probe.wakes == 0 && !awaitable.m_operation->state().completion_reason(),
               "stale CQEs do not touch awaitable");
         check(error.load() == 0, "late cleanup has no backend error");
     }
-    check(lifetime.expired(), "terminal releases arena self-reference");
     std::cout << "T190 late invalidation=" << static_cast<unsigned>(invalidation)
               << " terminal_success=" << terminal_success
               << " failures=" << failures - before << '\n';
@@ -247,7 +324,7 @@ void late_success(Invalidation invalidation, bool terminal_success) {
 
 void stale_recv_is_not_descriptor() {
     std::atomic<uint64_t> error{0};
-    IOUringReactor reactor(32, error);
+    IoEngine reactor(32, error);
     TestFd socket(::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
     if (!check(socket.get() >= 0 && reactor.start().has_value(), "recv setup")) { return; }
     IOController controller(GHandle{socket.get()});
@@ -255,19 +332,21 @@ void stale_recv_is_not_descriptor() {
     RecvAwaitable awaitable(&controller, buffer, sizeof(buffer));
     if (!check(controller.fill_awaitable(RECV, &awaitable) && reactor.add_recv(&controller) == 0,
                "prepare persistent recv")) { return; }
-    auto* handle = controller.m_buffer_recv_handle;
-    check(handle->multishot_type == RECV, "recv identity survives owner invalidation");
-    controller.advance_sqe_generation(IOController::READ);
-    IOUringReactorTestAccess::deliver(reactor, handle, socket.get(), IORING_CQE_F_MORE);
+    const auto token = controller.m_buffer_recv_token;
+    void* slot = IoEngineTestAccess::slot_ptr(reactor, token);
+    check(IoEngineTestAccess::slot_op(reactor, token) == galay::poller::PollOp::kRecv,
+          "recv identity survives owner invalidation");
+    IoEngineTestAccess::advance_read_gen(reactor, socket.get());
+    IoEngineTestAccess::deliver(reactor, slot, socket.get(), IORING_CQE_F_MORE);
     check(::fcntl(socket.get(), F_GETFD) >= 0, "recv byte count must not close matching fd");
-    IOUringReactorTestAccess::deliver(reactor, handle, -ECANCELED, 0);
-    check(!handle->arena && handle->multishot_type == IOEventType::INVALID,
-          "recv terminal clears identity");
-    auto* reused = controller.make_sqe_request(IOController::READ);
+    IoEngineTestAccess::deliver(reactor, slot, -ECANCELED, 0);
+    check(!IoEngineTestAccess::slot_active(reactor, token), "recv terminal clears slot");
+    galay::poller::PollReqToken reused_tok{};
+    void* reused = IoEngineTestAccess::alloc_test_slot(reactor, socket.get(), &controller, reused_tok);
     if (check(reused != nullptr, "reacquire recycled request")) {
-        check(reused == handle && reused->multishot_type == IOEventType::INVALID,
-              "recycled request has no stale identity");
-        reused->recycle();
+        check(reused == slot && reused_tok.generation() != token.generation(),
+              "recycled slot advances generation and clears stale identity");
+        IoEngineTestAccess::recycle_test_slot(reactor, reused_tok);
     }
     check(error.load() == 0, "stale recv leaves backend error unchanged");
 }
@@ -275,31 +354,31 @@ void stale_recv_is_not_descriptor() {
 void close_ordering(bool ready_first) {
     std::atomic<uint64_t> error{0};
     TestFd listener(::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
-    IOUringReactor reactor(32, error);
+    IoEngine reactor(32, error);
     if (!check(listener.get() >= 0 && reactor.start().has_value(), "close setup")) { return; }
     IOController controller(GHandle{listener.get()});
     Probe probe{};
     AcceptAwaitable awaitable(&controller, nullptr);
     if (!check(bind(reactor, awaitable, probe), "prepare close request")) { return; }
-    auto* handle = controller.m_accept_multishot_handle;
+    const auto token = controller.m_accept_multishot_token;
+    void* slot = IoEngineTestAccess::slot_ptr(reactor, token);
     TestFd first(::dup(listener.get()));
     if (!check(first.get() >= 0, "close first fd setup")) { return; }
     if (ready_first) {
-        IOUringReactorTestAccess::deliver(reactor, handle, first.get(), IORING_CQE_F_MORE);
+        IoEngineTestAccess::deliver(reactor, slot, first.get(), IORING_CQE_F_MORE);
     }
     check(reactor.add_close(&controller) == 0, "logical close");
     check(reactor.add_close(&controller) == 0, "duplicate close");
-    // No SQEs are submitted in this test: listener remains driver-owned.
     const int late = ::dup(listener.get());
     if (!check(late >= 0, "close late fd setup")) { return; }
-    IOUringReactorTestAccess::deliver(reactor, handle, late, IORING_CQE_F_MORE);
+    IoEngineTestAccess::deliver(reactor, slot, late, IORING_CQE_F_MORE);
     expect_closed(late);
-    // cancel acknowledgement has no original request identity; it must not
-    // release that request before its own terminal CQE arrives.
-    IOUringReactorTestAccess::deliver(reactor, nullptr, 0, 0);
-    check(handle->arena && handle->persistent, "cancel ack does not release original request");
-    IOUringReactorTestAccess::deliver(reactor, handle, -ECANCELED, 0);
-    IOUringReactorTestAccess::deliver(reactor, nullptr, -ENOENT, 0);
+    IoEngineTestAccess::deliver(reactor, nullptr, 0, 0);
+    check(IoEngineTestAccess::slot_active(reactor, token) &&
+          IoEngineTestAccess::slot_persistent(reactor, token),
+          "cancel ack does not release original request");
+    IoEngineTestAccess::deliver(reactor, slot, -ECANCELED, 0);
+    IoEngineTestAccess::deliver(reactor, nullptr, -ENOENT, 0);
     check(probe.wakes == 1, "ready/close selects exactly one wake");
     const auto result = awaitable.await_resume();
     if (ready_first) {
@@ -309,19 +388,21 @@ void close_ordering(bool ready_first) {
         check(!result && IOError::contains(result.error().code(), kClosed),
               "late success cannot overwrite selected close");
     }
-    check(!handle->arena && error.load() == 0, "close terminal recycles request without error");
+    check(!IoEngineTestAccess::slot_active(reactor, token) && error.load() == 0,
+          "close terminal recycles request without error");
 }
 
 void inline_owner_destruction(bool more) {
     std::atomic<uint64_t> error{0};
     TestFd listener(::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
-    IOUringReactor reactor(32, error);
+    IoEngine reactor(32, error);
     if (!check(listener.get() >= 0 && reactor.start().has_value(), "inline setup")) { return; }
     auto controller = std::make_unique<IOController>(GHandle{listener.get()});
     Probe probe{};
     auto awaitable = std::make_unique<AcceptAwaitable>(controller.get(), nullptr);
     if (!check(bind(reactor, *awaitable, probe), "prepare inline request")) { return; }
-    auto* handle = controller->m_accept_multishot_handle;
+    const auto token = controller->m_accept_multishot_token;
+    void* slot = IoEngineTestAccess::slot_ptr(reactor, token);
     TestFd accepted(::dup(listener.get()));
     if (!check(accepted.get() >= 0, "inline fd setup")) { return; }
     struct Owners {
@@ -337,20 +418,19 @@ void inline_owner_destruction(bool more) {
         owners.awaitable.reset();
         owners.controller.reset();
     };
-    // A successful final CQE must finish its resource bookkeeping before the
-    // C resume hook can destroy the listener's controller inline.
-    IOUringReactorTestAccess::deliver(reactor, handle, accepted.get(), more ? IORING_CQE_F_MORE : 0);
+    IoEngineTestAccess::deliver(reactor, slot, accepted.get(), more ? IORING_CQE_F_MORE : 0);
     check(!controller && !awaitable && probe.wakes == 1, "inline wake releases both owners once");
     check(owners.delivered == accepted.get(), "inline release preserves transferred fd");
     if (more) {
-        check(handle->arena && handle->persistent, "inline MORE preserves physical lifetime");
-        IOUringReactorTestAccess::deliver(reactor, handle, -ECANCELED, 0);
+        check(IoEngineTestAccess::slot_active(reactor, token) &&
+              IoEngineTestAccess::slot_persistent(reactor, token),
+              "inline MORE preserves physical lifetime");
+        IoEngineTestAccess::deliver(reactor, slot, -ECANCELED, 0);
     }
-    check(!handle->arena && error.load() == 0, "inline terminal recycles old request");
+    check(!IoEngineTestAccess::slot_active(reactor, token) && error.load() == 0,
+          "inline terminal recycles old request");
 }
 
-// Arm accept before connect so the only way to deliver it is a nonblocking
-// poll of an already-submitted ring (no fresh SQE and no blocking wait).
 void nonblocking_accept_progress() {
     std::atomic<uint64_t> error{0};
     std::atomic<bool> sleeping{false};
@@ -370,7 +450,7 @@ void nonblocking_accept_progress() {
     IOController controller(GHandle{listener.get()});
     Probe probe{};
     AcceptAwaitable awaitable(&controller, nullptr);
-    IOUringReactor reactor(32, error);
+    IoEngine reactor(32, error);
     if (!check(reactor.start().has_value() && bind(reactor, awaitable, probe),
                "prepare parked accept")) { return; }
     reactor.poll(0, wake);
@@ -394,13 +474,11 @@ void nonblocking_accept_progress() {
 
 void real_kernel_close(bool acknowledgements_first) {
     const auto before = failures;
-    std::weak_ptr<SqeHandleArena> lifetime;
     {
         std::atomic<uint64_t> error{0};
         TestFd listener(::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
         TestFd client(::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
-        // Even the minimum configured SQ depth must hold the cancel/close pair.
-        IOUringReactor reactor(acknowledgements_first ? 1 : 32, error);
+        IoEngine reactor(acknowledgements_first ? 1 : 32, error);
         if (!check(listener.get() >= 0 && client.get() >= 0 && reactor.start().has_value(),
                    "real kernel setup")) { return; }
         sockaddr_in address{};
@@ -415,44 +493,44 @@ void real_kernel_close(bool acknowledgements_first) {
         Probe probe{};
         auto awaitable = std::make_unique<AcceptAwaitable>(controller.get(), nullptr);
         if (!check(bind(reactor, *awaitable, probe), "real prepare accept")) { return; }
-        auto* handle = controller->m_accept_multishot_handle;
-        lifetime = handle->arena;
+        const auto token = controller->m_accept_multishot_token;
+        void* slot = IoEngineTestAccess::slot_ptr(reactor, token);
         const int connected = ::connect(client.get(), reinterpret_cast<sockaddr*>(&address), length);
         if (!check(connected == 0 || errno == EINPROGRESS, "real connect")) { return; }
-        auto ready = IOUringReactorTestAccess::take_kernel_completion(reactor);
-        if (!check(ready && ready->handle == handle && ready->result >= 0 &&
+        auto ready = IoEngineTestAccess::take_kernel_completion(reactor);
+        if (!check(ready && ready->slot_ptr == slot && ready->result >= 0 &&
                    (ready->flags & IORING_CQE_F_MORE) != 0, "real success CQE with MORE")) {
-            if (ready && ready->handle == handle && ready->result >= 0) {
+            if (ready && ready->slot_ptr == slot && ready->result >= 0) {
                 check(::close(ready->result) == 0, "unexpected ready cleanup");
             }
             return;
         }
         TestFd accepted(ready->result);
         if (!acknowledgements_first &&
-            !check(IOUringReactorTestAccess::leave_one_submission_slot(reactor),
+            !check(IoEngineTestAccess::leave_one_submission_slot(reactor),
                    "real close with one SQE left")) { return; }
         check(reactor.add_close(controller.get()) == 0, "real owner close");
-        const int listener_fd = listener.release(); // Ownership now belongs to the prepared CLOSE SQE.
+        const int listener_fd = listener.release();
         check(controller->m_handle == GHandle::invalid(), "real close clears descriptor ownership");
         const auto result = awaitable->await_resume();
         check(probe.wakes == 1 && !result &&
               IOError::contains(result.error().code(), kClosed), "real close selects result once");
         awaitable.reset();
-        controller.reset(); // Both borrowed addresses are gone before processing any CQE.
+        controller.reset();
 
-        std::vector<IOUringReactorTestAccess::Completion> acknowledgements;
-        IOUringReactorTestAccess::Completion terminal{};
+        std::vector<IoEngineTestAccess::Completion> acknowledgements;
+        IoEngineTestAccess::Completion terminal{};
         bool original_done = false;
         for (unsigned i = 0; i != 8 && (!original_done || acknowledgements.size() != 2); ++i) {
-            const auto cqe = IOUringReactorTestAccess::take_kernel_completion(reactor);
+            const auto cqe = IoEngineTestAccess::take_kernel_completion(reactor);
             if (!check(cqe.has_value(), "real cancel/close CQE within deadline")) { return; }
-            if (cqe->handle == handle) {
+            if (cqe->slot_ptr == slot) {
                 if (!check(!original_done && cqe->result == -ECANCELED &&
                            (cqe->flags & IORING_CQE_F_MORE) == 0, "real original terminal")) { return; }
                 terminal = *cqe;
                 original_done = true;
             } else {
-                if (!check(cqe->handle == nullptr && (cqe->result == 1 || cqe->result == 0),
+                if (!check(cqe->slot_ptr == nullptr && (cqe->result == 1 || cqe->result == 0),
                            "real cancel/close acknowledgement")) {
                     std::cerr << "[T190] unexpected cancel/close result " << cqe->result << '\n';
                     return;
@@ -465,21 +543,23 @@ void real_kernel_close(bool acknowledgements_first) {
                    "real drain has one canceled request and a successful close")) { return; }
         const auto deliver_acks = [&] {
             for (const auto& cqe : acknowledgements) {
-                IOUringReactorTestAccess::deliver(reactor, cqe.handle, cqe.result, cqe.flags);
+                IoEngineTestAccess::deliver(reactor, cqe.slot_ptr, cqe.result, cqe.flags);
             }
         };
         if (acknowledgements_first) { deliver_acks(); }
-        check(handle->arena && handle->persistent, "real ack retains original request");
+        check(IoEngineTestAccess::slot_active(reactor, token) &&
+              IoEngineTestAccess::slot_persistent(reactor, token), "real ack retains original request");
         const int late_fd = accepted.release();
-        IOUringReactorTestAccess::deliver(reactor, handle, late_fd, ready->flags);
+        IoEngineTestAccess::deliver(reactor, slot, late_fd, ready->flags);
         expect_closed(late_fd);
-        check(handle->arena && handle->persistent, "real late MORE retains original request");
-        IOUringReactorTestAccess::deliver(reactor, terminal.handle, terminal.result, terminal.flags);
+        check(IoEngineTestAccess::slot_active(reactor, token) &&
+              IoEngineTestAccess::slot_persistent(reactor, token), "real late MORE retains original request");
+        IoEngineTestAccess::deliver(reactor, terminal.slot_ptr, terminal.result, terminal.flags);
         if (!acknowledgements_first) { deliver_acks(); }
-        check(!handle->arena && !handle->state && probe.wakes == 1, "real terminal releases exactly once");
+        check(!IoEngineTestAccess::slot_active(reactor, token) && probe.wakes == 1,
+              "real terminal releases exactly once");
         check(is_closed(listener_fd) && error.load() == 0, "real listener close observed");
     }
-    check(lifetime.expired(), "real CQE drain releases arena at reactor teardown");
     std::cout << "T190 real_kernel acknowledgements_first=" << acknowledgements_first
               << " failures=" << failures - before << '\n';
 }
@@ -488,7 +568,7 @@ void stop_accepts_detaches_all_before_inline_resume() {
     std::atomic<uint64_t> error{0};
     TestFd listener0(::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
     TestFd listener1(::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
-    IOUringReactor reactor(32, error);
+    IoEngine reactor(32, error);
     if (!check(listener0.get() >= 0 && listener1.get() >= 0 && reactor.start().has_value(),
                "stop_accepts multi-listener setup")) { return; }
 

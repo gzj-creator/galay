@@ -30,6 +30,24 @@
 #if defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include("../../galay-kernel/common/kernel_config.h")
 #include "../../galay-kernel/common/kernel_config.h"
 #endif
+#if defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include("../../galay-kernel/common/poller/epoll_poller.h")
+#include "../../galay-kernel/common/poller/epoll_poller.h"
+#endif
+#if defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include("../../galay-kernel/common/poller/kqueue_poller.h")
+#include "../../galay-kernel/common/poller/kqueue_poller.h"
+#endif
+#if defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include("../../galay-kernel/common/poller/poller.h")
+#include "../../galay-kernel/common/poller/poller.h"
+#endif
+#if defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include("../../galay-kernel/common/poller/poller_defs.h")
+#include "../../galay-kernel/common/poller/poller_defs.h"
+#endif
+#if defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include("../../galay-kernel/common/poller/poller_error.h")
+#include "../../galay-kernel/common/poller/poller_error.h"
+#endif
+#if defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include("../../galay-kernel/common/poller/uring_poller.h")
+#include "../../galay-kernel/common/poller/uring_poller.h"
+#endif
 #if defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include("../../galay-kernel/common/scheduler_config.h")
 #include "../../galay-kernel/common/scheduler_config.h"
 #endif
@@ -48,17 +66,14 @@
 #if defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include("../../galay-kernel/common/timer_wheel_core.hpp")
 #include "../../galay-kernel/common/timer_wheel_core.hpp"
 #endif
-#if defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include("../../galay-kernel/core/backend_reactor.h")
-#include "../../galay-kernel/core/backend_reactor.h"
-#endif
-#if defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include("../../galay-kernel/core/epoll_reactor.h")
-#include "../../galay-kernel/core/epoll_reactor.h"
-#endif
 #if defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include("../../galay-kernel/core/epoll_scheduler.h")
 #include "../../galay-kernel/core/epoll_scheduler.h"
 #endif
 #if defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include("../../galay-kernel/core/io_controller.hpp")
 #include "../../galay-kernel/core/io_controller.hpp"
+#endif
+#if defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include("../../galay-kernel/core/io_engine.h")
+#include "../../galay-kernel/core/io_engine.h"
 #endif
 #if defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include("../../galay-kernel/core/io_ready_queue.hpp")
 #include "../../galay-kernel/core/io_ready_queue.hpp"
@@ -71,9 +86,6 @@
 #endif
 #if defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include("../../galay-kernel/core/io_scheduler_base.hpp")
 #include "../../galay-kernel/core/io_scheduler_base.hpp"
-#endif
-#if defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include("../../galay-kernel/core/kqueue_reactor.h")
-#include "../../galay-kernel/core/kqueue_reactor.h"
 #endif
 #if defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include("../../galay-kernel/core/kqueue_scheduler.h")
 #include "../../galay-kernel/core/kqueue_scheduler.h"
@@ -113,9 +125,6 @@
 #endif
 #if defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include("../../galay-kernel/core/timer_scheduler.h")
 #include "../../galay-kernel/core/timer_scheduler.h"
-#endif
-#if defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include("../../galay-kernel/core/uring_reactor.h")
-#include "../../galay-kernel/core/uring_reactor.h"
 #endif
 #if defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include("../../galay-kernel/core/uring_scheduler.h")
 #include "../../galay-kernel/core/uring_scheduler.h"
@@ -244,6 +253,9 @@
 #if __has_include(<optional>)
 #include <optional>
 #endif
+#if __has_include(<poll.h>)
+#include <poll.h>
+#endif
 #if __has_include(<rte_cycles.h>)
 #include <rte_cycles.h>
 #endif
@@ -294,9 +306,6 @@
 #endif
 #if __has_include(<unistd.h>)
 #include <unistd.h>
-#endif
-#if __has_include(<unordered_map>)
-#include <unordered_map>
 #endif
 #if __has_include(<utility>)
 #include <utility>

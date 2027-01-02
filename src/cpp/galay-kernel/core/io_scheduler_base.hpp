@@ -12,7 +12,7 @@
 #include "scheduler.hpp"
 #include "scheduler_core.h"
 #include "sched_loop.hpp"
-#include "backend_reactor.h"
+#include "io_engine.h"
 #include "io_controller.hpp"
 #include "timer_scheduler.h"
 #include "../common/timer_manager.hpp"
@@ -24,7 +24,7 @@ namespace galay::kernel {
 
 struct SchedulerTestAccess;
 
-template <typename Derived, typename Reactor>
+template <typename Derived>
 class IOSchedulerBase : public SchedulerBase<Derived, kIOScheduler>
 {
     friend Derived;
@@ -36,7 +36,7 @@ protected:
         : m_worker(static_cast<size_t>(batch_size))
         , m_wake_coordinator(m_sleeping, m_wakeup_pending)
         , m_core(m_worker, static_cast<size_t>(batch_size))
-        , m_reactor(reactor_capacity, m_last_error_code)
+        , m_io_engine(reactor_capacity, m_last_error_code)
         , m_batch_size(batch_size)
     {
         m_worker.close_resume_admission();
@@ -74,7 +74,7 @@ public:
      * @brief 跨线程唤醒后端的阻塞 poll。
      * @return 无返回值
      */
-    void notify() { m_reactor.notify(); }
+    void notify() { m_io_engine.notify(); }
 
     /**
      * @brief 以下注册操作只允许 owner 线程访问；结果原样交回 awaitable。
@@ -86,85 +86,85 @@ public:
      * @param controller IO 控制器
      * @return int 操作结果
      */
-    int add_accept(IOController* controller) { return m_reactor.add_accept(controller); }
+    int add_accept(IOController* controller) { return m_io_engine.add_accept(controller); }
     /**
      * @brief connect；返回后端结果。
      * @param controller IO 控制器
      * @return int 操作结果
      */
-    int add_connect(IOController* controller) { return m_reactor.add_connect(controller); }
+    int add_connect(IOController* controller) { return m_io_engine.add_connect(controller); }
     /**
      * @brief recv；返回后端结果。
      * @param controller IO 控制器
      * @return int 操作结果
      */
-    int add_recv(IOController* controller) { return m_reactor.add_recv(controller); }
+    int add_recv(IOController* controller) { return m_io_engine.add_recv(controller); }
     /**
      * @brief send；返回后端结果。
      * @param controller IO 控制器
      * @return int 操作结果
      */
-    int add_send(IOController* controller) { return m_reactor.add_send(controller); }
+    int add_send(IOController* controller) { return m_io_engine.add_send(controller); }
     /**
      * @brief readv；返回后端结果。
      * @param controller IO 控制器
      * @return int 操作结果
      */
-    int add_readv(IOController* controller) { return m_reactor.add_readv(controller); }
+    int add_readv(IOController* controller) { return m_io_engine.add_readv(controller); }
     /**
      * @brief writev；返回后端结果。
      * @param controller IO 控制器
      * @return int 操作结果
      */
-    int add_writev(IOController* controller) { return m_reactor.add_writev(controller); }
+    int add_writev(IOController* controller) { return m_io_engine.add_writev(controller); }
     /**
      * @brief close；返回后端结果。
      * @param controller IO 控制器
      * @return int 操作结果
      */
-    int add_close(IOController* controller) { return m_reactor.add_close(controller); }
+    int add_close(IOController* controller) { return m_io_engine.add_close(controller); }
     /**
      * @brief 文件读取；返回后端结果。
      * @param controller IO 控制器
      * @return int 操作结果
      */
-    int add_file_read(IOController* controller) { return m_reactor.add_file_read(controller); }
+    int add_file_read(IOController* controller) { return m_io_engine.add_file_read(controller); }
     /**
      * @brief 文件写入；返回后端结果。
      * @param controller IO 控制器
      * @return int 操作结果
      */
-    int add_file_write(IOController* controller) { return m_reactor.add_file_write(controller); }
+    int add_file_write(IOController* controller) { return m_io_engine.add_file_write(controller); }
     /**
      * @brief recvfrom；返回后端结果。
      * @param controller IO 控制器
      * @return int 操作结果
      */
-    int add_recv_from(IOController* controller) { return m_reactor.add_recv_from(controller); }
+    int add_recv_from(IOController* controller) { return m_io_engine.add_recv_from(controller); }
     /**
      * @brief sendto；返回后端结果。
      * @param controller IO 控制器
      * @return int 操作结果
      */
-    int add_send_to(IOController* controller) { return m_reactor.add_send_to(controller); }
+    int add_send_to(IOController* controller) { return m_io_engine.add_send_to(controller); }
     /**
      * @brief 文件监控；返回后端结果。
      * @param controller IO 控制器
      * @return int 操作结果
      */
-    int add_file_watch(IOController* controller) { return m_reactor.add_file_watch(controller); }
+    int add_file_watch(IOController* controller) { return m_io_engine.add_file_watch(controller); }
     /**
      * @brief sendfile；返回后端结果。
      * @param controller IO 控制器
      * @return int 操作结果
      */
-    int add_send_file(IOController* controller) { return m_reactor.add_send_file(controller); }
+    int add_send_file(IOController* controller) { return m_io_engine.add_send_file(controller); }
     /**
      * @brief 组合式序列；返回后端结果。
      * @param controller IO 控制器
      * @return int 操作结果
      */
-    int add_sequence(IOController* controller) { return m_reactor.add_sequence(controller); }
+    int add_sequence(IOController* controller) { return m_io_engine.add_sequence(controller); }
     /**
      * @brief 撤销指定槽位的注册；返回后端结果。
      * @param controller IO 控制器
@@ -172,7 +172,7 @@ public:
      * @return int 操作结果
      */
     int remove(IOController* controller, IOController::Index slot) {
-        return m_reactor.remove(controller, slot);
+        return m_io_engine.remove(controller, slot);
     }
 
     /**
@@ -209,9 +209,9 @@ protected:
                 this->m_timer_manager.bind_current_thread();
                 // 沿用现有亲和性行为；先绑核再初始化 reactor，使 io_uring SINGLE_ISSUER 环与缓冲池落在工作线程本地 NUMA 节点。
                 (void)this->apply_configured_affinity();
-                const auto reactor_ready = m_reactor.start();
-                if (!reactor_ready) {
-                    thread_ready.set_value(std::unexpected(reactor_ready.error()));
+                const auto engine_ready = m_io_engine.start();
+                if (!engine_ready) {
+                    thread_ready.set_value(std::unexpected(engine_ready.error()));
                     return;
                 }
                 thread_ready.set_value({});
@@ -335,7 +335,7 @@ protected:
     std::atomic<bool> m_wakeup_pending{false};
     WakeCoordinator m_wake_coordinator;
     SchedulerCore m_core;
-    Reactor m_reactor;
+    IoEngine m_io_engine;
     int m_batch_size;
     std::atomic<bool> m_running{false};
     enum class TimerAdmission : uint8_t { kInitial, kPreloading, kStarted };
@@ -382,8 +382,8 @@ private:
         // 先排空时间轮以断开内联/共享定时器的 Waker 自引用环，再唤醒所有挂起的
         // accept 与非 accept IO awaitable（注入 kClosed），防止停机时残留协程泄漏或死锁。
         m_timer_manager.clear();
-        m_reactor.stop_accepts();
-        m_reactor.stop_non_accepts();
+        m_io_engine.stop_accepts();
+        m_io_engine.stop_non_accepts();
         while (m_core.has_pending_work()) {
             const auto ran = m_core.run_ready_pass(
                 [this](TaskRef& task) { this->resume(task); },

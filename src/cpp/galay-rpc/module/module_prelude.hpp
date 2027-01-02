@@ -69,6 +69,24 @@
 #if __has_include("../../galay-kernel/common/logger.h")
 #include "../../galay-kernel/common/logger.h"
 #endif
+#if __has_include("../../galay-kernel/common/poller/epoll_poller.h")
+#include "../../galay-kernel/common/poller/epoll_poller.h"
+#endif
+#if __has_include("../../galay-kernel/common/poller/kqueue_poller.h")
+#include "../../galay-kernel/common/poller/kqueue_poller.h"
+#endif
+#if __has_include("../../galay-kernel/common/poller/poller.h")
+#include "../../galay-kernel/common/poller/poller.h"
+#endif
+#if __has_include("../../galay-kernel/common/poller/poller_defs.h")
+#include "../../galay-kernel/common/poller/poller_defs.h"
+#endif
+#if __has_include("../../galay-kernel/common/poller/poller_error.h")
+#include "../../galay-kernel/common/poller/poller_error.h"
+#endif
+#if __has_include("../../galay-kernel/common/poller/uring_poller.h")
+#include "../../galay-kernel/common/poller/uring_poller.h"
+#endif
 #if __has_include("../../galay-kernel/common/scheduler_config.h")
 #include "../../galay-kernel/common/scheduler_config.h"
 #endif
@@ -111,20 +129,17 @@
 #if __has_include("../../galay-kernel/core/awaitable.inl")
 #include "../../galay-kernel/core/awaitable.inl"
 #endif
-#if __has_include("../../galay-kernel/core/backend_reactor.h")
-#include "../../galay-kernel/core/backend_reactor.h"
-#endif
 #if __has_include("../../galay-kernel/core/blocking_executor.h")
 #include "../../galay-kernel/core/blocking_executor.h"
-#endif
-#if __has_include("../../galay-kernel/core/epoll_reactor.h")
-#include "../../galay-kernel/core/epoll_reactor.h"
 #endif
 #if __has_include("../../galay-kernel/core/epoll_scheduler.h")
 #include "../../galay-kernel/core/epoll_scheduler.h"
 #endif
 #if __has_include("../../galay-kernel/core/io_controller.hpp")
 #include "../../galay-kernel/core/io_controller.hpp"
+#endif
+#if __has_include("../../galay-kernel/core/io_engine.h")
+#include "../../galay-kernel/core/io_engine.h"
 #endif
 #if __has_include("../../galay-kernel/core/io_handlers.hpp")
 #include "../../galay-kernel/core/io_handlers.hpp"
@@ -140,9 +155,6 @@
 #endif
 #if __has_include("../../galay-kernel/core/io_scheduler_base.hpp")
 #include "../../galay-kernel/core/io_scheduler_base.hpp"
-#endif
-#if __has_include("../../galay-kernel/core/kqueue_reactor.h")
-#include "../../galay-kernel/core/kqueue_reactor.h"
 #endif
 #if __has_include("../../galay-kernel/core/kqueue_scheduler.h")
 #include "../../galay-kernel/core/kqueue_scheduler.h"
@@ -185,9 +197,6 @@
 #endif
 #if __has_include("../../galay-kernel/core/timer_scheduler.h")
 #include "../../galay-kernel/core/timer_scheduler.h"
-#endif
-#if __has_include("../../galay-kernel/core/uring_reactor.h")
-#include "../../galay-kernel/core/uring_reactor.h"
 #endif
 #if __has_include("../../galay-kernel/core/uring_scheduler.h")
 #include "../../galay-kernel/core/uring_scheduler.h"
@@ -309,10 +318,6 @@
 #if __has_include(<deque>)
 #include <deque>
 #endif
-// GCC 的 x86 intrinsic 头从 <emmintrin.h> 引入 <mm_malloc.h>，其 TU-local 辅助函数一旦在 purview 内展开，GCC 报 "exporting declaration ... with internal linkage"。
-#if (defined(__x86_64__) || defined(__i386__)) && __has_include(<emmintrin.h>)
-#include <emmintrin.h>
-#endif
 #if __has_include(<expected>)
 #include <expected>
 #endif
@@ -333,9 +338,6 @@
 #endif
 #if __has_include(<galay/thirdparty/concurrentqueue/moodycamel/concurrentqueue.h>)
 #include <galay/thirdparty/concurrentqueue/moodycamel/concurrentqueue.h>
-#endif
-#if defined(_MSC_VER) && __has_include(<intrin.h>)
-#include <intrin.h>
 #endif
 // liburing 通过 Linux 头文件暴露通用的 BLOCK_SIZE 宏；清理该宏以免与 vendored concurrentqueue 的同名类成员冲突。
 #if __has_include(<liburing.h>)
@@ -376,6 +378,9 @@
 #endif
 #if __has_include(<optional>)
 #include <optional>
+#endif
+#if __has_include(<poll.h>)
+#include <poll.h>
 #endif
 #if __has_include(<random>)
 #include <random>

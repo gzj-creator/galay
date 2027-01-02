@@ -34,6 +34,30 @@
 #endif
 #endif
 
+// Galay 单向控制 common/poller 后端可见性（common/poller 自身不感知任何 Galay 宏）。
+#if defined(USE_EPOLL)
+#ifndef POLLER_DISABLE_URING
+#define POLLER_DISABLE_URING 1
+#endif
+#ifndef POLLER_DISABLE_KQUEUE
+#define POLLER_DISABLE_KQUEUE 1
+#endif
+#elif defined(USE_IOURING)
+#ifndef POLLER_DISABLE_EPOLL
+#define POLLER_DISABLE_EPOLL 1
+#endif
+#ifndef POLLER_DISABLE_KQUEUE
+#define POLLER_DISABLE_KQUEUE 1
+#endif
+#elif defined(USE_KQUEUE)
+#ifndef POLLER_DISABLE_URING
+#define POLLER_DISABLE_URING 1
+#endif
+#ifndef POLLER_DISABLE_EPOLL
+#define POLLER_DISABLE_EPOLL 1
+#endif
+#endif
+
 // io_uring 能力宏必须和后端选择、liburing 版本在同一个配置入口解析。
 #if defined(USE_IOURING)
 #include <liburing.h>

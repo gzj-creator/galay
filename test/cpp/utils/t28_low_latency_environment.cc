@@ -232,6 +232,36 @@ bool test_live_linux_guards_and_thp()
         return false;
     }
 
+    // CPU::available_cpus filtering of claimed CPUs and candidate intersections
+    {
+        const auto base_avail = CPU::available_cpus({}, false);
+        if (!check(base_avail && !base_avail->empty() &&
+                   std::binary_search(base_avail->begin(), base_avail->end(), target_cpu),
+                   "CPU::available_cpus initial snapshot failed")) {
+            return false;
+        }
+        if (!check(CPU::try_claim(target_cpu), "try_claim target_cpu for available_cpus test failed")) {
+            return false;
+        }
+        const auto after_claim = CPU::available_cpus({}, false);
+        const std::array<unsigned, 1> single_cand{target_cpu};
+        const auto single_claimed_avail = CPU::available_cpus(single_cand, false);
+        const std::array<unsigned, 1> bogus_cand{CPU::kMaxClaimableCpus - 1U};
+        const bool target_excluded = after_claim &&
+            !std::binary_search(after_claim->begin(), after_claim->end(), target_cpu);
+        const bool single_empty = single_claimed_avail && single_claimed_avail->empty();
+        CPU::release_claim(target_cpu);
+        const auto after_release = CPU::available_cpus(single_cand, false);
+        const auto phys_avail = CPU::available_cpus({}, true);
+        (void)bogus_cand;
+        if (!check(target_excluded && single_empty &&
+                   after_release && *after_release == std::vector<unsigned>{target_cpu} &&
+                   phys_avail.has_value(),
+                   "CPU::available_cpus claim exclusion or candidate intersection failed")) {
+            return false;
+        }
+    }
+
     // Usable CPUs of online node + NumaThreadGuard roundtrip
     const auto nodes = Numa::online_nodes();
     if (nodes && !nodes->empty()) {
@@ -286,6 +316,7 @@ bool test_non_linux_contracts()
                error_is(CPU::bind_scoped(sample), std::errc::operation_not_supported) &&
                error_is(CPU::claim_and_bind(0), std::errc::operation_not_supported) &&
                error_is(CPU::claim_first_available(), std::errc::operation_not_supported) &&
+               error_is(CPU::available_cpus(), std::errc::operation_not_supported) &&
                error_is(Numa::snapshot(), std::errc::operation_not_supported) &&
                error_is(Numa::usable_cpus_of_node(0), std::errc::operation_not_supported) &&
                error_is(Numa::node_of_netdev("en0"), std::errc::operation_not_supported) &&

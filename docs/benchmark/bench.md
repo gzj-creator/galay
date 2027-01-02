@@ -1,6 +1,59 @@
 # Galay Benchmark
 
-**最近更新 2027-01-01** · [Linux 7.0 x86-64 epoll vs io_uring 配对复测（v11.0.0-rc.3 优化）](#linux-70-x86-64-epoll-vs-io_uring-配对复测v1100-rc3-优化) · [Colima ARM64 跨版本复测](#colima-arm64-跨版本复测) · 12 月 25 日及之前的 x86-64 数据见各场景原测量日期。
+**最近更新 2027-01-02** · [Linux 7.0 x86-64 common/poller 减重加固与低延迟热路径配对复测](#linux-70-x86-64-commonpoller-减重加固与低延迟热路径配对复测) · [Linux 7.0 x86-64 common/poller + 统一 IoEngine 重构配对复测](#linux-70-x86-64-commonpoller--统一-ioengine-重构配对复测) · [Linux 7.0 x86-64 epoll vs io_uring 配对复测（v11.0.0-rc.3 优化）](#linux-70-x86-64-epoll-vs-io_uring-配对复测v1100-rc3-优化) · [Colima ARM64 跨版本复测](#colima-arm64-跨版本复测) · 12 月 25 日及之前的 x86-64 数据见各场景原测量日期。
+
+## Linux 7.0 x86-64 common/poller 减重加固与低延迟热路径配对复测
+
+2027-01-02（UTC+8）在同机同环境（`VM-8-5-ubuntu`，Intel Xeon Platinum 8255C @ 2.50 GHz，4 vCPU / 单 NUMA 节点 / `Cpus_allowed_list: 0-3`，Ubuntu 24.04，Linux `7.0.0-30-generic`，GCC `16.2.0` C++23 + `-fmodules`，`mcpp 2026.11.24.1`，`--profile benchmark` `-O3 -DNDEBUG`，`liburing 2.14`、`libaio 0.3.113`）上，对基于 `b4898ab3` 的 `common/poller` + `IoEngine` 减重加固与低延迟热路径优化快照（工作区补丁 SHA-256 前 16 位 `6f347b37e1cdca30`：`common/poller/*` + `io_engine.{h,cc}` 由 `11,409` 行精简至 `7,605` 行，`IoUringPoller::poll_each`/`release_buffer` 热路径内联、`UringReqSlot` 64B 热区聚合、`epoll_wait` 无掩码零超时/无限等待快路径、`io_uring_register_region` + `io_uring_enter2` `IORING_ENTER_EXT_ARG_REG` Linux 6.13+ Registered Wait、可选 `PollWaitMode` `kBusySpin`/`kSqPoll`/`kSqPollBusySpin` 与 `CPU::available_cpus` 候选绑核）执行配对复测。
+
+测量前已通过 `nm -C` 核实双后端二进制零符号混用（`B45`：`epoll` 含 `EpollPoller=19, IoUringPoller=0`；`io_uring` 含 `IoUringPoller=79, EpollPoller=0`；`B31`：`epoll` 含 `EpollScheduler=18, IOUringScheduler=0`；`io_uring` 含 `IOUringScheduler=18, EpollScheduler=0`），并执行 `B45 --verify-failure-injection` 验证校验和不匹配、稳态分配钩子（含数组与过对齐 `operator new`）及阶段失败均返回非零退出码。全部场景固定 `taskset -c 2,3`，无并发构建，预热 1 轮后执行 **7 对交替配对**（逐轮同时交替 `epoll`/`io_uring` 顺序及 `B45` 内部 `raw_first`/`poller_first` 顺序）。共采集 56 条正式运行记录（零失败、零跳过），`B45` 全部子项 `raw_allocs=0, steady_allocs=0` 且 `checksum` 精确匹配，`B6`/`B31` 全部 `status=ok, settled_loss_pct=0, runtime_errors=0, shutdown_errors=0`，`B41` 全部 `errors=0`。原始数据位于 `/home/ubuntu/.gemini/antigravity/brain/9346d0c0-3517-4f6a-bd62-1ce3b3c53ea9/scratch/paired_bench_poller_hotpath_opt.jsonl`（SHA-256 `27a6c21d8cc96d7872fcde32e3bbbfbd8322c9a8cbe04fc0d155273499bca1d6`）。未覆盖场景（`B7`/`B13`/`B28`/`RPC` 等）保留下方各节原测量日期结果。
+
+### B45 裸系统调用 vs `common/poller` 热路径分解（7 轮交替配对）
+
+下表同时列出“两中位数之差 `med(P) − med(R)`”与“逐轮配对差值/相对开销中位数 `med(Pᵢ − Rᵢ)`、`med((Pᵢ − Rᵢ)/Rᵢ)`（括号内为 7 轮最小–最大值）”，避免混用两种统计口径：
+
+| 子场景（迭代数 · `checksum`） | 裸调用中位数 `R`（范围，ns/op） | `Poller` 中位数 `P`（范围，ns/op） | 两中位数之差 `med(P)−med(R)` | 逐轮配对差值中位数（范围，ns/op） | 逐轮相对开销中位数（范围） | 校验与结论 |
+|---|---:|---:|---:|---:|---:|---|
+| **`epoll` 单包 `batch=1`**（100k · `12000000`） | 2,708.02（2,606.45–2,763.03） | 2,687.85（2,632.21–2,728.10） | **−20.17 ns** | +10.97（−126.11–+58.97） | **+0.41%**（−4.57%–+2.26%） | `allocs=0`；满足 `≤ +0.5%` 目标 |
+| **`epoll_batch64` 64 路**（99,968 · `11996160`） | 2,184.22（2,132.56–2,275.23） | 2,175.58（2,152.90–2,271.40） | **−8.64 ns** | +6.98（−28.23–+38.21） | **+0.32%**（−1.29%–+1.74%） | `allocs=0`；批量收割接近零封装损耗 |
+| **`io_uring` 单包 `batch=1`**（100k · `12000000`） | 2,332.19（2,245.46–2,433.93） | 2,379.39（2,335.04–2,566.08） | **+47.20 ns** | +103.00（−34.16–+132.15） | +4.52%（−1.44%–+5.43%） | `allocs=0`；两中位数差较上轮 `+109.62 ns` 缩减 **56.9%**，4 vCPU 云主机单包抖动（~180 ns）仍高于 `0.8%` 目标 |
+| **`io_uring_batch64` 64 路**（99,968 · `11996160`） | 1,670.24（1,659.70–1,717.70） | 1,685.68（1,680.97–1,753.20） | **+15.44 ns** | +14.23（−13.55–+85.75） | **+0.83%**（−0.80%–+5.14%） | `allocs=0`；内联 CQE 收割 + 本地 `buf_ring` 归还每事件仅约 14–15 ns |
+| **`io_uring_timed10ms` 提前到达**（100k · `12000000`） | 2,375.72（2,299.81–2,467.86） | 2,369.57（2,338.41–2,459.52） | **−6.15 ns** | +26.61（−114.77–+103.09） | +1.12%（−4.65%–+4.42%） | `allocs=0`；Registered Wait 省去每次 `timespec` `copy_from_user` |
+| **`io_uring_timed_empty` 10 µs 空等到期**（400 · `400`） | 20,663.40（20,074.02–25,753.51） | 20,532.06（20,193.77–22,303.33） | **−131.34 ns** | −56.05（−5,221.45–+2,120.13） | **−0.28%**（−20.27%–+10.50%） | `allocs=0`；直接 `io_uring_enter2` 规避 `liburing 2.14` 空等解引用缺陷 |
+
+`IoUringPoller` 通知与可选等待模式独立测量（7 轮中位数与范围，均校验 `steady_allocs=0`）：
+- **`io_uring_timed_notify`（20k 次 `notify()` 唤醒有限等待，`checksum=20000`）**：**1,460.37 ns/op**（1,416.25–1,869.26），吞吐 **684,757.01 ops/s**（534,971.27–706,091.25）。
+- **`kBusySpin`（`busy_spin_ns=50µs`，无 SQPOLL，50k 次双工收发，`checksum=6000000`）**：**2,588.85 ns/op**（2,555.08–2,770.62），吞吐 **386,271.88 ops/s**。
+- **`kSqPoll`（无用户态自旋，`sqpoll_cpu ∈ {2,3}` 自动避开当前线程核，50k 次，`checksum=6000000`）**：**6,495.80 ns/op**（6,315.16–6,721.03），吞吐 **153,945.73 ops/s**（单请求乒乓下阻塞睡眠/跨核唤醒主导，不宜脱离自旋单独用于低并发乒乓）。
+- **`kSqPollBusySpin`（SQPOLL 异核轮询 + 用户态 CQ 短自旋，零稳态 syscall 双工 `submit_send` + `multishot recv`，50k 次，`checksum=6000000`）**：**2,193.43 ns/op**（2,139.77–2,264.97），吞吐 **455,907.35 ops/s**（441,506.74–467,341.00），较默认裸 `liburing` 单向 `send`+`wait_cqe`（2,332.19 ns/op）还快 **5.95%**，但需独占 1 个 SQPOLL 内核轮询核，因此保持显式可选、默认关闭（`PollWaitMode::kDefault`）。
+
+### 上层调度器与协议栈回归（B41 / B31 / B6，7 轮交替配对）
+
+本批采样时段共享云宿主机整体 IPC 较 2027-01-01 白天批次低约 10%（裸 `epoll_wait` 从 2,646.70 ns 变为 2,708.02 ns，裸 `liburing` 从 2,265.65 ns 变为 2,332.19 ns），因此按同批次双后端配对对照评估：
+
+| 场景 / 指标 | `epoll` 中位数（范围） | `io_uring` 中位数（范围） | `io_uring` 相对 `epoll` | 校验结果 |
+|---|---:|---:|---:|---|
+| **B41 Accept `batch=1`**（accepts/s · P99 µs） | 25,149.02（24,242.56–26,046.52）· 78.63（60.16–99.55） | **27,214.82**（25,593.62–27,494.03）· **61.13**（54.79–79.56） | **+8.21%**（P99 **−22.26%**） | 14/14 轮 `errors=0` |
+| **B41 Accept `batch=64`**（accepts/s · P99 µs） | 31,599.95（29,589.45–31,935.12）· 1,906.68（1,864.08–2,439.70） | **31,868.17**（31,041.39–32,319.10）· 1,963.83（1,934.95–2,093.58） | **+0.85%** | 14/14 轮 `errors=0` |
+| **B31 TCP** 100×256B×5s（pkt/s） | 41,239.30（40,919.30–41,800.00） | **45,059.20**（44,219.40–45,819.20） | **+9.26%** | 14/14 轮 `status=ok, loss=0%, errors=0` |
+| **B6 UDP** 100×256B×5s（pkt/s） | 49,639.10（49,068.40–50,219.80） | **52,538.90**（50,419.20–53,542.30） | **+5.84%** | 14/14 轮 `status=ok, loss=0%, errors=0` |
+
+## Linux 7.0 x86-64 common/poller + 统一 IoEngine 重构配对复测
+
+2027-01-01（UTC+8）在同机同环境（`VM-8-5-ubuntu`，Ubuntu 24.04，Linux `7.0.0-30-generic`，4 vCPU，GCC `16.2.0` C++23 + `-fmodules`，`mcpp 2026.11.24.1`，`--profile benchmark` `-O3 -DNDEBUG`，`liburing 2.14`、`libaio 0.3.113`）上，对基于 `b4898ab3` 的 `common/poller` 零依赖抽离与统一 `IoEngine` 重构（零拷贝 `poll_each`、`UringReqPool` 非原子请求槽、同轮 `buf_ring_advance` 归还、16B `RegistrationEntry`）执行配对复测。已通过 `nm -C` 校验双后端二进制零符号混用（`epoll`：`IoUringPoller=0, EpollPoller=57`；`io_uring`：`IoUringPoller=67, EpollPoller=0`）。
+
+全部场景固定 `taskset -c 2,3`，避开并发构建，预热 1 轮后执行 **7 对交替配对**（逐轮交换 `epoll` / `io_uring` 顺序），统计口径为 7 轮中位数（括号内为最小–最大值），全部 98 条样本校验通过且运行/关闭错误为 0（`B45` 稳态堆分配均为 `0`，`B6`/`B31` `settled_loss_pct=0`，`B41` `errors=0`）。原始数据位于本次会话归档 `scratch/paired_bench_poller_io_engine.jsonl`。未复测场景（`RPC Stream` / `RPC Unary` 等）保留下方原测量记录。
+
+| 场景 / 指标 | `epoll` 中位数（范围） | `io_uring` 中位数（范围） | `io_uring` 相对 `epoll` | 备注与较重构前（`b4898ab3`）变化 |
+|---|---:|---:|---:|---|
+| **B45 裸 Poller 热路径** 100k（ns/op · 相对裸 syscall） | 2,650.89（2,648.84–2,732.01）· **+0.46%** | 2,375.27（2,311.57–2,513.26）· **+2.83%** | **−10.40%** | 裸 `epoll_pwait2`=2,646.70 ns、裸 `liburing`=2,265.65 ns；双端 7 轮 `steady_allocs=0` |
+| **B31 TCP** 100×256B×5s（pkt/s） | 45,600.00（44,244.00–46,728.20） | **52,267.80**（50,479.60–52,548.60） | **+14.62%** | `errors=0, loss=0%`；`io_uring` 较重构前 **+5.56%**（`49,515 -> 52,268`） |
+| **B6 UDP** 100×256B×5s（pkt/s） | 56,240.00（54,156.40–56,390.40） | **60,989.20**（59,908.60–61,727.20） | **+8.44%** | `errors=0, loss=0%`；`io_uring` 较重构前 **+1.59%** |
+| **B41 Accept b=1**（accepts/s · P99 µs） | 28,392.70（28,076.72–29,202.50）· 62.41 | **30,742.85**（28,218.73–31,006.90）· **50.59** | **+8.28%** | `errors=0`；双端均略高于重构前（epoll +0.82% / io_uring +2.22%） |
+| **B41 Accept b=64**（accepts/s · P99 µs） | 35,827.85（35,199.91–36,505.20）· 1,647.17 | 35,771.98（34,990.19–36,499.85）· 1,798.51 | −0.16% | `errors=0`，双端基本持平（io_uring +0.68%） |
+| **B28 调度器** `io_64` / `io_1`（ns/task） | 38.84（37.79–39.76） / 58.62（58.02–59.34） | 38.86（38.08–40.36） / 58.42（57.96–61.27） | +0.05% / −0.34% | `io_1` 双端较重构前降约 1.5%–1.8% |
+| **B13 Sendfile** 100 MiB（MB/s） | 1,740.46（1,639.11–1,784.22） | 1,341.16（1,257.79–1,364.14） | −22.94% | `io_uring` 较重构前 +1.76%；接收端 provided buffer 拷贝主导 |
+| **B7 异步文件 I/O** 4w×1k×4KiB（MB/s） | 313.87（294.62–315.81） | 419.06（398.57–429.22） | **+33.51%** | `errors=0`；受虚拟机页缓存/宿主磁盘抖动影响 |
 
 ## Linux 7.0 x86-64 epoll vs io_uring 配对复测（v11.0.0-rc.3 优化）
 

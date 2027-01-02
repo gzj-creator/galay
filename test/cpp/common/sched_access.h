@@ -11,21 +11,21 @@ struct SchedulerTestAccess {
 #ifdef USE_EPOLL
     template <typename Config>
     static auto& io_base(EpollSchedulerT<Config>& scheduler) {
-        return static_cast<IOSchedulerBase<EpollSchedulerBackend, EpollReactor>&>(scheduler);
+        return static_cast<IOSchedulerBase<EpollSchedulerBackend>&>(scheduler);
     }
 #endif
 
 #ifdef USE_IOURING
     template <typename Config>
     static auto& io_base(IOUringSchedulerT<Config>& scheduler) {
-        return static_cast<IOSchedulerBase<IOUringSchedulerBackend, IOUringReactor>&>(scheduler);
+        return static_cast<IOSchedulerBase<IOUringSchedulerBackend>&>(scheduler);
     }
 #endif
 
 #ifdef USE_KQUEUE
     template <typename Config>
     static auto& io_base(KqueueSchedulerT<Config>& scheduler) {
-        return static_cast<IOSchedulerBase<KqueueSchedulerBackend, KqueueReactor>&>(scheduler);
+        return static_cast<IOSchedulerBase<KqueueSchedulerBackend>&>(scheduler);
     }
 #endif
 
@@ -56,25 +56,25 @@ struct SchedulerTestAccess {
 
 #ifdef USE_EPOLL
     static std::expected<void, IOError> start_reactor(EpollScheduler& scheduler) {
-        return io_base(scheduler).m_reactor.start();
+        return io_base(scheduler).m_io_engine.start();
     }
 
     static int wake_read_fd(EpollScheduler& scheduler) {
-        return io_base(scheduler).m_reactor.get_handle().fd;
+        return io_base(scheduler).m_io_engine.get_handle().fd;
     }
 
     static int flush_reactor(EpollScheduler& scheduler) {
-        return io_base(scheduler).m_reactor.flush_pending_changes();
+        return io_base(scheduler).m_io_engine.flush_pending_changes();
     }
 #endif
 
 #ifdef USE_IOURING
     static std::expected<void, IOError> start_reactor(IOUringScheduler& scheduler) {
-        return io_base(scheduler).m_reactor.start();
+        return io_base(scheduler).m_io_engine.start();
     }
 
     static int wake_read_fd(IOUringScheduler& scheduler) {
-        return io_base(scheduler).m_reactor.get_handle().fd;
+        return io_base(scheduler).m_io_engine.get_handle().fd;
     }
 #endif
 
@@ -84,15 +84,15 @@ struct SchedulerTestAccess {
     }
 
     static std::expected<void, IOError> start_reactor(KqueueScheduler& scheduler) {
-        return io_base(scheduler).m_reactor.start();
+        return io_base(scheduler).m_io_engine.start();
     }
 
     static int wake_read_fd(KqueueScheduler& scheduler) {
-        return io_base(scheduler).m_reactor.get_handle().fd;
+        return io_base(scheduler).m_io_engine.get_handle().fd;
     }
 
     static int kqueue_fd(KqueueScheduler& scheduler) {
-        return io_base(scheduler).m_reactor.get_handle().fd;
+        return io_base(scheduler).m_io_engine.get_handle().fd;
     }
 #endif
 };

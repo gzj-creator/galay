@@ -688,11 +688,7 @@ struct AcceptAwaitable : public AwaitableBase {
 
     std::optional<AcceptOperation> m_operation;
     IOController* m_controller;
-#ifdef USE_IOURING
-    SqeState* m_registration_state = nullptr; ///< resource arena 的稳定 state，跟随 controller 移动。
-#else
-    IOController** m_registration_owner = nullptr; ///< reactor 的稳定 owner 槽，跟随 controller 移动。
-#endif
+    void** m_registration_owner = nullptr; ///< 底层 Poller 稳定 owner 槽，跟随 controller 生命周期。
     Host* m_host;
     Scheduler* m_scheduler = nullptr;
     std::optional<std::chrono::milliseconds> m_duration;
@@ -1177,7 +1173,7 @@ private:
         if (m_owned && m_owned.use_count() == 1 && m_controller != nullptr &&
             m_controller->m_handle != GHandle::invalid()) {
 #ifdef USE_IOURING
-            if (m_controller->m_buffer_recv_handle != nullptr ||
+            if (m_controller->m_buffer_recv_token.valid() ||
                 m_controller->m_accept_multishot_armed ||
                 m_controller->m_recvfrom_multishot_armed) {
                 if (auto* owner = m_controller->m_uring_multishot_scheduler;
@@ -1469,7 +1465,7 @@ struct FileWatchIOContext: public IOContextBase {
 };
 
 #ifdef USE_KQUEUE
-class KqueueReactor;
+class IoEngine;
 
 /**
  * @brief kqueue EVFILT_VNODE 持久监控与突发事件缓冲状态
@@ -1478,11 +1474,8 @@ struct KqueueVnodeWatchState {
     std::deque<FileWatchResult>* ready_events = nullptr;
     const std::unordered_map<int, FileWatchEvent>* watch_events = nullptr;
     const std::unordered_map<int, std::string>* watch_paths = nullptr;
-    std::unordered_map<int, FileWatchEvent> armed_events{};
-    KqueueReactor* armed_reactor = nullptr;
+    IoEngine* armed_engine = nullptr;
     Scheduler* armed_scheduler = nullptr;
-    uint32_t armed_generation = 0;
-    int armed_anchor_fd = -1;
 };
 #endif
 
@@ -1808,9 +1801,6 @@ struct SequenceAwaitableBase: public AwaitableBase, public TimeoutTimerBinding {
         for (const auto slot : {IOController::READ, IOController::WRITE}) {
             if (m_controller->m_awaitable[slot] == this) {
                 m_controller->m_awaitable[slot] = nullptr;
-                if (slot != IOController::READ || m_controller->m_buffer_recv_handle == nullptr) {
-                    m_controller->advance_sqe_generation(slot);
-                }
             }
         }
 #endif

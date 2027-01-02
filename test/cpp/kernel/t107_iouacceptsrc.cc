@@ -1,7 +1,7 @@
 /**
  * @file t107_iouacceptsrc.cc
- * @brief 用途：锁定 io_uring multishot accept 的源码边界。
- * 关键覆盖点：multishot accept 提交、CQE `IORING_CQE_F_MORE`、controller 侧 ready queue。
+ * @brief 用途：锁定 io_uring multishot accept 的源码边界（IoEngine + IoUringPoller）。
+ * 关键覆盖点：multishot accept 提交、CQE `IORING_CQE_F_MORE`、过期 accept fd 清理、controller 侧 ready queue。
  * 通过条件：源码包含 multishot accept token，且不再依赖 awaitable host 缓冲作为长期 accept 地址存储。
  */
 
@@ -30,7 +30,7 @@ bool contains_text(const std::string& haystack, const std::string& needle) {
 }
 
 std::string extract_function(const std::string& content,
-                            const std::string& signature) {
+                             const std::string& signature) {
     const auto begin_pos = content.find(signature);
     if (begin_pos == std::string::npos) {
         return {};
@@ -59,11 +59,13 @@ std::string extract_function(const std::string& content,
 int main() {
     const auto root = project_root();
     const auto iocontroller = root / "galay-kernel" / "core" / "io_controller.hpp";
-    const auto iouring = root / "galay-kernel" / "core" / "uring_reactor.cc";
+    const auto io_engine = root / "galay-kernel" / "core" / "io_engine.cc";
+    const auto uring_poller = root / "galay-kernel" / "common" / "poller" / "uring_poller.cc";
 
     const std::string iocontroller_text = read_all(iocontroller);
-    const std::string iouring_text = read_all(iouring);
-    if (iocontroller_text.empty() || iouring_text.empty()) {
+    const std::string engine_text = read_all(io_engine);
+    const std::string poller_text = read_all(uring_poller);
+    if (iocontroller_text.empty() || engine_text.empty() || poller_text.empty()) {
         std::cerr << "[T107] failed to read source files\n";
         return 1;
     }
@@ -77,27 +79,23 @@ int main() {
         return 1;
     }
     if (contains_text(iocontroller_text, "m_accept_result_assigned") ||
-        !contains_text(iouring_text, "IOUringReactor::detach_accept") ||
-        !contains_text(iouring_text, "awaitable->select_ready(*result)")) {
+        !contains_text(engine_text, "IoEngine::detach_accept") ||
+        !contains_text(engine_text, "awaitable->select_ready(*result)")) {
         std::cerr << "[T107] expected unique typed completion and detached frame entry\n";
         return 1;
     }
 
-    if (!contains_text(iouring_text, "io_uring_prep_multishot_accept(")) {
-        std::cerr << "[T107] expected IOUringReactor to use multishot accept submission\n";
+    if (!contains_text(poller_text, "io_uring_prep_multishot_accept(")) {
+        std::cerr << "[T107] expected IoUringPoller to use multishot accept submission\n";
         return 1;
     }
-    if (!contains_text(iocontroller_text, "IOEventType multishot_type") ||
-        !contains_text(iocontroller_text, "handle->multishot_type = IOEventType::INVALID") ||
-        !contains_text(iouring_text, "handle->multishot_type = ACCEPT") ||
-        !contains_text(iouring_text, "handle->multishot_type = RECV;") ||
-        !contains_text(iouring_text, "handle->multishot_type = RECVFROM;") ||
-        !contains_text(iouring_text, "handle->multishot_type == ACCEPT && cqe->res >= 0")) {
-        std::cerr << "[T107] expected persistent result identity and stale accept fd cleanup\n";
+    if (!contains_text(poller_text, "slot->op == PollOp::kAccept && eff_res >= 0") ||
+        !contains_text(poller_text, "(void)::close(eff_res);")) {
+        std::cerr << "[T107] expected stale accept fd cleanup on late CQEs\n";
         return 1;
     }
-    if (!contains_text(iouring_text, "IORING_CQE_F_MORE")) {
-        std::cerr << "[T107] expected IOUringReactor accept path to inspect IORING_CQE_F_MORE\n";
+    if (!contains_text(poller_text, "IORING_CQE_F_MORE")) {
+        std::cerr << "[T107] expected IoUringPoller completion path to inspect IORING_CQE_F_MORE\n";
         return 1;
     }
     const auto awaitable_text = read_all(root / "galay-kernel" / "core" / "awaitable.cc");
@@ -107,22 +105,21 @@ int main() {
         std::cerr << "[T107] expected multishot accept delivery to resolve peer host lazily\n";
         return 1;
     }
-    if (!contains_text(iouring_text, "void IOUringReactor::stop_accepts()") ||
-        !contains_text(iouring_text, "m_accept_registrations") ||
-        !contains_text(iouring_text, "registration.handle->recycle()")) {
+    if (!contains_text(engine_text, "void IoEngine::stop_accepts()") ||
+        !contains_text(engine_text, "m_poller.for_each_active_user_data(")) {
         std::cerr << "[T107] expected owner stop to retain and teardown accept registrations\n";
         return 1;
     }
 
     const std::string add_accept = extract_function(
-        iouring_text,
-        "int IOUringReactor::add_accept(IOController* controller) {");
+        engine_text,
+        "int IoEngine::submit_multishot_accept(IOController* controller) {");
     if (add_accept.empty()) {
-        std::cerr << "[T107] failed to isolate IOUringReactor::add_accept\n";
+        std::cerr << "[T107] failed to isolate IoEngine::submit_multishot_accept\n";
         return 1;
     }
     if (contains_text(add_accept, "awaitable->m_host->sock_addr()")) {
-        std::cerr << "[T107] expected add_accept to stop borrowing awaitable host buffer\n";
+        std::cerr << "[T107] expected submit_multishot_accept to stop borrowing awaitable host buffer\n";
         return 1;
     }
 

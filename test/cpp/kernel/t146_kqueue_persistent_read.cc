@@ -481,11 +481,11 @@ int main() {
             std::cerr << "[T146] deferred invalid-fd send hung without wakeup on flush error\n";
             passed = false;
         } else if (invalid_sys_err.load(std::memory_order_acquire) != static_cast<uint32_t>(EBADF) ||
-                   invalid_ctrl.m_simple_armed_mask != 0 ||
+                   invalid_ctrl.m_persistent_poll_mask != 0 ||
                    invalid_ctrl.m_registration_owner_slot != nullptr) {
             std::cerr << "[T146] deferred invalid-fd send did not rollback registration state: sys="
                       << invalid_sys_err.load() << " mask="
-                      << static_cast<int>(invalid_ctrl.m_simple_armed_mask) << '\n';
+                      << static_cast<int>(invalid_ctrl.m_persistent_poll_mask) << '\n';
             passed = false;
         }
     }

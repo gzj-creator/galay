@@ -30,7 +30,7 @@ namespace {
 class TestEpollScheduler final : public EpollScheduler {
 public:
     int epoll_fd() const {
-        return m_reactor.get_poll_handle().fd;
+        return m_io_engine.get_poll_handle().fd;
     }
 };
 

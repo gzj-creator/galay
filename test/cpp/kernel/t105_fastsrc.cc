@@ -1,8 +1,9 @@
 /**
  * @file t105_fastsrc.cc
- * @brief 用途：锁定第一批运行时 fast path 优化的源码边界。
- * 关键覆盖点：`accept4` + socket flags、kqueue `EVFILT_USER` 唤醒、io_uring 稳定 handle 池。
- * 通过条件：源码包含目标 handle，且不再保留旧的堆分配/pipe 唤醒路径。
+ * @brief 用途：锁定运行时 fast path 优化的源码边界。
+ * 关键覆盖点：`accept4` + socket flags、kqueue `EVFILT_USER` 唤醒、
+ * io_uring 非原子 Slab 请求槽池（消除每请求 shared_ptr 原子计数）。
+ * 通过条件：源码包含目标优化，且不再保留旧的堆分配/pipe 唤醒/shared_ptr arena 路径。
  */
 
 #include <filesystem>
@@ -35,16 +36,18 @@ int main() {
     const auto root = project_root();
     const auto iohandlers = root / "galay-kernel" / "core" / "io_handlers.hpp";
     const auto iocontroller = root / "galay-kernel" / "core" / "io_controller.hpp";
-    const auto iouring = root / "galay-kernel" / "core" / "uring_reactor.cc";
-    const auto kqueue = root / "galay-kernel" / "core" / "kqueue_reactor.cc";
+    const auto uring_poller_h = root / "galay-kernel" / "common" / "poller" / "uring_poller.h";
+    const auto uring_poller_cc = root / "galay-kernel" / "common" / "poller" / "uring_poller.cc";
+    const auto kqueue_poller_cc = root / "galay-kernel" / "common" / "poller" / "kqueue_poller.cc";
 
     const std::string iohandlers_text = read_all(iohandlers);
     const std::string iocontroller_text = read_all(iocontroller);
-    const std::string iouring_text = read_all(iouring);
-    const std::string kqueue_text = read_all(kqueue);
+    const std::string uring_h_text = read_all(uring_poller_h);
+    const std::string uring_cc_text = read_all(uring_poller_cc);
+    const std::string kqueue_text = read_all(kqueue_poller_cc);
 
     if (iohandlers_text.empty() || iocontroller_text.empty() ||
-        iouring_text.empty() || kqueue_text.empty()) {
+        uring_h_text.empty() || uring_cc_text.empty() || kqueue_text.empty()) {
         std::cerr << "[T105] failed to read source files\n";
         return 1;
     }
@@ -57,9 +60,9 @@ int main() {
         std::cerr << "[T105] expected IOHandlers accept path to request nonblock + cloexec\n";
         return 1;
     }
-    if ((!contains_text(iouring_text, "io_uring_prep_accept(") &&
-         !contains_text(iouring_text, "io_uring_prep_multishot_accept(")) ||
-        !contains_text(iouring_text, "SOCK_NONBLOCK | SOCK_CLOEXEC")) {
+    if ((!contains_text(uring_cc_text, "io_uring_prep_accept(") &&
+         !contains_text(uring_cc_text, "io_uring_prep_multishot_accept(")) ||
+        !contains_text(uring_cc_text, "SOCK_NONBLOCK | SOCK_CLOEXEC")) {
         std::cerr << "[T105] expected io_uring accept path to request nonblock + cloexec\n";
         return 1;
     }
@@ -77,16 +80,23 @@ int main() {
         return 1;
     }
 
-    if (contains_text(iocontroller_text, "new (std::nothrow) SqeRequestHandle")) {
-        std::cerr << "[T105] expected IOController to stop heap allocating SqeRequestHandle\n";
+    if (contains_text(iocontroller_text, "new (std::nothrow) SqeRequestHandle") ||
+        contains_text(iocontroller_text, "SqeHandleArena")) {
+        std::cerr << "[T105] expected IOController to drop per-slot shared_ptr SqeHandleArena\n";
         return 1;
     }
-    if (!contains_text(iocontroller_text, "std::shared_ptr<SqeHandleArena> m_sqe_handle_pool[SIZE]")) {
-        std::cerr << "[T105] expected IOController to keep per-slot stable SqeHandleArena pools\n";
+    if (!contains_text(iocontroller_text, "poller::PollReqToken")) {
+        std::cerr << "[T105] expected IOController to track io_uring requests via PollReqToken\n";
         return 1;
     }
-    if (contains_text(iouring_text, "std::unique_ptr<SqeRequestHandle> handle")) {
-        std::cerr << "[T105] expected IOUringReactor completion path to stop owning handle via unique_ptr\n";
+    if (!contains_text(uring_h_text, "struct UringReqSlot") ||
+        !contains_text(uring_h_text, "m_inline_slots")) {
+        std::cerr << "[T105] expected IoUringPoller to own non-atomic inline UringReqSlot slab pool\n";
+        return 1;
+    }
+    if (contains_text(uring_cc_text, "std::unique_ptr<SqeRequestHandle>") ||
+        contains_text(uring_cc_text, "std::shared_ptr<")) {
+        std::cerr << "[T105] expected IoUringPoller completion path to avoid smart-pointer atomic refcounts\n";
         return 1;
     }
 

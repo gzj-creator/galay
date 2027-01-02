@@ -287,11 +287,7 @@ std::expected<ResumeCapability, OperationError> AcceptAwaitable::detach() {
         if (!drained) { return std::unexpected(drained.error()); }
     }
     m_controller = nullptr;
-#ifdef USE_IOURING
-    m_registration_state = nullptr;
-#else
     m_registration_owner = nullptr;
-#endif
     if (m_operation->state().physical_reference_count() != 0) {
         auto drained = m_operation->release_physical_reference();
         if (!drained) { return std::unexpected(drained.error()); }
@@ -320,25 +316,7 @@ bool RecvAwaitable::await_ready() {
         return false;
     }
 #ifdef USE_IOURING
-    if (m_controller->try_consume_ready_recv(m_buffer, m_length, m_result)) {
-        return true;
-    }
-    if (m_controller->m_ready_recvs.empty() && m_controller->m_buffer_recv_handle == nullptr) {
-        const ssize_t received = ::recv(m_controller->m_handle.fd,
-                                        m_buffer,
-                                        m_length,
-                                        MSG_DONTWAIT);
-        if (received >= 0) {
-            m_result = static_cast<size_t>(received);
-            return true;
-        }
-        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
-            return false;
-        }
-        m_result = std::unexpected(IOError(kRecvFailed, static_cast<uint32_t>(errno)));
-        return true;
-    }
-    return false;
+    return m_controller->try_consume_ready_recv(m_buffer, m_length, m_result);
 #else
     if (handle_complete(m_controller->m_handle)) {
         return true;

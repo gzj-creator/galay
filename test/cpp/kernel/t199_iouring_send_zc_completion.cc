@@ -1,5 +1,5 @@
 #include <galay/cpp/galay-kernel/core/awaitable.h>
-#include <galay/cpp/galay-kernel/core/uring_reactor.h>
+#include <galay/cpp/galay-kernel/core/io_engine.h>
 
 #include <atomic>
 #include <cerrno>
@@ -9,18 +9,56 @@
 #ifdef USE_IOURING
 using namespace galay::kernel;
 
-namespace galay::kernel {
-struct IOUringReactorTestAccess {
-    static void deliver(IOUringReactor& reactor, SqeRequestHandle* handle,
-                        int result, unsigned flags) {
-        io_uring_cqe cqe{};
-        cqe.user_data = reinterpret_cast<uintptr_t>(handle);
-        cqe.res = result;
-        cqe.flags = flags;
-        reactor.process_completion(&cqe);
+namespace galay::poller {
+struct PollerTestAccess {
+    static void* create_send_zc_slot(IoUringPoller& poller, int fd, void* user_data, PollReqToken& out_token) {
+        auto* entry = poller.ensure_fd_entry(fd);
+        poller.bind_fd_owner(entry, user_data);
+        auto* slot = poller.acquire_req_slot(fd, 1, entry, PollOp::kSend, kPollSendZeroCopy, user_data);
+        if (slot == nullptr) return nullptr;
+        slot->set_state(IoUringPoller::kSlotNotifyExpected);
+        entry->active_slot[1] = slot->slot_id;
+        out_token = PollReqToken::make(slot->slot_id, slot->generation);
+        return slot;
+    }
+    static bool slot_active(IoUringPoller& poller, PollReqToken token) {
+        return poller.find_req_slot(token) != nullptr;
+    }
+    static void advance_write_gen(IoUringPoller& poller, int fd) {
+        if (auto* entry = poller.find_fd_entry(fd)) {
+            ++entry->slot_gen[1];
+        }
+    }
+    template <typename Visitor>
+    static void deliver_cqe(IoUringPoller& poller, const io_uring_cqe& cqe, Visitor&& on_event) {
+        PollWaitResult dummy{};
+        poller.dispatch_cqe_inline(cqe, std::forward<Visitor>(on_event), dummy);
     }
 };
-}
+}  // namespace galay::poller
+
+namespace galay::kernel {
+struct IoEngineTestAccess {
+    static void* create_send_zc_slot(IoEngine& engine, int fd, void* user_data, poller::PollReqToken& tok) {
+        return poller::PollerTestAccess::create_send_zc_slot(engine.m_poller, fd, user_data, tok);
+    }
+    static bool slot_active(IoEngine& engine, poller::PollReqToken tok) {
+        return poller::PollerTestAccess::slot_active(engine.m_poller, tok);
+    }
+    static void advance_write_gen(IoEngine& engine, int fd) {
+        poller::PollerTestAccess::advance_write_gen(engine.m_poller, fd);
+    }
+    static void deliver(IoEngine& engine, void* slot_ptr, int result, unsigned flags) {
+        io_uring_cqe cqe{};
+        cqe.user_data = reinterpret_cast<uintptr_t>(slot_ptr);
+        cqe.res = result;
+        cqe.flags = flags;
+        poller::PollerTestAccess::deliver_cqe(engine.m_poller, cqe, [&](const poller::PollEvent& ev) noexcept {
+            engine.dispatch_uring_event(ev);
+        });
+    }
+};
+}  // namespace galay::kernel
 
 namespace {
 unsigned failures = 0;
@@ -47,8 +85,9 @@ const detail::ResumeTokenHooks kHooks{
 
 void completion_order(bool notification_first, bool invalidate) {
     std::atomic<uint64_t> error{0};
-    IOUringReactor reactor(32, error);
-    IOController controller(GHandle{.fd = -1});
+    IoEngine engine(32, error);
+    check(engine.start().has_value(), "start engine");
+    IOController controller(GHandle{.fd = 0});
     char buffer[4096]{};
     SendAwaitable awaitable(&controller, buffer, sizeof(buffer));
     awaitable.m_sqe_type = SEND;
@@ -56,35 +95,36 @@ void completion_order(bool notification_first, bool invalidate) {
     probe.header.hooks = &kHooks;
     awaitable.m_waker = Waker(detail::ResumeToken::from_non_owning_c_coroutine(&probe));
     check(controller.fill_awaitable(SEND, &awaitable), "register send");
-    auto* handle = controller.make_sqe_request(IOController::WRITE);
-    check(handle != nullptr, "allocate handle");
-    if (!handle) { return; }
-    handle->notify_expected = true;
+    galay::poller::PollReqToken token{};
+    void* slot = IoEngineTestAccess::create_send_zc_slot(engine, 0, &controller, token);
+    check(slot != nullptr && token.valid(), "allocate slot");
+    if (!slot) { return; }
     if (notification_first) {
-        IOUringReactorTestAccess::deliver(reactor, handle, -1, IORING_CQE_F_NOTIF);
+        IoEngineTestAccess::deliver(engine, slot, -1, IORING_CQE_F_NOTIF);
     } else {
-        IOUringReactorTestAccess::deliver(reactor, handle, 2048, IORING_CQE_F_MORE);
+        IoEngineTestAccess::deliver(engine, slot, 2048, IORING_CQE_F_MORE);
     }
     check(probe.wakes == 0, "borrowed buffer remains pinned until both CQEs");
-    check(handle->arena != nullptr, "handle survives first CQE");
-    if (invalidate) { controller.advance_sqe_generation(IOController::WRITE); }
+    check(IoEngineTestAccess::slot_active(engine, token), "slot survives first CQE");
+    if (invalidate) { IoEngineTestAccess::advance_write_gen(engine, 0); }
     if (notification_first) {
-        IOUringReactorTestAccess::deliver(reactor, handle, 2048, IORING_CQE_F_MORE);
+        IoEngineTestAccess::deliver(engine, slot, 2048, IORING_CQE_F_MORE);
     } else {
         // Notification res reports zero-copy usage, never the send byte count.
-        IOUringReactorTestAccess::deliver(reactor, handle, -1, IORING_CQE_F_NOTIF);
+        IoEngineTestAccess::deliver(engine, slot, -1, IORING_CQE_F_NOTIF);
     }
     check(probe.wakes == (invalidate ? 0u : 1u), "deliver exactly once to current owner");
     if (!invalidate) {
         check(awaitable.m_result && *awaitable.m_result == 2048, "preserve partial send result");
     }
-    check(handle->arena == nullptr, "recycle after both CQEs");
+    check(!IoEngineTestAccess::slot_active(engine, token), "recycle after both CQEs");
 }
 
 void terminal_result(int result) {
     std::atomic<uint64_t> error{0};
-    IOUringReactor reactor(32, error);
-    IOController controller(GHandle{.fd = -1});
+    IoEngine engine(32, error);
+    check(engine.start().has_value(), "start engine");
+    IOController controller(GHandle{.fd = 0});
     char buffer[4096]{};
     SendAwaitable awaitable(&controller, buffer, sizeof(buffer));
     awaitable.m_sqe_type = SEND;
@@ -92,13 +132,13 @@ void terminal_result(int result) {
     probe.header.hooks = &kHooks;
     awaitable.m_waker = Waker(detail::ResumeToken::from_non_owning_c_coroutine(&probe));
     check(controller.fill_awaitable(SEND, &awaitable), "register terminal send");
-    auto* handle = controller.make_sqe_request(IOController::WRITE);
-    check(handle != nullptr, "allocate terminal handle");
-    if (!handle) { return; }
-    handle->notify_expected = true;
-    IOUringReactorTestAccess::deliver(reactor, handle, result, 0);
+    galay::poller::PollReqToken token{};
+    void* slot = IoEngineTestAccess::create_send_zc_slot(engine, 0, &controller, token);
+    check(slot != nullptr && token.valid(), "allocate terminal slot");
+    if (!slot) { return; }
+    IoEngineTestAccess::deliver(engine, slot, result, 0);
     check(probe.wakes == 1, "terminal CQE without MORE completes immediately");
-    check(handle->arena == nullptr, "no notification means no retained arena cycle");
+    check(!IoEngineTestAccess::slot_active(engine, token), "no notification means immediate slot recycle");
     if (result < 0) {
         check(!awaitable.m_result, "preserve send error");
     } else {

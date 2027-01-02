@@ -527,38 +527,9 @@ protected:
             }
             if (ctrl->m_owner_scheduler.load(std::memory_order_acquire) != nullptr ||
                 ctrl->m_type != IOEventType::INVALID ||
-                ctrl->m_awaitable[IOController::READ] != nullptr ||
-                ctrl->m_awaitable[IOController::WRITE] != nullptr ||
-                ctrl->m_sequence_owner[IOController::READ] != nullptr ||
-                ctrl->m_sequence_owner[IOController::WRITE] != nullptr ||
-                ctrl->m_sequence_interest_mask != 0 ||
-                ctrl->m_sequence_armed_mask != 0) {
+                ctrl->has_active_registration()) {
                 return true;
             }
-#if defined(USE_EPOLL) || defined(USE_KQUEUE)
-            if (ctrl->m_registration_owner_slot != nullptr) {
-                return true;
-            }
-#endif
-#ifdef USE_EPOLL
-            if (ctrl->m_persistent_events != 0 || ctrl->m_registered_events != 0) {
-                return true;
-            }
-#endif
-#ifdef USE_KQUEUE
-            if (ctrl->m_simple_armed_mask != 0 || ctrl->m_vnode_watch != nullptr) {
-                return true;
-            }
-#endif
-#ifdef USE_IOURING
-            if (ctrl->m_sqe_state[IOController::READ] != nullptr ||
-                ctrl->m_sqe_state[IOController::WRITE] != nullptr ||
-                ctrl->m_buffer_recv_handle != nullptr ||
-                ctrl->m_uring_multishot_scheduler != nullptr ||
-                !ctrl->m_ready_recvs.empty()) {
-                return true;
-            }
-#endif
         }
         return false;
     }

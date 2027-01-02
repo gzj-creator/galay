@@ -17,29 +17,74 @@ using namespace galay::kernel;
 using namespace std::chrono_literals;
 static_assert(!std::is_move_constructible_v<IOController>);
 static_assert(!std::is_move_assignable_v<IOController>);
-namespace galay::kernel {
-struct IOUringReactorTestAccess {
-    static void deliver(IOUringReactor& reactor, SqeRequestHandle* handle, int result, unsigned flags) {
+
+namespace galay::poller {
+struct PollerTestAccess {
+    static void* slot_ptr(IoUringPoller& poller, PollReqToken token) {
+        return poller.find_req_slot(token);
+    }
+    static bool slot_active(IoUringPoller& poller, PollReqToken token) {
+        return poller.find_req_slot(token) != nullptr;
+    }
+    static bool slot_persistent(IoUringPoller& poller, PollReqToken token) {
+        auto* s = poller.find_req_slot(token);
+        return s != nullptr && s->has_state(IoUringPoller::kSlotPersistent);
+    }
+    static void advance_read_gen(IoUringPoller& poller, int fd) {
+        if (auto* entry = poller.find_fd_entry(fd)) {
+            ++entry->slot_gen[0];
+        }
+    }
+    template <typename Visitor>
+    static void deliver_cqe(IoUringPoller& poller, void* slot_ptr, int result, unsigned flags,
+                            Visitor&& on_event) {
         io_uring_cqe cqe{};
-        cqe.user_data = reinterpret_cast<uintptr_t>(handle);
+        cqe.user_data = reinterpret_cast<uintptr_t>(slot_ptr);
         cqe.res = result;
         cqe.flags = flags;
-        reactor.process_completion(&cqe);
+        PollWaitResult dummy{};
+        poller.dispatch_cqe_inline(cqe, std::forward<Visitor>(on_event), dummy);
     }
-    static unsigned fill_submission_queue(IOUringReactor& reactor) {
+    static unsigned fill_submission_queue(IoUringPoller& poller) {
         unsigned count = 0;
-        while (auto* sqe = io_uring_get_sqe(&reactor.m_ring)) {
+        while (auto* sqe = io_uring_get_sqe(&poller.m_ring)) {
             io_uring_prep_nop(sqe);
             io_uring_sqe_set_data(sqe, nullptr);
             ++count;
         }
         return count;
     }
-    static void generation(IOUringReactor& reactor, uint32_t generation) {
-        reactor.m_next_accept_generation = generation;
+};
+}  // namespace galay::poller
+
+namespace galay::kernel {
+struct IoEngineTestAccess {
+    static void* slot_ptr(IoEngine& engine, poller::PollReqToken tok) {
+        return poller::PollerTestAccess::slot_ptr(engine.m_poller, tok);
+    }
+    static bool slot_active(IoEngine& engine, poller::PollReqToken tok) {
+        return poller::PollerTestAccess::slot_active(engine.m_poller, tok);
+    }
+    static bool slot_persistent(IoEngine& engine, poller::PollReqToken tok) {
+        return poller::PollerTestAccess::slot_persistent(engine.m_poller, tok);
+    }
+    static void advance_read_gen(IoEngine& engine, int fd) {
+        poller::PollerTestAccess::advance_read_gen(engine.m_poller, fd);
+    }
+    static void deliver(IoEngine& engine, void* slot_ptr, int result, unsigned flags) {
+        poller::PollerTestAccess::deliver_cqe(
+            engine.m_poller, slot_ptr, result, flags,
+            [&](const poller::PollEvent& ev) noexcept { engine.dispatch_uring_event(ev); });
+    }
+    static unsigned fill_submission_queue(IoEngine& engine) {
+        return poller::PollerTestAccess::fill_submission_queue(engine.m_poller);
+    }
+    static void generation(IoEngine& engine, uint32_t generation) {
+        engine.m_next_accept_generation = generation;
     }
 };
-}
+}  // namespace galay::kernel
+
 namespace {
 unsigned failures = 0;
 bool check(bool value, const char* contract) {
@@ -65,13 +110,13 @@ using OwnerScheduler = IOUringSchedulerT<IOSchedulerConfig<
 class Owner final : public OwnerScheduler {
 public:
     bool initialize() {
-        if (!m_reactor.start() || !m_worker.reopen_resume_admission()) { return false; }
+        if (!m_io_engine.start() || !m_worker.reopen_resume_admission()) { return false; }
         m_threadId = std::this_thread::get_id();
         return true;
     }
-    IOUringReactor& reactor() { return m_reactor; }
+    IoEngine& engine() { return m_io_engine; }
     void tick() { m_timer_manager.tick(); }
-    void poll_once() { m_reactor.poll(1'000'000, m_wake_coordinator); }
+    void poll_once() { m_io_engine.poll(1'000'000, m_wake_coordinator); }
     size_t dispatch() {
         size_t count = 0;
         for (unsigned pass = 0; pass != 8 && m_core.has_pending_work(); ++pass) {
@@ -105,7 +150,7 @@ Waker waker(Probe& probe) {
 }
 void drained(const AcceptAwaitable& op, const IOController& controller) {
     check(controller.m_awaitable[IOController::READ] == nullptr && op.m_controller == nullptr &&
-          op.m_registration_state == nullptr, "slot and controller borrow detached");
+          op.m_registration_owner == nullptr, "slot and controller borrow detached");
     check(op.m_operation->state().physical_reference_count() == 0 &&
           op.m_operation->state().phase() == OperationPhase::kResumeIssued,
           "frame refs drained before resume issued");
@@ -122,20 +167,22 @@ void ordering(Event first, Event second) {
     Probe probe{{}, &owner};
     if (!check(op.suspend(waker(probe)), "ordering parked")) { return; }
     auto timer = op.m_timer;
-    auto* handle = controller->m_accept_multishot_handle;
+    const auto token = controller->m_accept_multishot_token;
+    void* slot = IoEngineTestAccess::slot_ptr(owner.engine(), token);
     int accepted = -1;
     const auto deliver = [&](Event event) {
         if (event == Event::Ready) {
             accepted = ::dup(listener.get());
             if (check(accepted >= 0, "ordering accepted fd")) {
-                IOUringReactorTestAccess::deliver(owner.reactor(), handle, accepted, IORING_CQE_F_MORE);
+                IoEngineTestAccess::deliver(owner.engine(), slot, accepted, IORING_CQE_F_MORE);
             }
         } else if (event == Event::Timeout) { timer->handle_timeout(); }
         else { check(owner.add_close(controller.get()) == 0, "ordering close"); }
     };
     deliver(first);
     drained(op, *controller);
-    check(probe.wakes == 1 && handle->persistent && handle->arena,
+    check(probe.wakes == 1 && IoEngineTestAccess::slot_active(owner.engine(), token) &&
+          IoEngineTestAccess::slot_persistent(owner.engine(), token),
           "one logical wake precedes original terminal");
     deliver(second);
     check(probe.wakes == 1, "loser cannot issue second resume");
@@ -150,10 +197,13 @@ void ordering(Event first, Event second) {
         if (accepted >= 0) { check(closed(accepted), "losing success cached or stale fd reclaimed"); }
     }
     timer->handle_timeout();
-    IOUringReactorTestAccess::deliver(owner.reactor(), nullptr, 0, 0);
-    check(handle->arena && handle->persistent, "cancel ack is not original terminal");
-    IOUringReactorTestAccess::deliver(owner.reactor(), handle, -ECANCELED, 0);
-    check(!handle->arena && !handle->state && probe.wakes == 1, "terminal recycle independent of logical resume");
+    IoEngineTestAccess::deliver(owner.engine(), nullptr, 0, 0);
+    check(IoEngineTestAccess::slot_active(owner.engine(), token) &&
+          IoEngineTestAccess::slot_persistent(owner.engine(), token),
+          "cancel ack is not original terminal");
+    IoEngineTestAccess::deliver(owner.engine(), slot, -ECANCELED, 0);
+    check(!IoEngineTestAccess::slot_active(owner.engine(), token) && probe.wakes == 1,
+          "terminal recycle independent of logical resume");
     std::cout << "T191 ordering=" << static_cast<int>(first) << ',' << static_cast<int>(second)
               << " failures=" << failures-before << '\n';
 }
@@ -167,37 +217,46 @@ void stale_entrypoints() {
     if (!check(first.suspend(waker(first_probe)), "stale first parked")) { return; }
     const auto old_key = first.m_operation->state().key();
     auto timer = first.m_timer;
-    auto* old = controller.m_accept_multishot_handle;
+    const auto old_tok = controller.m_accept_multishot_token;
+    void* old_slot = IoEngineTestAccess::slot_ptr(owner.engine(), old_tok);
     timer->handle_timeout();
-    check(first_probe.wakes == 1 && old->persistent, "timeout retains stream");
-    // Valid CQEs still belong to the resource, even after the user timeout.
+    check(first_probe.wakes == 1 && IoEngineTestAccess::slot_persistent(owner.engine(), old_tok),
+          "timeout retains stream");
     const int cached = ::dup(listener.get());
     if (!check(cached >= 0, "timeout cache fd")) { return; }
-    IOUringReactorTestAccess::deliver(owner.reactor(), old, cached, IORING_CQE_F_MORE);
+    IoEngineTestAccess::deliver(owner.engine(), old_slot, cached, IORING_CQE_F_MORE);
     Probe cached_probe{{}, &owner};
     AcceptAwaitable consume(&controller, nullptr);
     check(!consume.suspend(waker(cached_probe)), "post-timeout cache consumed synchronously");
     const auto cached_result = consume.await_resume();
-    check(cached_result && cached_result->fd == cached && cached_probe.wakes == 0, "resource cache ownership transferred");
+    check(cached_result && cached_result->fd == cached && cached_probe.wakes == 0,
+          "resource cache ownership transferred");
     if (cached_result) { check(::close(cached_result->fd) == 0, "cache cleanup"); }
-    controller.invalidate_sqe_requests(); // Deterministic resource epoch boundary.
+    controller.invalidate_sqe_requests();
+    IoEngineTestAccess::advance_read_gen(owner.engine(), listener.get());
     auto next = AcceptAwaitable(&controller, nullptr).timeout(1h);
     Probe next_probe{{}, &owner};
     if (!check(next.suspend(waker(next_probe)), "new epoch parked")) { return; }
-    auto* current = controller.m_accept_multishot_handle;
-    check(current != old && next.m_operation->state().key() != old_key, "new request and operation identities");
+    const auto cur_tok = controller.m_accept_multishot_token;
+    void* cur_slot = IoEngineTestAccess::slot_ptr(owner.engine(), cur_tok);
+    check(cur_slot != old_slot && next.m_operation->state().key() != old_key,
+          "new request and operation identities");
     timer->handle_timeout();
     const int late = ::dup(listener.get());
     if (!check(late >= 0, "stale fd")) { return; }
-    IOUringReactorTestAccess::deliver(owner.reactor(), old, late, IORING_CQE_F_MORE);
+    IoEngineTestAccess::deliver(owner.engine(), old_slot, late, IORING_CQE_F_MORE);
     check(closed(late) && next_probe.wakes == 0 && !next.m_operation->state().completion_reason(),
           "old timer and request cannot touch new operation");
-    IOUringReactorTestAccess::deliver(owner.reactor(), old, -ECANCELED, 0);
-    check(!old->arena && current->arena && current->persistent, "old terminal leaves current request alive");
+    IoEngineTestAccess::deliver(owner.engine(), old_slot, -ECANCELED, 0);
+    check(!IoEngineTestAccess::slot_active(owner.engine(), old_tok) &&
+          IoEngineTestAccess::slot_active(owner.engine(), cur_tok) &&
+          IoEngineTestAccess::slot_persistent(owner.engine(), cur_tok),
+          "old terminal leaves current request alive");
     next.m_timer->handle_timeout();
     drained(next, controller);
     controller.invalidate_sqe_requests();
-    IOUringReactorTestAccess::deliver(owner.reactor(), current, -ECANCELED, 0);
+    IoEngineTestAccess::advance_read_gen(owner.engine(), listener.get());
+    IoEngineTestAccess::deliver(owner.engine(), cur_slot, -ECANCELED, 0);
     check(next_probe.wakes == 1, "new operation finishes once");
 }
 void submission_boundaries() {
@@ -211,10 +270,12 @@ void submission_boundaries() {
     const auto expired_result = expired.await_resume();
     check(!expired_result && IOError::contains(expired_result.error().code(), kTimeout), "expired push selects timeout");
     drained(expired, controller);
-    auto* handle = controller.m_accept_multishot_handle;
+    const auto tok = controller.m_accept_multishot_token;
+    void* slot = IoEngineTestAccess::slot_ptr(owner.engine(), tok);
     controller.invalidate_sqe_requests();
-    IOUringReactorTestAccess::deliver(owner.reactor(), handle, -ECANCELED, 0);
-    check(IOUringReactorTestAccess::fill_submission_queue(owner.reactor()) > 0, "fill SQ deterministically");
+    IoEngineTestAccess::advance_read_gen(owner.engine(), listener.get());
+    IoEngineTestAccess::deliver(owner.engine(), slot, -ECANCELED, 0);
+    check(IoEngineTestAccess::fill_submission_queue(owner.engine()) > 0, "fill SQ deterministically");
     auto rejected = AcceptAwaitable(&controller, nullptr).timeout(1h);
     check(!rejected.suspend(waker(probe)) && probe.wakes == 0, "SQ exhaustion completes synchronously");
     drained(rejected, controller);
@@ -238,9 +299,9 @@ void real_timer() {
     Probe probe{{}, &owner};
     auto op = AcceptAwaitable(&controller, nullptr).timeout(1ms);
     if (!check(op.suspend(waker(probe)), "positive timer parked")) { return; }
-    auto* handle = controller.m_accept_multishot_handle;
+    const auto tok = controller.m_accept_multishot_token;
+    void* slot = IoEngineTestAccess::slot_ptr(owner.engine(), tok);
     const auto deadline = std::chrono::steady_clock::now() + 2s;
-    // Bounded synchronous driver only; the coroutine/production path never polls.
     while (probe.wakes == 0 && std::chrono::steady_clock::now() < deadline) {
         owner.tick();
         std::this_thread::yield();
@@ -250,7 +311,8 @@ void real_timer() {
     const auto result = op.await_resume();
     check(!result && IOError::contains(result.error().code(), kTimeout), "real wheel typed timeout");
     controller.invalidate_sqe_requests();
-    IOUringReactorTestAccess::deliver(owner.reactor(), handle, -ECANCELED, 0);
+    IoEngineTestAccess::advance_read_gen(owner.engine(), listener.get());
+    IoEngineTestAccess::deliver(owner.engine(), slot, -ECANCELED, 0);
 }
 void stop_admission() {
     Fd listener(::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
@@ -262,8 +324,9 @@ void stop_admission() {
     Probe probe{{}, &owner};
     auto op = AcceptAwaitable(&controller, nullptr).timeout(1h);
     if (!check(op.suspend(waker(probe)), "stop parked")) { return; }
-    auto* old_handle = controller.m_accept_multishot_handle;
-    owner.reactor().stop_accepts();
+    const auto old_tok = controller.m_accept_multishot_token;
+    void* old_slot = IoEngineTestAccess::slot_ptr(owner.engine(), old_tok);
+    owner.engine().stop_accepts();
     drained(op, controller);
     check(probe.wakes == 1 && op.m_operation->state().completion_reason() == CompletionReason::kRuntimeStopped,
           "owner stop selects typed runtime result");
@@ -272,15 +335,17 @@ void stop_admission() {
     check(!rejected.suspend(waker(next_probe)), "stopped owner rejects new frame");
     const auto rejected_result = rejected.await_resume();
     check(!rejected_result && IOError::contains(rejected_result.error().code(), kClosed), "stopped owner returns closed");
-    IOUringReactorTestAccess::deliver(owner.reactor(), old_handle, -ECANCELED, 0);
-    check(owner.reactor().start().has_value(), "explicit owner restart");
+    IoEngineTestAccess::deliver(owner.engine(), old_slot, -ECANCELED, 0);
+    check(owner.engine().start().has_value(), "explicit owner restart");
     auto restarted = AcceptAwaitable(&next_controller, nullptr).timeout(1h);
     if (!check(restarted.suspend(waker(next_probe)), "restart reopens accept admission")) { return; }
-    auto* next_handle = next_controller.m_accept_multishot_handle;
+    const auto next_tok = next_controller.m_accept_multishot_token;
+    void* next_slot = IoEngineTestAccess::slot_ptr(owner.engine(), next_tok);
     restarted.m_timer->handle_timeout();
     drained(restarted, next_controller);
     next_controller.invalidate_sqe_requests();
-    IOUringReactorTestAccess::deliver(owner.reactor(), next_handle, -ECANCELED, 0);
+    IoEngineTestAccess::advance_read_gen(owner.engine(), next_listener.get());
+    IoEngineTestAccess::deliver(owner.engine(), next_slot, -ECANCELED, 0);
 }
 void terminal_submission_failure(int completion) {
     Fd listener(::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
@@ -290,13 +355,15 @@ void terminal_submission_failure(int completion) {
     Probe probe{{}, &owner};
     auto op = AcceptAwaitable(controller.get(), nullptr).timeout(1h);
     if (!check(op.suspend(waker(probe)), "terminal submission parked")) { return; }
-    auto* handle = controller->m_accept_multishot_handle;
-    check(IOUringReactorTestAccess::fill_submission_queue(owner.reactor()) > 0, "fill SQ before terminal");
+    const auto tok = controller->m_accept_multishot_token;
+    void* slot = IoEngineTestAccess::slot_ptr(owner.engine(), tok);
+    check(IoEngineTestAccess::fill_submission_queue(owner.engine()) > 0, "fill SQ before terminal");
     const int ready = completion == 0 ? ::dup(listener.get()) : completion;
     if (completion == 0 && !check(ready >= 0, "terminal ready fd")) { return; }
-    IOUringReactorTestAccess::deliver(owner.reactor(), handle, ready, 0);
+    IoEngineTestAccess::deliver(owner.engine(), slot, ready, 0);
     drained(op, *controller);
-    check(!handle->arena && !controller->m_accept_multishot_armed && probe.wakes == 1,
+    check(!IoEngineTestAccess::slot_active(owner.engine(), tok) &&
+          !controller->m_accept_multishot_armed && probe.wakes == 1,
           "terminal rearm failure still completes once");
     op.m_timer->handle_timeout();
     controller.reset();
@@ -319,15 +386,17 @@ void peer_failure() {
     Probe probe{{}, &owner};
     AcceptAwaitable op(&controller, &peer);
     if (!check(op.suspend(waker(probe)), "peer failure parked")) { return; }
-    auto* handle = controller.m_accept_multishot_handle;
+    const auto tok = controller.m_accept_multishot_token;
+    void* slot = IoEngineTestAccess::slot_ptr(owner.engine(), tok);
     const int unconnected = ::dup(listener.get());
     if (!check(unconnected >= 0, "unconnected accepted fd")) { return; }
-    IOUringReactorTestAccess::deliver(owner.reactor(), handle, unconnected, IORING_CQE_F_MORE);
+    IoEngineTestAccess::deliver(owner.engine(), slot, unconnected, IORING_CQE_F_MORE);
     const auto result = op.await_resume();
     check(!result && (result.error().code() >> 32) == ENOTCONN && closed(unconnected),
           "peer lookup failure retains errno and reclaims owned fd");
     controller.invalidate_sqe_requests();
-    IOUringReactorTestAccess::deliver(owner.reactor(), handle, -ECANCELED, 0);
+    IoEngineTestAccess::advance_read_gen(owner.engine(), listener.get());
+    IoEngineTestAccess::deliver(owner.engine(), slot, -ECANCELED, 0);
 }
 void admission_boundaries() {
     Fd listener(::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
@@ -344,21 +413,20 @@ void admission_boundaries() {
     check(!rejected && (rejected.error().code() >> 32) == EBUSY && other_probe.wakes == 0 &&
           controller->m_awaitable[IOController::READ] == &op, "duplicate does not detach original");
     auto* stable_controller = controller.get();
-    auto* handle = controller->m_accept_multishot_handle;
-    auto* state = handle->state;
-    const auto generation = handle->generation;
+    const auto tok = controller->m_accept_multishot_token;
+    void* slot = IoEngineTestAccess::slot_ptr(owner.engine(), tok);
+    void** owner_slot = controller->m_registration_owner_slot;
     const auto key = op.m_operation->state().key();
-    // Resource moves transfer ownership; reactor and awaitable borrows keep the same address.
     auto moved = std::move(controller);
     check(!controller && moved.get() == stable_controller && op.m_controller == stable_controller &&
-          op.m_registration_state == state && state->owner.load(std::memory_order_acquire) == stable_controller &&
-          state->generation.load(std::memory_order_acquire) == generation &&
-          moved->m_accept_multishot_handle == handle && op.m_operation->state().key() == key,
+          op.m_registration_owner == owner_slot && owner_slot != nullptr &&
+          *owner_slot == stable_controller &&
+          moved->m_accept_multishot_token == tok && op.m_operation->state().key() == key,
           "parked owner transfer preserves controller, request and operation identities");
     op.m_timer->handle_timeout();
     drained(op, *moved);
     moved.reset();
-    IOUringReactorTestAccess::deliver(owner.reactor(), handle, -ECANCELED, 0);
+    IoEngineTestAccess::deliver(owner.engine(), slot, -ECANCELED, 0);
     const auto result = op.await_resume();
     check(!result && IOError::contains(result.error().code(), kTimeout) && probe.wakes == 1,
           "transferred then freed controller is not borrowed by resume");
@@ -367,7 +435,7 @@ void admission_boundaries() {
     const auto null_result = null_controller.await_resume();
     check(!null_result && IOError::contains(null_result.error().code(), kClosed), "null controller typed error");
     IOController valid(GHandle{listener.get()});
-    IOUringReactorTestAccess::generation(owner.reactor(), UINT32_MAX);
+    IoEngineTestAccess::generation(owner.engine(), UINT32_MAX);
     auto last = AcceptAwaitable(&valid, nullptr).timeout(0ms);
     check(!last.suspend(waker(other_probe)), "last key consumed synchronously");
     AcceptAwaitable overflow(&valid, nullptr);
@@ -403,11 +471,12 @@ void frame_boundary(Event event) {
     TaskRef keeper = detail::TaskAccess::task_ref(task);
     if (!check(schedule_task(owner, std::move(task)) && owner.dispatch() == 1 && trace.op,
                "real coroutine registered")) { return; }
-    auto* handle = controller->m_accept_multishot_handle;
+    const auto tok = controller->m_accept_multishot_token;
+    void* slot = IoEngineTestAccess::slot_ptr(owner.engine(), tok);
     if (event == Event::Ready) {
         const int accepted = ::dup(listener.get());
         if (!check(accepted >= 0, "frame fd")) { return; }
-        IOUringReactorTestAccess::deliver(owner.reactor(), handle, accepted, IORING_CQE_F_MORE);
+        IoEngineTestAccess::deliver(owner.engine(), slot, accepted, IORING_CQE_F_MORE);
     } else if (event == Event::Timeout) { trace.timer->handle_timeout(); }
     else { check(owner.add_close(controller.get()) == 0, "frame close"); }
     drained(*trace.op, *controller);
@@ -424,8 +493,9 @@ void frame_boundary(Event event) {
         }
     }
     trace.timer->handle_timeout();
-    IOUringReactorTestAccess::deliver(owner.reactor(), handle, -ECANCELED, 0);
-    check(owner.dispatch() == 0 && !handle->arena, "late sources cannot resume destroyed frame");
+    IoEngineTestAccess::deliver(owner.engine(), slot, -ECANCELED, 0);
+    check(owner.dispatch() == 0 && !IoEngineTestAccess::slot_active(owner.engine(), tok),
+          "late sources cannot resume destroyed frame");
 }
 void inline_destruction(Event event, bool more, bool consume) {
     Fd listener(::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
@@ -443,8 +513,6 @@ void inline_destruction(Event event, bool more, bool consume) {
     probe.callback = [](void* p) noexcept {
         auto& ctx = *static_cast<Context*>(p);
         drained(*ctx.op, *ctx.controller);
-        // Published controller and OperationCompletion both keep fixed addresses.
-        // Transfer their owning pointers, then destroy both inside the wake callback.
         auto* stable_controller = ctx.controller.get();
         auto* stable_op = ctx.op.get();
         auto* stable_completion = &*ctx.op->m_operation;
@@ -461,22 +529,26 @@ void inline_destruction(Event event, bool more, bool consume) {
     };
     if (!check(op->suspend(waker(probe)), "inline parked")) { return; }
     auto timer = op->m_timer;
-    auto* handle = controller->m_accept_multishot_handle;
+    const auto tok = controller->m_accept_multishot_token;
+    void* slot = IoEngineTestAccess::slot_ptr(owner.engine(), tok);
     int accepted = -1;
     if (event == Event::Ready) {
         accepted = ::dup(listener.get());
         if (!check(accepted >= 0, "inline fd")) { return; }
-        IOUringReactorTestAccess::deliver(owner.reactor(), handle, accepted, more ? IORING_CQE_F_MORE : 0);
+        IoEngineTestAccess::deliver(owner.engine(), slot, accepted, more ? IORING_CQE_F_MORE : 0);
     } else if (event == Event::Timeout) { timer->handle_timeout(); }
     else { check(owner.add_close(controller.get()) == 0, "inline close"); }
     check(!controller && !op && probe.wakes == 1, "inline callback releases both owners");
     if (accepted >= 0) { check(closed(accepted), "inline consumed or abandoned success reclaimed"); }
     timer->handle_timeout();
     if (event != Event::Ready || more) {
-        check(handle->arena && handle->persistent, "inline callback preserves original MORE request");
-        IOUringReactorTestAccess::deliver(owner.reactor(), handle, -ECANCELED, 0);
+        check(IoEngineTestAccess::slot_active(owner.engine(), tok) &&
+              IoEngineTestAccess::slot_persistent(owner.engine(), tok),
+              "inline callback preserves original MORE request");
+        IoEngineTestAccess::deliver(owner.engine(), slot, -ECANCELED, 0);
     }
-    check(!handle->arena && !handle->state && probe.wakes == 1, "inline original terminal reclaim");
+    check(!IoEngineTestAccess::slot_active(owner.engine(), tok) && probe.wakes == 1,
+          "inline original terminal reclaim");
 }
 }
 #endif

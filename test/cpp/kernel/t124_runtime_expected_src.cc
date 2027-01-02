@@ -1,9 +1,9 @@
 /**
  * @file t124_runtime_expected_src.cc
- * @brief 用途：锁定 kernel/C wrapper 公开边界通过 std::expected 返回错误。
- * 关键覆盖点：runtime、scheduler、socket、reactor 和 C wrapper 边界不包含显式异常源码；
+ * @brief 用途：锁定 kernel、IoEngine 与 common/poller 公开边界严禁抛出异常，统一通过错误值返回。
+ * 关键覆盖点：runtime、scheduler、socket、IoEngine、common/poller 全部源头文件不包含显式异常源码；
  * `Runtime::spawn_blocking` 只允许在阻塞线程池 callable 边界隔离第三方异常并映射为任务错误。
- * 通过条件：kernel 启动与 socket 创建路径只通过返回值传播错误，测试返回 0。
+ * 通过条件：kernel 与 poller 源码满足零 throw 约束且测试返回 0。
  */
 
 #include <filesystem>
@@ -76,8 +76,8 @@ std::string erase_allowed_runtime_exception_boundary(const std::filesystem::path
 }
 
 void check_runtime_source(const std::filesystem::path& path,
-                        const std::string& text,
-                        std::vector<std::string>& failures)
+                          const std::string& text,
+                          std::vector<std::string>& failures)
 {
     if (text.empty()) {
         failures.push_back(path.string() + ": failed to read source");
@@ -96,10 +96,10 @@ void check_runtime_source(const std::filesystem::path& path,
 }
 
 void require_contains(const std::filesystem::path& path,
-                     const std::string& text,
-                     const std::string& needle,
-                     const std::string& message,
-                     std::vector<std::string>& failures)
+                      const std::string& text,
+                      const std::string& needle,
+                      const std::string& message,
+                      std::vector<std::string>& failures)
 {
     if (!contains(text, needle)) {
         failures.push_back(path.string() + ": " + message);
@@ -125,16 +125,21 @@ int main()
         root / "galay-kernel" / "core" / "epoll_scheduler.h",
         root / "galay-kernel" / "core" / "kqueue_scheduler.h",
         root / "galay-kernel" / "core" / "uring_scheduler.h",
-        root / "galay-kernel" / "core" / "epoll_reactor.h",
-        root / "galay-kernel" / "core" / "epoll_reactor.cc",
-        root / "galay-kernel" / "core" / "kqueue_reactor.h",
-        root / "galay-kernel" / "core" / "kqueue_reactor.cc",
-        root / "galay-kernel" / "core" / "uring_reactor.h",
-        root / "galay-kernel" / "core" / "uring_reactor.cc",
+        root / "galay-kernel" / "core" / "io_engine.h",
+        root / "galay-kernel" / "core" / "io_engine.cc",
         root / "galay-kernel" / "core" / "task.h",
         root / "galay-kernel" / "core" / "task.cc",
         root / "galay-kernel" / "core" / "blocking_executor.h",
         root / "galay-kernel" / "core" / "blocking_executor.cc",
+        root / "galay-kernel" / "common" / "poller" / "poller.h",
+        root / "galay-kernel" / "common" / "poller" / "poller_defs.h",
+        root / "galay-kernel" / "common" / "poller" / "poller_error.h",
+        root / "galay-kernel" / "common" / "poller" / "epoll_poller.h",
+        root / "galay-kernel" / "common" / "poller" / "epoll_poller.cc",
+        root / "galay-kernel" / "common" / "poller" / "kqueue_poller.h",
+        root / "galay-kernel" / "common" / "poller" / "kqueue_poller.cc",
+        root / "galay-kernel" / "common" / "poller" / "uring_poller.h",
+        root / "galay-kernel" / "common" / "poller" / "uring_poller.cc",
     };
 
     std::vector<std::string> failures;
@@ -144,67 +149,55 @@ int main()
 
     const auto scheduler_h = read_all(root / "galay-kernel" / "core" / "scheduler.hpp");
     require_contains(root / "galay-kernel" / "core" / "scheduler.hpp",
-                    scheduler_h,
-                    "std::expected<void, IOError> start();",
-                    "Scheduler::start() must return std::expected<void, IOError>",
-                    failures);
+                     scheduler_h,
+                     "std::expected<void, IOError> start();",
+                     "Scheduler::start() must return std::expected<void, IOError>",
+                     failures);
 
     const auto runtime_h = read_all(root / "galay-kernel" / "core" / "runtime.h");
     require_contains(root / "galay-kernel" / "core" / "runtime.h",
-                    runtime_h,
-                    "std::expected<void, RuntimeError> start();",
-                    "Runtime::start() must return std::expected<void, RuntimeError>",
-                    failures);
+                     runtime_h,
+                     "std::expected<void, RuntimeError> start();",
+                     "Runtime::start() must return std::expected<void, RuntimeError>",
+                     failures);
 
     const auto tcp_h = read_all(root / "galay-kernel" / "async" / "async_tcp.h");
     require_contains(root / "galay-kernel" / "async" / "async_tcp.h",
-                    tcp_h,
-                    "static std::expected<AsyncTcpSocket, galay::kernel::IOError> create(",
-                    "AsyncTcpSocket must expose an expected-based create factory",
-                    failures);
+                     tcp_h,
+                     "static std::expected<AsyncTcpSocket, galay::kernel::IOError> create(",
+                     "AsyncTcpSocket must expose an expected-based create factory",
+                     failures);
 
     const auto udp_h = read_all(root / "galay-kernel" / "async" / "async_udp.h");
     require_contains(root / "galay-kernel" / "async" / "async_udp.h",
-                    udp_h,
-                    "static std::expected<AsyncUdpSocket, galay::kernel::IOError> create(",
-                    "AsyncUdpSocket must expose an expected-based create factory",
-                    failures);
+                     udp_h,
+                     "static std::expected<AsyncUdpSocket, galay::kernel::IOError> create(",
+                     "AsyncUdpSocket must expose an expected-based create factory",
+                     failures);
 
-    const std::vector<std::pair<std::filesystem::path, std::string>> reactor_headers = {
-        {root / "galay-kernel" / "core" / "epoll_reactor.h", "EpollReactor"},
-        {root / "galay-kernel" / "core" / "kqueue_reactor.h", "KqueueReactor"},
-        {root / "galay-kernel" / "core" / "uring_reactor.h", "IOUringReactor"},
-    };
-    for (const auto& [path, reactor_name] : reactor_headers) {
-        const auto text = read_all(path);
-        require_contains(path,
-                        text,
-                        "std::expected<void, IOError> start();",
-                        reactor_name + " must expose an expected-based explicit start()",
-                        failures);
-        if (contains(text, "std::expected<void, IOError> initialize();")) {
-            failures.push_back(path.string() + ": " + reactor_name + " must not expose initialize(); use start()");
-        }
+    const auto engine_h_path = root / "galay-kernel" / "core" / "io_engine.h";
+    const auto engine_h = read_all(engine_h_path);
+    require_contains(engine_h_path,
+                     engine_h,
+                     "std::expected<void, IOError> start();",
+                     "IoEngine must expose an expected-based explicit start()",
+                     failures);
+    if (contains(engine_h, "std::expected<void, IOError> initialize();")) {
+        failures.push_back(engine_h_path.string() + ": IoEngine must not expose initialize(); use start()");
     }
 
-    const std::vector<std::pair<std::filesystem::path, std::string>> reactor_sources = {
-        {root / "galay-kernel" / "core" / "epoll_reactor.cc", "EpollReactor"},
-        {root / "galay-kernel" / "core" / "kqueue_reactor.cc", "KqueueReactor"},
-        {root / "galay-kernel" / "core" / "uring_reactor.cc", "IOUringReactor"},
-    };
-    for (const auto& [path, reactor_name] : reactor_sources) {
-        const auto text = read_all(path);
-        if (contains(text, "(void)initialize();")) {
-            failures.push_back(path.string() + ": " + reactor_name + " constructor must not discard initialization errors");
-        }
-        require_contains(path,
-                        text,
-                        reactor_name + "::start()",
-                        reactor_name + " must implement explicit start()",
-                        failures);
-        if (contains(text, reactor_name + "::initialize()")) {
-            failures.push_back(path.string() + ": " + reactor_name + " must rename initialize() to start()");
-        }
+    const auto engine_cc_path = root / "galay-kernel" / "core" / "io_engine.cc";
+    const auto engine_cc = read_all(engine_cc_path);
+    if (contains(engine_cc, "(void)initialize();")) {
+        failures.push_back(engine_cc_path.string() + ": IoEngine constructor must not discard initialization errors");
+    }
+    require_contains(engine_cc_path,
+                     engine_cc,
+                     "IoEngine::start()",
+                     "IoEngine must implement explicit start()",
+                     failures);
+    if (contains(engine_cc, "IoEngine::initialize()")) {
+        failures.push_back(engine_cc_path.string() + ": IoEngine must rename initialize() to start()");
     }
 
     if (!failures.empty()) {

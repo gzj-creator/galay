@@ -1,7 +1,8 @@
 /**
  * @file t55_reactorsrc.cc
- * @brief 用途：验证 scheduler 与各 reactor 后端的源码边界拆分是否到位。
- * 关键覆盖点：Reactor 文件存在性、scheduler 头源文件引用、后端边界禁用 token。
+ * @brief 用途：验证 scheduler、统一 IoEngine 与底层 common/poller 的源码边界拆分是否到位。
+ * 关键覆盖点：IoEngine 与 Poller 文件存在性、旧 Reactor 文件已删除、零虚继承、
+ * common/poller 与 Galay 完全解耦、后端边界禁用 token、slot-aware sequence 提交。
  * 通过条件：源码结构满足边界约束且测试返回 0。
  */
 
@@ -28,8 +29,8 @@ bool contains_text(const std::filesystem::path& path, const std::string& needle)
 }
 
 bool contains_any_text(const std::filesystem::path& path,
-                     const std::vector<std::string>& needles,
-                     std::string* matched = nullptr) {
+                       const std::vector<std::string>& needles,
+                       std::string* matched = nullptr) {
     for (const auto& needle : needles) {
         if (contains_text(path, needle)) {
             if (matched != nullptr) {
@@ -46,69 +47,83 @@ bool contains_any_text(const std::filesystem::path& path,
 int main() {
     const auto root = project_root();
     const auto kernel_dir = root / "galay-kernel" / "core";
+    const auto poller_dir = root / "galay-kernel" / "common" / "poller";
 
     const std::vector<std::filesystem::path> required_files = {
-        kernel_dir / "backend_reactor.h",
+        kernel_dir / "io_engine.h",
+        kernel_dir / "io_engine.cc",
         kernel_dir / "io_scheduler_adapter.hpp",
-        kernel_dir / "kqueue_reactor.h",
-        kernel_dir / "epoll_reactor.h",
-        kernel_dir / "uring_reactor.h",
+        poller_dir / "poller.h",
+        poller_dir / "poller_defs.h",
+        poller_dir / "poller_error.h",
+        poller_dir / "epoll_poller.h",
+        poller_dir / "epoll_poller.cc",
+        poller_dir / "kqueue_poller.h",
+        poller_dir / "kqueue_poller.cc",
+        poller_dir / "uring_poller.h",
+        poller_dir / "uring_poller.cc",
     };
 
     for (const auto& path : required_files) {
         if (!std::filesystem::exists(path)) {
-            std::cerr << "[T55] missing reactor file: " << path << '\n';
+            std::cerr << "[T55] missing engine/poller file: " << path << '\n';
             return 1;
         }
     }
 
-    struct Expectation {
-        std::filesystem::path file;
-        std::string symbol;
-    };
-
-    const std::vector<Expectation> expectations = {
-        {kernel_dir / "kqueue_scheduler.h", "KqueueReactor"},
-        {kernel_dir / "epoll_scheduler.h", "EpollReactor"},
-        {kernel_dir / "uring_scheduler.h", "IOUringReactor"},
-    };
-
-    for (const auto& expectation : expectations) {
-        if (!contains_text(expectation.file, expectation.symbol)) {
-            std::cerr << "[T55] expected " << expectation.file
-                      << " to reference " << expectation.symbol << '\n';
-            return 1;
-        }
-    }
-
-    const auto backend_reactor = kernel_dir / "backend_reactor.h";
-    if (!contains_text(backend_reactor, "concept ReactorType")) {
-        std::cerr << "[T55] expected ReactorType to be a concept contract\n";
-        return 1;
-    }
-    if (contains_text(backend_reactor, "BackendReactor") ||
-        contains_text(backend_reactor, "class BackendReactor") ||
-        contains_text(backend_reactor, "virtual ~BackendReactor") ||
-        contains_text(backend_reactor, "virtual void notify()") ||
-        contains_text(backend_reactor, "virtual GHandle get_handle()")) {
-        std::cerr << "[T55] expected ReactorType to replace the old BackendReactor name\n";
-        return 1;
-    }
-
-    const std::vector<std::filesystem::path> reactor_headers = {
-        kernel_dir / "kqueue_reactor.h",
+    const std::vector<std::filesystem::path> removed_legacy_files = {
+        kernel_dir / "backend_reactor.h",
         kernel_dir / "epoll_reactor.h",
+        kernel_dir / "epoll_reactor.cc",
+        kernel_dir / "kqueue_reactor.h",
+        kernel_dir / "kqueue_reactor.cc",
         kernel_dir / "uring_reactor.h",
+        kernel_dir / "uring_reactor.cc",
     };
-    for (const auto& path : reactor_headers) {
-        if (contains_text(path, "BackendReactor") ||
-            contains_text(path, "public BackendReactor") ||
-            contains_text(path, "void notify() override") ||
-            contains_text(path, "GHandle get_handle() const override")) {
-            std::cerr << "[T55] expected " << path
-                      << " to satisfy ReactorType concept without virtual inheritance\n";
+    for (const auto& path : removed_legacy_files) {
+        if (std::filesystem::exists(path)) {
+            std::cerr << "[T55] legacy reactor file must be removed: " << path << '\n';
             return 1;
         }
+    }
+
+    // 验证 common/poller 与 Galay 完全解耦（无任何 Galay 宏或头文件引用）
+    const std::vector<std::string> forbidden_poller_tokens = {
+        "USE_EPOLL",
+        "USE_IOURING",
+        "USE_KQUEUE",
+        "GALAY_KERNEL_",
+        "galay-kernel/",
+        "io_controller.hpp",
+        "io_engine.h",
+    };
+    for (const auto& entry : std::filesystem::directory_iterator(poller_dir)) {
+        if (!entry.is_regular_file()) continue;
+        std::string matched;
+        if (contains_any_text(entry.path(), forbidden_poller_tokens, &matched)) {
+            std::cerr << "[T55] common/poller must stay Galay-agnostic, found "
+                      << matched << " in " << entry.path() << '\n';
+            return 1;
+        }
+    }
+
+    if (!contains_text(poller_dir / "poller_defs.h", "concept PollerConcept")) {
+        std::cerr << "[T55] expected PollerConcept contract in poller_defs.h\n";
+        return 1;
+    }
+
+    if (!contains_text(kernel_dir / "io_scheduler_base.hpp", "IoEngine m_io_engine")) {
+        std::cerr << "[T55] expected IOSchedulerBase to embed unified IoEngine m_io_engine\n";
+        return 1;
+    }
+
+    const auto io_engine_h = kernel_dir / "io_engine.h";
+    if (contains_text(io_engine_h, "BackendReactor") ||
+        contains_text(io_engine_h, "virtual ~") ||
+        contains_text(io_engine_h, "virtual void notify()") ||
+        contains_text(io_engine_h, "virtual GHandle get_handle()")) {
+        std::cerr << "[T55] expected IoEngine to avoid virtual inheritance\n";
+        return 1;
     }
 
     struct BackendBoundaryExpectation {
@@ -164,44 +179,40 @@ int main() {
     for (const auto& expectation : boundary_expectations) {
         std::string matched;
         if (contains_any_text(expectation.scheduler_header,
-                            expectation.forbidden_header_tokens,
-                            &matched)) {
+                              expectation.forbidden_header_tokens,
+                              &matched)) {
             std::cerr << "[T55] expected " << expectation.scheduler_header
-                      << " to delegate backend state to reactor, found token "
+                      << " to delegate backend state to IoEngine, found token "
                       << matched << '\n';
             return 1;
         }
 
         matched.clear();
         if (contains_any_text(expectation.scheduler_source,
-                            expectation.forbidden_source_tokens,
-                            &matched)) {
+                              expectation.forbidden_source_tokens,
+                              &matched)) {
             std::cerr << "[T55] expected " << expectation.scheduler_source
-                      << " to delegate backend operations to reactor, found token "
+                      << " to delegate backend operations to IoEngine, found token "
                       << matched << '\n';
             return 1;
         }
     }
 
-    const auto iouring_reactor = kernel_dir / "uring_reactor.cc";
-    if (contains_text(iouring_reactor, "auto* sequence = controller->get_awaitable<SequenceAwaitableBase>();")) {
-        std::cerr << "[T55] expected IOUringReactor sequence path to avoid single-owner lookup\n";
+    const auto io_engine_cc = kernel_dir / "io_engine.cc";
+    if (contains_text(io_engine_cc, "auto* sequence = controller->get_awaitable<SequenceAwaitableBase>();")) {
+        std::cerr << "[T55] expected IoEngine sequence path to avoid single-owner lookup\n";
         return 1;
     }
-    if (contains_text(iouring_reactor, "int IOUringReactor::submit_sequence_sqe(IOEventType type,")) {
-        std::cerr << "[T55] expected IOUringReactor submit_sequence_sqe to be slot-aware\n";
+    if (!contains_text(io_engine_cc, "int IoEngine::submit_sequence_step(IOController::Index slot,")) {
+        std::cerr << "[T55] expected IoEngine::submit_sequence_step to accept slot parameter\n";
         return 1;
     }
-    if (!contains_text(iouring_reactor, "int IOUringReactor::submit_sequence_sqe(IOController::Index slot,")) {
-        std::cerr << "[T55] expected IOUringReactor submit_sequence_sqe to accept slot parameter\n";
+    if (!contains_text(io_engine_cc, "controller->m_awaitable[slot] == owner")) {
+        std::cerr << "[T55] expected IoEngine sequence path to skip already-armed slots\n";
         return 1;
     }
-    if (!contains_text(iouring_reactor, "controller->m_awaitable[slot] == owner")) {
-        std::cerr << "[T55] expected IOUringReactor sequence path to skip already-armed slots\n";
-        return 1;
-    }
-    if (!contains_text(iouring_reactor, "controller->m_awaitable[slot] = owner;")) {
-        std::cerr << "[T55] expected IOUringReactor sequence SQE submission to bind slot owner\n";
+    if (!contains_text(io_engine_cc, "controller->m_awaitable[slot] = owner;")) {
+        std::cerr << "[T55] expected IoEngine sequence submission to bind slot owner\n";
         return 1;
     }
 

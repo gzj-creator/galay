@@ -119,28 +119,30 @@ bool contains(std::string_view text, std::string_view needle)
 
 bool linux_uring_send_submissions_use_no_signal()
 {
-    const auto source =
-        read_file(repo_root() / "src/cpp/galay-kernel/core/uring_reactor.cc");
-    if (!check(!source.empty(), "failed to read io_uring reactor source")) {
+    const auto poller_source =
+        read_file(repo_root() / "src/cpp/galay-kernel/common/poller/uring_poller.cc");
+    const auto engine_source =
+        read_file(repo_root() / "src/cpp/galay-kernel/core/io_engine.cc");
+    if (!check(!poller_source.empty() && !engine_source.empty(),
+               "failed to read io_uring poller/engine source")) {
         return false;
     }
 
-    const auto compact = collapse_whitespace(source);
+    const auto compact_poller = collapse_whitespace(poller_source);
+    const auto compact_engine = collapse_whitespace(engine_source);
     bool ok = true;
-    ok = check(contains(compact, "constexpr int kSendNoSignalFlag ="),
-               "io_uring backend must define a local no-SIGPIPE send flag") &&
+    ok = check(contains(compact_poller, "kSendNoSignalFlag") &&
+                   contains(compact_poller, "MSG_NOSIGNAL"),
+               "IoUringPoller must define a local no-SIGPIPE send flag") &&
          ok;
-    ok = check(contains(compact, "const int send_flags = flags | kSendNoSignalFlag;"),
-               "io_uring send helper must merge MSG_NOSIGNAL into caller flags") &&
+    ok = check(contains(compact_poller, "msg_flags | kSendNoSignalFlag"),
+               "IoUringPoller send helper must merge MSG_NOSIGNAL into caller flags") &&
          ok;
-    ok = check(contains(compact, "io_uring_prep_send(sqe, fd, buffer, length, send_flags)"),
-               "io_uring send helper must submit the merged no-SIGPIPE flags") &&
+    ok = check(contains(compact_poller, "io_uring_prep_send(sqe, fd, send_ptr, clamped, effective_flags)"),
+               "IoUringPoller send helper must submit the merged no-SIGPIPE flags") &&
          ok;
-    ok = check(contains(compact,
-                        "io_uring_prep_sendmsg(sqe, controller->m_handle.fd, &awaitable->m_msg, kSendNoSignalFlag)") ||
-                   contains(compact,
-                            "::sendmsg(fd, &msg, kSendNoSignalFlag | MSG_DONTWAIT)"),
-               "io_uring writev awaitable must pass MSG_NOSIGNAL") &&
+    ok = check(contains(compact_engine, "::sendmsg(fd, &msg, kSendNoSignalFlag | MSG_DONTWAIT)"),
+               "io_uring writev path must pass MSG_NOSIGNAL") &&
          ok;
     return ok;
 }

@@ -1,9 +1,9 @@
 /**
- * @file t116_sqestatesrc.cc
- * @brief 用途：锁定 IOController 中 SqeState 所有权收口后的源码边界。
- * 关键覆盖点：m_sqe_state 不再使用 shared_ptr，SqeRequestHandle 与 IOController
- * 仅借用 handle arena 内部的稳定 SqeState 地址，handle arena 继续用 shared_ptr 自保活。
- * 通过条件：源码包含目标 handle，且移除了 SqeState 的 shared_ptr 所有权层。
+ * @file t117_sqestatesrc.cc
+ * @brief 用途：锁定 io_uring 请求槽所有权收口到 IoUringPoller 非原子 Slab 池的源码边界。
+ * 关键覆盖点：IOController 不再持有 SqeState/SqeHandleArena 的 shared_ptr，
+ * 仅持有 8B 值类型 PollReqToken；IoUringPoller 使用非原子 UringReqSlot 池和 generation 防 ABA。
+ * 通过条件：源码满足零 shared_ptr 与非原子请求槽约束。
  */
 
 #include <filesystem>
@@ -35,33 +35,31 @@ bool contains_text(const std::string& haystack, const std::string& needle) {
 int main() {
     const auto root = project_root();
     const auto controller_h = root / "galay-kernel" / "core" / "io_controller.hpp";
-    const std::string text = read_all(controller_h);
-    if (text.empty()) {
-        std::cerr << "[T116] failed to read io_controller.hpp\n";
+    const auto poller_h = root / "galay-kernel" / "common" / "poller" / "uring_poller.h";
+    const std::string ctrl_text = read_all(controller_h);
+    const std::string poller_text = read_all(poller_h);
+    if (ctrl_text.empty() || poller_text.empty()) {
+        std::cerr << "[T117] failed to read io_controller.hpp or uring_poller.h\n";
         return 1;
     }
 
-    if (contains_text(text, "std::shared_ptr<SqeState> m_sqe_state[SIZE]")) {
-        std::cerr << "[T116] expected IOController m_sqe_state to stop using shared_ptr\n";
+    if (contains_text(ctrl_text, "std::shared_ptr<SqeState>") ||
+        contains_text(ctrl_text, "std::shared_ptr<SqeHandleArena>") ||
+        contains_text(ctrl_text, "SqeRequestHandle")) {
+        std::cerr << "[T117] expected IOController to drop shared_ptr SqeState/SqeHandleArena\n";
         return 1;
     }
-    if (!contains_text(text, "SqeState* state = nullptr;")) {
-        std::cerr << "[T116] expected SqeRequestHandle to borrow SqeState via raw pointer\n";
+    if (!contains_text(ctrl_text, "poller::PollReqToken m_slot_req_tokens[SIZE]")) {
+        std::cerr << "[T117] expected IOController to store lightweight PollReqToken per slot\n";
         return 1;
     }
-    if (!contains_text(text, "SqeState m_state;")) {
-        std::cerr << "[T116] expected SqeHandleArena to embed a stable SqeState\n";
-        return 1;
-    }
-    if (!contains_text(text, "SqeState* m_sqe_state[SIZE] = {nullptr, nullptr};")) {
-        std::cerr << "[T116] expected IOController to borrow SqeState via raw pointers\n";
-        return 1;
-    }
-    if (!contains_text(text, "std::shared_ptr<SqeHandleArena> m_sqe_handle_pool[SIZE]")) {
-        std::cerr << "[T116] expected handle arena shared ownership to remain for late CQE safety\n";
+    if (!contains_text(poller_text, "struct UringReqSlot") ||
+        !contains_text(poller_text, "uint32_t generation = 1;") ||
+        !contains_text(poller_text, "m_inline_slots[kInlineSlotCount]")) {
+        std::cerr << "[T117] expected IoUringPoller to manage generation-guarded UringReqSlot slab pool\n";
         return 1;
     }
 
-    std::cout << "T116-IOControllerSqeStateSourceCase PASS\n";
+    std::cout << "T117-IOControllerSqeStateSourceCase PASS\n";
     return 0;
 }

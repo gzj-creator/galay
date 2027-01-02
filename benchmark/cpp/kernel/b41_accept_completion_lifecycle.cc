@@ -29,7 +29,7 @@ namespace {
 class Owner final : public IOScheduler {
 public:
     bool initialize() {
-        if (!m_reactor.start() || !m_worker.reopen_resume_admission()) { return false; }
+        if (!m_io_engine.start() || !m_worker.reopen_resume_admission()) { return false; }
         m_threadId = std::this_thread::get_id();
         return true;
     }
@@ -39,17 +39,13 @@ public:
             [this](size_t n) { m_wake_coordinator.on_remote_collected(n); });
         (void)ran; // An empty nonblocking poll is progress-neutral, not an error.
 #ifdef USE_EPOLL
-        return m_reactor.flush_pending_changes() == 0;
+        return m_io_engine.flush_pending_changes() == 0;
 #else
         return !last_error();
 #endif
     }
     bool poll() {
-#ifdef USE_EPOLL
-        m_reactor.poll(timespec{}, m_wake_coordinator);
-#else
-        m_reactor.poll(0, m_wake_coordinator);
-#endif
+        m_io_engine.poll(0, m_wake_coordinator);
         return !last_error();
     }
     bool registered(const IOController& controller) const {
