@@ -63,6 +63,46 @@ size_t prefill_send_buffer(int fd)
     return total;
 }
 
+Task<void> duplex_pending_writer(AsyncTcpSocket* s,
+                                 std::vector<char>* buf,
+                                 bool vec,
+                                 std::expected<size_t, IOError>* res,
+                                 Clock::time_point* finished_at,
+                                 std::atomic<bool>* done)
+{
+    if (vec) {
+        std::array<struct iovec, 2> iovs{};
+        iovs[0].iov_base = buf->data();
+        iovs[0].iov_len = 1200;
+        iovs[1].iov_base = buf->data() + 1200;
+        iovs[1].iov_len = buf->size() - 1200;
+        *res = co_await s->writev(iovs, 2).timeout(2000ms);
+    } else {
+        *res = co_await s->send(buf->data(), buf->size()).timeout(2000ms);
+    }
+    *finished_at = Clock::now();
+    done->store(true, std::memory_order_release);
+}
+
+Task<void> duplex_pending_reader(AsyncTcpSocket* s,
+                                 std::vector<char>* buf,
+                                 bool vec,
+                                 std::expected<size_t, IOError>* res,
+                                 Clock::time_point* finished_at)
+{
+    if (vec) {
+        std::array<struct iovec, 2> iovs{};
+        iovs[0].iov_base = buf->data();
+        iovs[0].iov_len = 16;
+        iovs[1].iov_base = buf->data() + 16;
+        iovs[1].iov_len = buf->size() - 16;
+        *res = co_await s->readv(iovs, 2).timeout(2000ms);
+    } else {
+        *res = co_await s->recv(buf->data(), buf->size()).timeout(2000ms);
+    }
+    *finished_at = Clock::now();
+}
+
 Task<bool> run_read_timeout_write_pending(Runtime* runtime, bool use_vec)
 {
     int fds[2]{-1, -1};
@@ -97,25 +137,8 @@ Task<bool> run_read_timeout_write_pending(Runtime* runtime, bool use_vec)
     std::expected<size_t, IOError> write_res = std::unexpected(IOError(kNotReady, 0));
     Clock::time_point write_finished_at{};
 
-    auto writer = runtime->spawn_io([](AsyncTcpSocket* s,
-                                       std::vector<char>* buf,
-                                       bool vec,
-                                       std::expected<size_t, IOError>* res,
-                                       Clock::time_point* finished_at,
-                                       std::atomic<bool>* done) -> Task<void> {
-        if (vec) {
-            std::array<struct iovec, 2> iovs{};
-            iovs[0].iov_base = buf->data();
-            iovs[0].iov_len = 1200;
-            iovs[1].iov_base = buf->data() + 1200;
-            iovs[1].iov_len = buf->size() - 1200;
-            *res = co_await s->writev(iovs, 2).timeout(2000ms);
-        } else {
-            *res = co_await s->send(buf->data(), buf->size()).timeout(2000ms);
-        }
-        *finished_at = Clock::now();
-        done->store(true, std::memory_order_release);
-    }(&sock, &write_buf, use_vec, &write_res, &write_finished_at, &write_done));
+    auto writer = runtime->spawn_io(
+        duplex_pending_writer(&sock, &write_buf, use_vec, &write_res, &write_finished_at, &write_done));
     if (!writer) {
         (void)co_await sock.close();
         ::close(peer_fd);
@@ -240,23 +263,8 @@ Task<bool> run_write_timeout_read_pending(Runtime* runtime, bool use_vec)
     std::expected<size_t, IOError> read_res = std::unexpected(IOError(kNotReady, 0));
     Clock::time_point read_finished_at{};
 
-    auto reader = runtime->spawn_io([](AsyncTcpSocket* s,
-                                       std::vector<char>* buf,
-                                       bool vec,
-                                       std::expected<size_t, IOError>* res,
-                                       Clock::time_point* finished_at) -> Task<void> {
-        if (vec) {
-            std::array<struct iovec, 2> iovs{};
-            iovs[0].iov_base = buf->data();
-            iovs[0].iov_len = 16;
-            iovs[1].iov_base = buf->data() + 16;
-            iovs[1].iov_len = buf->size() - 16;
-            *res = co_await s->readv(iovs, 2).timeout(2000ms);
-        } else {
-            *res = co_await s->recv(buf->data(), buf->size()).timeout(2000ms);
-        }
-        *finished_at = Clock::now();
-    }(&sock, &read_buf, use_vec, &read_res, &read_finished_at));
+    auto reader = runtime->spawn_io(
+        duplex_pending_reader(&sock, &read_buf, use_vec, &read_res, &read_finished_at));
     if (!reader) {
         (void)co_await sock.close();
         ::close(peer_fd);

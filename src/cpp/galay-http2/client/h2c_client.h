@@ -79,8 +79,51 @@ public:
     ~H2cClient() = default;
     H2cClient(const H2cClient&) = delete;
     H2cClient& operator=(const H2cClient&) = delete;
-    H2cClient(H2cClient&&) noexcept = default;
-    H2cClient& operator=(H2cClient&&) noexcept = default;
+    H2cClient(H2cClient&& other) noexcept
+        : m_config(std::move(other.m_config))
+        , m_host(std::move(other.m_host))
+        , m_authority(std::move(other.m_authority))
+        , m_port(std::exchange(other.m_port, 0))
+        , m_ring_buffer_size(other.m_ring_buffer_size)
+        , m_next_stream_id(std::exchange(other.m_next_stream_id, 1))
+        , m_scheduler(std::exchange(other.m_scheduler, nullptr))
+        , m_socket(std::move(other.m_socket))
+        , m_ring_buffer(std::move(other.m_ring_buffer))
+        , m_conn(std::move(other.m_conn))
+        , m_upgrade_stream(std::move(other.m_upgrade_stream))
+        , m_pending_peer_settings(std::move(other.m_pending_peer_settings))
+        , m_upgraded(std::exchange(other.m_upgraded, false))
+    {
+        other.m_host.clear();
+        other.m_authority.clear();
+        other.m_pending_peer_settings.reset();
+    }
+    H2cClient& operator=(H2cClient&& other) noexcept {
+        if (this != &other) {
+            m_upgrade_stream.reset();
+            m_conn.reset();
+            m_socket.reset();
+            m_ring_buffer.reset();
+            m_pending_peer_settings.reset();
+            m_config = std::move(other.m_config);
+            m_host = std::move(other.m_host);
+            m_authority = std::move(other.m_authority);
+            m_port = std::exchange(other.m_port, 0);
+            m_ring_buffer_size = other.m_ring_buffer_size;
+            m_next_stream_id = std::exchange(other.m_next_stream_id, 1);
+            m_scheduler = std::exchange(other.m_scheduler, nullptr);
+            m_socket = std::move(other.m_socket);
+            m_ring_buffer = std::move(other.m_ring_buffer);
+            m_conn = std::move(other.m_conn);
+            m_upgrade_stream = std::move(other.m_upgrade_stream);
+            m_pending_peer_settings = std::move(other.m_pending_peer_settings);
+            m_upgraded = std::exchange(other.m_upgraded, false);
+            other.m_host.clear();
+            other.m_authority.clear();
+            other.m_pending_peer_settings.reset();
+        }
+        return *this;
+    }
 
     auto connect(const std::string& host, uint16_t port) {
         return connect_impl(host, port, m_config.prior_knowledge);
@@ -105,7 +148,7 @@ public:
         if (m_conn && !m_upgraded) {
             co_return std::unexpected(IOError(kNotReady, 0));
         }
-        if (m_upgraded) {
+        if (m_upgraded || m_socket != nullptr) {
             auto closed = co_await shutdown();
             if (!closed || !*closed || !**closed) {
                 co_return std::unexpected(IOError(kDisconnectError, 0));
@@ -113,22 +156,21 @@ public:
         }
         m_host = std::move(host);
         m_port = port;
-        if (m_host.find(':') != std::string::npos &&
-            !(m_host.front() == '[' && m_host.back() == ']')) {
-            m_authority = "[" + m_host + "]:" + std::to_string(m_port);
-        } else {
-            m_authority = m_host + ":" + std::to_string(m_port);
-        }
+        m_authority = detail::format_http2_authority(m_host, m_port);
         m_upgraded = false;
         m_next_stream_id = 1;
         m_upgrade_stream.reset();
+        m_pending_peer_settings.reset();
         m_conn.reset();
+        m_socket.reset();
+        m_ring_buffer.reset();
         m_scheduler = nullptr;
 
         co_await detail::CaptureSchedulerAwaitable(&m_scheduler);
 
         auto resolved = co_await galay::kernel::async_resolve_host(m_host, port);
         if (!resolved) {
+            m_scheduler = nullptr;
             co_return std::unexpected(resolved.error());
         }
         const IPType ip_type = resolved->is_ipv6() ? IPType::IPV6 : IPType::IPV4;
@@ -138,6 +180,7 @@ public:
         if (!r) {
             m_socket.reset();
             m_ring_buffer.reset();
+            m_scheduler = nullptr;
             co_return std::unexpected(r.error());
         }
         if (m_config.tcp_no_delay) {
@@ -145,6 +188,7 @@ public:
             if (!nodelay_result) {
                 m_socket.reset();
                 m_ring_buffer.reset();
+                m_scheduler = nullptr;
                 co_return std::unexpected(nodelay_result.error());
             }
         }
@@ -152,6 +196,7 @@ public:
         if (!connect_res) {
             m_socket.reset();
             m_ring_buffer.reset();
+            m_scheduler = nullptr;
             co_return std::unexpected(connect_res.error());
         }
         if (prior_knowledge && !init_prior_knowledge()) {
@@ -159,54 +204,60 @@ public:
             m_conn.reset();
             m_socket.reset();
             m_ring_buffer.reset();
+            m_scheduler = nullptr;
             co_return std::unexpected(IOError(kConnectFailed, 0));
         }
         co_return std::expected<void, IOError>{};
     }
 
     bool init_prior_knowledge() {
-        if (m_conn && m_conn->stream_manager()) {
+        try {
+            if (m_conn && m_conn->stream_manager()) {
+                return true;
+            }
+            if (!m_socket || !m_ring_buffer || !m_scheduler) {
+                return false;
+            }
+            m_conn = std::make_unique<Http2ConnImpl<AsyncTcpSocket>>(
+                std::move(*m_socket), std::move(*m_ring_buffer));
+            m_socket.reset();
+            m_ring_buffer.reset();
+
+            auto local_settings = Http2Conn::make_settings_frame_from_config(m_config, 0);
+            local_settings.header().stream_id = 0;
+            if (m_conn->apply_local_settings(local_settings) != Http2ErrorCode::kNoError) {
+                m_conn.reset();
+                return false;
+            }
+            m_conn->runtime_config().from(m_config);
+            m_conn->set_is_client(true);
+            m_conn->init_stream_manager();
+            auto* manager = m_conn->stream_manager();
+            if (manager == nullptr) {
+                m_conn.reset();
+                return false;
+            }
+            m_next_stream_id = 1;
+            manager->set_next_local_stream_id(1);
+
+            // 0-RTT Prior-Knowledge: pipeline client connection preface + initial SETTINGS
+            // directly into the outgoing frame channel ahead of the first stream HEADERS.
+            std::string preface_and_settings(
+                kHttp2ConnectionPreface.begin(), kHttp2ConnectionPreface.end());
+            preface_and_settings.append(local_settings.serialize());
+            manager->enqueue_send_bytes(std::move(preface_and_settings));
+            m_conn->mark_settings_sent();
+
+            if (!manager->start_with_scheduler(m_scheduler)) {
+                m_conn.reset();
+                return false;
+            }
+            m_upgraded = true;
             return true;
-        }
-        if (!m_socket || !m_ring_buffer || !m_scheduler) {
-            return false;
-        }
-        m_conn = std::make_unique<Http2ConnImpl<AsyncTcpSocket>>(
-            std::move(*m_socket), std::move(*m_ring_buffer));
-        m_socket.reset();
-        m_ring_buffer.reset();
-
-        auto local_settings = Http2Conn::make_settings_frame_from_config(m_config, 0);
-        local_settings.header().stream_id = 0;
-        if (m_conn->apply_local_settings(local_settings) != Http2ErrorCode::kNoError) {
+        } catch (...) {
             m_conn.reset();
             return false;
         }
-        m_conn->runtime_config().from(m_config);
-        m_conn->set_is_client(true);
-        m_conn->init_stream_manager();
-        auto* manager = m_conn->stream_manager();
-        if (manager == nullptr) {
-            m_conn.reset();
-            return false;
-        }
-        m_next_stream_id = 1;
-        manager->set_next_local_stream_id(1);
-
-        // 0-RTT Prior-Knowledge: pipeline client connection preface + initial SETTINGS
-        // directly into the outgoing frame channel ahead of the first stream HEADERS.
-        std::string preface_and_settings(
-            kHttp2ConnectionPreface.begin(), kHttp2ConnectionPreface.end());
-        preface_and_settings.append(local_settings.serialize());
-        manager->enqueue_send_bytes(std::move(preface_and_settings));
-        m_conn->mark_settings_sent();
-
-        if (!manager->start_with_scheduler(m_scheduler)) {
-            m_conn.reset();
-            return false;
-        }
-        m_upgraded = true;
-        return true;
     }
 
     H2cUpgradeAwaitable upgrade(const std::string& path = "/");
@@ -568,7 +619,11 @@ private:
             reinterpret_cast<const uint8_t*>(frame_bytes.data()),
             frame_bytes.size());
         m_ring_buffer->consume(frame_size);
-        if (!frame_result.has_value() || !frame_result.value() || !frame_result.value()->is_settings()) {
+        if (!frame_result.has_value()) {
+            set_result(Http2Error(frame_result.error(), "invalid SETTINGS frame"));
+            return true;
+        }
+        if (!frame_result.value() || !frame_result.value()->is_settings()) {
             set_protocol_error("invalid SETTINGS frame");
             return true;
         }
@@ -577,13 +632,17 @@ private:
         if (m_client->m_conn == nullptr) {
             error = Http2Conn::validate_settings_frame(*settings);
             if (error == Http2ErrorCode::kNoError) {
+                Http2Settings validator;
+                error = validator.apply_settings(*settings);
+            }
+            if (error == Http2ErrorCode::kNoError) {
                 m_client->m_pending_peer_settings.emplace(settings->clone());
             }
         } else {
             error = m_client->m_conn->apply_peer_settings(*settings);
         }
         if (error != Http2ErrorCode::kNoError) {
-            set_protocol_error("invalid peer SETTINGS");
+            set_result(Http2Error(error, "invalid peer SETTINGS"));
             return true;
         }
         return true;
@@ -603,81 +662,55 @@ private:
 };
 
 inline H2cClient H2cClientBuilder::build() const {
-    return H2cClient(Http2Conn::normalize_settings_config(m_config));
+    try {
+        return H2cClient(Http2Conn::normalize_settings_config(m_config));
+    } catch (...) {
+        return H2cClient{};
+    }
 }
 
 // ============== get() / post() ==============
 
 inline Http2Stream::ptr H2cClient::get(const std::string& path) {
-    if (m_scheduler != galay::kernel::detail::current_scheduler()) {
-        return nullptr;
-    }
-    if (!m_conn && m_socket != nullptr) {
-        if (!init_prior_knowledge()) {
+    try {
+        if (m_scheduler != galay::kernel::detail::current_scheduler()) {
             return nullptr;
         }
-    }
-    if (!m_conn || !m_conn->stream_manager()) {
+        if (!m_conn && m_socket != nullptr) {
+            if (!init_prior_knowledge()) {
+                return nullptr;
+            }
+        }
+        if (!m_conn || !m_conn->stream_manager()) {
+            return nullptr;
+        }
+        return detail::open_client_request_stream(
+            *m_conn, m_next_stream_id, "GET", "http", m_authority, path);
+    } catch (...) {
         return nullptr;
     }
-    auto* mgr = m_conn->stream_manager();
-    auto stream = mgr->allocate_stream();
-    m_next_stream_id = mgr->next_local_stream_id_value();
-    if (!stream) {
-        return nullptr;
-    }
-    std::vector<Http2HeaderField> headers;
-    headers.reserve(4);
-    headers.push_back({":method", "GET"});
-    headers.push_back({":scheme", "http"});
-    headers.push_back({":authority", m_authority});
-    headers.push_back({":path", path.empty() ? "/" : path});
-    if (!stream->try_send_headers(headers, true)) {
-        m_conn->remove_stream(stream->stream_id());
-        return nullptr;
-    }
-    return stream;
 }
 
 inline Http2Stream::ptr H2cClient::post(const std::string& path,
                                                   const std::string& body,
                                                   const std::string& content_type) {
-    if (m_scheduler != galay::kernel::detail::current_scheduler()) {
-        return nullptr;
-    }
-    if (!m_conn && m_socket != nullptr) {
-        if (!init_prior_knowledge()) {
+    try {
+        if (m_scheduler != galay::kernel::detail::current_scheduler()) {
             return nullptr;
         }
-    }
-    if (!m_conn || !m_conn->stream_manager()) {
+        if (!m_conn && m_socket != nullptr) {
+            if (!init_prior_knowledge()) {
+                return nullptr;
+            }
+        }
+        if (!m_conn || !m_conn->stream_manager()) {
+            return nullptr;
+        }
+        return detail::open_client_request_stream(
+            *m_conn, m_next_stream_id, "POST", "http", m_authority, path, &body, &content_type);
+    } catch (...) {
         return nullptr;
     }
-    auto* mgr = m_conn->stream_manager();
-    auto stream = mgr->allocate_stream();
-    m_next_stream_id = mgr->next_local_stream_id_value();
-    if (!stream) {
-        return nullptr;
-    }
-    std::vector<Http2HeaderField> headers;
-    headers.reserve(5);
-    headers.push_back({":method", "POST"});
-    headers.push_back({":scheme", "http"});
-    headers.push_back({":authority", m_authority});
-    headers.push_back({":path", path.empty() ? "/" : path});
-    headers.push_back({"content-type", content_type});
-    const bool has_body = !body.empty();
-    if (!stream->try_send_headers(headers, !has_body)) {
-        m_conn->remove_stream(stream->stream_id());
-        return nullptr;
-    }
-    if (has_body && !stream->try_send_data(body, true)) {
-        stream->send_rst_stream(Http2ErrorCode::kInternalError);
-        stream->close_frame_queue();
-        m_conn->remove_stream(stream->stream_id());
-        return nullptr;
-    }
-    return stream;
 }
 
 inline Task<std::expected<bool, Http2Error>> H2cClient::shutdown() {
@@ -705,6 +738,7 @@ inline Task<std::expected<bool, Http2Error>> H2cClient::shutdown() {
     }
 
     m_upgrade_stream.reset();
+    m_pending_peer_settings.reset();
     m_conn.reset();
     m_socket.reset();
     m_ring_buffer.reset();

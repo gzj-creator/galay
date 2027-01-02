@@ -57,9 +57,12 @@ void ConsoleSink::write(const LogRecord& record) {
     if (m_out == nullptr) {
         return;
     }
-    const std::string line = detail::format_log_record(record, true);
-    ConsoleStreamGuard guard;
-    m_out->write(line.data(), static_cast<std::streamsize>(line.size()));
+    try {
+        const std::string line = detail::format_log_record(record, true);
+        ConsoleStreamGuard guard;
+        m_out->write(line.data(), static_cast<std::streamsize>(line.size()));
+    } catch (...) {
+    }
 }
 
 struct AsyncLogSink::State {
@@ -67,6 +70,8 @@ struct AsyncLogSink::State {
         std::optional<LogRecord> record;
         std::string file_copy;
         std::string func_copy;
+        bool has_file{false};
+        bool has_func{false};
         std::uint64_t ticket{};
     };
 
@@ -126,8 +131,8 @@ struct AsyncLogSink::State {
         for (;;) {
             const auto observed = wake_seq.load(std::memory_order_acquire);
             while (queue.try_dequeue(item)) {
-                item.record->source.file = item.file_copy.empty() ? nullptr : item.file_copy.c_str();
-                item.record->source.function = item.func_copy.empty() ? nullptr : item.func_copy.c_str();
+                item.record->source.file = item.has_file ? item.file_copy.c_str() : nullptr;
+                item.record->source.function = item.has_func ? item.func_copy.c_str() : nullptr;
                 try {
                     target->write(*item.record);
                 } catch (...) {
@@ -196,10 +201,12 @@ void AsyncLogSink::write(const LogRecord& record) {
     } guard{m_state.get(), item.ticket, true};
     try {
         item.record.emplace(record.clone());
-        if (record.source.file != nullptr) {
+        item.has_file = (record.source.file != nullptr);
+        if (item.has_file) {
             item.file_copy.assign(record.source.file);
         }
-        if (record.source.function != nullptr) {
+        item.has_func = (record.source.function != nullptr);
+        if (item.has_func) {
             item.func_copy.assign(record.source.function);
         }
         if (m_state->queue.enqueue(std::move(item))) {

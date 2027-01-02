@@ -375,6 +375,8 @@
                 std::chrono::milliseconds recv_timeout = std::chrono::milliseconds(-1),
                 HookState hook_state = {}) noexcept;
 
+            explicit BasicRedisExchangeOperation(result_type ready_result) noexcept;
+
             BasicRedisExchangeOperation(const BasicRedisExchangeOperation&) = delete;
             BasicRedisExchangeOperation& operator=(const BasicRedisExchangeOperation&) = delete;
             BasicRedisExchangeOperation(BasicRedisExchangeOperation&& other) noexcept;
@@ -397,12 +399,19 @@
                     *this, t};
             }
 
-            bool await_ready() { return m_op.await_ready(); }
+            bool await_ready()
+            {
+                return m_ready_result.has_value() ||
+                       (m_op.has_value() && m_op->await_ready());
+            }
 
             template<typename Promise>
             bool await_suspend(std::coroutine_handle<Promise> handle)
             {
-                const bool suspended = m_op.await_suspend(handle);
+                if (m_ready_result.has_value() || !m_op.has_value()) {
+                    return false;
+                }
+                const bool suspended = m_op->await_suspend(handle);
                 if (!suspended) {
                     return false;
                 }
@@ -420,36 +429,48 @@
 
             result_type await_resume();
 
-            void mark_timeout() { m_op.mark_timeout(); }
+            void mark_timeout()
+            {
+                if (m_op.has_value()) {
+                    m_op->mark_timeout();
+                }
+            }
 
             bool owns_io_registration() noexcept
             {
-                return galay::kernel::detail::awaitable_still_owns_io_registration(m_op);
+                return m_op.has_value() &&
+                       galay::kernel::detail::awaitable_still_owns_io_registration(*m_op);
             }
 
             galay::kernel::IOController* io_registration_controller() noexcept
             {
-                return m_op.io_registration_controller();
+                return m_op.has_value() ? m_op->io_registration_controller() : nullptr;
             }
 
             uint8_t owned_io_slot_mask() noexcept
             {
-                return m_op.owned_io_slot_mask();
+                return m_op.has_value() ? m_op->owned_io_slot_mask() : uint8_t{0};
             }
 
             void bind_timeout_timer(galay::kernel::TimeoutTimer* timer) noexcept
             {
-                m_op.bind_timeout_timer(timer);
+                if (m_op.has_value()) {
+                    m_op->bind_timeout_timer(timer);
+                }
             }
 
             void bind_inline_timeout_timer(galay::kernel::InlineIoTimeoutTimer* timer) noexcept
             {
-                m_op.bind_inline_timeout_timer(timer);
+                if (m_op.has_value()) {
+                    m_op->bind_inline_timeout_timer(timer);
+                }
             }
 
             void cancel_bound_timeout_timer() noexcept
             {
-                m_op.cancel_bound_timeout_timer();
+                if (m_op.has_value()) {
+                    m_op->cancel_bound_timeout_timer();
+                }
             }
 
         private:
@@ -461,7 +482,8 @@
             bool arm_phase_timeout_on_owner(std::chrono::milliseconds duration);
             void cancel_config_timer() noexcept;
 
-            StateMachineOp m_op;
+            std::optional<StateMachineOp> m_op;
+            std::optional<result_type> m_ready_result;
             [[no_unique_address]] HookState m_hook_state{};
             galay::kernel::InlineIoTimeoutTimer m_config_inline_timer{};
             galay::kernel::TimeoutTimer::ptr m_config_fallback_timer{};
@@ -607,8 +629,9 @@
             static bool is_current(const ColdDnsParams& params) noexcept;
 
             static void on_cold_dns_error(ColdDnsParams& params) noexcept;
-            static StateMachineOp build_resolved_sm(ColdDnsParams& params,
-                                                    const galay::kernel::Host& resolved_host);
+            static std::expected<StateMachineOp, RedisError> build_resolved_sm(
+                ColdDnsParams& params,
+                const galay::kernel::Host& resolved_host);
         };
 
         using RedisConnectOperation = BasicRedisConnectOperation<RedisConnectTraits>;
@@ -860,8 +883,9 @@
             static bool is_current(const ColdDnsParams& params) noexcept;
 
             static void on_cold_dns_error(ColdDnsParams& params) noexcept;
-            static StateMachineOp build_resolved_sm(ColdDnsParams& params,
-                                                    const galay::kernel::Host& resolved_host);
+            static std::expected<StateMachineOp, RedisError> build_resolved_sm(
+                ColdDnsParams& params,
+                const galay::kernel::Host& resolved_host);
         };
 
         using RedissConnectOperation = BasicRedisConnectOperation<RedissConnectTraits>;

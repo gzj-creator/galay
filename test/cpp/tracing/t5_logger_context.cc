@@ -1,11 +1,15 @@
 #include <galay/cpp/galay-tracing/context/context_storage.h>
+#include <galay/cpp/galay-tracing/log/console_sink.h>
 #include <galay/cpp/galay-tracing/log/logger.h>
 #include <galay/cpp/galay-tracing/log/log_sink.h>
 
 #include <cassert>
 #include <format>
 #include <memory>
+#include <ostream>
+#include <sstream>
 #include <stdexcept>
+#include <streambuf>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -48,6 +52,13 @@ public:
     }
 
     std::vector<galay::tracing::LogRecord> records;
+};
+
+class ThrowingSink final : public galay::tracing::LogSink {
+public:
+    void write(const galay::tracing::LogRecord&) override {
+        throw std::runtime_error("sink boom");
+    }
 };
 
 class TestWriter {
@@ -373,6 +384,79 @@ void default_log_writer_deduplicates_identical_registrations() {
     galay::tracing::set_default_log_writer(nullptr);
 }
 
+void throwing_sink_does_not_escape_or_skip_subsequent_sinks() {
+    galay::tracing::Logger logger;
+    auto throwing_sink = std::make_shared<ThrowingSink>();
+    auto recording_sink = std::make_shared<TestSink>();
+    logger.clear_sinks();
+    logger.add_sink(throwing_sink);
+    logger.add_sink(recording_sink);
+
+    logger.write(galay::tracing::LogRecord(galay::tracing::LogLevel::kInfo, "plain-record"));
+    galay::tracing::event(make_test_context(), logger)
+        .info("structured-event", galay::tracing::field("order_id", 99));
+
+    assert(recording_sink->records.size() == 2);
+    assert(recording_sink->records[0].message == "plain-record");
+    assert(recording_sink->records[1].message == "structured-event order_id=99");
+}
+
+void console_sink_catches_stream_exceptions_and_releases_lock() {
+    class ThrowingStreambuf final : public std::streambuf {
+    public:
+        int write_calls{0};
+
+    protected:
+        std::streamsize xsputn(const char*, std::streamsize) override {
+            ++write_calls;
+            throw std::runtime_error("console stream xsputn boom");
+        }
+
+        int_type overflow(int_type) override {
+            ++write_calls;
+            throw std::runtime_error("console stream overflow boom");
+        }
+    };
+
+    ThrowingStreambuf bad_buf;
+    std::ostream bad_stream(&bad_buf);
+    bad_stream.exceptions(std::ios::badbit);
+
+    galay::tracing::ConsoleSink bad_sink(bad_stream);
+    bad_sink.write(galay::tracing::LogRecord(galay::tracing::LogLevel::kInfo, "throwing-console-write"));
+    assert(bad_buf.write_calls >= 1);
+
+    std::ostringstream ok_stream;
+    galay::tracing::ConsoleSink ok_sink(ok_stream);
+    ok_sink.write(galay::tracing::LogRecord(galay::tracing::LogLevel::kInfo, "healthy-console-write"));
+    const std::string output = ok_stream.str();
+    assert(!output.empty());
+    assert(output.find("healthy-console-write") != std::string::npos);
+}
+
+void erased_log_writer_structured_fallback_catches_exceptions() {
+    class ThrowingLogOnlyWriter {
+    public:
+        bool is_enabled(galay::tracing::LogLevel) const noexcept {
+            return true;
+        }
+
+        void write(galay::tracing::LogRecord) {
+            ++write_calls;
+            throw std::runtime_error("fallback writer boom");
+        }
+
+        int write_calls{0};
+    };
+
+    ThrowingLogOnlyWriter writer;
+    galay::tracing::set_default_log_writer(&writer);
+    galay::tracing::event(make_test_context()).info("fallback_event", galay::tracing::field("k", 1));
+    galay::tracing::set_default_log_writer(nullptr);
+
+    assert(writer.write_calls >= 1);
+}
+
 } // namespace
 
 int main() {
@@ -392,4 +476,7 @@ int main() {
     default_event_macro_does_not_evaluate_disabled_fields();
     default_event_macro_writes_enabled_structured_event();
     default_log_writer_deduplicates_identical_registrations();
+    throwing_sink_does_not_escape_or_skip_subsequent_sinks();
+    console_sink_catches_stream_exceptions_and_releases_lock();
+    erased_log_writer_structured_fallback_catches_exceptions();
 }

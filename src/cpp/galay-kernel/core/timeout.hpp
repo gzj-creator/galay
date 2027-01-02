@@ -884,6 +884,10 @@ struct WithTimeout {
 
         ensure_timer();
         auto timer = m_timer;
+        if (!timer) {
+            inject_timeout_result();
+            return false;
+        }
         auto waker = Waker(handle);
         Scheduler* scheduler = waker.get_scheduler();
         m_scheduler = scheduler;
@@ -973,7 +977,11 @@ struct WithTimeout {
      */
     void ensure_timer() {
         if (!m_timer) {
-            m_timer = TimeoutTimer::create(m_duration);
+            try {
+                m_timer = TimeoutTimer::create(m_duration);
+            } catch (...) {
+                m_timer.reset();
+            }
         }
     }
 

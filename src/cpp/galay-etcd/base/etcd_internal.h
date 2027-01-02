@@ -29,6 +29,7 @@
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <expected>
 #include <limits>
 #include <optional>
@@ -414,6 +415,13 @@ inline std::expected<ParsedEndpoint, std::string> parse_endpoint(const std::stri
             return std::unexpected("invalid endpoint: " + endpoint);
         }
         rest.remove_prefix(host_end == std::string_view::npos ? rest.size() : host_end);
+    }
+
+    if (std::any_of(host.begin(), host.end(), [](const char ch) {
+            const auto byte = static_cast<unsigned char>(ch);
+            return byte <= 0x20 || byte == 0x7F;
+        })) {
+        return std::unexpected("invalid endpoint: " + endpoint);
     }
 
     if (rest.starts_with(':')) {
@@ -1331,23 +1339,101 @@ inline std::expected<std::string, EtcdError> parse_authenticate_response_token(
     return std::move(*token);
 }
 
+[[nodiscard]] inline EtcdError make_internal_exception_error(
+    std::string_view context,
+    const std::exception& ex) noexcept
+{
+    try {
+        std::string message;
+        const char* what = ex.what();
+        const size_t what_len = what != nullptr ? std::char_traits<char>::length(what) : 0;
+        message.reserve(context.size() + 2 + what_len);
+        message.append(context);
+        if (what_len > 0) {
+            message.append(": ");
+            message.append(what, what_len);
+        }
+        return EtcdError(EtcdErrorType::kInternal, std::move(message));
+    } catch (...) {
+        return EtcdError(EtcdErrorType::kInternal);
+    }
+}
+
+[[nodiscard]] inline bool is_unauthenticated_error_text(std::string_view text) noexcept
+{
+    return contains_ascii_substring_ignore_case(text, "invalid auth token") ||
+           contains_ascii_substring_ignore_case(text, "auth token is not provided") ||
+           contains_ascii_substring_ignore_case(text, "auth token is old") ||
+           contains_ascii_substring_ignore_case(text, "unauthenticated");
+}
+
+[[nodiscard]] inline bool is_unauthenticated_error_object(const json::Json& obj)
+{
+    if (!obj.valid() || !obj.is_object()) {
+        return false;
+    }
+    if (auto code = find_int_field(obj, "code"); code.has_value() && *code == 16) {
+        return true;
+    }
+    if (auto grpc_code = find_int_field(obj, "grpc_code");
+        grpc_code.has_value() && *grpc_code == 16) {
+        return true;
+    }
+    if (auto http_code = find_int_field(obj, "http_code");
+        http_code.has_value() && *http_code == 401) {
+        return true;
+    }
+    if (auto msg = find_string_view_field(obj, "message");
+        msg.has_value() && is_unauthenticated_error_text(*msg)) {
+        return true;
+    }
+    if (auto err = find_string_view_field(obj, "error");
+        err.has_value() && is_unauthenticated_error_text(*err)) {
+        return true;
+    }
+    return false;
+}
+
 [[nodiscard]] inline bool is_unauthenticated_response(int status_code,
                                                       std::string_view body) noexcept
 {
     if (status_code == 401) {
         return true;
     }
-    if (contains_ascii_substring_ignore_case(body, "invalid auth token") ||
-        contains_ascii_substring_ignore_case(body, "auth token is not provided") ||
-        contains_ascii_substring_ignore_case(body, "auth token is old") ||
-        contains_ascii_substring_ignore_case(body, "unauthenticated")) {
-        return true;
+    if (body.empty()) {
+        return false;
     }
-    if (body.find("\"code\":16") != std::string_view::npos ||
-        body.find("\"code\": 16") != std::string_view::npos ||
-        body.find("\"grpc_code\":16") != std::string_view::npos ||
-        body.find("\"grpc_code\": 16") != std::string_view::npos) {
-        return true;
+    try {
+        EtcdError parse_error(EtcdErrorType::kSuccess);
+        auto root = parse_json_object(
+            body, thread_local_json_parser(), &parse_error, "parse auth error response");
+        if (!root.has_value()) {
+            return false;
+        }
+        if (is_unauthenticated_error_object(*root)) {
+            return true;
+        }
+        if (const json::Json error_field = root->at("error");
+            error_field.valid() && error_field.is_object()) {
+            if (is_unauthenticated_error_object(error_field)) {
+                return true;
+            }
+        }
+        if (const json::Json result_field = root->at("result");
+            result_field.valid() && result_field.is_object()) {
+            if (const json::Json nested_error = result_field.at("error");
+                nested_error.valid()) {
+                if (nested_error.is_object() && is_unauthenticated_error_object(nested_error)) {
+                    return true;
+                }
+                if (auto nested_str = nested_error.as_string();
+                    nested_str.has_value() && is_unauthenticated_error_text(*nested_str)) {
+                    return true;
+                }
+            }
+        }
+    } catch (...) {
+        return false;
     }
     return false;
 }
@@ -1776,7 +1862,9 @@ inline std::expected<ParsedHttpHeaders, EtcdError> parse_http_headers(std::strin
         status_code_view.data(),
         status_code_view.data() + status_code_view.size(),
         status_code);
-    if (status_ec != std::errc() || status_ptr != status_code_view.data() + status_code_view.size()) {
+    if (status_ec != std::errc() ||
+        status_ptr != status_code_view.data() + status_code_view.size() ||
+        status_code < 100 || status_code > 599) {
         return std::unexpected(EtcdError(EtcdErrorType::kParse, "invalid http status code"));
     }
     headers.status_code = status_code;
@@ -1813,13 +1901,21 @@ inline std::expected<ParsedHttpHeaders, EtcdError> parse_http_headers(std::strin
                     parsed > kMaxChunkedBodyBytes) {
                     return std::unexpected(EtcdError(EtcdErrorType::kParse, "content-length value too large"));
                 }
-                headers.content_length = static_cast<size_t>(parsed);
+                const size_t parsed_len = static_cast<size_t>(parsed);
+                if (headers.content_length.has_value() && *headers.content_length != parsed_len) {
+                    return std::unexpected(EtcdError(
+                        EtcdErrorType::kParse,
+                        "conflicting duplicate content-length header"));
+                }
+                headers.content_length = parsed_len;
             } else if (equals_ascii_ignore_case(key, "transfer-encoding")) {
                 if (contains_ascii_token_ignore_case(value, "chunked")) {
                     headers.chunked = true;
                 }
             } else if (equals_ascii_ignore_case(key, "connection")) {
-                headers.connection_close = contains_ascii_token_ignore_case(value, "close");
+                if (contains_ascii_token_ignore_case(value, "close")) {
+                    headers.connection_close = true;
+                }
             }
         }
 

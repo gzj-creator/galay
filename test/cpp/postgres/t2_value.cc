@@ -143,6 +143,27 @@ void test_result_set_clone_and_metadata()
     PostgresResultSet command_only;
     command_only.set_command_tag("CREATE TABLE");
     require(!command_only.has_result_set(), "command-only result must not report fields");
+
+    // PG-10: moved-from PostgresResultSet must reset affected_rows to 0
+    PostgresResultSet moved_ctor(std::move(result));
+    require(moved_ctor.affected_rows() == 7, "move-constructed result lost affected_rows");
+    require(result.affected_rows() == 0, "moved-from result must reset affected_rows");
+    require(result.row_count() == 0 && result.field_count() == 0 && result.command_tag().empty(),
+            "moved-from result must be empty");
+
+    PostgresResultSet moved_assign;
+    moved_assign = std::move(moved_ctor);
+    require(moved_assign.affected_rows() == 7, "move-assigned result lost affected_rows");
+    require(moved_ctor.affected_rows() == 0, "move-assigned-from result must reset affected_rows");
+
+    // PG-09: reserve_rows must guard count * ncols overflow without throwing
+    PostgresResultSet overflow_guard;
+    overflow_guard.add_field(make_field("a"));
+    overflow_guard.add_field(make_field("b"));
+    overflow_guard.reserve_rows(std::numeric_limits<size_t>::max() / 2);
+    overflow_guard.reserve_rows(std::numeric_limits<uint32_t>::max());
+    require(overflow_guard.field_count() == 2 && overflow_guard.row_count() == 0,
+            "oversized reserve_rows hint must be safely ignored");
 }
 
 void test_double_conversion_boundaries()

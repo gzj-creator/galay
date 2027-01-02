@@ -411,6 +411,11 @@ private:
     {
         if (Traits::is_on_owner_scheduler(*m_pool_state)) {
             Traits::prepare_slot_for_connect_on_owner(*m_pool_state, slot);
+            if (slot == nullptr) {
+                Traits::reset_timeout_timer(m_timeout_timer);
+                m_state = State::kEnqueueFailed;
+                return false;
+            }
             m_client = slot;
             m_state = State::kCreating;
             m_connect_awaitable.emplace(*m_client, Traits::connect_config(*m_pool_state));
@@ -809,7 +814,12 @@ public:
         if (client->has_in_flight_io()) {
             client = retire_and_replace_slot(slot, io_sched);
         } else if (client->scheduler() != io_sched) {
-            *client = Client(io_sched, m_async_config);
+            try {
+                *client = Client(io_sched, m_async_config);
+            } catch (...) {
+                release_slot_inline(slot);
+                client = nullptr;
+            }
         }
     }
 
@@ -848,7 +858,13 @@ public:
         while (count < m_max_connections) {
             if (m_total_connections.compare_exchange_weak(
                     count, count + 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
-                auto client = std::make_unique<Client>(m_scheduler, m_async_config);
+                std::unique_ptr<Client> client;
+                try {
+                    client = std::make_unique<Client>(m_scheduler, m_async_config);
+                } catch (...) {
+                    m_total_connections.fetch_sub(1, std::memory_order_seq_cst);
+                    return nullptr;
+                }
                 auto* pointer = client.get();
                 for (size_t slot = 0; slot < m_max_connections; ++slot) {
                     Client* expected = nullptr;
@@ -900,7 +916,12 @@ public:
         Client* slot_to_return = client;
         if (is_on_client_owner_scheduler(client) && !client->has_in_flight_io()) {
             auto* io_sched = Policy::current_io_scheduler_or(m_scheduler);
-            *client = Client(io_sched, m_async_config);
+            try {
+                *client = Client(io_sched, m_async_config);
+            } catch (...) {
+                release_slot_inline(slot);
+                slot_to_return = nullptr;
+            }
         } else {
             slot_to_return = retire_and_replace_slot(slot, m_scheduler);
         }
@@ -1240,6 +1261,17 @@ private:
         }
 
         state->prepare_slot_for_connect_on_owner(slot);
+        if (slot == nullptr) {
+            waiter->connect_error = Policy::make_missing_slot_error();
+            waiter->needs_reconnect.store(false, std::memory_order_release);
+            PoolWaiterPhase fin = PoolWaiterPhase::kExecutingReconnect;
+            if (Policy::try_complete_waiter_timer(waiter->timeout_timer) &&
+                waiter->phase.compare_exchange_strong(
+                    fin, PoolWaiterPhase::kAssigned, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                Policy::wake_waiter(*waiter);
+            }
+            co_return;
+        }
         auto connect_aw = slot->connect(state->connect_config());
         std::optional<std::expected<std::optional<bool>, Error>> connected_opt;
         if constexpr (requires(const typename Policy::TimeoutTimerPtr& t) {
@@ -1327,12 +1359,34 @@ private:
         return owner == nullptr || Policy::is_current_scheduler(owner);
     }
 
+    void release_slot_inline(size_t slot) noexcept
+    {
+        if (slot >= m_max_connections) {
+            return;
+        }
+        std::unique_ptr<Client> old_client;
+        {
+            AtomicFlagSpinGuard guard(m_slots_lock);
+            old_client = std::move(m_all_clients[slot]);
+            m_slot_ptrs[slot].store(nullptr, std::memory_order_release);
+            if (old_client != nullptr) {
+                m_total_connections.fetch_sub(1, std::memory_order_seq_cst);
+            }
+        }
+        old_client.reset();
+    }
+
     Client* retire_and_replace_slot(size_t slot, IOScheduler* new_owner)
     {
         if (slot >= m_max_connections) {
             return nullptr;
         }
-        auto replacement = std::make_unique<Client>(new_owner, m_async_config);
+        std::unique_ptr<Client> replacement;
+        try {
+            replacement = std::make_unique<Client>(new_owner, m_async_config);
+        } catch (...) {
+            replacement.reset();
+        }
         auto* new_ptr = replacement.get();
         std::unique_ptr<Client> old_client;
         {
@@ -1340,6 +1394,9 @@ private:
             old_client = std::move(m_all_clients[slot]);
             m_all_clients[slot] = std::move(replacement);
             m_slot_ptrs[slot].store(new_ptr, std::memory_order_release);
+            if (new_ptr == nullptr && old_client != nullptr) {
+                m_total_connections.fetch_sub(1, std::memory_order_seq_cst);
+            }
         }
         if (old_client != nullptr) {
             auto* old_owner =
@@ -1463,12 +1520,16 @@ struct AsyncSlotPoolAwaitableTraitsBase
         std::coroutine_handle<Promise> handle,
         const TimeoutTimerPtr& timeout_timer = {})
     {
-        auto* belong_sched = handle.promise().task_ref_view().belong_scheduler();
-        return std::make_shared<Waiter>(
-            state,
-            typename Policy::Waker(handle),
-            Policy::as_io_scheduler(belong_sched),
-            timeout_timer);
+        try {
+            auto* belong_sched = handle.promise().task_ref_view().belong_scheduler();
+            return std::make_shared<Waiter>(
+                state,
+                typename Policy::Waker(handle),
+                Policy::as_io_scheduler(belong_sched),
+                timeout_timer);
+        } catch (...) {
+            return nullptr;
+        }
     }
 
     static bool enqueue_waiter(PoolState& state, const std::shared_ptr<Waiter>& waiter)

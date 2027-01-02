@@ -188,6 +188,14 @@ int observe_rpc_client_tcp_no_delay(bool tcp_no_delay)
     return observed;
 }
 
+Task<int> observe_server_fd_nodelay(RpcServer* server, int server_fd)
+{
+    auto* owner = galay::kernel::detail::current_scheduler();
+    require(schedule_task_immediately(owner, server->handle_connection(GHandle{server_fd})),
+            "schedule accepted connection on its owner");
+    co_return read_tcp_no_delay(server_fd);
+}
+
 int observe_rpc_server_accepted_tcp_no_delay(bool tcp_no_delay)
 {
     auto server = RpcServerBuilder().tcp_no_delay(tcp_no_delay).host("127.0.0.1")
@@ -195,13 +203,7 @@ int observe_rpc_server_accepted_tcp_no_delay(bool tcp_no_delay)
     require(server.start().has_value(), "start RPC server on its own I/O scheduler");
     AcceptedTcpPair pair;
     const int server_fd = pair.release_server_fd();
-    auto observe = [&]() -> Task<int> {
-        auto* owner = galay::kernel::detail::current_scheduler();
-        require(schedule_task_immediately(owner, server.handle_connection(GHandle{server_fd})),
-                "schedule accepted connection on its owner");
-        co_return read_tcp_no_delay(server_fd);
-    };
-    auto observed = server.runtime().block_on_io(observe());
+    auto observed = server.runtime().block_on_io(observe_server_fd_nodelay(&server, server_fd));
     require(observed.has_value(), "observe socket after registration");
     pair.close_client();
     server.stop();
@@ -226,6 +228,31 @@ public:
     bool completed = false;
 };
 
+Task<void> run_drain_probe(RpcServer* server, DrainService* service, int server_fd)
+{
+    auto* owner = galay::kernel::detail::current_scheduler();
+    auto connection = server->handle_connection(GHandle{server_fd});
+    auto ref = galay::kernel::detail::TaskAccess::task_ref(connection);
+    require(owner->schedule_immediately(ref), "start drain probe");
+    for (int i = 0; i < 500 && !server->last_error(); ++i) {
+        co_await galay::kernel::sleep(std::chrono::milliseconds(1));
+    }
+    require(service->entered && server->last_error() &&
+            server->last_error()->code() == RpcErrorCode::kConnectionClosed,
+            "EOF must start draining the suspended handler");
+    // Resume the actual connection before the waiter is notified. Its
+    // await_resume returns kNotReady, just as for a lost wakeup.
+    require(owner->schedule_immediately(ref), "inject early drain wakeup");
+    require(server->last_error() && server->last_error()->code() == RpcErrorCode::kInternalError,
+            "report the failed drain wait");
+    require(!ref.state()->is_done(), "connection exited with a live borrower");
+    require(service->release.notify(), "finish RPC after drain wait error");
+    for (int i = 0; i < 500 && !ref.state()->is_done(); ++i) {
+        co_await galay::kernel::sleep(std::chrono::milliseconds(1));
+    }
+    require(service->completed && ref.state()->is_done(), "drain must finish after the RPC");
+}
+
 void test_failed_drain_keeps_pipeline_alive()
 {
     DrainService service;
@@ -238,31 +265,17 @@ void test_failed_drain_keeps_pipeline_alive()
     require(::send(pair.client_fd(), request.data(), request.size(), 0) ==
             static_cast<ssize_t>(request.size()), "write complete RPC");
     require(::shutdown(pair.client_fd(), SHUT_WR) == 0, "finish peer input");
-    auto inject = [&]() -> Task<void> {
-        auto* owner = galay::kernel::detail::current_scheduler();
-        auto connection = server.handle_connection(GHandle{pair.release_server_fd()});
-        auto ref = galay::kernel::detail::TaskAccess::task_ref(connection);
-        require(owner->schedule_immediately(ref), "start drain probe");
-        for (int i = 0; i < 500 && !server.last_error(); ++i) {
-            co_await galay::kernel::sleep(std::chrono::milliseconds(1));
-        }
-        require(service.entered && server.last_error() &&
-                server.last_error()->code() == RpcErrorCode::kConnectionClosed,
-                "EOF must start draining the suspended handler");
-        // Resume the actual connection before the waiter is notified. Its
-        // await_resume returns kNotReady, just as for a lost wakeup.
-        require(owner->schedule_immediately(ref), "inject early drain wakeup");
-        require(server.last_error() && server.last_error()->code() == RpcErrorCode::kInternalError,
-                "report the failed drain wait");
-        require(!ref.state()->is_done(), "connection exited with a live borrower");
-        require(service.release.notify(), "finish RPC after drain wait error");
-        for (int i = 0; i < 500 && !ref.state()->is_done(); ++i) {
-            co_await galay::kernel::sleep(std::chrono::milliseconds(1));
-        }
-        require(service.completed && ref.state()->is_done(), "drain must finish after the RPC");
-    };
-    require(server.runtime().block_on_io(inject()).has_value(), "run drain probe");
+    require(server.runtime().block_on_io(
+        run_drain_probe(&server, &service, pair.release_server_fd())).has_value(), "run drain probe");
     server.stop();
+}
+
+Task<int> observe_stream_server_fd_nodelay(RpcStreamServer* server, int server_fd)
+{
+    auto* owner = galay::kernel::detail::current_scheduler();
+    require(schedule_task_immediately(owner, server->handle_connection(GHandle{server_fd})),
+            "schedule accepted stream connection on its owner");
+    co_return read_tcp_no_delay(server_fd);
 }
 
 int observe_rpc_stream_server_accepted_tcp_no_delay(bool tcp_no_delay)
@@ -272,13 +285,7 @@ int observe_rpc_stream_server_accepted_tcp_no_delay(bool tcp_no_delay)
     require(server.start().has_value(), "start RPC stream server on its own I/O scheduler");
     AcceptedTcpPair pair;
     const int server_fd = pair.release_server_fd();
-    auto observe = [&]() -> Task<int> {
-        auto* owner = galay::kernel::detail::current_scheduler();
-        require(schedule_task_immediately(owner, server.handle_connection(GHandle{server_fd})),
-                "schedule accepted stream connection on its owner");
-        co_return read_tcp_no_delay(server_fd);
-    };
-    auto observed = server.runtime().block_on_io(observe());
+    auto observed = server.runtime().block_on_io(observe_stream_server_fd_nodelay(&server, server_fd));
     require(observed.has_value(), "observe stream socket after registration");
     pair.close_client();
     server.stop();

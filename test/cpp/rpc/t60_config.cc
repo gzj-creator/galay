@@ -247,6 +247,39 @@ int main()
         return rc;
     }
 
+    // RPC-008: Repeated error paths must not leak file descriptors or throw exceptions.
+    {
+        auto count_open_fds = []() -> size_t {
+            std::error_code ec;
+            size_t count = 0;
+            for (const auto& entry : std::filesystem::directory_iterator("/proc/self/fd", ec)) {
+                (void)entry;
+                ++count;
+            }
+            return count;
+        };
+        const size_t fd_before = count_open_fds();
+        for (int i = 0; i < 16; ++i) {
+            auto r_missing = load_rpc_config(temp_path("missing_loop"));
+            if (auto rc = expect(!r_missing.has_value() &&
+                                     r_missing.error().code == RpcConfigErrorCode::kMissingFile,
+                                 "RPC-008 missing file loop failed")) {
+                return rc;
+            }
+            auto r_bad = load_text("[server\nport = bad\n");
+            if (auto rc = expect(!r_bad.has_value() &&
+                                     r_bad.error().code == RpcConfigErrorCode::kMalformed,
+                                 "RPC-008 malformed loop failed")) {
+                return rc;
+            }
+        }
+        const size_t fd_after = count_open_fds();
+        if (auto rc = expect(fd_before == fd_after,
+                             "RPC-008 load_rpc_config leaked file descriptors")) {
+            return rc;
+        }
+    }
+
     std::cout << "RPC config PASS\n";
     return 0;
 }

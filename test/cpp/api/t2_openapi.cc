@@ -4,7 +4,9 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -298,6 +300,97 @@ int main() {
         batch.push_back(std::move(shape_mismatch));
         passed &= error_is(render_openapi(info, batch), ApiErrorCode::kRouteConflict,
                            "render_openapi rejects shape parameter rename conflict");
+    }
+
+    {
+        // DOC-007: cross-variant duplicate enum values and lossless >2^53 / 64-bit integer vs double comparison
+        Schema dup_int = scalar("integer");
+        dup_int.enum_values = {std::int64_t{1}, std::uint64_t{1}};
+        passed &= error_is(schema_json(dup_int), ApiErrorCode::kInvalidSchema,
+                           "DOC-007 duplicate int64/uint64 enum rejected");
+
+        for (const auto& values : std::vector<std::vector<SchemaValue>>{
+                {std::int64_t{1}, double{1.0}},
+                {std::int64_t{0}, double{-0.0}},
+                {std::uint64_t{9007199254740992ULL}, double{9007199254740992.0}},
+                {std::int64_t{INT64_MIN}, double{-9223372036854775808.0}}}) {
+            Schema dup_num = scalar("number");
+            dup_num.enum_values = values;
+            passed &= error_is(schema_json(dup_num), ApiErrorCode::kInvalidSchema,
+                               "DOC-007 cross-variant duplicate numeric enum rejected in schema_json");
+            auto dup_ep = endpoint(HttpMethod::GET, "/dup-enum", "dupEnum");
+            dup_ep.response_body = dup_num;
+            passed &= error_is(validate_endpoint(dup_ep, {}), ApiErrorCode::kInvalidSchema,
+                               "DOC-007 cross-variant duplicate numeric enum rejected in validate_endpoint");
+            const std::array dup_eps{dup_ep};
+            passed &= error_is(render_openapi(info, dup_eps), ApiErrorCode::kInvalidSchema,
+                               "DOC-007 cross-variant duplicate numeric enum rejected in render_openapi");
+        }
+
+        Schema distinct_gt_2p53 = scalar("number");
+        distinct_gt_2p53.enum_values = {std::uint64_t{9007199254740993ULL}, double{9007199254740992.0}};
+        passed &= expect(schema_json(distinct_gt_2p53).has_value(),
+                         "DOC-007 2^53+1 uint64 and 2^53 double are distinct enum values");
+
+        Schema reversed_gt_2p53 = scalar("number");
+        reversed_gt_2p53.minimum = std::uint64_t{9007199254740993ULL};
+        reversed_gt_2p53.maximum = double{9007199254740992.0};
+        passed &= error_is(schema_json(reversed_gt_2p53), ApiErrorCode::kInvalidSchema,
+                           "DOC-007 minimum 2^53+1 > maximum 2^53.0 rejected");
+
+        Schema ordered_gt_2p53 = scalar("number");
+        ordered_gt_2p53.minimum = double{9007199254740992.0};
+        ordered_gt_2p53.maximum = std::uint64_t{9007199254740993ULL};
+        passed &= expect(schema_json(ordered_gt_2p53).has_value(),
+                         "DOC-007 minimum 2^53.0 < maximum 2^53+1 accepted");
+
+        Schema reversed_u64_max = scalar("number");
+        reversed_u64_max.minimum = double{18446744073709551616.0};
+        reversed_u64_max.maximum = std::uint64_t{UINT64_MAX};
+        passed &= error_is(schema_json(reversed_u64_max), ApiErrorCode::kInvalidSchema,
+                           "DOC-007 minimum 0x1p64 > maximum UINT64_MAX rejected");
+
+        Schema reversed_i64_max = scalar("number");
+        reversed_i64_max.minimum = static_cast<double>(INT64_MAX);
+        reversed_i64_max.maximum = std::int64_t{INT64_MAX};
+        passed &= error_is(schema_json(reversed_i64_max), ApiErrorCode::kInvalidSchema,
+                           "DOC-007 minimum double(INT64_MAX) (0x1p63) > maximum INT64_MAX rejected");
+
+        Schema reversed_i64_min = scalar("number");
+        reversed_i64_min.minimum = std::int64_t{INT64_MIN + 1};
+        reversed_i64_min.maximum = double{-9223372036854775808.0};
+        passed &= error_is(schema_json(reversed_i64_min), ApiErrorCode::kInvalidSchema,
+                           "DOC-007 minimum INT64_MIN+1 > maximum -0x1p63 rejected");
+
+        Schema enum_above_double_max = scalar("number");
+        enum_above_double_max.maximum = double{9007199254740992.0};
+        enum_above_double_max.enum_values = {std::uint64_t{9007199254740993ULL}};
+        passed &= error_is(schema_json(enum_above_double_max), ApiErrorCode::kInvalidSchema,
+                           "DOC-007 uint64 2^53+1 enum above double 2^53 maximum rejected");
+
+        Schema enum_below_double_min = scalar("number");
+        enum_below_double_min.minimum = double{18446744073709551616.0};
+        enum_below_double_min.enum_values = {std::uint64_t{UINT64_MAX}};
+        passed &= error_is(schema_json(enum_below_double_min), ApiErrorCode::kInvalidSchema,
+                           "DOC-007 UINT64_MAX enum below 0x1p64 minimum rejected");
+
+        Schema enum_above_i64_max = scalar("number");
+        enum_above_i64_max.maximum = std::int64_t{INT64_MAX};
+        enum_above_i64_max.enum_values = {static_cast<double>(INT64_MAX)};
+        passed &= error_is(schema_json(enum_above_i64_max), ApiErrorCode::kInvalidSchema,
+                           "DOC-007 double(INT64_MAX) enum above INT64_MAX maximum rejected");
+
+        Schema bool_schema = scalar("boolean");
+        bool_schema.enum_values = {true, false};
+        passed &= expect(schema_json(bool_schema).has_value(), "DOC-007 distinct bool enum values accepted");
+        bool_schema.enum_values = {true, std::int64_t{1}};
+        passed &= error_is(schema_json(bool_schema), ApiErrorCode::kInvalidSchema,
+                           "DOC-007 bool schema rejects numeric enum variant");
+
+        Schema str_schema = scalar("string");
+        str_schema.enum_values = {std::string{"1"}, std::string{"1.0"}};
+        passed &= expect(schema_json(str_schema).has_value(),
+                         "DOC-007 string enum compares lexically rather than numerically");
     }
 
     if (passed) std::cout << "api OpenAPI contract passed\n";

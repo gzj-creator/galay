@@ -1,4 +1,5 @@
 #include "mysql_protocol.h"
+#include "../details/packet_codec_internal.h"
 
 #if defined(__APPLE__) && defined(__MACH__)
 #include <galay/thirdparty/fast_float/include/fast_float/fast_float.h>
@@ -183,6 +184,7 @@ std::expected<std::string_view, ParseError> read_len_enc_string_view(const char*
 
 std::expected<std::string, ParseError> read_null_term_string(const char* data, size_t len, size_t& consumed)
 {
+    if (len == 0 || data == nullptr) return std::unexpected(ParseError::kIncomplete);
     const char* end = static_cast<const char*>(memchr(data, '\0', len));
     if (!end) return std::unexpected(ParseError::kIncomplete);
 
@@ -309,6 +311,12 @@ std::expected<OkPacket, ParseError>
 MysqlParser::parse_ok(const char* data, size_t len, uint32_t capabilities)
 {
     if (len < 1) return std::unexpected(ParseError::kIncomplete);
+    const uint8_t header = static_cast<uint8_t>(data[0]);
+    const bool valid_header = (header == 0x00) ||
+                              ((capabilities & CLIENT_DEPRECATE_EOF) != 0 && header == 0xFE);
+    if (!valid_header) {
+        return std::unexpected(ParseError::kInvalidType);
+    }
 
     OkPacket ok;
     size_t pos = 1;
@@ -342,6 +350,10 @@ MysqlParser::parse_ok(const char* data, size_t len, uint32_t capabilities)
 std::expected<ErrPacket, ParseError>
 MysqlParser::parse_err(const char* data, size_t len, uint32_t capabilities)
 {
+    if (len < 1) return std::unexpected(ParseError::kIncomplete);
+    if (static_cast<uint8_t>(data[0]) != 0xFF) {
+        return std::unexpected(ParseError::kInvalidType);
+    }
     if (len < 3) return std::unexpected(ParseError::kIncomplete);
 
     ErrPacket err;
@@ -371,17 +383,17 @@ MysqlParser::parse_eof(const char* data, size_t len)
     if (static_cast<uint8_t>(data[0]) != 0xFE) {
         return std::unexpected(ParseError::kInvalidType);
     }
+    if (len > 5) {
+        return std::unexpected(ParseError::kInvalidFormat);
+    }
+    if (len != 1 && len != 5) {
+        return std::unexpected(ParseError::kIncomplete);
+    }
 
     EofPacket eof;
-    size_t pos = 1;
-
-    if (pos + 4 <= len) {
-        eof.warnings = read_uint16(data + pos);
-        pos += 2;
-        eof.status_flags = read_uint16(data + pos);
-        pos += 2;
-    } else if (pos != len) {
-        return std::unexpected(ParseError::kIncomplete);
+    if (len == 5) {
+        eof.warnings = read_uint16(data + 1);
+        eof.status_flags = read_uint16(data + 3);
     }
 
     return eof;
@@ -438,29 +450,55 @@ MysqlParser::parse_column_definition(const char* data, size_t len)
     return col;
 }
 
+namespace {
+
+template <typename EmitNullFn, typename EmitViewFn>
+ParseError decode_text_row_cells(const char* data,
+                                 size_t len,
+                                 size_t column_count,
+                                 EmitNullFn&& emit_null,
+                                 EmitViewFn&& emit_view)
+{
+    size_t pos = 0;
+    for (size_t i = 0; i < column_count; ++i) {
+        if (pos >= len) {
+            return ParseError::kIncomplete;
+        }
+        if (static_cast<uint8_t>(data[pos]) == 0xFB) {
+            emit_null();
+            pos += 1;
+        } else {
+            size_t consumed = 0;
+            auto val = read_len_enc_string_view(data + pos, len - pos, consumed);
+            if (!val) {
+                return val.error();
+            }
+            emit_view(val.value());
+            pos += consumed;
+        }
+    }
+    if (pos != len) {
+        return ParseError::kInvalidFormat;
+    }
+    return ParseError::kSuccess;
+}
+
+} // namespace
+
 std::expected<std::vector<std::optional<std::string>>, ParseError>
 MysqlParser::parse_text_row(const char* data, size_t len, size_t column_count)
 {
     std::vector<std::optional<std::string>> row;
     row.reserve(column_count);
-    size_t pos = 0;
-
-    for (size_t i = 0; i < column_count; ++i) {
-        if (pos >= len) return std::unexpected(ParseError::kIncomplete);
-
-        if (static_cast<uint8_t>(data[pos]) == 0xFB) {
-            row.push_back(std::nullopt);
-            pos += 1;
-        } else {
-            size_t consumed = 0;
-            auto val = read_len_enc_string_view(data + pos, len - pos, consumed);
-            if (!val) return std::unexpected(val.error());
-            const std::string_view view = val.value();
-            row.emplace_back(std::string(view.data(), view.size()));
-            pos += consumed;
-        }
+    const ParseError err = decode_text_row_cells(
+        data,
+        len,
+        column_count,
+        [&]() { row.emplace_back(std::nullopt); },
+        [&](std::string_view view) { row.emplace_back(std::string(view.data(), view.size())); });
+    if (err != ParseError::kSuccess) {
+        return std::unexpected(err);
     }
-
     return row;
 }
 
@@ -474,25 +512,15 @@ ParseError MysqlParser::parse_text_row_view_into(
     if (out.capacity() < column_count) {
         out.reserve(column_count);
     }
-    size_t pos = 0;
-    for (size_t i = 0; i < column_count; ++i) {
-        if (pos >= len) {
-            out.clear();
-            return ParseError::kIncomplete;
-        }
-        if (static_cast<uint8_t>(data[pos]) == 0xFB) {
-            out.emplace_back(std::nullopt);
-            pos += 1;
-        } else {
-            size_t consumed = 0;
-            auto val = read_len_enc_string_view(data + pos, len - pos, consumed);
-            if (!val) {
-                out.clear();
-                return val.error();
-            }
-            out.emplace_back(val.value());
-            pos += consumed;
-        }
+    const ParseError err = decode_text_row_cells(
+        data,
+        len,
+        column_count,
+        [&]() { out.emplace_back(std::nullopt); },
+        [&](std::string_view view) { out.emplace_back(view); });
+    if (err != ParseError::kSuccess) {
+        out.clear();
+        return err;
     }
     return ParseError::kSuccess;
 }
@@ -750,26 +778,15 @@ ParseError MysqlParser::parse_text_row_into_result(const char* data,
     auto& arena = result.ensure_arena();
     const auto ckpt = galay::utils::ResultArenaCheckpoint::capture(arena);
     const uint32_t row_offset = static_cast<uint32_t>(arena.cells.size());
-    size_t pos = 0;
-
-    for (size_t i = 0; i < column_count; ++i) {
-        if (pos >= len) {
-            ckpt.rollback(arena);
-            return ParseError::kIncomplete;
-        }
-        if (static_cast<uint8_t>(data[pos]) == 0xFB) {
-            arena.append_null();
-            pos += 1;
-        } else {
-            size_t consumed = 0;
-            auto val = read_len_enc_string_view(data + pos, len - pos, consumed);
-            if (!val) {
-                ckpt.rollback(arena);
-                return val.error();
-            }
-            arena.append_bytes(val->data(), val->size());
-            pos += consumed;
-        }
+    const ParseError err = decode_text_row_cells(
+        data,
+        len,
+        column_count,
+        [&]() { arena.append_null(); },
+        [&](std::string_view view) { arena.append_bytes(view.data(), view.size()); });
+    if (err != ParseError::kSuccess) {
+        ckpt.rollback(arena);
+        return err;
     }
 
     result.commit_arena_row(row_offset, static_cast<uint32_t>(column_count));
@@ -818,7 +835,14 @@ ParseError MysqlParser::parse_binary_row_into_result(const char* data,
 std::expected<StmtPrepareOkPacket, ParseError>
 MysqlParser::parse_stmt_prepare_ok(const char* data, size_t len)
 {
+    if (len < 1) return std::unexpected(ParseError::kIncomplete);
+    if (static_cast<uint8_t>(data[0]) != 0x00) {
+        return std::unexpected(ParseError::kInvalidType);
+    }
     if (len < 12) return std::unexpected(ParseError::kIncomplete);
+    if (static_cast<uint8_t>(data[9]) != 0x00) {
+        return std::unexpected(ParseError::kInvalidFormat);
+    }
 
     StmtPrepareOkPacket pkt;
     size_t pos = 1;
@@ -989,11 +1013,20 @@ bool encode_binary_time_param(std::string_view sv, std::string& out)
     return true;
 }
 
+inline size_t len_enc_int_size(size_t n) noexcept
+{
+    if (n < 251) return 1;
+    if (n < (1ULL << 16)) return 3;
+    if (n < (1ULL << 24)) return 4;
+    return 9;
+}
+
 bool encode_typed_stmt_param(MysqlFieldType declared_type,
                              std::string_view sv,
                              uint8_t& wire_type_out,
                              uint8_t& unsigned_flag_out,
-                             std::string& payload)
+                             std::string& payload,
+                             size_t max_packet_size)
 {
     wire_type_out = static_cast<uint8_t>(declared_type);
     unsigned_flag_out = 0x00;
@@ -1148,9 +1181,16 @@ bool encode_typed_stmt_param(MysqlFieldType declared_type,
     case MysqlFieldType::BLOB:
     case MysqlFieldType::VAR_STRING:
     case MysqlFieldType::STRING:
-    case MysqlFieldType::GEOMETRY:
+    case MysqlFieldType::GEOMETRY: {
+        const size_t prefix_len = len_enc_int_size(sv.size());
+        if (sv.size() > max_packet_size ||
+            prefix_len > max_packet_size - sv.size() ||
+            payload.size() > max_packet_size - prefix_len - sv.size()) {
+            return false;
+        }
         write_len_enc_string(payload, sv);
         return true;
+    }
     }
 
     return false;
@@ -1163,34 +1203,52 @@ std::string encode_stmt_execute_impl(uint32_t stmt_id,
                                      uint8_t sequence_id,
                                      size_t max_packet_size)
 {
-    auto len_enc_size = [](size_t n) -> size_t {
-        if (n < 251) return 1;
-        if (n < (1ULL << 16)) return 3;
-        if (n < (1ULL << 24)) return 4;
-        return 9;
+    if (max_packet_size < 10U) {
+        return {};
+    }
+
+    auto sat_add = [max_packet_size](size_t a, size_t b) noexcept -> size_t {
+        if (b >= max_packet_size || a >= max_packet_size - b) {
+            return max_packet_size;
+        }
+        return a + b;
     };
 
-    size_t payload_reserve = 10;
+    size_t null_bitmap_len = 0;
+    size_t payload_reserve = 10U;
     if (!params.empty()) {
-        const size_t null_bitmap_len = (params.size() + 7) / 8;
-        payload_reserve += null_bitmap_len + 1 + params.size() * 2;
+        if (params.size() > std::numeric_limits<size_t>::max() - 7U ||
+            params.size() > std::numeric_limits<size_t>::max() / 2U) {
+            return {};
+        }
+        null_bitmap_len = (params.size() + 7U) / 8U;
+        const size_t types_len = params.size() * 2U;
+        if (null_bitmap_len > max_packet_size - 10U ||
+            1U > max_packet_size - 10U - null_bitmap_len ||
+            types_len > max_packet_size - 11U - null_bitmap_len) {
+            return {};
+        }
+        payload_reserve = 11U + null_bitmap_len + types_len;
         for (const auto& param : params) {
             if (param.has_value()) {
                 const std::string_view value = *param;
-                payload_reserve += len_enc_size(value.size()) + value.size();
+                payload_reserve = sat_add(payload_reserve, len_enc_int_size(value.size()));
+                payload_reserve = sat_add(payload_reserve, value.size());
+                if (payload_reserve == max_packet_size) {
+                    break;
+                }
             }
         }
     }
 
     std::string payload;
-    payload.reserve(payload_reserve);
+    payload.reserve(std::min(payload_reserve, max_packet_size));
     payload.push_back(static_cast<char>(CommandType::COM_STMT_EXECUTE));
     write_uint32(payload, stmt_id);
     payload.push_back(0x00);
     write_uint32(payload, 1);
 
     if (!params.empty()) {
-        const size_t null_bitmap_len = (params.size() + 7) / 8;
         const size_t null_bitmap_pos = payload.size();
         payload.append(null_bitmap_len, '\0');
         for (size_t i = 0; i < params.size(); ++i) {
@@ -1222,7 +1280,11 @@ std::string encode_stmt_execute_impl(uint32_t stmt_id,
                                          std::string_view(*params[i]),
                                          wire_type,
                                          unsigned_flag,
-                                         payload)) {
+                                         payload,
+                                         max_packet_size)) {
+                return {};
+            }
+            if (payload.size() > max_packet_size) {
                 return {};
             }
             payload[types_pos + i * 2] = static_cast<char>(wire_type);
@@ -1247,51 +1309,10 @@ std::string MysqlEncoder::encode_raw_packet(std::string_view payload, uint8_t se
 
 std::string MysqlEncoder::encode_simple_command(CommandType cmd, std::string_view payload, uint8_t sequence_id)
 {
-    if (m_max_packet_size < 1U || payload.size() > m_max_packet_size - 1U) {
-        return {};
-    }
-
-    const size_t total_len = 1U + payload.size();
-    if (total_len < MYSQL_MAX_PACKET_SIZE) {
-        std::string packet;
-        packet.reserve(MYSQL_PACKET_HEADER_SIZE + total_len);
-        write_uint24(packet, static_cast<uint32_t>(total_len));
-        packet.push_back(static_cast<char>(sequence_id));
-        packet.push_back(static_cast<char>(cmd));
-        packet.append(payload.data(), payload.size());
-        return packet;
-    }
-
-    const size_t full_chunks = total_len / MYSQL_MAX_PACKET_SIZE;
-    const size_t rem = total_len % MYSQL_MAX_PACKET_SIZE;
-    const size_t total_headers = (full_chunks + 1) * MYSQL_PACKET_HEADER_SIZE;
-    if (total_len > std::numeric_limits<size_t>::max() - total_headers) {
-        return {};
-    }
-
     std::string packet;
-    packet.reserve(total_headers + total_len);
-
-    uint8_t seq = sequence_id;
-    // First full packet: 1-byte cmd + (0xFFFFFF - 1) bytes of payload
-    write_uint24(packet, MYSQL_MAX_PACKET_SIZE);
-    packet.push_back(static_cast<char>(seq++));
-    packet.push_back(static_cast<char>(cmd));
-    const size_t first_payload_chunk = MYSQL_MAX_PACKET_SIZE - 1U;
-    packet.append(payload.data(), first_payload_chunk);
-    size_t offset = first_payload_chunk;
-
-    for (size_t c = 1; c < full_chunks; ++c) {
-        write_uint24(packet, MYSQL_MAX_PACKET_SIZE);
-        packet.push_back(static_cast<char>(seq++));
-        packet.append(payload.data() + offset, MYSQL_MAX_PACKET_SIZE);
-        offset += MYSQL_MAX_PACKET_SIZE;
-    }
-
-    write_uint24(packet, static_cast<uint32_t>(rem));
-    packet.push_back(static_cast<char>(seq));
-    if (rem > 0) {
-        packet.append(payload.data() + offset, rem);
+    if (!detail::append_simple_command_bytes(
+            packet, cmd, payload, sequence_id, m_max_packet_size)) {
+        return {};
     }
     return packet;
 }

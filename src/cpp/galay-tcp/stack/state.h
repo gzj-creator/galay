@@ -143,7 +143,7 @@ struct TcpControlBlock {
     uint64_t persist_at = kNoDeadline;
     uint64_t close_at = kNoDeadline;
 
-    NewReno congestion{};
+    CongestionControl congestion{};
     TimerNode timer{};
 
     // 拉模式背压与控制帧挂起标志
@@ -157,6 +157,7 @@ struct TcpControlBlock {
     bool pending_tlp_probe = false;
     bool rx_burst_ack_needed = false;
     bool in_rx_dirty_list = false;
+    uint32_t rx_dirty_index = kInvalidSlot;
     bool ack_progressed_in_burst = false;
 
     // 侵入式 O(1) TIME_WAIT FIFO 双向链表
@@ -221,7 +222,7 @@ struct TcpControlBlock {
         persist_at = kNoDeadline;
         close_at = kNoDeadline;
 
-        congestion = NewReno{};
+        congestion = CongestionControl{};
         timer = TimerNode{};
 
         in_tx_queue = false;
@@ -234,6 +235,7 @@ struct TcpControlBlock {
         pending_tlp_probe = false;
         rx_burst_ack_needed = false;
         in_rx_dirty_list = false;
+        rx_dirty_index = kInvalidSlot;
         ack_progressed_in_burst = false;
 
         tw_prev = kInvalidSlot;

@@ -1,4 +1,5 @@
 #include "http2_frame.h"
+#include <algorithm>
 #include <cstring>
 #include <arpa/inet.h>
 
@@ -9,6 +10,9 @@ namespace galay::http2
 
 void Http2FrameHeader::serialize(uint8_t* buffer) const
 {
+    if (buffer == nullptr) {
+        return;
+    }
     // Length (24 bits, big-endian)
     buffer[0] = (length >> 16) & 0xFF;
     buffer[1] = (length >> 8) & 0xFF;
@@ -31,6 +35,9 @@ void Http2FrameHeader::serialize(uint8_t* buffer) const
 Http2FrameHeader Http2FrameHeader::deserialize(const uint8_t* buffer)
 {
     Http2FrameHeader header;
+    if (buffer == nullptr) {
+        return header;
+    }
 
     // Length (24 bits, big-endian)
     header.length = (static_cast<uint32_t>(buffer[0]) << 16) |
@@ -57,15 +64,14 @@ Http2FrameHeader Http2FrameHeader::deserialize(const uint8_t* buffer)
 std::string Http2DataFrame::serialize() const
 {
     std::string result;
-    size_t payload_length = m_data.size();
-
-    if (is_padded()) {
-        payload_length += 1 + m_pad_length;
-    }
+    const size_t overhead = is_padded() ? (size_t{1} + m_pad_length) : 0;
+    const size_t max_data_len = overhead < kMaxFrameSize ? (kMaxFrameSize - overhead) : 0;
+    const size_t capped_len = std::min(m_data.size(), max_data_len);
+    const size_t payload_length = overhead + capped_len;
 
     // 帧头
     Http2FrameHeader header = m_header;
-    header.length = payload_length;
+    header.length = static_cast<uint32_t>(payload_length);
 
     result.resize(kHttp2FrameHeaderLength + payload_length);
     header.serialize(reinterpret_cast<uint8_t*>(result.data()));
@@ -78,8 +84,10 @@ std::string Http2DataFrame::serialize() const
     }
 
     // Data
-    std::memcpy(result.data() + offset, m_data.data(), m_data.size());
-    offset += m_data.size();
+    if (capped_len > 0) {
+        std::memcpy(result.data() + offset, m_data.data(), capped_len);
+        offset += capped_len;
+    }
 
     // Padding
     if (is_padded() && m_pad_length > 0) {
@@ -117,18 +125,14 @@ Http2ErrorCode Http2DataFrame::parse_payload(const uint8_t* data, size_t length)
 std::string Http2HeadersFrame::serialize() const
 {
     std::string result;
-    size_t payload_length = m_header_block.size();
-
-    if (has_priority()) {
-        payload_length += 5;  // E + Stream Dependency (4) + Weight (1)
-    }
-
-    if (is_padded()) {
-        payload_length += 1 + m_pad_length;
-    }
+    const size_t overhead = (has_priority() ? size_t{5} : 0) +
+                            (is_padded() ? (size_t{1} + m_pad_length) : 0);
+    const size_t max_block_len = overhead < kMaxFrameSize ? (kMaxFrameSize - overhead) : 0;
+    const size_t capped_len = std::min(m_header_block.size(), max_block_len);
+    const size_t payload_length = overhead + capped_len;
 
     Http2FrameHeader header = m_header;
-    header.length = payload_length;
+    header.length = static_cast<uint32_t>(payload_length);
 
     result.resize(kHttp2FrameHeaderLength + payload_length);
     header.serialize(reinterpret_cast<uint8_t*>(result.data()));
@@ -154,8 +158,10 @@ std::string Http2HeadersFrame::serialize() const
     }
 
     // Header Block Fragment
-    std::memcpy(result.data() + offset, m_header_block.data(), m_header_block.size());
-    offset += m_header_block.size();
+    if (capped_len > 0) {
+        std::memcpy(result.data() + offset, m_header_block.data(), capped_len);
+        offset += capped_len;
+    }
 
     // Padding
     if (is_padded() && m_pad_length > 0) {
@@ -303,16 +309,19 @@ std::string Http2SettingsFrame::serialize() const
         header.stream_id = 0;
         header.serialize(reinterpret_cast<uint8_t*>(result.data()));
     } else {
-        size_t payload_length = m_settings.size() * 6;
+        const size_t count = std::min<size_t>(
+            m_settings.size(), static_cast<size_t>(kMaxFrameSize) / 6);
+        const size_t payload_length = count * 6;
         result.resize(kHttp2FrameHeaderLength + payload_length);
 
         Http2FrameHeader header = m_header;
-        header.length = payload_length;
+        header.length = static_cast<uint32_t>(payload_length);
         header.stream_id = 0;
         header.serialize(reinterpret_cast<uint8_t*>(result.data()));
 
         size_t offset = kHttp2FrameHeaderLength;
-        for (const auto& setting : m_settings) {
+        for (size_t i = 0; i < count; ++i) {
+            const auto& setting = m_settings[i];
             uint16_t id = static_cast<uint16_t>(setting.id);
             result[offset++] = (id >> 8) & 0xFF;
             result[offset++] = id & 0xFF;
@@ -366,16 +375,15 @@ Http2ErrorCode Http2SettingsFrame::parse_payload(const uint8_t* data, size_t len
 std::string Http2PushPromiseFrame::serialize() const
 {
     std::string result;
-    size_t payload_length = 4 + m_header_block.size();  // Promised Stream ID + Header Block
-
-    if (is_padded()) {
-        payload_length += 1 + m_pad_length;
-    }
+    const size_t overhead = size_t{4} + (is_padded() ? (size_t{1} + m_pad_length) : 0);
+    const size_t max_block_len = overhead < kMaxFrameSize ? (kMaxFrameSize - overhead) : 0;
+    const size_t capped_len = std::min(m_header_block.size(), max_block_len);
+    const size_t payload_length = overhead + capped_len;
 
     result.resize(kHttp2FrameHeaderLength + payload_length);
 
     Http2FrameHeader header = m_header;
-    header.length = payload_length;
+    header.length = static_cast<uint32_t>(payload_length);
     header.serialize(reinterpret_cast<uint8_t*>(result.data()));
 
     size_t offset = kHttp2FrameHeaderLength;
@@ -393,8 +401,10 @@ std::string Http2PushPromiseFrame::serialize() const
     result[offset++] = psid & 0xFF;
 
     // Header Block Fragment
-    std::memcpy(result.data() + offset, m_header_block.data(), m_header_block.size());
-    offset += m_header_block.size();
+    if (capped_len > 0) {
+        std::memcpy(result.data() + offset, m_header_block.data(), capped_len);
+        offset += capped_len;
+    }
 
     // Padding
     if (is_padded() && m_pad_length > 0) {
@@ -473,12 +483,14 @@ Http2ErrorCode Http2PingFrame::parse_payload(const uint8_t* data, size_t length)
 std::string Http2GoAwayFrame::serialize() const
 {
     std::string result;
-    size_t payload_length = 8 + m_debug_data.size();  // Last-Stream-ID + Error Code + Debug Data
+    constexpr size_t kFixedOverhead = 8;
+    const size_t capped_len = std::min<size_t>(m_debug_data.size(), kMaxFrameSize - kFixedOverhead);
+    const size_t payload_length = kFixedOverhead + capped_len;  // Last-Stream-ID + Error Code + Debug Data
 
     result.resize(kHttp2FrameHeaderLength + payload_length);
 
     Http2FrameHeader header = m_header;
-    header.length = payload_length;
+    header.length = static_cast<uint32_t>(payload_length);
     header.stream_id = 0;
     header.serialize(reinterpret_cast<uint8_t*>(result.data()));
 
@@ -499,8 +511,8 @@ std::string Http2GoAwayFrame::serialize() const
     result[offset++] = code & 0xFF;
 
     // Debug Data
-    if (!m_debug_data.empty()) {
-        std::memcpy(result.data() + offset, m_debug_data.data(), m_debug_data.size());
+    if (capped_len > 0) {
+        std::memcpy(result.data() + offset, m_debug_data.data(), capped_len);
     }
 
     return result;
@@ -577,13 +589,16 @@ Http2ErrorCode Http2WindowUpdateFrame::parse_payload(const uint8_t* data, size_t
 std::string Http2ContinuationFrame::serialize() const
 {
     std::string result;
-    result.resize(kHttp2FrameHeaderLength + m_header_block.size());
+    const size_t capped_len = std::min<size_t>(m_header_block.size(), kMaxFrameSize);
+    result.resize(kHttp2FrameHeaderLength + capped_len);
 
     Http2FrameHeader header = m_header;
-    header.length = m_header_block.size();
+    header.length = static_cast<uint32_t>(capped_len);
     header.serialize(reinterpret_cast<uint8_t*>(result.data()));
 
-    std::memcpy(result.data() + kHttp2FrameHeaderLength, m_header_block.data(), m_header_block.size());
+    if (capped_len > 0) {
+        std::memcpy(result.data() + kHttp2FrameHeaderLength, m_header_block.data(), capped_len);
+    }
 
     return result;
 }
@@ -603,58 +618,84 @@ Http2FrameHeader Http2FrameParser::parse_header(const uint8_t* data)
 
 Http2Frame::uptr Http2FrameParser::create_frame(Http2FrameType type)
 {
-    switch (type) {
-        case Http2FrameType::Data:
-            return std::make_unique<Http2DataFrame>();
-        case Http2FrameType::Headers:
-            return std::make_unique<Http2HeadersFrame>();
-        case Http2FrameType::Priority:
-            return std::make_unique<Http2PriorityFrame>();
-        case Http2FrameType::RstStream:
-            return std::make_unique<Http2RstStreamFrame>();
-        case Http2FrameType::Settings:
-            return std::make_unique<Http2SettingsFrame>();
-        case Http2FrameType::PushPromise:
-            return std::make_unique<Http2PushPromiseFrame>();
-        case Http2FrameType::Ping:
-            return std::make_unique<Http2PingFrame>();
-        case Http2FrameType::GoAway:
-            return std::make_unique<Http2GoAwayFrame>();
-        case Http2FrameType::WindowUpdate:
-            return std::make_unique<Http2WindowUpdateFrame>();
-        case Http2FrameType::Continuation:
-            return std::make_unique<Http2ContinuationFrame>();
-        default:
-            return nullptr;
+    try {
+        switch (type) {
+            case Http2FrameType::Data:
+                return std::make_unique<Http2DataFrame>();
+            case Http2FrameType::Headers:
+                return std::make_unique<Http2HeadersFrame>();
+            case Http2FrameType::Priority:
+                return std::make_unique<Http2PriorityFrame>();
+            case Http2FrameType::RstStream:
+                return std::make_unique<Http2RstStreamFrame>();
+            case Http2FrameType::Settings:
+                return std::make_unique<Http2SettingsFrame>();
+            case Http2FrameType::PushPromise:
+                return std::make_unique<Http2PushPromiseFrame>();
+            case Http2FrameType::Ping:
+                return std::make_unique<Http2PingFrame>();
+            case Http2FrameType::GoAway:
+                return std::make_unique<Http2GoAwayFrame>();
+            case Http2FrameType::WindowUpdate:
+                return std::make_unique<Http2WindowUpdateFrame>();
+            case Http2FrameType::Continuation:
+                return std::make_unique<Http2ContinuationFrame>();
+            default:
+                return nullptr;
+        }
+    } catch (...) {
+        return nullptr;
     }
 }
 
 std::expected<Http2Frame::uptr, Http2ErrorCode> Http2FrameParser::parse_frame(const uint8_t* data, size_t length)
 {
-    if (length < kHttp2FrameHeaderLength) {
-        return std::unexpected(Http2ErrorCode::kFrameSizeError);
+    try {
+        if (length < kHttp2FrameHeaderLength) {
+            return std::unexpected(Http2ErrorCode::kFrameSizeError);
+        }
+        if (data == nullptr) {
+            return std::unexpected(Http2ErrorCode::kProtocolError);
+        }
+
+        Http2FrameHeader header = parse_header(data);
+
+        if (length < kHttp2FrameHeaderLength + header.length) {
+            return std::unexpected(Http2ErrorCode::kFrameSizeError);
+        }
+
+        const bool is_known_type =
+            header.type == Http2FrameType::Data ||
+            header.type == Http2FrameType::Headers ||
+            header.type == Http2FrameType::Priority ||
+            header.type == Http2FrameType::RstStream ||
+            header.type == Http2FrameType::Settings ||
+            header.type == Http2FrameType::PushPromise ||
+            header.type == Http2FrameType::Ping ||
+            header.type == Http2FrameType::GoAway ||
+            header.type == Http2FrameType::WindowUpdate ||
+            header.type == Http2FrameType::Continuation;
+        if (!is_known_type) {
+            // RFC 9113 §5.5: 未知扩展帧类型必须安全忽略
+            return Http2Frame::uptr{};
+        }
+
+        auto frame = create_frame(header.type);
+        if (!frame) {
+            return std::unexpected(Http2ErrorCode::kInternalError);
+        }
+
+        frame->header() = header;
+
+        Http2ErrorCode error = frame->parse_payload(data + kHttp2FrameHeaderLength, header.length);
+        if (error != Http2ErrorCode::kNoError) {
+            return std::unexpected(error);
+        }
+
+        return frame;
+    } catch (...) {
+        return std::unexpected(Http2ErrorCode::kInternalError);
     }
-
-    Http2FrameHeader header = parse_header(data);
-
-    if (length < kHttp2FrameHeaderLength + header.length) {
-        return std::unexpected(Http2ErrorCode::kFrameSizeError);
-    }
-
-    auto frame = create_frame(header.type);
-    if (!frame) {
-        // RFC 9113 §5.5: 未知扩展帧类型必须安全忽略
-        return Http2Frame::uptr{};
-    }
-
-    frame->header() = header;
-
-    Http2ErrorCode error = frame->parse_payload(data + kHttp2FrameHeaderLength, header.length);
-    if (error != Http2ErrorCode::kNoError) {
-        return std::unexpected(error);
-    }
-
-    return frame;
 }
 
 std::string Http2FrameCodec::encode(const Http2Frame& frame)

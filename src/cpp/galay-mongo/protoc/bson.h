@@ -108,27 +108,6 @@ public:
 
 private:
     /**
-     * @brief 写入 32 位整数（小端序）
-     * @param out 追加编码字节的输出字符串
-     * @param value 待设置或处理的值
-     * @return 无返回值
-     */
-    static void write_int32(std::string& out, int32_t value);
-    /**
-     * @brief 写入 64 位整数（小端序）
-     * @param out 追加编码字节的输出字符串
-     * @param value 待设置或处理的值
-     * @return 无返回值
-     */
-    static void write_int64(std::string& out, int64_t value);
-    /**
-     * @brief 写入双精度浮点数（小端序）
-     * @param out 追加编码字节的输出字符串
-     * @param value 待设置或处理的值
-     * @return 无返回值
-     */
-    static void write_double(std::string& out, double value);
-    /**
      * @brief 写入 C 风格字符串（无长度前缀）
      * @param out 追加字符串及终止符的输出字符串
      * @param value 待设置或处理的值

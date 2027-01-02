@@ -3,6 +3,7 @@
 #include <galay/cpp/galay-dpdk/core/eal.h>
 #include <galay/cpp/galay-dpdk/core/poll_loop.h>
 #include <galay/cpp/galay-dpdk/stack/ipv4_router.h>
+#include <galay/cpp/galay-dpdk/stack/udp_receiver.h>
 #include <galay/cpp/galay-dpdk/tcp/endpoint.h>
 #include "examples/cpp/dpdk/udp_server.h"
 
@@ -511,6 +512,220 @@ int main() {
             CHECK(ep.unbind(p));
         }
         CHECK(ep.bind(20000, noop) && ep.unbind(20000));
+    }
+    // DPDK-R1-02 & DPDK-R1-RED-01: L2 source MAC / 127.0.0.0/8 loopback filtering, reply MTU enforcement,
+    // UdpReceiver loopback rejection, and shared-mbuf detail::reply_arp fallback path.
+    {
+        constexpr net::Ipv4Address kLoopback{127, 0, 0, 1};
+        constexpr net::MacAddress kMcastMac{0x01, 0x00, 0x5e, 0x01, 0x02, 0x03};
+        constexpr net::MacAddress kBcastMac{0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+        constexpr net::MacAddress kZeroMac{0, 0, 0, 0, 0, 0};
+
+        // 1) Ipv4Router::dispatch filters multicast/broadcast/zero L2 source MAC and 127.0.0.1 source IP.
+        const uint64_t filtered_before = router.stats().filtered;
+        const uint64_t delivered_before = router.stats().udp_delivered;
+        const uint64_t icmp_before = router.stats().icmp_replied;
+        const std::array<std::pair<net::MacAddress, net::Ipv4Address>, 4> bad_sources{{
+            {kMcastMac, fixture::kPeerIp},
+            {kBcastMac, fixture::kPeerIp},
+            {kZeroMac, fixture::kPeerIp},
+            {fixture::kPeerMac, kLoopback},
+        }};
+        for (const auto& [src_mac, src_ip] : bad_sources) {
+            auto pkt = peer->allocate(0, 14 + 20 + 8 + 2);
+            CHECK(pkt);
+            auto frame = pkt->data();
+            frame[42] = std::byte{'X'};
+            frame[43] = std::byte{'Y'};
+            CHECK(udp::write_udp(frame.subspan(34), {fixture::kPeerPort, fixture::kEchoPort},
+                                 src_ip, fixture::kLocalIp, false) == 10);
+            CHECK(net::write_ipv4(frame.subspan(14), {.source = src_ip, .destination = fixture::kLocalIp,
+                                                      .protocol = net::kIpProtocolUdp}, false));
+            CHECK(net::write_ethernet(frame, fixture::kLocalMac, src_mac, net::kEtherTypeIpv4) == 14);
+            CHECK(peer->send(std::move(*pkt)));
+        }
+        CHECK(peer->flush().sent == 4);
+        const auto bad_polled = loop.poll_once();
+        CHECK(bad_polled.received == 4 && bad_polled.tx.sent == 0);
+        CHECK(router.stats().filtered == filtered_before + 4 &&
+              router.stats().udp_delivered == delivered_before &&
+              router.stats().icmp_replied == icmp_before);
+
+        // 2) reply_udp & detail::reply_icmp reject invalid source MAC and 127.0.0.1; send_udp rejects 127.0.0.1.
+        {
+            auto udp_pkt = local->allocate(0, 14 + 20 + 8 + 2);
+            CHECK(udp_pkt);
+            auto frame = udp_pkt->data();
+            CHECK(udp::write_udp(frame.subspan(34), {fixture::kPeerPort, fixture::kEchoPort},
+                                 fixture::kPeerIp, fixture::kLocalIp, false) == 10);
+            CHECK(net::write_ipv4(frame.subspan(14), {.source = fixture::kPeerIp, .destination = fixture::kLocalIp,
+                                                      .protocol = net::kIpProtocolUdp}, false));
+            CHECK(net::write_ethernet(frame, fixture::kLocalMac, fixture::kPeerMac, net::kEtherTypeIpv4) == 14);
+            const auto ip_ok = net::parse_ipv4(frame.subspan(14), false);
+            const auto udp_ok = ip_ok ? udp::parse_udp(ip_ok->payload(), ip_ok->source(), ip_ok->destination(), false)
+                                      : std::unexpected(ip_ok.error());
+            CHECK(ip_ok && udp_ok);
+            for (const auto& bad_mac : {kMcastMac, kBcastMac, kZeroMac}) {
+                const auto r = stack::reply_udp(*local, *udp_pkt,
+                                                stack::UdpDatagram{{bad_mac, fixture::kLocalMac, *ip_ok}, *udp_ok});
+                CHECK(!r && r.error().code() == dpdk::DpdkErrorCode::kParamInvalid &&
+                      r.error().rte_errno_value() == EINVAL && *udp_pkt);
+            }
+
+            // Loopback source IP in reply_udp
+            CHECK(udp::write_udp(frame.subspan(34), {fixture::kPeerPort, fixture::kEchoPort},
+                                 kLoopback, fixture::kLocalIp, false) == 10);
+            CHECK(net::write_ipv4(frame.subspan(14), {.source = kLoopback, .destination = fixture::kLocalIp,
+                                                      .protocol = net::kIpProtocolUdp}, false));
+            const auto ip_lo = net::parse_ipv4(frame.subspan(14), false);
+            const auto udp_lo = ip_lo ? udp::parse_udp(ip_lo->payload(), ip_lo->source(), ip_lo->destination(), false)
+                                      : std::unexpected(ip_lo.error());
+            CHECK(ip_lo && udp_lo);
+            const auto lo_rep = stack::reply_udp(
+                *local, *udp_pkt, stack::UdpDatagram{{fixture::kPeerMac, fixture::kLocalMac, *ip_lo}, *udp_lo});
+            CHECK(!lo_rep && lo_rep.error().code() == dpdk::DpdkErrorCode::kParamInvalid &&
+                  lo_rep.error().rte_errno_value() == EINVAL && *udp_pkt);
+
+            // Invalid source MAC in detail::reply_icmp
+            auto icmp_pkt = local->allocate(0, 14 + 20 + 12);
+            CHECK(icmp_pkt);
+            auto iframe = icmp_pkt->data();
+            CHECK(net::write_icmp_echo(iframe.subspan(34), net::IcmpEchoType::kRequest, 1, 1) == 12);
+            CHECK(net::write_ipv4(iframe.subspan(14), {.source = fixture::kPeerIp, .destination = fixture::kLocalIp,
+                                                       .protocol = net::kIpProtocolIcmp}, false));
+            CHECK(net::write_ethernet(iframe, fixture::kLocalMac, fixture::kPeerMac, net::kEtherTypeIpv4) == 14);
+            const auto icmp_ip = net::parse_ipv4(iframe.subspan(14), false);
+            const auto icmp_view = icmp_ip ? net::parse_icmp_echo(icmp_ip->payload())
+                                           : std::unexpected(icmp_ip.error());
+            CHECK(icmp_ip && icmp_view);
+            for (const auto& bad_mac : {kMcastMac, kBcastMac, kZeroMac}) {
+                const auto ir = stack::detail::reply_icmp(
+                    *local, *icmp_pkt, stack::Ipv4Ingress{bad_mac, fixture::kLocalMac, *icmp_ip}, *icmp_view);
+                CHECK(!ir && ir.error().code() == dpdk::DpdkErrorCode::kParamInvalid &&
+                      ir.error().rte_errno_value() == EINVAL && *icmp_pkt);
+            }
+
+            // send_udp (both span & Mbuf&& overloads) rejects 127.0.0.1
+            const std::array<std::byte, 4> probe_bytes{std::byte{1}, std::byte{2}, std::byte{3}, std::byte{4}};
+            const auto send_lo_span = stack::send_udp(*local, resolver, 7100, kLoopback, 7101, probe_bytes);
+            CHECK(!send_lo_span && send_lo_span.error().code() == dpdk::DpdkErrorCode::kParamInvalid &&
+                  send_lo_span.error().rte_errno_value() == EINVAL);
+            auto zc_lo = local->allocate(64, 4);
+            CHECK(zc_lo);
+            const auto send_lo_mbuf = stack::send_udp(*local, resolver, 7100, kLoopback, 7101, std::move(*zc_lo));
+            CHECK(!send_lo_mbuf && send_lo_mbuf.error().code() == dpdk::DpdkErrorCode::kParamInvalid &&
+                  send_lo_mbuf.error().rte_errno_value() == EINVAL && *zc_lo);
+
+            // UdpReceiver::on_start rejects 127.0.0.1 local_address and subscription source
+            struct DummyRxHandler {
+                void on_udp([[maybe_unused]] const stack::UdpDatagram& dg) {}
+            } dummy_rx;
+            const std::array lo_local_subs{
+                stack::UdpSubscription{.destination = kLoopback, .port = 9100, .source = std::nullopt},
+            };
+            stack::UdpReceiver<DummyRxHandler> bad_local_rx{
+                {.local_address = kLoopback, .subscriptions = lo_local_subs,
+                 .multicast_mode = stack::UdpMulticastMode::kPreconfigured},
+                dummy_rx};
+            const auto bad_local_res = bad_local_rx.on_start(*port, *local);
+            CHECK(!bad_local_res && bad_local_res.error().code() == dpdk::DpdkErrorCode::kParamInvalid &&
+                  bad_local_res.error().rte_errno_value() == EINVAL);
+
+            const std::array lo_src_subs{
+                stack::UdpSubscription{.destination = fixture::kLocalIp, .port = 9100, .source = kLoopback},
+            };
+            stack::UdpReceiver<DummyRxHandler> bad_src_rx{
+                {.local_address = fixture::kLocalIp, .subscriptions = lo_src_subs,
+                 .multicast_mode = stack::UdpMulticastMode::kPreconfigured},
+                dummy_rx};
+            const auto bad_src_res = bad_src_rx.on_start(*port, *local);
+            CHECK(!bad_src_res && bad_src_res.error().code() == dpdk::DpdkErrorCode::kParamInvalid &&
+                  bad_src_res.error().rte_errno_value() == EINVAL);
+        }
+
+        // 3) reply_udp & detail::reply_icmp reject oversized replies exceeding context.mtu() with kMtuInvalid (EMSGSIZE).
+        {
+            rte_ring* mtu_rx = rte_ring_create("t15_mtu_rx", 64, SOCKET_ID_ANY, RING_F_SP_ENQ | RING_F_SC_DEQ);
+            rte_ring* mtu_tx = rte_ring_create("t15_mtu_tx", 64, SOCKET_ID_ANY, RING_F_SP_ENQ | RING_F_SC_DEQ);
+            CHECK(mtu_rx != nullptr && mtu_tx != nullptr);
+            const int mtu_port_id = rte_eth_from_rings("t15_mtu_port", &mtu_rx, 1, &mtu_tx, 1, SOCKET_ID_ANY);
+            CHECK(mtu_port_id >= 0);
+            auto small_mtu_port = dpdk::Port::start({.port_id = static_cast<uint16_t>(mtu_port_id), .mtu = 576}, *pool);
+            CHECK(small_mtu_port);
+            {
+                auto small_ctx = dpdk::QueueContext::create(*small_mtu_port, 0);
+                CHECK(small_ctx && small_ctx->mtu() == 576);
+
+                // 20B IPv4 + 580B UDP = 600B > 576 MTU
+                auto big_udp = small_ctx->allocate(0, 14 + 20 + 580);
+                CHECK(big_udp);
+                auto uframe = big_udp->data();
+                CHECK(udp::write_udp(uframe.subspan(34), {fixture::kPeerPort, fixture::kEchoPort},
+                                     fixture::kPeerIp, fixture::kLocalIp, false) == 580);
+                CHECK(net::write_ipv4(uframe.subspan(14), {.source = fixture::kPeerIp, .destination = fixture::kLocalIp,
+                                                           .protocol = net::kIpProtocolUdp}, false));
+                CHECK(net::write_ethernet(uframe, fixture::kLocalMac, fixture::kPeerMac, net::kEtherTypeIpv4) == 14);
+                const auto u_ip = net::parse_ipv4(uframe.subspan(14), false);
+                const auto u_view = u_ip ? udp::parse_udp(u_ip->payload(), u_ip->source(), u_ip->destination(), false)
+                                         : std::unexpected(u_ip.error());
+                CHECK(u_ip && u_view);
+                const auto over_udp = stack::reply_udp(
+                    *small_ctx, *big_udp, stack::UdpDatagram{{fixture::kPeerMac, fixture::kLocalMac, *u_ip}, *u_view});
+                CHECK(!over_udp && over_udp.error().code() == dpdk::DpdkErrorCode::kMtuInvalid &&
+                      over_udp.error().rte_errno_value() == EMSGSIZE && *big_udp);
+
+                // 20B IPv4 + 580B ICMP = 600B > 576 MTU
+                auto big_icmp = small_ctx->allocate(0, 14 + 20 + 580);
+                CHECK(big_icmp);
+                auto iframe = big_icmp->data();
+                CHECK(net::write_icmp_echo(iframe.subspan(34), net::IcmpEchoType::kRequest, 7, 8) == 580);
+                CHECK(net::write_ipv4(iframe.subspan(14), {.source = fixture::kPeerIp, .destination = fixture::kLocalIp,
+                                                           .protocol = net::kIpProtocolIcmp}, false));
+                CHECK(net::write_ethernet(iframe, fixture::kLocalMac, fixture::kPeerMac, net::kEtherTypeIpv4) == 14);
+                const auto i_ip = net::parse_ipv4(iframe.subspan(14), false);
+                const auto i_view = i_ip ? net::parse_icmp_echo(i_ip->payload())
+                                         : std::unexpected(i_ip.error());
+                CHECK(i_ip && i_view);
+                const auto over_icmp = stack::detail::reply_icmp(
+                    *small_ctx, *big_icmp, stack::Ipv4Ingress{fixture::kPeerMac, fixture::kLocalMac, *i_ip}, *i_view);
+                CHECK(!over_icmp && over_icmp.error().code() == dpdk::DpdkErrorCode::kMtuInvalid &&
+                      over_icmp.error().rte_errno_value() == EMSGSIZE && *big_icmp);
+            }
+            CHECK(small_mtu_port->close());
+            rte_ring_free(mtu_rx);
+            rte_ring_free(mtu_tx);
+        }
+
+        // 4) DPDK-R1-RED-01: Shared (retain()) ARP request mbuf triggers fresh allocation fallback in detail::reply_arp
+        // without mutating or taking ownership of the shared request mbuf.
+        {
+            auto shared_arp = local->allocate(0, 60);
+            CHECK(shared_arp);
+            std::ranges::fill(shared_arp->data(), std::byte{0xaa});
+            CHECK(net::write_ethernet(shared_arp->data(), kBcastMac, fixture::kPeerMac, net::kEtherTypeArp) == 14);
+            CHECK(arp::write_arp(shared_arp->data().subspan(14),
+                                 {arp::ArpOperation::kRequest, fixture::kPeerMac, fixture::kPeerIp, {}, fixture::kLocalIp}));
+            const auto req_view = arp::parse_arp(shared_arp->data().subspan(14));
+            CHECK(req_view.has_value());
+            auto clone_arp = shared_arp->retain();
+            const rte_mbuf* orig_arp_raw = shared_arp->raw();
+            CHECK(stack::detail::reply_arp(*local, *shared_arp, *req_view, fixture::kLocalIp, fixture::kLocalMac));
+            CHECK(*shared_arp && shared_arp->raw() == orig_arp_raw && shared_arp->data().size() == 60);
+            CHECK(shared_arp->data()[59] == std::byte{0xaa});
+            const auto req_after = arp::parse_arp(shared_arp->data().subspan(14));
+            CHECK(req_after && req_after->operation == arp::ArpOperation::kRequest &&
+                  req_after->sender_ip == fixture::kPeerIp);
+            CHECK(local->flush().sent == 1);
+            std::array<dpdk::Mbuf, 1> arp_out;
+            CHECK(peer->receive(arp_out) == 1);
+            CHECK(arp_out[0].raw() != orig_arp_raw && arp_out[0].data().size() == 42);
+            const auto rep_eth = net::parse_ethernet(arp_out[0].data());
+            const auto rep_arp = rep_eth ? arp::parse_arp(rep_eth->payload())
+                                         : std::unexpected(net::ParseError{net::ParseErrorCode::kTruncated, 0});
+            CHECK(rep_eth && rep_eth->destination() == fixture::kPeerMac &&
+                  rep_arp && rep_arp->operation == arp::ArpOperation::kReply &&
+                  rep_arp->sender_ip == fixture::kLocalIp && rep_arp->sender_mac == fixture::kLocalMac);
+        }
     }
     CHECK(resolver.pending_drops() == 0 && pool->available() == 255);
     return 0;

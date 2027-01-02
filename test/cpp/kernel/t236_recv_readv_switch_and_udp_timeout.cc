@@ -102,6 +102,28 @@ struct ReadExactMachine {
     void on_write(std::expected<size_t, IOError>) {}
 };
 
+Task<void> delayed_tcp_stream_writer(int fd)
+{
+    co_await sleep(10ms);
+    (void)send_all_nb(fd, "03-arrived-during-readv-");
+    co_await sleep(10ms);
+    (void)send_all_nb(fd, "04-for-state-machine-read-");
+    co_await sleep(10ms);
+    (void)send_all_nb(fd, "05-back-to-recv-final");
+    ::shutdown(fd, SHUT_WR);
+}
+
+Task<void> delayed_udp_sender(int fd, uint16_t dst_port, std::string msg)
+{
+    co_await sleep(5ms);
+    sockaddr_in dst{};
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons(dst_port);
+    dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    (void)::sendto(fd, msg.data(), msg.size(), 0,
+                   reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
+}
+
 Task<bool> test_tcp_read_mode_switching(Runtime* runtime)
 {
     int fds[2]{-1, -1};
@@ -139,15 +161,7 @@ Task<bool> test_tcp_read_mode_switching(Runtime* runtime)
     }
 
     // 切到 readv（双 iovec），中途由对端再写入（时刻 b/c）。
-    auto delayed_writer = runtime->spawn_io([](int fd) -> Task<void> {
-        co_await sleep(10ms);
-        (void)send_all_nb(fd, "03-arrived-during-readv-");
-        co_await sleep(10ms);
-        (void)send_all_nb(fd, "04-for-state-machine-read-");
-        co_await sleep(10ms);
-        (void)send_all_nb(fd, "05-back-to-recv-final");
-        ::shutdown(fd, SHUT_WR);
-    }(peer_fd));
+    auto delayed_writer = runtime->spawn_io(delayed_tcp_stream_writer(peer_fd));
     expected += "03-arrived-during-readv-";
     expected += "04-for-state-machine-read-";
     expected += "05-back-to-recv-final";
@@ -262,15 +276,7 @@ Task<bool> test_udp_recvfrom_after_timeout(Runtime* runtime)
         }
 
         const std::string payload = "udp-msg-" + std::to_string(round);
-        auto sender = runtime->spawn_io([](int fd, uint16_t dst_port, std::string msg) -> Task<void> {
-            co_await sleep(5ms);
-            sockaddr_in dst{};
-            dst.sin_family = AF_INET;
-            dst.sin_port = htons(dst_port);
-            dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-            (void)::sendto(fd, msg.data(), msg.size(), 0,
-                           reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
-        }(sender_fd, port, payload));
+        auto sender = runtime->spawn_io(delayed_udp_sender(sender_fd, port, payload));
 
         // 紧跟超时后立即发起下一次 recvfrom（不经任何 co_await）。
         auto r = co_await receiver.recvfrom(buf.data(), buf.size(), &from).timeout(1000ms);

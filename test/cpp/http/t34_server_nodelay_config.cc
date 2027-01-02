@@ -185,8 +185,8 @@ int observe_plain_server_tcp_no_delay(bool tcp_no_delay)
     require(server.add_accept_plugin(std::make_unique<NoDelayProbePlugin<AsyncTcpSocket>>(&state)),
             "nodelay probe plugin should register");
 
-    server.start([&state](HttpConn conn) -> Task<void> {
-        co_await close_conn(std::move(conn), &state);
+    server.start([&state](HttpConn conn) {
+        return close_conn(std::move(conn), &state);
     });
     require(server.is_running(), "server should start for nodelay probe");
 
@@ -231,6 +231,25 @@ private:
     std::atomic<Scheduler*>& m_accepted_on;
 };
 
+Task<void> handle_https_dispatch_probe(
+    HttpsConn conn,
+    std::atomic<Scheduler*>* handled_on,
+    std::atomic<int>* completed)
+{
+    handled_on->store(galay::kernel::detail::current_scheduler(), std::memory_order_release);
+    require((co_await conn.close()).has_value(), "close HTTPS probe connection");
+    completed->fetch_add(1, std::memory_order_release);
+}
+
+Task<void> close_https_fallback_conn(HttpsConn conn)
+{
+    auto close_result = co_await conn.close();
+    if (!close_result) {
+        std::cerr << "[T86] https fallback close failed: " << close_result.error().message() << "\n";
+    }
+    co_return;
+}
+
 void test_https_dispatch_retains_accept_scheduler()
 {
     std::atomic<Scheduler*> accepted_on{nullptr};
@@ -244,10 +263,8 @@ void test_https_dispatch_retains_accept_scheduler()
         .build_config());
     require(server.add_accept_plugin(std::make_unique<AcceptSchedulerProbe>(accepted_on)),
             "register HTTPS scheduler probe");
-    server.start([&](HttpsConn conn) -> Task<void> {
-        handled_on.store(galay::kernel::detail::current_scheduler(), std::memory_order_release);
-        require((co_await conn.close()).has_value(), "close HTTPS probe connection");
-        completed.fetch_add(1, std::memory_order_release);
+    server.start([&handled_on, &completed](HttpsConn conn) {
+        return handle_https_dispatch_probe(std::move(conn), &handled_on, &completed);
     });
     require(server.is_running(), "start HTTPS dispatch probe");
 
@@ -288,13 +305,7 @@ int observe_https_server_tcp_no_delay(bool tcp_no_delay)
                 std::make_unique<NoDelayProbePlugin<galay::ssl::SslSocket>>(&state, false)),
             "https nodelay probe plugin should register");
 
-    server.start([](HttpsConn conn) -> Task<void> {
-        auto close_result = co_await conn.close();
-        if (!close_result) {
-            std::cerr << "[T86] https fallback close failed: " << close_result.error().message() << "\n";
-        }
-        co_return;
-    });
+    server.start(close_https_fallback_conn);
     require(server.is_running(), "https server should start for nodelay probe");
 
     const int client_fd = connect_with_retry(port);

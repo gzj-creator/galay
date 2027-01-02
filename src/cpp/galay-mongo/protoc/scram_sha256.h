@@ -7,6 +7,7 @@
 #include "../../galay-utils/encoding/base64.hpp"
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -24,11 +25,6 @@ namespace galay::mongo::detail
 
 inline constexpr int32_t kScramMinIterations = 4096;
 inline constexpr int32_t kScramMaxIterations = 100000;
-
-inline void secure_zero_bytes(void* ptr, size_t len) noexcept
-{
-    galay::utils::secure_zero_bytes(ptr, len);
-}
 
 [[nodiscard]] inline bool constant_time_equals(std::string_view lhs,
                                                std::string_view rhs) noexcept
@@ -165,22 +161,56 @@ derive_or_lookup_mongo_scram_keys_sync(std::string_view password,
     return client;
 }
 
-[[nodiscard]] inline std::unordered_map<std::string, std::string>
+[[nodiscard]] inline std::expected<std::unordered_map<std::string, std::string>, MongoError>
 parse_scram_kv_payload(std::string_view payload)
 {
+    if (payload.empty()) {
+        return std::unexpected(MongoError(MongoErrorType::kAuth,
+                                          "Empty SCRAM attribute payload"));
+    }
+
     std::unordered_map<std::string, std::string> kv;
     size_t start = 0;
-    while (start < payload.size()) {
-        size_t comma = payload.find(',', start);
-        if (comma == std::string_view::npos) {
-            comma = payload.size();
+    while (true) {
+        const size_t comma = payload.find(',', start);
+        const std::string_view item = comma == std::string_view::npos
+            ? payload.substr(start)
+            : payload.substr(start, comma - start);
+        if (item.empty()) {
+            return std::unexpected(MongoError(MongoErrorType::kAuth,
+                                              "Empty attribute in SCRAM payload"));
         }
-        const std::string_view item = payload.substr(start, comma - start);
         const size_t eq = item.find('=');
-        if (eq != std::string_view::npos && eq > 0) {
-            kv.emplace(std::string(item.substr(0, eq)), std::string(item.substr(eq + 1)));
+        if (eq != 1) {
+            return std::unexpected(MongoError(MongoErrorType::kAuth,
+                                              "Invalid attribute syntax in SCRAM payload"));
+        }
+        const unsigned char key_ch = static_cast<unsigned char>(item[0]);
+        const bool is_ascii_alpha =
+            (key_ch >= 'a' && key_ch <= 'z') || (key_ch >= 'A' && key_ch <= 'Z');
+        if (!is_ascii_alpha) {
+            return std::unexpected(MongoError(MongoErrorType::kAuth,
+                                              "Invalid SCRAM attribute name"));
+        }
+        const std::string_view value = item.substr(2);
+        if (value.find('\0') != std::string_view::npos) {
+            return std::unexpected(MongoError(MongoErrorType::kAuth,
+                                              "SCRAM attribute value contains NUL byte"));
+        }
+        auto [_, inserted] = kv.emplace(std::string(1, static_cast<char>(key_ch)),
+                                        std::string(value));
+        if (!inserted) {
+            return std::unexpected(MongoError(MongoErrorType::kAuth,
+                                              "Duplicate attribute in SCRAM payload"));
+        }
+        if (comma == std::string_view::npos) {
+            break;
         }
         start = comma + 1;
+        if (start == payload.size()) {
+            return std::unexpected(MongoError(MongoErrorType::kAuth,
+                                              "Trailing comma in SCRAM payload"));
+        }
     }
     return kv;
 }
@@ -193,21 +223,32 @@ read_scram_conversation_id(const MongoDocument& doc)
         return std::unexpected(MongoError(MongoErrorType::kAuth,
                                           "Missing conversationId in SCRAM response"));
     }
-    int64_t value = 0;
     if (field->is_int32()) {
-        value = field->to_int32();
-    } else if (field->is_int64()) {
-        value = field->to_int64();
-    } else if (field->is_double()) {
-        value = static_cast<int64_t>(field->to_double());
-    } else {
-        return std::unexpected(MongoError(MongoErrorType::kAuth,
-                                          "Invalid conversationId type in SCRAM response"));
+        const int32_t value = field->to_int32();
+        if (value <= 0) {
+            return std::unexpected(MongoError(MongoErrorType::kAuth, "Invalid conversationId value"));
+        }
+        return value;
     }
-    if (value <= 0 || value > std::numeric_limits<int32_t>::max()) {
-        return std::unexpected(MongoError(MongoErrorType::kAuth, "Invalid conversationId value"));
+    if (field->is_int64()) {
+        const int64_t value = field->to_int64();
+        if (value <= 0 || value > std::numeric_limits<int32_t>::max()) {
+            return std::unexpected(MongoError(MongoErrorType::kAuth, "Invalid conversationId value"));
+        }
+        return static_cast<int32_t>(value);
     }
-    return static_cast<int32_t>(value);
+    if (field->is_double()) {
+        const double d = field->to_double();
+        if (!std::isfinite(d) ||
+            d < 1.0 ||
+            d > static_cast<double>(std::numeric_limits<int32_t>::max()) ||
+            std::trunc(d) != d) {
+            return std::unexpected(MongoError(MongoErrorType::kAuth, "Invalid conversationId value"));
+        }
+        return static_cast<int32_t>(d);
+    }
+    return std::unexpected(MongoError(MongoErrorType::kAuth,
+                                      "Invalid conversationId type in SCRAM response"));
 }
 
 [[nodiscard]] inline std::expected<std::string, MongoError>
@@ -282,7 +323,11 @@ struct MongoScramConversation
 
         ParsedServerFirst out;
         out.server_first_message = std::move(*server_first_or_err);
-        const auto kv = parse_scram_kv_payload(out.server_first_message);
+        auto kv_or_err = parse_scram_kv_payload(out.server_first_message);
+        if (!kv_or_err) {
+            return std::unexpected(kv_or_err.error());
+        }
+        const auto& kv = *kv_or_err;
         if (kv.find("m") != kv.end()) {
             return std::unexpected(MongoError(MongoErrorType::kAuth,
                                               "Unsupported mandatory SCRAM extension"));
@@ -356,14 +401,27 @@ struct MongoScramConversation
             return std::unexpected(server_final_or_err.error());
         }
 
-        const auto kv = parse_scram_kv_payload(*server_final_or_err);
-        if (const auto error_it = kv.find("e"); error_it != kv.end()) {
+        auto kv_or_err = parse_scram_kv_payload(*server_final_or_err);
+        if (!kv_or_err) {
+            return std::unexpected(kv_or_err.error());
+        }
+        const auto& kv = *kv_or_err;
+        if (kv.find("m") != kv.end()) {
+            return std::unexpected(MongoError(MongoErrorType::kAuth,
+                                              "Unsupported mandatory SCRAM extension"));
+        }
+        const auto error_it = kv.find("e");
+        const auto verifier_it = kv.find("v");
+        if (error_it != kv.end() && verifier_it != kv.end()) {
+            return std::unexpected(MongoError(MongoErrorType::kAuth,
+                                              "SCRAM server-final-message cannot contain both e and v"));
+        }
+        if (error_it != kv.end()) {
             return std::unexpected(MongoError(MongoErrorType::kAuth,
                                               "SCRAM server-final-message error: " +
                                                   error_it->second));
         }
-        const auto verifier_it = kv.find("v");
-        if (verifier_it == kv.end()) {
+        if (verifier_it == kv.end() || verifier_it->second.empty()) {
             return std::unexpected(MongoError(MongoErrorType::kAuth,
                                               "SCRAM server-final-message missing verifier"));
         }

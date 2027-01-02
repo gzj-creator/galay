@@ -12,7 +12,9 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
+#include <new>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -67,17 +69,18 @@ public:
         return false;
     }
 
-    void push_back_grow(detail::ReadyEntry& entry) {
+    bool push_back_grow(detail::ReadyEntry& entry) noexcept {
         if (!entry.is_valid()) {
-            return;
+            return false;
         }
-        if (m_size == m_capacity) {
-            grow();
+        if (m_size == m_capacity && !grow()) {
+            return false;
         }
         m_slots[m_tail & m_mask] = entry.encoded();
         ++m_tail;
         ++m_size;
         entry.clear();
+        return true;
     }
 
     bool pop_front(detail::ReadyEntry& out) noexcept {
@@ -96,7 +99,9 @@ public:
             return false;
         }
         if (!entry.is_cpp_task()) {
-            push_back_grow(entry);
+            if (!push_back_grow(entry)) {
+                detail::release_ready_entry(entry);
+            }
             return false;
         }
         out = detail::ready_entry_to_task_ref(entry);
@@ -140,9 +145,16 @@ private:
         return cap;
     }
 
-    void grow() {
+    bool grow() noexcept {
+        if (m_capacity == 0 || m_capacity > (std::numeric_limits<size_t>::max() >> 1)) {
+            return false;
+        }
         const size_t new_capacity = m_capacity << 1;
-        auto new_slots = std::make_unique<uintptr_t[]>(new_capacity);
+        auto* raw_slots = new (std::nothrow) uintptr_t[new_capacity];
+        if (raw_slots == nullptr) {
+            return false;
+        }
+        std::unique_ptr<uintptr_t[]> new_slots(raw_slots);
         for (size_t i = 0; i < m_size; ++i) {
             new_slots[i] = m_slots[(m_head + i) & m_mask];
         }
@@ -151,6 +163,7 @@ private:
         m_mask = new_capacity - 1;
         m_head = 0;
         m_tail = m_size;
+        return true;
     }
 
     size_t m_capacity = kCapacity;
@@ -194,42 +207,54 @@ struct IOReadyQueue {
         ready_inject_buffer.resize(std::max<size_t>(1, inject_batch_size));
     }
 
-    void schedule_local(TaskRef task) {
+    bool schedule_local(TaskRef task) noexcept {
         if (!task.is_valid()) {
-            return;
+            return false;
         }
-        schedule_local(detail::ReadyEntry(std::move(task)));
+        return schedule_local(detail::ReadyEntry(std::move(task)));
     }
 
-    void schedule_local(detail::ReadyEntry entry) {
+    bool schedule_local(detail::ReadyEntry entry) noexcept {
         if (!entry.is_valid()) {
-            return;
+            return false;
         }
         if (lifo_enabled) {
             if (ready_lifo_slot.has_value()) {
                 detail::ReadyEntry deferred = std::move(*ready_lifo_slot);
-                local_ring.push_back_grow(deferred);
+                if (!local_ring.push_back_grow(deferred)) {
+                    ready_lifo_slot = std::move(deferred);
+                    detail::release_ready_entry(entry);
+                    return false;
+                }
                 ready_lifo_slot.reset();
             }
             ready_lifo_slot = std::move(entry);
-            return;
+            return true;
         }
-        local_ring.push_back_grow(entry);
+        if (!local_ring.push_back_grow(entry)) {
+            detail::release_ready_entry(entry);
+            return false;
+        }
+        return true;
     }
 
-    void schedule_local_deferred(TaskRef task) {
+    bool schedule_local_deferred(TaskRef task) noexcept {
         if (!task.is_valid()) {
-            return;
+            return false;
         }
-        schedule_local_deferred(detail::ReadyEntry(std::move(task)));
+        return schedule_local_deferred(detail::ReadyEntry(std::move(task)));
     }
 
-    void schedule_local_deferred(detail::ReadyEntry entry) {
+    bool schedule_local_deferred(detail::ReadyEntry entry) noexcept {
         if (!entry.is_valid()) {
-            return;
+            return false;
         }
         // 直接追加到 owner 本地 FIFO 环形队列尾部，避免跨线程队列原子操作与尾延迟。
-        local_ring.push_back_grow(entry);
+        if (!local_ring.push_back_grow(entry)) {
+            detail::release_ready_entry(entry);
+            return false;
+        }
+        return true;
     }
 
     std::optional<bool> schedule_injected(TaskRef task) {
@@ -315,8 +340,8 @@ struct IOReadyQueue {
         // local_ring 为原生 FIFO，按出队顺序直接入队，无需逆序搬运。
         for (size_t i = 0; i < count; ++i) {
             detail::ReadyEntry entry = std::move(ready_inject_buffer[i]);
-            if (!local_ring.push_back(entry)) {
-                local_ring.push_back_grow(entry);
+            if (!local_ring.push_back(entry) && !local_ring.push_back_grow(entry)) {
+                detail::release_ready_entry(entry);
             }
         }
 
@@ -378,7 +403,10 @@ struct IOReadyQueue {
     void prepare_for_run() {
         if (lifo_enabled && ready_lifo_slot.has_value() && consecutive_lifo_polls >= lifo_poll_limit) {
             detail::ReadyEntry deferred = std::move(*ready_lifo_slot);
-            local_ring.push_back_grow(deferred);
+            if (!local_ring.push_back_grow(deferred)) {
+                ready_lifo_slot = std::move(deferred);
+                return;
+            }
             ready_lifo_slot.reset();
             lifo_enabled = false;
             consecutive_lifo_polls = 0;
@@ -412,7 +440,8 @@ struct IOReadyQueue {
             return false;
         }
         if (!entry.is_cpp_task()) {
-            schedule_local(std::move(entry));
+            // schedule_local 失败时内部已释放 entry，避免泄漏。
+            (void)schedule_local(std::move(entry));
             return false;
         }
         out = detail::ready_entry_to_task_ref(entry);

@@ -105,36 +105,73 @@ ApiResult<std::shared_ptr<const std::string>> close_after_failure(int fd, ApiErr
     return std::unexpected(std::move(error));
 }
 
+struct FdGuard {
+    int fd = -1;
+    explicit FdGuard(int f) noexcept : fd(f) {}
+    ~FdGuard() noexcept {
+        if (fd >= 0) {
+            (void)::close(fd);
+        }
+    }
+    int release() noexcept {
+        const int f = fd;
+        fd = -1;
+        return f;
+    }
+    FdGuard(const FdGuard&) = delete;
+    FdGuard& operator=(const FdGuard&) = delete;
+};
+
 ApiResult<std::shared_ptr<const std::string>> load_asset(const std::string& directory,
                                                        std::string_view name)
 {
-    const std::string path = directory + "/" + std::string(name);
-    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
-    if (fd < 0) return std::unexpected(system_error("open", path, errno));
-    struct stat information{};
-    if (::fstat(fd, &information) != 0) {
-        return close_after_failure(fd, system_error("fstat", path, errno));
-    }
-    constexpr std::size_t maximum_asset_size = 16 * 1024 * 1024;
-    if (!S_ISREG(information.st_mode) || information.st_size <= 0 ||
-        static_cast<std::uintmax_t>(information.st_size) > maximum_asset_size) {
-        return close_after_failure(fd, {ApiErrorCode::kResourceError,
-            "asset must be a nonempty regular file of at most 16 MiB: " + path, 500});
-    }
-    std::string bytes(static_cast<std::size_t>(information.st_size), '\0');
-    std::size_t offset = 0;
-    while (offset < bytes.size()) {
-        const auto count = ::read(fd, bytes.data() + offset, bytes.size() - offset);
-        if (count < 0 && errno == EINTR) continue;
-        if (count < 0) return close_after_failure(fd, system_error("read", path, errno));
-        if (count == 0) {
-            return close_after_failure(fd, {ApiErrorCode::kResourceError,
-                "asset changed or was truncated while loading: " + path, 500});
+    try {
+        const std::string path = directory + "/" + std::string(name);
+        const int raw_fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+        if (raw_fd < 0) return std::unexpected(system_error("open", path, errno));
+        FdGuard fd(raw_fd);
+        struct stat information{};
+        if (::fstat(fd.fd, &information) != 0) {
+            return close_after_failure(fd.release(), system_error("fstat", path, errno));
         }
-        offset += static_cast<std::size_t>(count);
+        constexpr std::size_t maximum_asset_size = 16 * 1024 * 1024;
+        if (!S_ISREG(information.st_mode) || information.st_size <= 0 ||
+            static_cast<std::uintmax_t>(information.st_size) > maximum_asset_size) {
+            return close_after_failure(fd.release(), {ApiErrorCode::kResourceError,
+                "asset must be a nonempty regular file of at most 16 MiB: " + path, 500});
+        }
+        std::string bytes(static_cast<std::size_t>(information.st_size), '\0');
+        std::size_t offset = 0;
+        while (offset < bytes.size()) {
+            const auto count = ::read(fd.fd, bytes.data() + offset, bytes.size() - offset);
+            if (count < 0 && errno == EINTR) continue;
+            if (count < 0) return close_after_failure(fd.release(), system_error("read", path, errno));
+            if (count == 0) {
+                return close_after_failure(fd.release(), {ApiErrorCode::kResourceError,
+                    "asset changed or was truncated while loading: " + path, 500});
+            }
+            offset += static_cast<std::size_t>(count);
+        }
+        for (;;) {
+            char extra = 0;
+            const auto probe = ::read(fd.fd, &extra, 1);
+            if (probe < 0 && errno == EINTR) continue;
+            if (probe < 0) return close_after_failure(fd.release(), system_error("read", path, errno));
+            if (probe > 0) {
+                return close_after_failure(fd.release(), {ApiErrorCode::kResourceError,
+                    "asset grew while loading: " + path, 500});
+            }
+            break;
+        }
+        if (::close(fd.release()) != 0) return std::unexpected(system_error("close", path, errno));
+        return std::make_shared<const std::string>(std::move(bytes));
+    } catch (const std::bad_alloc&) {
+        return std::unexpected(ApiError{ApiErrorCode::kResourceError, "out of memory", 500});
+    } catch (const std::exception& e) {
+        return std::unexpected(ApiError{ApiErrorCode::kResourceError, e.what(), 500});
+    } catch (...) {
+        return std::unexpected(ApiError{ApiErrorCode::kResourceError, "unknown error loading asset", 500});
     }
-    if (::close(fd) != 0) return std::unexpected(system_error("close", path, errno));
-    return std::make_shared<const std::string>(std::move(bytes));
 }
 
 ApiResult<void> validate_document_path(std::string_view path)
@@ -233,101 +270,128 @@ bool endpoint_matches(std::string_view pattern, std::string_view path)
 ApiResult<void> install_resources(PreparedRoutes& api, const DocsConfig& config,
                                   const std::string* directory)
 {
-    if (api.docs_installed) {
-        return std::unexpected(ApiError{ApiErrorCode::kRouteConflict,
-            "docs are already installed on these routes", 409});
-    }
-    if (!api.document || api.document->empty()) {
-        return std::unexpected(ApiError{ApiErrorCode::kResourceError,
-            "documentation routes require a nonempty OpenAPI document", 500});
-    }
-    if (directory && (directory->empty() || directory->find('\0') != std::string::npos)) {
-        return std::unexpected(ApiError{ApiErrorCode::kResourceError,
-            "Swagger UI directory must be a nonempty filesystem path without NUL", 500});
-    }
-    for (const auto& path : {config.spec_path, config.ui_path}) {
-        auto checked = validate_document_path(path);
-        if (!checked) return checked;
-    }
-    const auto assets = docs_detail::embedded_assets();
-    std::vector<std::shared_ptr<const std::string>> loaded;
-    if (directory) {
-        loaded.reserve(assets.size());
-        for (const auto& asset : assets) {
-            auto bytes = load_asset(*directory, asset.name);
-            if (!bytes) return std::unexpected(std::move(bytes.error()));
-            loaded.push_back(std::move(*bytes));
-        }
-    }
-    auto initializer = make_initializer(config.spec_path);
-    if (!initializer) return std::unexpected(std::move(initializer.error()));
     std::vector<DocumentRoute> routes;
-    routes.push_back({config.spec_path,
-        std::make_shared<const Resource>(api.document, "application/json; charset=utf-8")});
-    const auto html = std::make_shared<const Resource>(
-        std::make_shared<const std::string>(make_html(config.ui_path)), "text/html; charset=utf-8");
-    routes.push_back({config.ui_path, html});
-    if (config.ui_path != "/") routes.push_back({config.ui_path + "/", html});
-    routes.push_back({resource_path(config.ui_path, "swagger-initializer.js"),
-        std::make_shared<const Resource>(std::make_shared<const std::string>(std::move(*initializer)),
-                                        "application/javascript; charset=utf-8")});
-    for (std::size_t index = 0; index < assets.size(); ++index) {
-        routes.push_back({resource_path(config.ui_path, assets[index].name),
-            directory
-                ? std::make_shared<const Resource>(std::move(loaded[index]),
-                                                   std::string(assets[index].content_type))
-                : std::make_shared<const Resource>(assets[index].bytes,
-                                                   std::string(assets[index].content_type))});
-    }
-    for (std::size_t index = 0; index < routes.size(); ++index) {
-        const auto& path = routes[index].path;
-        if (path.size() > 2048) {
-            return std::unexpected(ApiError{ApiErrorCode::kInvalidPath,
-                "generated docs resource path exceeds 2048 bytes: " + path, 400});
+    std::size_t registered_count = 0;
+    const bool router_was_empty = (api.router.size() == 0);
+    const auto rollback = [&]() noexcept {
+        for (std::size_t i = 0; i < registered_count; ++i) {
+            api.router.del_handler(http::HttpMethod::GET, routes[i].path);
+            api.router.del_handler(http::HttpMethod::HEAD, routes[i].path);
         }
-        for (std::size_t earlier = 0; earlier < index; ++earlier) {
-            if (routes[earlier].path == path) {
-                return std::unexpected(ApiError{ApiErrorCode::kRouteConflict,
-                    "docs paths overlap: " + path, 409});
+        if (router_was_empty && registered_count > 0 && api.router.size() == 0) {
+            try {
+                api.router = http::HttpRouter{};
+            } catch (...) {
             }
         }
-        for (const auto& endpoint : api.endpoints) {
-            if (endpoint_matches(endpoint.path, path)) {
-                return std::unexpected(ApiError{ApiErrorCode::kRouteConflict,
-                    "docs path conflicts with an endpoint: " + path, 409});
+    };
+    try {
+        if (api.docs_installed) {
+            return std::unexpected(ApiError{ApiErrorCode::kRouteConflict,
+                "docs are already installed on these routes", 409});
+        }
+        if (!api.document || api.document->empty()) {
+            return std::unexpected(ApiError{ApiErrorCode::kResourceError,
+                "documentation routes require a nonempty OpenAPI document", 500});
+        }
+        if (directory && (directory->empty() || directory->find('\0') != std::string::npos)) {
+            return std::unexpected(ApiError{ApiErrorCode::kResourceError,
+                "Swagger UI directory must be a nonempty filesystem path without NUL", 500});
+        }
+        for (const auto& path : {config.spec_path, config.ui_path}) {
+            auto checked = validate_document_path(path);
+            if (!checked) return checked;
+        }
+        const auto assets = docs_detail::embedded_assets();
+        std::vector<std::shared_ptr<const std::string>> loaded;
+        if (directory) {
+            loaded.reserve(assets.size());
+            for (const auto& asset : assets) {
+                auto bytes = load_asset(*directory, asset.name);
+                if (!bytes) return std::unexpected(std::move(bytes.error()));
+                loaded.push_back(std::move(*bytes));
             }
         }
-        constexpr std::array methods{
-            http::HttpMethod::GET, http::HttpMethod::POST, http::HttpMethod::HEAD,
-            http::HttpMethod::PUT, http::HttpMethod::DELETE, http::HttpMethod::TRACE,
-            http::HttpMethod::OPTIONS, http::HttpMethod::CONNECT, http::HttpMethod::PATCH,
-            http::HttpMethod::PRI, http::HttpMethod::UNKNOWN};
-        for (const auto method : methods) {
-            if (api.router.find_handler(method, path)) {
-                return std::unexpected(ApiError{ApiErrorCode::kRouteConflict,
-                    "docs path conflicts with an existing router handler: " + path, 409});
-            }
+        auto initializer = make_initializer(config.spec_path);
+        if (!initializer) return std::unexpected(std::move(initializer.error()));
+        routes.push_back({config.spec_path,
+            std::make_shared<const Resource>(api.document, "application/json; charset=utf-8")});
+        const auto html = std::make_shared<const Resource>(
+            std::make_shared<const std::string>(make_html(config.ui_path)), "text/html; charset=utf-8");
+        routes.push_back({config.ui_path, html});
+        if (config.ui_path != "/") routes.push_back({config.ui_path + "/", html});
+        routes.push_back({resource_path(config.ui_path, "swagger-initializer.js"),
+            std::make_shared<const Resource>(std::make_shared<const std::string>(std::move(*initializer)),
+                                            "application/javascript; charset=utf-8")});
+        for (std::size_t index = 0; index < assets.size(); ++index) {
+            routes.push_back({resource_path(config.ui_path, assets[index].name),
+                directory
+                    ? std::make_shared<const Resource>(std::move(loaded[index]),
+                                                       std::string(assets[index].content_type))
+                    : std::make_shared<const Resource>(assets[index].bytes,
+                                                       std::string(assets[index].content_type))});
         }
-    }
-    for (const auto& route : routes) {
-        api.router.add_fast_handler<http::HttpMethod::GET, http::HttpMethod::HEAD>(route.path,
-            [resource = route.resource](const http::HttpRequestView& req, http::HttpResponseWriter& writer) {
-                writer.header("X-Content-Type-Options", "nosniff")
-                      .header("Cache-Control", "no-cache")
-                      .header("ETag", resource->etag);
-                const std::string_view inm = req.header("If-None-Match");
-                if (!inm.empty() &&
-                    http::ETagGenerator::match_if_none_match(resource->etag, inm)) {
-                    writer.status(http::HttpStatusCode::NotModified_304).body({});
-                    return;
+        for (std::size_t index = 0; index < routes.size(); ++index) {
+            const auto& path = routes[index].path;
+            if (path.size() > 2048) {
+                return std::unexpected(ApiError{ApiErrorCode::kInvalidPath,
+                    "generated docs resource path exceeds 2048 bytes: " + path, 400});
+            }
+            for (std::size_t earlier = 0; earlier < index; ++earlier) {
+                if (routes[earlier].path == path) {
+                    return std::unexpected(ApiError{ApiErrorCode::kRouteConflict,
+                        "docs paths overlap: " + path, 409});
                 }
-                writer.write_body(http::HttpStatusCode::OK_200,
-                                  resource->content_type,
-                                  resource->bytes);
-            });
+            }
+            for (const auto& endpoint : api.endpoints) {
+                if (endpoint_matches(endpoint.path, path)) {
+                    return std::unexpected(ApiError{ApiErrorCode::kRouteConflict,
+                        "docs path conflicts with an endpoint: " + path, 409});
+                }
+            }
+            constexpr std::array methods{
+                http::HttpMethod::GET, http::HttpMethod::POST, http::HttpMethod::HEAD,
+                http::HttpMethod::PUT, http::HttpMethod::DELETE, http::HttpMethod::TRACE,
+                http::HttpMethod::OPTIONS, http::HttpMethod::CONNECT, http::HttpMethod::PATCH,
+                http::HttpMethod::PRI, http::HttpMethod::UNKNOWN};
+            for (const auto method : methods) {
+                if (api.router.find_handler(method, path)) {
+                    return std::unexpected(ApiError{ApiErrorCode::kRouteConflict,
+                        "docs path conflicts with an existing router handler: " + path, 409});
+                }
+            }
+        }
+        for (std::size_t index = 0; index < routes.size(); ++index) {
+            registered_count = index + 1;
+            const auto& route = routes[index];
+            api.router.add_fast_handler<http::HttpMethod::GET, http::HttpMethod::HEAD>(route.path,
+                [resource = route.resource](const http::HttpRequestView& req, http::HttpResponseWriter& writer) {
+                    writer.header("X-Content-Type-Options", "nosniff")
+                          .header("Cache-Control", "no-cache")
+                          .header("ETag", resource->etag);
+                    const std::string_view inm = req.header("If-None-Match");
+                    if (!inm.empty() &&
+                        http::ETagGenerator::match_if_none_match(resource->etag, inm)) {
+                        writer.status(http::HttpStatusCode::NotModified_304).body({});
+                        return;
+                    }
+                    writer.write_body(http::HttpStatusCode::OK_200,
+                                      resource->content_type,
+                                      resource->bytes);
+                });
+        }
+        api.docs_installed = true;
+        return {};
+    } catch (const std::bad_alloc&) {
+        rollback();
+        return std::unexpected(ApiError{ApiErrorCode::kResourceError, "out of memory", 500});
+    } catch (const std::exception& e) {
+        rollback();
+        return std::unexpected(ApiError{ApiErrorCode::kResourceError, e.what(), 500});
+    } catch (...) {
+        rollback();
+        return std::unexpected(ApiError{ApiErrorCode::kResourceError, "unknown error installing docs", 500});
     }
-    api.docs_installed = true;
-    return {};
 }
 
 } // namespace

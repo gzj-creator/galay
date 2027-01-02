@@ -116,6 +116,11 @@ public:
     /// @brief 使用预分桶 O(1) SourcePortPool 启动主动连接。
     std::expected<galay::tcp::ConnectionId, TcpConnectError>
     connect_with_pool(net::Ipv4Address remote, uint16_t remote_port, SourcePortPool& pool) {
+        if ((m_port && m_port->id() != m_context.port_id()) ||
+            !detail::pool_matches_connect(pool, m_context.port_id(), m_context.queue_id(),
+                                          m_stack.config().address, remote, remote_port)) {
+            return std::unexpected(TcpConnectError{DpdkError{DpdkErrorCode::kParamInvalid, EINVAL}});
+        }
         const auto local = pool.acquire(m_stack);
         if (!local) {
             return std::unexpected(TcpConnectError{local.error()});
@@ -200,7 +205,7 @@ private:
         if (!m_context.has_tso() || !m_context.has_multi_seg_tx()) {
             m_stack.set_max_tso_size(0);
         } else if (m_stack.config().max_tso_size == 0) {
-            m_stack.set_max_tso_size(65535u - 60u);
+            m_stack.set_max_tso_size(65535u - 80u);
         }
     }
 

@@ -251,6 +251,37 @@ Task<void> run_stream_client(uint16_t port, StreamResult* state)
     co_return;
 }
 
+Task<void> run_unified_client(uint16_t unified_port, StreamResult* unified_state)
+{
+    RpcClient unary_client;
+    if (!co_await connect_client(unary_client, unified_port)) {
+        fail(*unified_state, "unified unary client connect failed");
+        unified_state->done = true;
+        co_return;
+    }
+    auto unary_res = co_await unary_client.call("StreamLoopbackService", "ping", "unified-ok");
+    auto close_res = co_await unary_client.close();
+    if (!close_res.has_value() || !close_res->has_value()) {
+        fail(*unified_state, "unified unary client close failed");
+        unified_state->done = true;
+        co_return;
+    }
+    if (!unary_res.has_value() || !unary_res.value().has_value() ||
+        !unary_res.value().value().has_value()) {
+        fail(*unified_state, "unified unary call failed on single-port RpcServer");
+        unified_state->done = true;
+        co_return;
+    }
+    const auto& unary_resp = unary_res.value().value().value();
+    const std::string unary_body(unary_resp.payload().data(), unary_resp.payload().size());
+    if (!unary_resp.is_ok() || unary_body != "unified-ok") {
+        fail(*unified_state, "unified unary payload mismatch on single-port RpcServer");
+        unified_state->done = true;
+        co_return;
+    }
+    co_await run_stream_client(unified_port, unified_state);
+}
+
 } // namespace
 
 int main()
@@ -337,37 +368,8 @@ int main()
     }
 
     StreamResult unified_state;
-    auto run_unified = [unified_port = unified_server.bound_port(), &unified_state]() -> Task<void> {
-        RpcClient unary_client;
-        if (!co_await connect_client(unary_client, unified_port)) {
-            fail(unified_state, "unified unary client connect failed");
-            unified_state.done = true;
-            co_return;
-        }
-        auto unary_res = co_await unary_client.call("StreamLoopbackService", "ping", "unified-ok");
-        auto close_res = co_await unary_client.close();
-        if (!close_res.has_value() || !close_res->has_value()) {
-            fail(unified_state, "unified unary client close failed");
-            unified_state.done = true;
-            co_return;
-        }
-        if (!unary_res.has_value() || !unary_res.value().has_value() ||
-            !unary_res.value().value().has_value()) {
-            fail(unified_state, "unified unary call failed on single-port RpcServer");
-            unified_state.done = true;
-            co_return;
-        }
-        const auto& unary_resp = unary_res.value().value().value();
-        const std::string unary_body(unary_resp.payload().data(), unary_resp.payload().size());
-        if (!unary_resp.is_ok() || unary_body != "unified-ok") {
-            fail(unified_state, "unified unary payload mismatch on single-port RpcServer");
-            unified_state.done = true;
-            co_return;
-        }
-        co_await run_stream_client(unified_port, &unified_state);
-    };
-
-    if (!schedule_task(unified_runtime.get_next_io_scheduler(), run_unified())) {
+    if (!schedule_task(unified_runtime.get_next_io_scheduler(),
+                       run_unified_client(unified_server.bound_port(), &unified_state))) {
         unified_runtime.stop();
         unified_server.stop();
         std::cerr << "failed to schedule unified client\n";

@@ -86,16 +86,23 @@ public:
         std::ranges::sort(table);
         const auto duplicates = std::ranges::unique(table);
 
+        try {
+            m_router.emplace(m_config.local_address, *mac, rte_get_tsc_hz(), this);
+        } catch (...) {
+            m_router.reset();
+            return std::unexpected(DpdkError{DpdkErrorCode::kResourceAllocFailed, ENOMEM});
+        }
+
         if (group_count != 0 && m_config.multicast_mode == UdpMulticastMode::kExactMacFilter) {
             auto programmed = program_multicast_macs(port, configured, group_count);
             if (!programmed) {
+                m_router.reset();
                 return std::unexpected(programmed.error());
             }
         }
         m_subscription_count = static_cast<size_t>(duplicates.begin() - table.begin());
         m_subscriptions = std::move(subscriptions);
         m_config.subscriptions = {};
-        m_router.emplace(m_config.local_address, *mac, rte_get_tsc_hz(), this);
         return {};
     }
 
@@ -111,7 +118,9 @@ public:
 private:
     friend class Ipv4Router<UdpReceiver>;
 
-    static bool is_unicast(net::Ipv4Address address) noexcept { return address[0] > 0 && address[0] < 224; }
+    static bool is_unicast(net::Ipv4Address address) noexcept {
+        return address[0] != 0 && address[0] != 127 && address[0] < 224;
+    }
     static bool is_multicast(net::Ipv4Address address) noexcept { return address[0] >= 224 && address[0] < 240; }
 
     static net::MacAddress multicast_mac(net::Ipv4Address address) noexcept {

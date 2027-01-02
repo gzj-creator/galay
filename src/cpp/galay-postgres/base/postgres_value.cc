@@ -4,7 +4,9 @@
 #include <galay/thirdparty/fast_float/include/fast_float/fast_float.h>
 #endif
 
+#include <algorithm>
 #include <charconv>
+#include <limits>
 #include <utility>
 
 namespace galay::postgres
@@ -199,6 +201,35 @@ double PostgresRow::get_double(size_t index, double default_value) const noexcep
         ? parsed : default_value;
 }
 
+PostgresResultSet::PostgresResultSet(PostgresResultSet&& other) noexcept
+    : m_arena(std::move(other.m_arena))
+    , m_shared_fields(std::move(other.m_shared_fields))
+    , m_fields(std::move(other.m_fields))
+    , m_rows(std::move(other.m_rows))
+    , m_command_tag(std::move(other.m_command_tag))
+    , m_affected_rows(std::exchange(other.m_affected_rows, 0))
+{
+    other.m_fields.clear();
+    other.m_rows.clear();
+    other.m_command_tag.clear();
+}
+
+PostgresResultSet& PostgresResultSet::operator=(PostgresResultSet&& other) noexcept
+{
+    if (this != &other) {
+        m_arena = std::move(other.m_arena);
+        m_shared_fields = std::move(other.m_shared_fields);
+        m_fields = std::move(other.m_fields);
+        m_rows = std::move(other.m_rows);
+        m_command_tag = std::move(other.m_command_tag);
+        m_affected_rows = std::exchange(other.m_affected_rows, 0);
+        other.m_fields.clear();
+        other.m_rows.clear();
+        other.m_command_tag.clear();
+    }
+    return *this;
+}
+
 PostgresResultSet PostgresResultSet::clone() const
 {
     PostgresResultSet copy;
@@ -262,7 +293,13 @@ void PostgresResultSet::clear_for_next_result() noexcept
 void PostgresResultSet::reserve_fields(size_t count)
 {
     m_shared_fields.reset();
-    m_fields.reserve(count);
+    try {
+        if (count <= m_fields.max_size()) {
+            m_fields.reserve(count);
+        }
+    } catch (...) {
+        // Capacity reservation is an optimization hint; ignore allocation failures here.
+    }
 }
 
 const PostgresField& PostgresResultSet::field(size_t index) const noexcept
@@ -290,10 +327,23 @@ void PostgresResultSet::commit_arena_row(uint32_t cell_offset, uint32_t col_coun
 
 void PostgresResultSet::reserve_rows(size_t count)
 {
-    m_rows.reserve(count);
-    const size_t ncols = field_count();
-    if (ncols > 0) {
-        ensure_arena().reserve_cells(count * ncols);
+    try {
+        if (count > m_rows.max_size()) {
+            return;
+        }
+        m_rows.reserve(count);
+        const size_t ncols = field_count();
+        if (ncols > 0) {
+            auto& arena = ensure_arena();
+            const size_t max_cells = std::min<size_t>(
+                arena.cells.max_size(),
+                static_cast<size_t>(std::numeric_limits<uint32_t>::max()));
+            if (count <= max_cells / ncols) {
+                arena.reserve_cells(count * ncols);
+            }
+        }
+    } catch (...) {
+        // Capacity reservation is an optimization hint; ignore allocation failures here.
     }
 }
 

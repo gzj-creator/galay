@@ -1,11 +1,13 @@
 #include "mongo_client.h"
 
+#include "../base/wire_codec.h"
 #include "../protoc/scram_sha256.h"
 
 #include <algorithm>
 #include <charconv>
 #include <chrono>
 #include <limits>
+#include <new>
 #include <optional>
 #include <thread>
 #include <vector>
@@ -175,6 +177,20 @@ const MongoServerCandidate* select_server(
     return nullptr;
 }
 
+uint32_t clamp_connect_timeout_to_deadline(uint32_t configured_timeout_ms,
+                                           std::chrono::steady_clock::time_point now,
+                                           std::chrono::steady_clock::time_point deadline) noexcept
+{
+    const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
+    const auto remaining_count = std::max<int64_t>(1, remaining.count());
+    if (configured_timeout_ms == 0) {
+        return static_cast<uint32_t>(
+            std::min<int64_t>(remaining_count, std::numeric_limits<uint32_t>::max()));
+    }
+    return static_cast<uint32_t>(
+        std::min<int64_t>(configured_timeout_ms, remaining_count));
+}
+
 } // namespace
 
 MongoClient::MongoClient() = default;
@@ -212,265 +228,300 @@ MongoClient& MongoClient::operator=(MongoClient&& other) noexcept
 
 MongoVoidResult MongoClient::connect(const MongoConfig& config)
 {
-    const auto connect_and_hello = [this](const MongoConfig& candidate) -> MongoResult {
-        m_config = candidate;
-        const auto conn_options = protocol::Connection::ConnectOptions::from_mongo_config(candidate);
-        auto connected = m_connection.connect(conn_options);
-        if (!connected) {
-            return std::unexpected(connected.error());
-        }
-
-        m_next_request_id = 1;
-        MongoDocument hello;
-        hello.append("hello", int32_t(1));
-        hello.append("helloOk", true);
-        hello.append("client", detail::build_mongo_client_metadata(candidate.app_name));
-        const std::string hello_db = candidate.hello_database.empty()
-            ? "admin"
-            : candidate.hello_database;
-        return run_command_request(hello_db, hello, true);
-    };
-
-    const bool topology_requested =
-        !config.seeds.empty() ||
-        !config.topology.replica_set_name.empty() ||
-        config.topology.read_preference != MongoReadPreference::kPrimary;
-    if (!topology_requested) {
-        auto hello_result = connect_and_hello(config);
-        if (!hello_result) {
-            close();
-            return std::unexpected(hello_result.error());
-        }
-
-        auto auth_result = authenticate_if_needed(config);
-        if (!auth_result) {
-            close();
-            return auth_result;
-        }
-        return {};
-    }
-
-    std::vector<MongoEndpoint> endpoints = config.seeds;
-    if (endpoints.empty()) {
-        endpoints.push_back({config.host, config.port});
-    }
-
-    const auto timeout = std::max(config.topology.server_selection_timeout,
-                                  std::chrono::milliseconds(0));
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
-    std::optional<MongoError> last_error;
-    bool first_scan = true;
-
-    while (first_scan || std::chrono::steady_clock::now() < deadline) {
-        first_scan = false;
-        std::vector<MongoServerCandidate> candidates;
-
-        for (size_t index = 0; index < endpoints.size(); ++index) {
-            const auto now = std::chrono::steady_clock::now();
-            if (timeout > std::chrono::milliseconds(0) && now >= deadline) {
-                break;
+    try {
+        const auto connect_and_hello = [this](const MongoConfig& candidate) -> MongoResult {
+            m_config = candidate;
+            const auto conn_options = protocol::Connection::ConnectOptions::from_mongo_config(candidate);
+            auto connected = m_connection.connect(conn_options);
+            if (!connected) {
+                return std::unexpected(connected.error());
             }
 
-            MongoConfig candidate_config = config;
-            candidate_config.host = endpoints[index].host;
-            candidate_config.port = endpoints[index].port;
+            m_next_request_id = 1;
+            MongoDocument hello;
+            hello.append("hello", int32_t(1));
+            hello.append("helloOk", true);
+            hello.append("client", detail::build_mongo_client_metadata(candidate.app_name));
+            const std::string hello_db = candidate.hello_database.empty()
+                ? "admin"
+                : candidate.hello_database;
+            return run_command_request(hello_db, hello, true);
+        };
 
-            if (timeout > std::chrono::milliseconds(0)) {
-                const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
-                    deadline - now);
-                const auto remaining_count = std::max<int64_t>(1, remaining.count());
-                candidate_config.connect_timeout_ms = candidate_config.connect_timeout_ms == 0
-                    ? static_cast<uint32_t>(std::min<int64_t>(
-                          remaining_count, std::numeric_limits<uint32_t>::max()))
-                    : static_cast<uint32_t>(std::min<int64_t>(
-                          candidate_config.connect_timeout_ms, remaining_count));
-            }
-
-            const auto started = std::chrono::steady_clock::now();
-            auto hello_result = connect_and_hello(candidate_config);
-            const auto round_trip_time = std::chrono::steady_clock::now() - started;
+        const bool topology_requested =
+            !config.seeds.empty() ||
+            !config.topology.replica_set_name.empty() ||
+            config.topology.read_preference != MongoReadPreference::kPrimary;
+        if (!topology_requested) {
+            auto hello_result = connect_and_hello(config);
             if (!hello_result) {
-                last_error = hello_result.error();
                 close();
-                continue;
+                return std::unexpected(hello_result.error());
             }
 
-            const MongoDocument& hello = hello_result->document();
-            append_advertised_endpoints(hello, endpoints);
-
-            const std::string set_name = hello.get_string("setName");
-            if (!config.topology.replica_set_name.empty() &&
-                set_name != config.topology.replica_set_name) {
-                last_error = MongoError(
-                    MongoErrorType::kServer,
-                    "Replica set mismatch for " + candidate_config.host + ":" +
-                        std::to_string(candidate_config.port));
+            auto auth_result = authenticate_if_needed(config);
+            if (!auth_result) {
                 close();
-                continue;
+                return auth_result;
             }
-
-            MongoServerCandidate candidate;
-            candidate.endpoint = endpoints[index];
-            candidate.round_trip_time = round_trip_time;
-            candidate.primary = hello.get_bool("isWritablePrimary", false) ||
-                                hello.get_bool("ismaster", false);
-            candidate.secondary = hello.get_bool("secondary", false);
-            if (candidate.primary || candidate.secondary) {
-                candidates.push_back(std::move(candidate));
-            }
-            close();
+            return {};
         }
 
-        const MongoServerCandidate* selected =
-            select_server(candidates, config.topology.read_preference);
-        if (selected != nullptr) {
-            const auto now = std::chrono::steady_clock::now();
-            if (timeout > std::chrono::milliseconds(0) && now >= deadline) {
-                break;
-            }
-            MongoConfig selected_config = config;
-            selected_config.host = selected->endpoint.host;
-            selected_config.port = selected->endpoint.port;
-            if (timeout > std::chrono::milliseconds(0)) {
-                const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
-                    deadline - now);
-                const auto remaining_count = std::max<int64_t>(1, remaining.count());
-                selected_config.connect_timeout_ms = selected_config.connect_timeout_ms == 0
-                    ? static_cast<uint32_t>(std::min<int64_t>(
-                          remaining_count, std::numeric_limits<uint32_t>::max()))
-                    : static_cast<uint32_t>(std::min<int64_t>(
-                          selected_config.connect_timeout_ms, remaining_count));
-            }
+        std::vector<MongoEndpoint> endpoints = config.seeds;
+        if (endpoints.empty()) {
+            endpoints.push_back({config.host, config.port});
+        }
 
-            auto hello_result = connect_and_hello(selected_config);
-            if (hello_result) {
-                const MongoDocument& hello = hello_result->document();
-                const std::string set_name = hello.get_string("setName");
-                MongoServerCandidate confirmed;
-                confirmed.endpoint = selected->endpoint;
-                confirmed.primary = hello.get_bool("isWritablePrimary", false) ||
-                                    hello.get_bool("ismaster", false);
-                confirmed.secondary = hello.get_bool("secondary", false);
+        const auto timeout = std::max(config.topology.server_selection_timeout,
+                                      std::chrono::milliseconds(0));
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        std::optional<MongoError> last_error;
+        bool first_scan = true;
 
-                const bool set_matches = config.topology.replica_set_name.empty() ||
-                    set_name == config.topology.replica_set_name;
-                if (set_matches &&
-                    server_matches_preference(confirmed, config.topology.read_preference)) {
-                    auto auth_result = authenticate_if_needed(selected_config);
-                    if (!auth_result) {
-                        close();
-                        return auth_result;
-                    }
-                    m_config.connect_timeout_ms = config.connect_timeout_ms;
-                    m_connection.set_op_timeout_ms(config.connect_timeout_ms);
-                    return {};
+        while (first_scan || std::chrono::steady_clock::now() < deadline) {
+            first_scan = false;
+            std::vector<MongoServerCandidate> candidates;
+
+            for (size_t index = 0; index < endpoints.size(); ++index) {
+                const auto now = std::chrono::steady_clock::now();
+                if (timeout > std::chrono::milliseconds(0) && now >= deadline) {
+                    break;
                 }
 
-                last_error = MongoError(MongoErrorType::kServer,
-                                        "Selected MongoDB server changed role or replica set");
-            } else {
-                last_error = hello_result.error();
+                MongoConfig candidate_config = config;
+                candidate_config.host = endpoints[index].host;
+                candidate_config.port = endpoints[index].port;
+
+                if (timeout > std::chrono::milliseconds(0)) {
+                    candidate_config.connect_timeout_ms = clamp_connect_timeout_to_deadline(
+                        candidate_config.connect_timeout_ms, now, deadline);
+                }
+
+                const auto started = std::chrono::steady_clock::now();
+                auto hello_result = connect_and_hello(candidate_config);
+                const auto round_trip_time = std::chrono::steady_clock::now() - started;
+                if (!hello_result) {
+                    last_error = hello_result.error();
+                    close();
+                    continue;
+                }
+
+                const MongoDocument& hello = hello_result->document();
+                const std::string set_name = hello.get_string("setName");
+                if (!config.topology.replica_set_name.empty() &&
+                    set_name != config.topology.replica_set_name) {
+                    last_error = MongoError(
+                        MongoErrorType::kServer,
+                        "Replica set mismatch for " + candidate_config.host + ":" +
+                            std::to_string(candidate_config.port));
+                    close();
+                    continue;
+                }
+
+                append_advertised_endpoints(hello, endpoints);
+
+                MongoServerCandidate candidate;
+                candidate.endpoint = endpoints[index];
+                candidate.round_trip_time = round_trip_time;
+                candidate.primary = hello.get_bool("isWritablePrimary", false) ||
+                                    hello.get_bool("ismaster", false);
+                candidate.secondary = hello.get_bool("secondary", false);
+                if (candidate.primary || candidate.secondary) {
+                    candidates.push_back(std::move(candidate));
+                }
+                close();
             }
-            close();
+
+            const MongoServerCandidate* selected =
+                select_server(candidates, config.topology.read_preference);
+            if (selected != nullptr) {
+                const auto now = std::chrono::steady_clock::now();
+                if (timeout > std::chrono::milliseconds(0) && now >= deadline) {
+                    break;
+                }
+                MongoConfig selected_config = config;
+                selected_config.host = selected->endpoint.host;
+                selected_config.port = selected->endpoint.port;
+                if (timeout > std::chrono::milliseconds(0)) {
+                    selected_config.connect_timeout_ms = clamp_connect_timeout_to_deadline(
+                        selected_config.connect_timeout_ms, now, deadline);
+                }
+
+                auto hello_result = connect_and_hello(selected_config);
+                if (hello_result) {
+                    const MongoDocument& hello = hello_result->document();
+                    const std::string set_name = hello.get_string("setName");
+                    MongoServerCandidate confirmed;
+                    confirmed.endpoint = selected->endpoint;
+                    confirmed.primary = hello.get_bool("isWritablePrimary", false) ||
+                                        hello.get_bool("ismaster", false);
+                    confirmed.secondary = hello.get_bool("secondary", false);
+
+                    const bool set_matches = config.topology.replica_set_name.empty() ||
+                        set_name == config.topology.replica_set_name;
+                    if (set_matches &&
+                        server_matches_preference(confirmed, config.topology.read_preference)) {
+                        auto auth_result = authenticate_if_needed(selected_config);
+                        if (!auth_result) {
+                            close();
+                            return auth_result;
+                        }
+                        m_config.connect_timeout_ms = config.connect_timeout_ms;
+                        m_connection.set_op_timeout_ms(config.connect_timeout_ms);
+                        return {};
+                    }
+
+                    last_error = MongoError(MongoErrorType::kServer,
+                                            "Selected MongoDB server changed role or replica set");
+                } else {
+                    last_error = hello_result.error();
+                }
+                close();
+            }
+
+            if (std::chrono::steady_clock::now() >= deadline) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
 
-        if (std::chrono::steady_clock::now() >= deadline) {
-            break;
+        std::string message = "MongoDB server selection timed out";
+        if (last_error) {
+            message += ": " + last_error->message();
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        return std::unexpected(MongoError(MongoErrorType::kTimeout, std::move(message)));
+    } catch (const std::bad_alloc&) {
+        close();
+        return std::unexpected(detail::make_oom_mongo_error());
+    } catch (const std::exception& e) {
+        close();
+        return std::unexpected(detail::make_exception_mongo_error(e));
+    } catch (...) {
+        close();
+        return std::unexpected(detail::make_unknown_mongo_error());
     }
-
-    std::string message = "MongoDB server selection timed out";
-    if (last_error) {
-        message += ": " + last_error->message();
-    }
-    return std::unexpected(MongoError(MongoErrorType::kTimeout, std::move(message)));
 }
 
 MongoVoidResult MongoClient::connect(const std::string& host,
                                       uint16_t port,
                                       const std::string& database)
 {
-    MongoConfig config = MongoConfig::create(host, port, database);
-    return connect(config);
+    try {
+        MongoConfig config = MongoConfig::create(host, port, database);
+        return connect(config);
+    } catch (const std::bad_alloc&) {
+        close();
+        return std::unexpected(detail::make_oom_mongo_error());
+    } catch (const std::exception& e) {
+        close();
+        return std::unexpected(detail::make_exception_mongo_error(e));
+    } catch (...) {
+        close();
+        return std::unexpected(detail::make_unknown_mongo_error());
+    }
 }
 
 MongoResult MongoClient::command(const std::string& database, const MongoDocument& command)
 {
-    return run_command_request(database, command, true);
+    try {
+        return run_command_request(database, command, true);
+    } catch (const std::bad_alloc&) {
+        return std::unexpected(detail::make_oom_mongo_error());
+    } catch (const std::exception& e) {
+        return std::unexpected(detail::make_exception_mongo_error(e));
+    } catch (...) {
+        return std::unexpected(detail::make_unknown_mongo_error());
+    }
 }
 
 MongoVoidResult MongoClient::send_more_to_come(const std::string& database,
                                                const MongoDocument& command)
 {
-    if (!m_connection.is_connected()) {
-        return std::unexpected(MongoError(MongoErrorType::kConnectionClosed, "Not connected"));
-    }
-    if (database.empty() && !command.has("$db")) {
-        return std::unexpected(MongoError(MongoErrorType::kInvalidParam,
-                                          "database name must not be empty"));
-    }
+    try {
+        if (!m_connection.is_connected()) {
+            return std::unexpected(MongoError(MongoErrorType::kConnectionClosed, "Not connected"));
+        }
+        if (database.empty() && !command.has("$db")) {
+            return std::unexpected(MongoError(MongoErrorType::kInvalidParam,
+                                              "database name must not be empty"));
+        }
 
-    if (m_next_request_id <= 0) {
-        m_next_request_id = 1;
-    }
-    const int32_t request_id = m_next_request_id;
-    if (m_next_request_id == std::numeric_limits<int32_t>::max()) {
-        m_next_request_id = 1;
-    } else {
-        ++m_next_request_id;
-    }
+        const int32_t request_id = detail::allocate_request_id_block(m_next_request_id);
 
-    m_send_buffer.clear();
-    auto encoded = protocol::MongoProtocol::append_op_msg_with_database(
-        m_send_buffer,
-        request_id,
-        command,
-        database,
-        protocol::kOpMsgFlagMoreToCome);
-    if (!encoded) {
-        return std::unexpected(MongoError(MongoErrorType::kInvalidParam, encoded.error()));
-    }
+        m_send_buffer.clear();
+        auto encoded = protocol::MongoProtocol::append_op_msg_with_database(
+            m_send_buffer,
+            request_id,
+            command,
+            database,
+            protocol::kOpMsgFlagMoreToCome);
+        if (!encoded) {
+            return std::unexpected(MongoError(MongoErrorType::kInvalidParam, encoded.error()));
+        }
 
-    return m_connection.send(m_send_buffer);
+        return m_connection.send(m_send_buffer);
+    } catch (const std::bad_alloc&) {
+        return std::unexpected(detail::make_oom_mongo_error());
+    } catch (const std::exception& e) {
+        return std::unexpected(detail::make_exception_mongo_error(e));
+    } catch (...) {
+        return std::unexpected(detail::make_unknown_mongo_error());
+    }
 }
 
 MongoResult MongoClient::recv_reply(bool check_ok)
 {
-    if (!m_connection.is_connected()) {
-        return std::unexpected(MongoError(MongoErrorType::kConnectionClosed, "Not connected"));
-    }
+    try {
+        if (!m_connection.is_connected()) {
+            return std::unexpected(MongoError(MongoErrorType::kConnectionClosed, "Not connected"));
+        }
 
-    auto message = m_connection.recv_message();
-    if (!message) {
-        return std::unexpected(message.error());
-    }
+        auto message = m_connection.recv_message();
+        if (!message) {
+            return std::unexpected(message.error());
+        }
 
-    if (m_last_server_request_id > 0 &&
-        message->header.response_to != 0 &&
-        message->header.response_to != m_last_server_request_id) {
-        return std::unexpected(MongoError(MongoErrorType::kProtocol,
-                                          "Unexpected continuation responseTo: " +
-                                              std::to_string(message->header.response_to)));
-    }
-    m_last_server_request_id = message->header.request_id;
+        if (m_last_server_request_id > 0 &&
+            message->header.response_to != 0 &&
+            message->header.response_to != m_last_server_request_id) {
+            close();
+            return std::unexpected(MongoError(MongoErrorType::kProtocol,
+                                              "Unexpected continuation responseTo: " +
+                                                  std::to_string(message->header.response_to)));
+        }
+        m_last_server_request_id = message->header.request_id;
 
-    MongoReply reply(std::move(message->body), message->flags);
-    if (check_ok && !reply.ok()) {
-        return std::unexpected(MongoError(MongoErrorType::kServer,
-                                          reply.error_code(),
-                                          reply.error_message().empty()
-                                              ? "Mongo command failed"
-                                              : reply.error_message()));
+        MongoReply reply(std::move(message->body), message->flags);
+        if (check_ok && !reply.ok()) {
+            return std::unexpected(MongoError(MongoErrorType::kServer,
+                                              reply.error_code(),
+                                              reply.error_message().empty()
+                                                  ? "Mongo command failed"
+                                                  : reply.error_message()));
+        }
+        return std::move(reply);
+    } catch (const std::bad_alloc&) {
+        return std::unexpected(detail::make_oom_mongo_error());
+    } catch (const std::exception& e) {
+        return std::unexpected(detail::make_exception_mongo_error(e));
+    } catch (...) {
+        return std::unexpected(detail::make_unknown_mongo_error());
     }
-    return std::move(reply);
 }
 
 MongoResult MongoClient::ping(const std::string& database)
 {
-    MongoDocument command;
-    command.append("ping", int32_t(1));
-    return run_command_request(database, command, true);
+    try {
+        MongoDocument command;
+        command.append("ping", int32_t(1));
+        return run_command_request(database, command, true);
+    } catch (const std::bad_alloc&) {
+        return std::unexpected(detail::make_oom_mongo_error());
+    } catch (const std::exception& e) {
+        return std::unexpected(detail::make_exception_mongo_error(e));
+    } catch (...) {
+        return std::unexpected(detail::make_unknown_mongo_error());
+    }
 }
 
 MongoResult MongoClient::find_one(const std::string& database,
@@ -478,28 +529,52 @@ MongoResult MongoClient::find_one(const std::string& database,
                                   const MongoDocument& filter,
                                   const MongoDocument& projection)
 {
-    MongoDocument command;
-    command.append("find", collection);
-    command.append("filter", filter.clone());
-    command.append("limit", int32_t(1));
-    if (!projection.empty()) {
-        command.append("projection", projection.clone());
+    try {
+        if (collection.empty()) {
+            return std::unexpected(MongoError(MongoErrorType::kInvalidParam,
+                                              "collection name must not be empty"));
+        }
+        MongoDocument command;
+        command.append("find", collection);
+        command.append("filter", filter.clone());
+        command.append("limit", int32_t(1));
+        if (!projection.empty()) {
+            command.append("projection", projection.clone());
+        }
+        return run_command_request(database, command, true);
+    } catch (const std::bad_alloc&) {
+        return std::unexpected(detail::make_oom_mongo_error());
+    } catch (const std::exception& e) {
+        return std::unexpected(detail::make_exception_mongo_error(e));
+    } catch (...) {
+        return std::unexpected(detail::make_unknown_mongo_error());
     }
-    return run_command_request(database, command, true);
 }
 
 MongoResult MongoClient::insert_one(const std::string& database,
                                     const std::string& collection,
                                     const MongoDocument& document)
 {
-    MongoArray documents;
-    documents.append(document.clone());
+    try {
+        if (collection.empty()) {
+            return std::unexpected(MongoError(MongoErrorType::kInvalidParam,
+                                              "collection name must not be empty"));
+        }
+        MongoArray documents;
+        documents.append(document.clone());
 
-    MongoDocument command;
-    command.append("insert", collection);
-    command.append("documents", std::move(documents));
-    command.append("ordered", true);
-    return run_command_request(database, command, true);
+        MongoDocument command;
+        command.append("insert", collection);
+        command.append("documents", std::move(documents));
+        command.append("ordered", true);
+        return run_command_request(database, command, true);
+    } catch (const std::bad_alloc&) {
+        return std::unexpected(detail::make_oom_mongo_error());
+    } catch (const std::exception& e) {
+        return std::unexpected(detail::make_exception_mongo_error(e));
+    } catch (...) {
+        return std::unexpected(detail::make_unknown_mongo_error());
+    }
 }
 
 MongoResult MongoClient::update_one(const std::string& database,
@@ -508,44 +583,72 @@ MongoResult MongoClient::update_one(const std::string& database,
                                     const MongoDocument& update,
                                     bool upsert)
 {
-    MongoDocument update_item;
-    update_item.append("q", filter.clone());
-    update_item.append("u", update.clone());
-    update_item.append("multi", false);
-    update_item.append("upsert", upsert);
+    try {
+        if (collection.empty()) {
+            return std::unexpected(MongoError(MongoErrorType::kInvalidParam,
+                                              "collection name must not be empty"));
+        }
+        MongoDocument update_item;
+        update_item.append("q", filter.clone());
+        update_item.append("u", update.clone());
+        update_item.append("multi", false);
+        update_item.append("upsert", upsert);
 
-    MongoArray updates;
-    updates.append(std::move(update_item));
+        MongoArray updates;
+        updates.append(std::move(update_item));
 
-    MongoDocument command;
-    command.append("update", collection);
-    command.append("updates", std::move(updates));
-    command.append("ordered", true);
-    return run_command_request(database, command, true);
+        MongoDocument command;
+        command.append("update", collection);
+        command.append("updates", std::move(updates));
+        command.append("ordered", true);
+        return run_command_request(database, command, true);
+    } catch (const std::bad_alloc&) {
+        return std::unexpected(detail::make_oom_mongo_error());
+    } catch (const std::exception& e) {
+        return std::unexpected(detail::make_exception_mongo_error(e));
+    } catch (...) {
+        return std::unexpected(detail::make_unknown_mongo_error());
+    }
 }
 
 MongoResult MongoClient::delete_one(const std::string& database,
                                     const std::string& collection,
                                     const MongoDocument& filter)
 {
-    MongoDocument delete_item;
-    delete_item.append("q", filter.clone());
-    delete_item.append("limit", int32_t(1));
+    try {
+        if (collection.empty()) {
+            return std::unexpected(MongoError(MongoErrorType::kInvalidParam,
+                                              "collection name must not be empty"));
+        }
+        MongoDocument delete_item;
+        delete_item.append("q", filter.clone());
+        delete_item.append("limit", int32_t(1));
 
-    MongoArray deletes;
-    deletes.append(std::move(delete_item));
+        MongoArray deletes;
+        deletes.append(std::move(delete_item));
 
-    MongoDocument command;
-    command.append("delete", collection);
-    command.append("deletes", std::move(deletes));
-    command.append("ordered", true);
-    return run_command_request(database, command, true);
+        MongoDocument command;
+        command.append("delete", collection);
+        command.append("deletes", std::move(deletes));
+        command.append("ordered", true);
+        return run_command_request(database, command, true);
+    } catch (const std::bad_alloc&) {
+        return std::unexpected(detail::make_oom_mongo_error());
+    } catch (const std::exception& e) {
+        return std::unexpected(detail::make_exception_mongo_error(e));
+    } catch (...) {
+        return std::unexpected(detail::make_unknown_mongo_error());
+    }
 }
 
 void MongoClient::close()
 {
-    m_last_server_request_id = 0;
-    m_connection.disconnect();
+    try {
+        m_last_server_request_id = 0;
+        m_connection.disconnect();
+    } catch (...) {
+        m_last_server_request_id = 0;
+    }
 }
 
 MongoResult MongoClient::run_command_request(const std::string& database,
@@ -560,15 +663,7 @@ MongoResult MongoClient::run_command_request(const std::string& database,
                                           "database name must not be empty"));
     }
 
-    if (m_next_request_id <= 0) {
-        m_next_request_id = 1;
-    }
-    const int32_t request_id = m_next_request_id;
-    if (m_next_request_id == std::numeric_limits<int32_t>::max()) {
-        m_next_request_id = 1;
-    } else {
-        ++m_next_request_id;
-    }
+    const int32_t request_id = detail::allocate_request_id_block(m_next_request_id);
 
     m_send_buffer.clear();
     auto encoded = protocol::MongoProtocol::append_op_msg_with_database(

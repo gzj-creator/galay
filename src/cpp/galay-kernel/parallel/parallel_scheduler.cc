@@ -25,6 +25,7 @@ ParallelScheduler::~ParallelScheduler()
 
 std::expected<void, IOError> ParallelScheduler::start_impl()
 {
+    std::lock_guard<std::mutex> lock(m_lifecycle_mutex);
     if (m_running.load(std::memory_order_acquire)) {
         return {};  // 已经在运行
     }
@@ -41,30 +42,33 @@ std::expected<void, IOError> ParallelScheduler::start_impl()
     }
 
     m_worker_active.store(false, std::memory_order_relaxed);
+    m_running.store(true, std::memory_order_release);
+    const uint32_t expected_gen = m_worker_start_gen.load(std::memory_order_relaxed);
     try {
         m_thread = std::thread([this]() {
             detail::SchedulerThreadScope scheduler_thread_scope(this);
             m_threadId = std::this_thread::get_id();
-            m_running.store(true, std::memory_order_release);
             m_worker_active.store(true, std::memory_order_release);
-            m_worker_active.notify_one();
+            m_worker_start_gen.fetch_add(1, std::memory_order_release);
+            m_worker_start_gen.notify_one();
             (void)apply_configured_affinity();
             worker_loop();
             m_worker_active.store(false, std::memory_order_release);
         });
     } catch (...) {
+        m_running.store(false, std::memory_order_release);
         m_resumeQueue.close();
         TimerScheduler::get_instance()->stop();
         return std::unexpected(IOError(kNotReady, ENOMEM));
     }
-    m_worker_active.wait(false, std::memory_order_acquire);
+    m_worker_start_gen.wait(expected_gen, std::memory_order_acquire);
     return {};
 }
 
 void ParallelScheduler::stop_impl()
 {
-    bool expected = true;
-    if (!m_running.compare_exchange_strong(expected, false, std::memory_order_acq_rel)) {
+    std::lock_guard<std::mutex> lock(m_lifecycle_mutex);
+    if (!m_running.exchange(false, std::memory_order_acq_rel)) {
         return;  // 已经停止
     }
     m_resumeQueue.close();

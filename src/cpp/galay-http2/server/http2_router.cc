@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <array>
-#include <charconv>
 
 namespace galay::http2::server_detail {
 namespace {
@@ -56,15 +55,15 @@ bool valid_content_length(const http2::Http2Request& request)
 {
     const auto value = request.get_header("content-length");
     if (value.empty()) return true;
-    std::size_t length = 0;
-    const auto converted = std::from_chars(value.data(), value.data() + value.size(), length);
-    return converted.ec == std::errc{} && converted.ptr == value.data() + value.size() && length == request.body_size();
+    const auto parsed = http2::detail::parse_strict_http2_content_length(value);
+    return parsed.has_value() && *parsed == request.body_size();
 }
 
 bool is_hop_by_hop_or_managed_header(std::string_view lower) noexcept
 {
     return lower == "connection" || lower == "keep-alive" || lower == "proxy-connection" ||
-           lower == "transfer-encoding" || lower == "upgrade" || lower == "content-length";
+           lower == "transfer-encoding" || lower == "upgrade" || lower == "te" ||
+           lower == "content-length";
 }
 
 void push_normalized_h2_header(std::vector<http2::Http2HeaderField>& headers,
@@ -118,10 +117,9 @@ kernel::Task<void> send_response(http2::Http2Stream::ptr stream, http::HttpRespo
     std::optional<std::size_t> explicit_cl;
     const std::string cl_str = response.header().header_pairs().get_value("Content-Length");
     if (!cl_str.empty()) {
-        std::size_t parsed_cl = 0;
-        const auto [ptr, ec] = std::from_chars(cl_str.data(), cl_str.data() + cl_str.size(), parsed_cl);
-        if (ec == std::errc{} && ptr == cl_str.data() + cl_str.size()) {
-            explicit_cl = parsed_cl;
+        if (const auto parsed_cl = http2::detail::parse_strict_http2_content_length(cl_str);
+            parsed_cl.has_value()) {
+            explicit_cl = *parsed_cl;
         }
     }
     response.header().header_pairs().for_each_header([&](std::string_view name, std::string_view value) {
@@ -214,25 +212,10 @@ kernel::Task<void> execute_http2_route(std::shared_ptr<http::HttpRouter> router,
             }
             std::optional<std::size_t> explicit_cl;
             resp_writer.for_each_header([&](std::string_view name, std::string_view value) {
-                if (name.size() == 14) {
-                    bool is_cl = true;
-                    constexpr std::string_view kCl = "content-length";
-                    for (std::size_t i = 0; i < 14; ++i) {
-                        const char c = (name[i] >= 'A' && name[i] <= 'Z')
-                            ? static_cast<char>(name[i] + ('a' - 'A'))
-                            : name[i];
-                        if (c != kCl[i]) {
-                            is_cl = false;
-                            break;
-                        }
-                    }
-                    if (is_cl) {
-                        std::size_t parsed = 0;
-                        const auto [ptr, ec] =
-                            std::from_chars(value.data(), value.data() + value.size(), parsed);
-                        if (ec == std::errc{} && ptr == value.data() + value.size()) {
-                            explicit_cl = parsed;
-                        }
+                if (http2::detail::equals_lower_ascii(name, "content-length")) {
+                    if (const auto parsed = http2::detail::parse_strict_http2_content_length(value);
+                        parsed.has_value()) {
+                        explicit_cl = *parsed;
                     }
                 }
                 push_normalized_h2_header(headers, name, value);

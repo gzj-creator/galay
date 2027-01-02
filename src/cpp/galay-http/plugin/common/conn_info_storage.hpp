@@ -171,12 +171,17 @@ public:
         }
         ensure_capacity_for_insert();
         m_lru.push_front(key);
-        auto [inserted_it, inserted] = m_conn_info.emplace(key, Entry{ConnInfo{}, m_lru.begin()});
-        if (!inserted) {
+        try {
+            auto [inserted_it, inserted] = m_conn_info.emplace(key, Entry{ConnInfo{}, m_lru.begin()});
+            if (!inserted) {
+                m_lru.pop_front();
+                touch_entry(inserted_it->second);
+            }
+            return inserted_it->second.info;
+        } catch (...) {
             m_lru.pop_front();
-            touch_entry(inserted_it->second);
+            throw;
         }
-        return inserted_it->second.info;
     }
 
     /**
@@ -210,13 +215,18 @@ public:
         }
         ensure_capacity_for_insert();
         m_lru.push_front(key);
-        auto [iter, inserted] = m_conn_info.emplace(
-            key, Entry{std::move(conn_info), m_lru.begin()});
-        (void)iter;
-        if (!inserted) {
+        try {
+            auto [iter, inserted] = m_conn_info.emplace(
+                key, Entry{std::move(conn_info), m_lru.begin()});
+            (void)iter;
+            if (!inserted) {
+                m_lru.pop_front();
+            }
+            return inserted;
+        } catch (...) {
             m_lru.pop_front();
+            throw;
         }
-        return inserted;
     }
 
     /**

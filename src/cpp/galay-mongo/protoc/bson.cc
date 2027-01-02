@@ -1,9 +1,11 @@
 #include "bson.h"
+#include "../base/wire_codec.h"
 
 #include <array>
 #include <charconv>
 #include <cstring>
 #include <limits>
+#include <new>
 
 namespace galay::mongo::protocol
 {
@@ -11,75 +13,114 @@ namespace galay::mongo::protocol
 namespace
 {
 
-int32_t read_int32_le_unchecked(const char* p)
+std::expected<int32_t, std::string> validate_bson_container_frame(const char* data,
+                                                                  size_t len,
+                                                                  size_t depth)
 {
-    return static_cast<int32_t>(
-        (static_cast<uint32_t>(static_cast<uint8_t>(p[0]))      ) |
-        (static_cast<uint32_t>(static_cast<uint8_t>(p[1])) <<  8) |
-        (static_cast<uint32_t>(static_cast<uint8_t>(p[2])) << 16) |
-        (static_cast<uint32_t>(static_cast<uint8_t>(p[3])) << 24));
-}
-
-int64_t read_int64_le_unchecked(const char* p)
-{
-    uint64_t value = 0;
-    for (size_t i = 0; i < 8; ++i) {
-        value |= (static_cast<uint64_t>(static_cast<uint8_t>(p[i])) << (8 * i));
+    if (depth > BsonCodec::kMaxBsonDepth) {
+        return std::unexpected("BSON nesting depth exceeds maximum allowed");
     }
-    return static_cast<int64_t>(value);
-}
-
-void write_int32_le(std::string& out, int32_t value)
-{
-    const auto u = static_cast<uint32_t>(value);
-    out.push_back(static_cast<char>(u & 0xFF));
-    out.push_back(static_cast<char>((u >> 8) & 0xFF));
-    out.push_back(static_cast<char>((u >> 16) & 0xFF));
-    out.push_back(static_cast<char>((u >> 24) & 0xFF));
-}
-
-void write_int32_le_at(std::string& out, size_t pos, int32_t value)
-{
-    const auto u = static_cast<uint32_t>(value);
-    out[pos + 0] = static_cast<char>(u & 0xFF);
-    out[pos + 1] = static_cast<char>((u >> 8) & 0xFF);
-    out[pos + 2] = static_cast<char>((u >> 16) & 0xFF);
-    out[pos + 3] = static_cast<char>((u >> 24) & 0xFF);
-}
-
-void write_int64_le(std::string& out, int64_t value)
-{
-    const auto u = static_cast<uint64_t>(value);
-    for (size_t i = 0; i < 8; ++i) {
-        out.push_back(static_cast<char>((u >> (8 * i)) & 0xFF));
+    if (data == nullptr || len < 5) {
+        return std::unexpected("BSON document too short");
     }
+
+    const int32_t total_len = detail::read_int32_le(data);
+    if (total_len < 5) {
+        return std::unexpected("Invalid BSON length");
+    }
+    if (static_cast<size_t>(total_len) > len) {
+        return std::unexpected("Incomplete BSON document");
+    }
+    if (data[total_len - 1] != '\0') {
+        return std::unexpected("BSON document is not null terminated");
+    }
+    return total_len;
 }
 
-void write_double_le(std::string& out, double value)
+std::expected<void, std::string> append_length_prefixed_string_element(std::string& out,
+                                                                       BsonType type,
+                                                                       std::string_view key,
+                                                                       std::string_view text,
+                                                                       const char* overflow_msg)
 {
-    static_assert(sizeof(double) == sizeof(uint64_t), "Unexpected double size");
-    uint64_t bits = 0;
-    std::memcpy(&bits, &value, sizeof(bits));
-    write_int64_le(out, static_cast<int64_t>(bits));
+    if (text.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max()) - 1) {
+        return std::unexpected(overflow_msg);
+    }
+    if (!key.empty() && std::memchr(key.data(), '\0', key.size()) != nullptr) {
+        return std::unexpected("BSON CString must not contain embedded NUL bytes");
+    }
+    out.push_back(static_cast<char>(type));
+    out.append(key.data(), key.size());
+    out.push_back('\0');
+    detail::append_int32_le(out, static_cast<int32_t>(text.size() + 1));
+    out.append(text.data(), text.size());
+    out.push_back('\0');
+    return {};
+}
+
+std::expected<std::string, std::string> decode_length_prefixed_string(const char* data,
+                                                                      size_t len,
+                                                                      size_t& pos,
+                                                                      const char* invalid_len_msg,
+                                                                      const char* out_of_range_msg,
+                                                                      const char* non_null_msg)
+{
+    if (pos + 4 > len) {
+        return std::unexpected("readInt32 out of range");
+    }
+    const int32_t str_len = detail::read_int32_le(data + pos);
+    if (str_len <= 0) {
+        return std::unexpected(invalid_len_msg);
+    }
+    pos += 4;
+    if (pos + static_cast<size_t>(str_len) > len) {
+        return std::unexpected(out_of_range_msg);
+    }
+    if (data[pos + str_len - 1] != '\0') {
+        return std::unexpected(non_null_msg);
+    }
+    std::string text(data + pos, static_cast<size_t>(str_len - 1));
+    pos += static_cast<size_t>(str_len);
+    return text;
 }
 
 } // namespace
 
 std::expected<std::string, std::string> BsonCodec::encode_document(const MongoDocument& document)
 {
-    std::string out;
-    out.reserve(64);
-    auto appended = append_document(out, document);
-    if (!appended) {
-        return std::unexpected(appended.error());
+    try {
+        std::string out;
+        out.reserve(64);
+        auto appended = append_document(out, document);
+        if (!appended) {
+            return std::unexpected(appended.error());
+        }
+        return out;
+    } catch (const std::bad_alloc&) {
+        return std::unexpected(detail::make_oom_error_string());
+    } catch (const std::exception& e) {
+        return std::unexpected(detail::make_exception_error_string(e));
+    } catch (...) {
+        return std::unexpected(detail::make_unknown_error_string());
     }
-    return out;
 }
 
 std::expected<void, std::string> BsonCodec::append_document(std::string& out,
                                                            const MongoDocument& document)
 {
-    return append_document_impl(out, document, 0);
+    const size_t base = out.size();
+    try {
+        return append_document_impl(out, document, 0);
+    } catch (const std::bad_alloc&) {
+        out.resize(base);
+        return std::unexpected(detail::make_oom_error_string());
+    } catch (const std::exception& e) {
+        out.resize(base);
+        return std::unexpected(detail::make_exception_error_string(e));
+    } catch (...) {
+        out.resize(base);
+        return std::unexpected(detail::make_unknown_error_string());
+    }
 }
 
 std::expected<void, std::string> BsonCodec::append_document_impl(std::string& out,
@@ -108,7 +149,7 @@ std::expected<void, std::string> BsonCodec::append_document_impl(std::string& ou
         out.resize(base);
         return std::unexpected("BSON document exceeds maximum int32 length");
     }
-    write_int32_le_at(out, base, static_cast<int32_t>(raw_len));
+    detail::write_int32_le_at(out, base, static_cast<int32_t>(raw_len));
     return {};
 }
 
@@ -117,85 +158,84 @@ std::expected<void, std::string> BsonCodec::append_document_with_database(std::s
                                                                        std::string_view database)
 {
     const size_t base = out.size();
-    out.resize(base + 4, '\0');
+    try {
+        out.resize(base + 4, '\0');
 
-    bool has_db = false;
-    for (const auto& [key, value] : document.fields()) {
-        if (!has_db && key == "$db") {
-            has_db = true;
+        bool has_db = false;
+        for (const auto& [key, value] : document.fields()) {
+            if (!has_db && key == "$db") {
+                has_db = true;
+            }
+            auto encoded = encode_element(out, key, value, 0);
+            if (!encoded) {
+                out.resize(base);
+                return std::unexpected(encoded.error());
+            }
         }
-        auto encoded = encode_element(out, key, value, 0);
-        if (!encoded) {
-            out.resize(base);
-            return std::unexpected(encoded.error());
-        }
-    }
 
-    if (!has_db) {
-        if (database.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max()) - 1) {
-            out.resize(base);
-            return std::unexpected("BSON database name exceeds maximum int32 length");
+        if (!has_db) {
+            auto written = append_length_prefixed_string_element(
+                out,
+                BsonType::String,
+                "$db",
+                database,
+                "BSON database name exceeds maximum int32 length");
+            if (!written) {
+                out.resize(base);
+                return std::unexpected(written.error());
+            }
         }
-        out.push_back(static_cast<char>(BsonType::String));
-        auto key_written = write_c_string(out, "$db");
-        if (!key_written) {
-            out.resize(base);
-            return std::unexpected(key_written.error());
-        }
-        write_int32(out, static_cast<int32_t>(database.size() + 1));
-        out.append(database.data(), database.size());
+
         out.push_back('\0');
-    }
 
-    out.push_back('\0');
-
-    const size_t raw_len = out.size() - base;
-    if (raw_len > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+        const size_t raw_len = out.size() - base;
+        if (raw_len > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+            out.resize(base);
+            return std::unexpected("BSON document exceeds maximum int32 length");
+        }
+        detail::write_int32_le_at(out, base, static_cast<int32_t>(raw_len));
+        return {};
+    } catch (const std::bad_alloc&) {
         out.resize(base);
-        return std::unexpected("BSON document exceeds maximum int32 length");
+        return std::unexpected(detail::make_oom_error_string());
+    } catch (const std::exception& e) {
+        out.resize(base);
+        return std::unexpected(detail::make_exception_error_string(e));
+    } catch (...) {
+        out.resize(base);
+        return std::unexpected(detail::make_unknown_error_string());
     }
-    write_int32_le_at(out, base, static_cast<int32_t>(raw_len));
-    return {};
 }
 
 std::expected<MongoDocument, std::string> BsonCodec::decode_document(const char* data, size_t len)
 {
     size_t consumed = 0;
-    return decode_document_impl(data, len, consumed, 0);
+    return decode_document(data, len, consumed);
 }
 
 std::expected<MongoDocument, std::string>
 BsonCodec::decode_document(const char* data, size_t len, size_t& consumed)
 {
-    return decode_document_impl(data, len, consumed, 0);
+    try {
+        return decode_document_impl(data, len, consumed, 0);
+    } catch (const std::bad_alloc&) {
+        return std::unexpected(detail::make_oom_error_string());
+    } catch (const std::exception& e) {
+        return std::unexpected(detail::make_exception_error_string(e));
+    } catch (...) {
+        return std::unexpected(detail::make_unknown_error_string());
+    }
 }
 
 std::expected<MongoDocument, std::string>
 BsonCodec::decode_document_impl(const char* data, size_t len, size_t& consumed, size_t depth)
 {
-    if (depth > kMaxBsonDepth) {
-        return std::unexpected("BSON nesting depth exceeds maximum allowed");
-    }
-    if (data == nullptr || len < 5) {
-        return std::unexpected("BSON document too short");
-    }
-
-    auto total_len_or_err = read_int32(data, len, 0);
+    auto total_len_or_err = validate_bson_container_frame(data, len, depth);
     if (!total_len_or_err) {
         return std::unexpected(total_len_or_err.error());
     }
 
     const int32_t total_len = total_len_or_err.value();
-    if (total_len < 5) {
-        return std::unexpected("Invalid BSON length");
-    }
-    if (static_cast<size_t>(total_len) > len) {
-        return std::unexpected("Incomplete BSON document");
-    }
-    if (data[total_len - 1] != '\0') {
-        return std::unexpected("BSON document is not null terminated");
-    }
-
     const size_t content_end = static_cast<size_t>(total_len - 1);
     MongoDocument document;
     size_t pos = 4;
@@ -231,29 +271,12 @@ BsonCodec::decode_document_impl(const char* data, size_t len, size_t& consumed, 
 std::expected<MongoArray, std::string>
 BsonCodec::decode_array(const char* data, size_t len, size_t& consumed, size_t depth)
 {
-    if (depth > kMaxBsonDepth) {
-        return std::unexpected("BSON nesting depth exceeds maximum allowed");
-    }
-    if (data == nullptr || len < 5) {
-        return std::unexpected("BSON document too short");
-    }
-
-    auto total_len_or_err = read_int32(data, len, 0);
+    auto total_len_or_err = validate_bson_container_frame(data, len, depth);
     if (!total_len_or_err) {
         return std::unexpected(total_len_or_err.error());
     }
 
     const int32_t total_len = total_len_or_err.value();
-    if (total_len < 5) {
-        return std::unexpected("Invalid BSON length");
-    }
-    if (static_cast<size_t>(total_len) > len) {
-        return std::unexpected("Incomplete BSON document");
-    }
-    if (data[total_len - 1] != '\0') {
-        return std::unexpected("BSON document is not null terminated");
-    }
-
     const size_t content_end = static_cast<size_t>(total_len - 1);
     MongoArray array;
     size_t pos = 4;
@@ -286,21 +309,6 @@ BsonCodec::decode_array(const char* data, size_t len, size_t& consumed, size_t d
     return array;
 }
 
-void BsonCodec::write_int32(std::string& out, int32_t value)
-{
-    write_int32_le(out, value);
-}
-
-void BsonCodec::write_int64(std::string& out, int64_t value)
-{
-    write_int64_le(out, value);
-}
-
-void BsonCodec::write_double(std::string& out, double value)
-{
-    write_double_le(out, value);
-}
-
 std::expected<void, std::string> BsonCodec::write_c_string(std::string& out, std::string_view value)
 {
     if (!value.empty() && std::memchr(value.data(), '\0', value.size()) != nullptr) {
@@ -316,7 +324,7 @@ std::expected<int32_t, std::string> BsonCodec::read_int32(const char* data, size
     if (pos + 4 > len) {
         return std::unexpected("readInt32 out of range");
     }
-    return read_int32_le_unchecked(data + pos);
+    return detail::read_int32_le(data + pos);
 }
 
 std::expected<int64_t, std::string> BsonCodec::read_int64(const char* data, size_t len, size_t pos)
@@ -324,7 +332,7 @@ std::expected<int64_t, std::string> BsonCodec::read_int64(const char* data, size
     if (pos + 8 > len) {
         return std::unexpected("readInt64 out of range");
     }
-    return read_int64_le_unchecked(data + pos);
+    return detail::read_int64_le(data + pos);
 }
 
 std::expected<double, std::string> BsonCodec::read_double(const char* data, size_t len, size_t pos)
@@ -381,18 +389,16 @@ std::expected<void, std::string> BsonCodec::encode_element(std::string& out,
     case MongoValueType::Double:
         out.push_back(static_cast<char>(BsonType::Double));
         if (auto written = write_c_string(out, key); !written) return std::unexpected(written.error());
-        write_double(out, value.to_double());
+        detail::append_double_le(out, value.to_double());
         break;
     case MongoValueType::String: {
-        const auto& text = value.to_string();
-        if (text.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max()) - 1) {
-            return std::unexpected("BSON string exceeds maximum int32 length");
-        }
-        out.push_back(static_cast<char>(BsonType::String));
-        if (auto written = write_c_string(out, key); !written) return std::unexpected(written.error());
-        write_int32(out, static_cast<int32_t>(text.size() + 1));
-        out.append(text);
-        out.push_back('\0');
+        auto written = append_length_prefixed_string_element(
+            out,
+            BsonType::String,
+            key,
+            value.to_string(),
+            "BSON string exceeds maximum int32 length");
+        if (!written) return std::unexpected(written.error());
         break;
     }
     case MongoValueType::Document: {
@@ -431,7 +437,7 @@ std::expected<void, std::string> BsonCodec::encode_element(std::string& out,
         if (raw_len > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
             return std::unexpected("BSON array exceeds maximum int32 length");
         }
-        write_int32_le_at(out, base, static_cast<int32_t>(raw_len));
+        detail::write_int32_le_at(out, base, static_cast<int32_t>(raw_len));
         break;
     }
     case MongoValueType::Binary: {
@@ -443,9 +449,9 @@ std::expected<void, std::string> BsonCodec::encode_element(std::string& out,
             }
             out.push_back(static_cast<char>(BsonType::Binary));
             if (auto written = write_c_string(out, key); !written) return std::unexpected(written.error());
-            write_int32(out, static_cast<int32_t>(binary.size() + 4));
+            detail::append_int32_le(out, static_cast<int32_t>(binary.size() + 4));
             out.push_back(static_cast<char>(subtype));
-            write_int32(out, static_cast<int32_t>(binary.size()));
+            detail::append_int32_le(out, static_cast<int32_t>(binary.size()));
             if (!binary.empty()) {
                 out.append(reinterpret_cast<const char*>(binary.data()), binary.size());
             }
@@ -455,7 +461,7 @@ std::expected<void, std::string> BsonCodec::encode_element(std::string& out,
             }
             out.push_back(static_cast<char>(BsonType::Binary));
             if (auto written = write_c_string(out, key); !written) return std::unexpected(written.error());
-            write_int32(out, static_cast<int32_t>(binary.size()));
+            detail::append_int32_le(out, static_cast<int32_t>(binary.size()));
             out.push_back(static_cast<char>(subtype));
             if (!binary.empty()) {
                 out.append(reinterpret_cast<const char*>(binary.data()), binary.size());
@@ -475,12 +481,12 @@ std::expected<void, std::string> BsonCodec::encode_element(std::string& out,
     case MongoValueType::Int32:
         out.push_back(static_cast<char>(BsonType::Int32));
         if (auto written = write_c_string(out, key); !written) return std::unexpected(written.error());
-        write_int32(out, value.to_int32());
+        detail::append_int32_le(out, value.to_int32());
         break;
     case MongoValueType::Int64:
         out.push_back(static_cast<char>(BsonType::Int64));
         if (auto written = write_c_string(out, key); !written) return std::unexpected(written.error());
-        write_int64(out, value.to_int64());
+        detail::append_int64_le(out, value.to_int64());
         break;
     case MongoValueType::ObjectId: {
         out.push_back(static_cast<char>(BsonType::ObjectId));
@@ -492,12 +498,12 @@ std::expected<void, std::string> BsonCodec::encode_element(std::string& out,
     case MongoValueType::DateTime:
         out.push_back(static_cast<char>(BsonType::DateTime));
         if (auto written = write_c_string(out, key); !written) return std::unexpected(written.error());
-        write_int64(out, value.to_int64());
+        detail::append_int64_le(out, value.to_int64());
         break;
     case MongoValueType::Timestamp:
         out.push_back(static_cast<char>(BsonType::Timestamp));
         if (auto written = write_c_string(out, key); !written) return std::unexpected(written.error());
-        write_int64(out, value.to_int64());
+        detail::append_int64_le(out, value.to_int64());
         break;
     case MongoValueType::Decimal128: {
         out.push_back(static_cast<char>(BsonType::Decimal128));
@@ -527,15 +533,13 @@ std::expected<void, std::string> BsonCodec::encode_element(std::string& out,
         if (auto written = write_c_string(out, key); !written) return std::unexpected(written.error());
         break;
     case MongoValueType::JavaScript: {
-        const auto& code = value.to_javascript();
-        if (code.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max()) - 1) {
-            return std::unexpected("BSON JavaScript exceeds maximum int32 length");
-        }
-        out.push_back(static_cast<char>(BsonType::JavaScript));
-        if (auto written = write_c_string(out, key); !written) return std::unexpected(written.error());
-        write_int32(out, static_cast<int32_t>(code.size() + 1));
-        out.append(code);
-        out.push_back('\0');
+        auto written = append_length_prefixed_string_element(
+            out,
+            BsonType::JavaScript,
+            key,
+            value.to_javascript(),
+            "BSON JavaScript exceeds maximum int32 length");
+        if (!written) return std::unexpected(written.error());
         break;
     }
     }
@@ -556,24 +560,15 @@ std::expected<MongoValue, std::string> BsonCodec::decode_element_value(BsonType 
         return MongoValue(d.value());
     }
     case BsonType::String: {
-        auto str_len_or_err = read_int32(data, len, pos);
-        if (!str_len_or_err) {
-            return std::unexpected(str_len_or_err.error());
-        }
-        const int32_t str_len = str_len_or_err.value();
-        if (str_len <= 0) {
-            return std::unexpected("Invalid BSON string length");
-        }
-        pos += 4;
-        if (pos + static_cast<size_t>(str_len) > len) {
-            return std::unexpected("BSON string out of range");
-        }
-        if (data[pos + str_len - 1] != '\0') {
-            return std::unexpected("BSON string not null terminated");
-        }
-        std::string text(data + pos, str_len - 1);
-        pos += static_cast<size_t>(str_len);
-        return MongoValue(std::move(text));
+        auto text = decode_length_prefixed_string(
+            data,
+            len,
+            pos,
+            "Invalid BSON string length",
+            "BSON string out of range",
+            "BSON string not null terminated");
+        if (!text) return std::unexpected(text.error());
+        return MongoValue(std::move(*text));
     }
     case BsonType::Document: {
         size_t consumed = 0;
@@ -649,8 +644,12 @@ std::expected<MongoValue, std::string> BsonCodec::decode_element_value(BsonType 
         if (pos + 1 > len) {
             return std::unexpected("BSON bool out of range");
         }
-        const bool value = data[pos++] != 0;
-        return MongoValue(value);
+        const uint8_t raw_bool = static_cast<uint8_t>(data[pos]);
+        if (raw_bool > 1u) {
+            return std::unexpected("Invalid BSON bool byte value");
+        }
+        ++pos;
+        return MongoValue(raw_bool == 1u);
     }
     case BsonType::DateTime: {
         auto ts = read_int64(data, len, pos);
@@ -668,24 +667,15 @@ std::expected<MongoValue, std::string> BsonCodec::decode_element_value(BsonType 
         return MongoValue::from_regex(std::move(*pattern), std::move(*options));
     }
     case BsonType::JavaScript: {
-        auto str_len_or_err = read_int32(data, len, pos);
-        if (!str_len_or_err) {
-            return std::unexpected(str_len_or_err.error());
-        }
-        const int32_t str_len = str_len_or_err.value();
-        if (str_len <= 0) {
-            return std::unexpected("Invalid BSON JavaScript length");
-        }
-        pos += 4;
-        if (pos + static_cast<size_t>(str_len) > len) {
-            return std::unexpected("BSON JavaScript out of range");
-        }
-        if (data[pos + str_len - 1] != '\0') {
-            return std::unexpected("BSON JavaScript not null terminated");
-        }
-        std::string code(data + pos, static_cast<size_t>(str_len - 1));
-        pos += static_cast<size_t>(str_len);
-        return MongoValue::from_javascript(std::move(code));
+        auto code = decode_length_prefixed_string(
+            data,
+            len,
+            pos,
+            "Invalid BSON JavaScript length",
+            "BSON JavaScript out of range",
+            "BSON JavaScript not null terminated");
+        if (!code) return std::unexpected(code.error());
+        return MongoValue::from_javascript(std::move(*code));
     }
     case BsonType::Int32: {
         auto i32 = read_int32(data, len, pos);

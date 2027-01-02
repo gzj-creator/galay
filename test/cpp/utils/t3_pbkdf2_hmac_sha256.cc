@@ -59,12 +59,36 @@ int main()
     }
 
     const std::string msg = "abc";
-    const auto null_key_mac = galay::utils::HMAC::hmac_sha256(
-        nullptr, 0, reinterpret_cast<const uint8_t*>(msg.data()), msg.size());
     const auto empty_key_mac = galay::utils::HMAC::hmac_sha256("", msg);
-    if (null_key_mac != empty_key_mac) {
-        std::cerr << "empty nullptr key HMAC mismatch\n";
+    for (const size_t null_key_len : {size_t{0}, size_t{16}, size_t{64}, size_t{128}}) {
+        const auto null_key_mac = galay::utils::HMAC::hmac_sha256(
+            nullptr, null_key_len, reinterpret_cast<const uint8_t*>(msg.data()), msg.size());
+        if (null_key_mac != empty_key_mac) {
+            std::cerr << "nullptr key (len=" << null_key_len << ") HMAC mismatch\n";
+            return 1;
+        }
+    }
+
+    uint8_t msg32[32];
+    for (size_t i = 0; i < sizeof(msg32); ++i) {
+        msg32[i] = static_cast<uint8_t>(i);
+    }
+    const std::string msg32_str(reinterpret_cast<const char*>(msg32), sizeof(msg32));
+    const auto expected_msg32_mac = galay::utils::HMAC::hmac_sha256("", msg32_str);
+    const uint8_t empty_key_buf[1] = {0};
+    const auto prepared_empty = galay::utils::HMAC::prepare_key(empty_key_buf, 0);
+    const auto prepared_empty_mac = galay::utils::HMAC::hmac_sha256_32(prepared_empty, msg32);
+    if (prepared_empty_mac != expected_msg32_mac) {
+        std::cerr << "prepare_key(empty, 0) HMAC mismatch\n";
         return 1;
+    }
+    for (const size_t null_key_len : {size_t{0}, size_t{16}, size_t{64}, size_t{128}}) {
+        const auto prepared_null = galay::utils::HMAC::prepare_key(nullptr, null_key_len);
+        const auto prepared_null_mac = galay::utils::HMAC::hmac_sha256_32(prepared_null, msg32);
+        if (prepared_null_mac != expected_msg32_mac || prepared_null_mac != prepared_empty_mac) {
+            std::cerr << "prepare_key(nullptr, " << null_key_len << ") HMAC mismatch\n";
+            return 1;
+        }
     }
     return 0;
 }

@@ -5,17 +5,20 @@
 #include <netinet/in.h>
 #include <unistd.h>
 #include <cstring>
+#include <new>
 
 namespace galay::ssl
 {
 
 SslSocket::SslSocket(SslContext* ctx, IPType type)
-    : m_controller(std::make_unique<IOController>(GHandle::invalid(), true))
+    : m_controller(new (std::nothrow) IOController(GHandle::invalid(), true))
     , m_engine(ctx)
-    , m_retired_read_buffer()
     , m_isServer(ctx != nullptr && ctx->is_server())
     , m_engineInitialized(false)
 {
+    if (!m_controller) {
+        return;
+    }
     if (type != IPType::IPV4 && type != IPType::IPV6) {
         return;
     }
@@ -52,12 +55,17 @@ SslSocket::SslSocket(SslContext* ctx, IPType type)
 }
 
 SslSocket::SslSocket(SslContext* ctx, GHandle handle)
-    : m_controller(std::make_unique<IOController>(handle, true))
+    : m_controller(new (std::nothrow) IOController(handle, true))
     , m_engine(ctx)
-    , m_retired_read_buffer()
     , m_isServer(ctx == nullptr || ctx->is_server())
     , m_engineInitialized(false)
 {
+    if (!m_controller) {
+        if (handle != GHandle::invalid() && ::close(handle.fd) != 0) {
+            SSL_LOG_WARN("[socket] [close]", "fd={} errno={}", handle.fd, errno);
+        }
+        return;
+    }
     if (handle != GHandle::invalid() && !init_engine()) {
         SSL_LOG_WARN("[socket] [init-engine]", "fd={}", handle.fd);
     }
@@ -125,7 +133,6 @@ void SslSocket::release_controller() noexcept
 SslSocket::SslSocket(SslSocket&& other) noexcept
     : m_controller(std::move(other.m_controller))
     , m_engine(std::move(other.m_engine))
-    , m_retired_read_buffer(std::move(other.m_retired_read_buffer))
     , m_isServer(other.m_isServer)
     , m_engineInitialized(other.m_engineInitialized)
 {
@@ -140,7 +147,6 @@ SslSocket& SslSocket::operator=(SslSocket&& other) noexcept
         m_engine = std::move(other.m_engine);
         m_isServer = other.m_isServer;
         m_engineInitialized = other.m_engineInitialized;
-        m_retired_read_buffer = std::move(other.m_retired_read_buffer);
 
         other.m_engineInitialized = false;
     }

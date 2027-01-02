@@ -282,6 +282,14 @@ namespace galay::utils
     inline std::array<uint8_t, 32> HMAC::hmac_sha256(const uint8_t* key, size_t keyLen,
                                                      const uint8_t* data, size_t dataLen)
     {
+        if (key == nullptr)
+        {
+            keyLen = 0;
+        }
+        if (data == nullptr)
+        {
+            dataLen = 0;
+        }
         constexpr size_t blockSize = 64;
         uint8_t keyBlock[blockSize] = {0};
 
@@ -324,6 +332,10 @@ namespace galay::utils
 
     inline HMAC::PrecomputedKey HMAC::prepare_key(const uint8_t* key, size_t keyLen) noexcept
     {
+        if (key == nullptr)
+        {
+            keyLen = 0;
+        }
         constexpr size_t blockSize = 64;
         uint8_t keyBlock[blockSize] = {0};
         if (keyLen > blockSize)

@@ -351,7 +351,18 @@ private:
             }
 
             auto* handler = handler_result.value();
-            co_await (*handler)(stream);
+            auto handler_res = co_await (*handler)(stream);
+            if (!handler_res.has_value()) {
+                const RpcError err(RpcErrorCode::kInternalError, handler_res.error().message());
+                record_last_error(err);
+                RPC_LOG_WARN("[stream-server] [handler] [fail]",
+                             "stream_id={} service={} method={} error={}",
+                             stream_id,
+                             init_req.service_name(),
+                             init_req.method_name(),
+                             err.message());
+                break;
+            }
         }
 
         fd_guard.release();

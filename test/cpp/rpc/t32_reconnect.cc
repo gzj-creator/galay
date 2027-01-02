@@ -115,7 +115,96 @@ Task<void> run_reconnect_client(uint16_t port, TestState* state)
         co_return;
     }
 
-    co_await client.close();
+    // RPC-003(1): reconnect failure must keep m_channel non-null so close()/call()/reconnect stay safe.
+    auto dead_port = test::reserve_loopback_port();
+    if (!dead_port) {
+        state->ok = false;
+        state->error = "failed to reserve unused port for RPC-003 check";
+        (void)co_await client.close();
+        state->done.store(true, std::memory_order_release);
+        co_return;
+    }
+    const uint16_t unused_port = dead_port->port;
+    RpcReconnectPolicy fail_policy;
+    fail_policy.max_attempts = 2;
+    fail_policy.backoff = std::chrono::milliseconds(1);
+    client.reconnect_policy(fail_policy);
+    auto failed_conn = co_await client.connect("127.0.0.1", unused_port);
+    if (!failed_conn.has_value() || failed_conn->has_value() || client.is_connected()) {
+        state->ok = false;
+        state->error = "expected reconnect to unused port to fail and mark disconnected";
+        (void)co_await client.close();
+        state->done.store(true, std::memory_order_release);
+        co_return;
+    }
+    auto disconnected_call = co_await client.call("ReconnectService", "echo", "should-fail");
+    if (!disconnected_call.has_value() || disconnected_call->has_value()) {
+        state->ok = false;
+        state->error = "call after failed reconnect must return explicit error";
+        (void)co_await client.close();
+        state->done.store(true, std::memory_order_release);
+        co_return;
+    }
+    auto safe_close = co_await client.close();
+    if (!safe_close.has_value() || !safe_close->has_value()) {
+        state->ok = false;
+        state->error = "close after failed reconnect must succeed safely";
+        state->done.store(true, std::memory_order_release);
+        co_return;
+    }
+
+    // RPC-003(2): concurrent connect with ephemeral std::string host destroyed while parked on m_connect_mutex.
+    auto rt = RuntimeHandle::current();
+    if (!rt.has_value()) {
+        state->ok = false;
+        state->error = "runtime handle unavailable for RPC-003 host lifetime check";
+        state->done.store(true, std::memory_order_release);
+        co_return;
+    }
+    RpcReconnectPolicy slow_fail;
+    slow_fail.max_attempts = 3;
+    slow_fail.backoff = std::chrono::milliseconds(20);
+    client.reconnect_policy(slow_fail);
+    auto first_holder = rt->spawn_io(client.connect("127.0.0.1", unused_port));
+    if (!first_holder.has_value()) {
+        state->ok = false;
+        state->error = "failed to spawn connect mutex holder";
+        state->done.store(true, std::memory_order_release);
+        co_return;
+    }
+    co_await sleep(std::chrono::milliseconds(10));
+
+    std::optional<std::string> ephemeral_host("127.0.0.1");
+    auto queued_connect = rt->spawn_io(client.connect(*ephemeral_host, port));
+    if (!queued_connect.has_value()) {
+        (void)co_await *first_holder;
+        state->ok = false;
+        state->error = "failed to spawn queued connect with ephemeral host";
+        state->done.store(true, std::memory_order_release);
+        co_return;
+    }
+    co_await sleep(std::chrono::milliseconds(10));
+    ephemeral_host.reset();
+
+    (void)co_await *first_holder;
+    auto recovered_conn = co_await *queued_connect;
+    if (!recovered_conn.has_value() || !recovered_conn->has_value() || !client.is_connected()) {
+        state->ok = false;
+        state->error = "queued connect with ephemeral host failed to recover";
+        (void)co_await client.close();
+        state->done.store(true, std::memory_order_release);
+        co_return;
+    }
+    auto recovered_call = co_await client.call("ReconnectService", "echo", "recovered");
+    if (!call_payload_equals(recovered_call, "recovered")) {
+        state->ok = false;
+        state->error = "call after RPC-003 recovery failed";
+        (void)co_await client.close();
+        state->done.store(true, std::memory_order_release);
+        co_return;
+    }
+
+    (void)co_await client.close();
     state->done.store(true, std::memory_order_release);
     co_return;
 }

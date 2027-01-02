@@ -12,35 +12,40 @@ template<typename... Args>
 inline std::expected<RedisValue, RedisError> RedisSession::execute_command_args(
     std::string_view cmd, const Args&... args)
 {
-    constexpr size_t parts = (1u + ... + (KVPair<Args> || ScoreValType<Args> ? 2u : 1u));
-    m_send_buffer.clear();
-    m_send_buffer.push_back('*');
-    protocol::RespEncoder::append_unsigned_decimal(m_send_buffer, parts);
-    m_send_buffer.append("\r\n", 2);
-    protocol::RespEncoder::append_bulk_string(m_send_buffer, cmd);
+    try {
+        constexpr size_t parts = (1u + ... + (KVPair<Args> || ScoreValType<Args> ? 2u : 1u));
+        m_send_buffer.clear();
+        m_send_buffer.push_back('*');
+        protocol::RespEncoder::append_unsigned_decimal(m_send_buffer, parts);
+        m_send_buffer.append("\r\n", 2);
+        protocol::RespEncoder::append_bulk_string(m_send_buffer, cmd);
 
-    const auto append = [this]<typename Value>(const Value& value) {
-        if constexpr (std::is_arithmetic_v<Value>) {
-            char buffer[64];
-            const auto [end, error] = std::to_chars(buffer, buffer + sizeof(buffer), value);
-            if (error != std::errc{}) return false;
-            protocol::RespEncoder::append_bulk_string(m_send_buffer, std::string_view(buffer, end));
-        } else {
-            protocol::RespEncoder::append_bulk_string(m_send_buffer, value);
+        const auto append = [this]<typename Value>(const Value& value) {
+            if constexpr (std::is_arithmetic_v<Value>) {
+                char buffer[64];
+                const auto [end, error] = std::to_chars(buffer, buffer + sizeof(buffer), value);
+                if (error != std::errc{}) return false;
+                protocol::RespEncoder::append_bulk_string(m_send_buffer, std::string_view(buffer, end));
+            } else {
+                protocol::RespEncoder::append_bulk_string(m_send_buffer, value);
+            }
+            return true;
+        };
+        const auto append_arg = [&]<typename Arg>(const Arg& arg) {
+            if constexpr (KVPair<Arg> || ScoreValType<Arg>) {
+                return append(arg.first) && append(arg.second);
+            } else {
+                return append(arg);
+            }
+        };
+        if (!(append_arg(args) && ...)) {
+            return std::unexpected(RedisError(RedisErrorType::kBufferOverflow, "Numeric Redis argument too long"));
         }
-        return true;
-    };
-    const auto append_arg = [&]<typename Arg>(const Arg& arg) {
-        if constexpr (KVPair<Arg> || ScoreValType<Arg>) {
-            return append(arg.first) && append(arg.second);
-        } else {
-            return append(arg);
-        }
-    };
-    if (!(append_arg(args) && ...)) {
-        return std::unexpected(RedisError(RedisErrorType::kBufferOverflow, "Numeric Redis argument too long"));
+        return execute_prepared_send_buffer();
+    } catch (...) {
+        m_send_buffer.clear();
+        return std::unexpected(RedisError(RedisErrorType::kInternal));
     }
-    return execute_prepared_send_buffer();
 }
 
 template <KVPair... KV>

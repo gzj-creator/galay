@@ -111,8 +111,6 @@ public:
     }
 
 private:
-    using Packet = std::pair<uint8_t, std::string>;
-
     static constexpr size_t kRecvBufferCapacity = 256 * 1024;
 
     MysqlVoidResult connect_socket(const std::string& host, uint16_t port,
@@ -121,13 +119,18 @@ private:
                                    uint32_t read_timeout_ms = 30000,
                                    uint32_t write_timeout_ms = 30000);
     void close_socket() noexcept;
+    void reset_inbound_frame_state() noexcept;
+    void consume_extracted_packet(size_t ring_consumed) noexcept;
+    MysqlVoidResult ensure_clean_inbound_before_command();
 
     MysqlVoidResult send_all(std::string_view data);
     MysqlVoidResult send_allv(std::span<const struct iovec> iovecs);
 
     MysqlVoidResult recv_into_ring_buffer();
-    std::expected<std::optional<Packet>, MysqlError> try_extract_packet();
-    std::expected<Packet, MysqlError> recv_packet();
+    std::expected<std::optional<protocol::MysqlParser::PacketView>, MysqlError>
+    try_extract_packet_view(size_t& consumed);
+    std::expected<protocol::MysqlParser::PacketView, MysqlError>
+    recv_packet_view(size_t& consumed);
 
     MysqlVoidResult receive_single_result_set(bool binary_protocol,
                                               bool discard_rows,
@@ -150,6 +153,7 @@ private:
     uint8_t m_large_seq_id = 0;
     bool m_need_continuation_pkt = false;
     bool m_in_large_frame = false;
+    bool m_large_frame_ready = false;
     bool m_connected;
 };
 

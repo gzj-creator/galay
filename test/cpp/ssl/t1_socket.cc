@@ -345,6 +345,41 @@ TEST(SslSocket_RejectsAutoIPTypeAndInvalidBindHost) {
     EXPECT_EQ(bind_res.error().code(), galay::kernel::kParamInvalid);
 }
 
+namespace {
+
+galay::kernel::Task<bool> adopted_server_echo_task(SslSocket srv)
+{
+    if (!(co_await srv.handshake()).has_value()) {
+        (void)co_await srv.close();
+        co_return false;
+    }
+    char buf[16]{};
+    auto r = co_await srv.read_exact(buf, 5);
+    const bool ok = r.has_value() && *r == 5 && std::string_view(buf, 5) == "hello";
+    auto w = co_await srv.send("world", 5);
+    (void)co_await srv.shutdown();
+    auto cl = co_await srv.close();
+    co_return ok && w.has_value() && *w == 5 && cl.has_value();
+}
+
+galay::kernel::Task<bool> adopted_client_echo_task(SslSocket cli)
+{
+    if (!(co_await cli.handshake()).has_value()) {
+        (void)co_await cli.close();
+        co_return false;
+    }
+    auto w = co_await cli.send("hello", 5);
+    char buf[16]{};
+    auto r = co_await cli.read_exact(buf, 5);
+    const bool ok = w.has_value() && *w == 5 && r.has_value() && *r == 5 &&
+                    std::string_view(buf, 5) == "world";
+    (void)co_await cli.shutdown();
+    auto cl = co_await cli.close();
+    co_return ok && cl.has_value();
+}
+
+} // namespace
+
 TEST(SslSocket_AdoptedHandleDerivesRoleFromContext) {
     SslContext srv_ctx(SslMethod::TLS_Server);
     SslContext cli_ctx(SslMethod::TLS_Client);
@@ -375,35 +410,10 @@ TEST(SslSocket_AdoptedHandleDerivesRoleFromContext) {
         .build();
     EXPECT_TRUE(rt.start().has_value());
 
-    auto srv_join = rt.spawn_io([](SslSocket srv) -> galay::kernel::Task<bool> {
-        if (!(co_await srv.handshake()).has_value()) {
-            (void)co_await srv.close();
-            co_return false;
-        }
-        char buf[16]{};
-        auto r = co_await srv.read_exact(buf, 5);
-        const bool ok = r.has_value() && *r == 5 && std::string_view(buf, 5) == "hello";
-        auto w = co_await srv.send("world", 5);
-        (void)co_await srv.shutdown();
-        auto cl = co_await srv.close();
-        co_return ok && w.has_value() && *w == 5 && cl.has_value();
-    }(std::move(adopted_server)));
+    auto srv_join = rt.spawn_io(adopted_server_echo_task(std::move(adopted_server)));
     EXPECT_TRUE(srv_join.has_value());
 
-    auto cli_res = rt.block_on_io([](SslSocket cli) -> galay::kernel::Task<bool> {
-        if (!(co_await cli.handshake()).has_value()) {
-            (void)co_await cli.close();
-            co_return false;
-        }
-        auto w = co_await cli.send("hello", 5);
-        char buf[16]{};
-        auto r = co_await cli.read_exact(buf, 5);
-        const bool ok = w.has_value() && *w == 5 && r.has_value() && *r == 5 &&
-                        std::string_view(buf, 5) == "world";
-        (void)co_await cli.shutdown();
-        auto cl = co_await cli.close();
-        co_return ok && cl.has_value();
-    }(std::move(adopted_client)));
+    auto cli_res = rt.block_on_io(adopted_client_echo_task(std::move(adopted_client)));
 
     auto srv_res = srv_join->join();
     rt.stop();

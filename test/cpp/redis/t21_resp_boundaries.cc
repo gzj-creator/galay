@@ -213,6 +213,18 @@ bool test_string_parse_errors()
         return false;
     }
 
+    RedisReply null_data_reply;
+    auto null_nonzero = parser.parse_fast(nullptr, 5, &null_data_reply);
+    if (null_nonzero || null_nonzero.error() != ParseError::kInvalidFormat) {
+        std::cerr << "parse_fast(nullptr, 5, &reply) must return kInvalidFormat\n";
+        return false;
+    }
+    auto null_zero = parser.parse_fast(nullptr, 0, &null_data_reply);
+    if (null_zero || null_zero.error() != ParseError::kIncomplete) {
+        std::cerr << "parse_fast(nullptr, 0, &reply) must return kIncomplete\n";
+        return false;
+    }
+
     return true;
 }
 
@@ -479,6 +491,357 @@ bool test_resp3_wire_types()
     return true;
 }
 
+galay::kernel::Task<bool> run_async_hello3_connect_task(
+    galay::kernel::IOScheduler* scheduler,
+    uint16_t port)
+{
+    galay::redis::RedisClient client(scheduler);
+    galay::redis::RedisConnectOptions opts;
+    opts.username = "alice";
+    opts.password = "secret";
+    opts.db_index = 2;
+    opts.version = 3;
+    auto connected = co_await client.connect("127.0.0.1", port, std::move(opts));
+    auto closed = co_await client.close();
+    co_return connected.has_value() && (closed.has_value() || client.is_closed());
+}
+
+galay::kernel::Task<bool> run_async_resp3_attr_push_task(
+    galay::kernel::IOScheduler* scheduler,
+    uint16_t port)
+{
+    // 1) Attribute + unsolicited Push skipped during pipeline reply pairing
+    galay::redis::RedisClient client(scheduler);
+    int push_count = 0;
+    client.set_push_handler([&](galay::redis::RedisValue val) {
+        if (val.is_push()) {
+            ++push_count;
+        }
+    });
+    auto conn = co_await client.connect("127.0.0.1", port);
+    if (!conn.has_value()) {
+        if (auto closed = co_await client.close(); !closed && !client.is_closed()) {
+            co_return false;
+        }
+        co_return false;
+    }
+    galay::redis::RedisCommandBuilder builder;
+    builder.append("PING").append("GET", std::array<std::string_view, 1>{"k1"});
+    auto pipe_res = co_await client.batch(builder.commands());
+    if (auto closed = co_await client.close(); !closed && !client.is_closed()) {
+        co_return false;
+    }
+    if (!pipe_res || !pipe_res->has_value() || pipe_res->value().size() != 2 ||
+        pipe_res->value()[0].to_status() != "PONG" ||
+        pipe_res->value()[1].to_string() != "v1" ||
+        push_count != 1) {
+        co_return false;
+    }
+
+    // 2) ReplicaOnly with 0 replicas in batch(..., true) returns kConnection error (no null deref)
+    auto replica_only_ms = galay::redis::RedisMasterSlaveClientBuilder()
+        .scheduler(scheduler)
+        .read_policy(galay::redis::RedisReadPolicy::ReplicaOnly)
+        .build();
+    auto empty_replica_batch = co_await replica_only_ms.batch(builder.commands(), true);
+    if (!empty_replica_batch || empty_replica_batch->has_value() ||
+        empty_replica_batch->error().type() != galay::redis::RedisErrorType::kConnection) {
+        co_return false;
+    }
+
+    // 3) connect_master marks master connected so first execute() does not double-connect
+    auto ms = galay::redis::RedisMasterSlaveClientBuilder()
+        .scheduler(scheduler)
+        .build();
+    galay::redis::RedisNodeAddress master_addr;
+    master_addr.host = "127.0.0.1";
+    master_addr.port = port;
+    auto mconn = co_await ms.connect_master(master_addr);
+    if (!mconn.has_value()) {
+        co_return false;
+    }
+    auto exec_res = co_await ms.execute("PING", {}, false, false);
+    auto master_closed = co_await ms.master().close();
+    co_return (master_closed.has_value() || ms.master().is_closed()) &&
+              exec_res.has_value() &&
+              exec_res->has_value() &&
+              exec_res->value().size() == 1 &&
+              exec_res->value()[0].to_status() == "PONG";
+}
+
+galay::kernel::Task<bool> run_nested_attr_taint_reconnect_task(
+    galay::kernel::IOScheduler* scheduler,
+    uint16_t port)
+{
+    galay::redis::RedisClient client(scheduler);
+    galay::redis::RedisCommandBuilder builder;
+    const std::string raw_ping = "*1\r\n$4\r\nPING\r\n";
+    galay::redis::RedisBorrowedCommand borrowed_ping(raw_ping, 1);
+
+    std::vector<galay::redis::RedisValue> reusable_out;
+    reusable_out.reserve(4);
+    reusable_out.emplace_back();
+    const galay::redis::RedisValue* const initial_out_ptr = reusable_out.data();
+
+    // Unconnected client must reject all exchange entry points with kConnectionClosed
+    auto pre_cmd = co_await client.command(builder.ping());
+    auto pre_borrowed = co_await client.command(borrowed_ping);
+    auto pre_borrowed_out = co_await client.command(borrowed_ping, reusable_out);
+    const bool cleared_on_pre_cmd = reusable_out.empty() && reusable_out.data() == initial_out_ptr;
+    auto pre_recv = co_await client.receive(1);
+    builder.clear();
+    builder.append("PING");
+    auto pre_batch = co_await client.batch(builder.commands());
+    auto pre_batch_borrowed = co_await client.batch(raw_ping, 1);
+    reusable_out.emplace_back();
+    auto pre_batch_borrowed_out = co_await client.batch(raw_ping, 1, reusable_out);
+    const bool cleared_on_pre_batch = reusable_out.empty() && reusable_out.data() == initial_out_ptr;
+    if (!cleared_on_pre_cmd || !cleared_on_pre_batch ||
+        pre_cmd || pre_cmd.error().type() != galay::redis::RedisErrorType::kConnectionClosed ||
+        pre_borrowed || pre_borrowed.error().type() != galay::redis::RedisErrorType::kConnectionClosed ||
+        pre_borrowed_out || pre_borrowed_out.error().type() != galay::redis::RedisErrorType::kConnectionClosed ||
+        pre_recv || pre_recv.error().type() != galay::redis::RedisErrorType::kConnectionClosed ||
+        pre_batch || pre_batch.error().type() != galay::redis::RedisErrorType::kConnectionClosed ||
+        pre_batch_borrowed || pre_batch_borrowed.error().type() != galay::redis::RedisErrorType::kConnectionClosed ||
+        pre_batch_borrowed_out || pre_batch_borrowed_out.error().type() != galay::redis::RedisErrorType::kConnectionClosed) {
+        co_return false;
+    }
+
+    auto conn1 = co_await client.connect("127.0.0.1", port);
+    if (!conn1) {
+        co_return false;
+    }
+
+    builder.clear();
+    builder.append("LRANGE", std::array<std::string_view, 3>{"list", "0", "-1"});
+    builder.append("PING");
+    auto nested_pipe = co_await client.batch(builder.commands());
+    if (!nested_pipe || !nested_pipe->has_value() || nested_pipe->value().size() != 2) {
+        co_return false;
+    }
+    const auto elems = nested_pipe->value()[0].to_array();
+    if (elems.size() != 2 || elems[0].to_string() != "foo" || elems[1].to_string() != "bar" ||
+        nested_pipe->value()[1].to_status() != "PONG") {
+        co_return false;
+    }
+
+    // Trigger parse error -> socket must be tainted closed and reject subsequent commands
+    auto bad_res = co_await client.command(builder.ping());
+    if (bad_res || bad_res.error().type() != galay::redis::RedisErrorType::kParse || !client.is_closed()) {
+        co_return false;
+    }
+    auto after_taint = co_await client.command(builder.ping());
+    if (after_taint || after_taint.error().type() != galay::redis::RedisErrorType::kConnectionClosed) {
+        co_return false;
+    }
+
+    // Reconnect after taint (Conn 2) and then reconnect while already connected (Conn 3),
+    // verifying zero-reallocation buffer reuse across command(..., out) and batch(..., out).
+    auto conn2 = co_await client.connect("127.0.0.1", port);
+    if (!conn2) {
+        co_return false;
+    }
+    auto ping2 = co_await client.command(borrowed_ping, reusable_out);
+    if (!ping2 || *ping2 != 1 || reusable_out.size() != 1 ||
+        reusable_out.data() != initial_out_ptr || reusable_out[0].to_status() != "PONG") {
+        co_return false;
+    }
+    auto conn3 = co_await client.connect("127.0.0.1", port);
+    if (!conn3) {
+        co_return false;
+    }
+    auto ping3 = co_await client.batch(raw_ping, 1, reusable_out);
+    auto closed = co_await client.close();
+    if (!ping3 || *ping3 != 1 || reusable_out.size() != 1 ||
+        reusable_out.data() != initial_out_ptr || reusable_out[0].to_status() != "PONG" ||
+        (!closed && !client.is_closed())) {
+        co_return false;
+    }
+
+#ifdef GALAY_SSL_FEATURE_ENABLED
+    // Moved-from RedissClient::close() must guard !m_impl without null dereference
+    galay::redis::RedissClient tls_src(scheduler);
+    galay::redis::RedissClient tls_dst(std::move(tls_src));
+    auto moved_close = co_await tls_src.close();
+    auto live_close = co_await tls_dst.close();
+    if (moved_close.has_value() || (!live_close.has_value() && !tls_dst.is_closed())) {
+        co_return false;
+    }
+#endif
+    co_return true;
+}
+
+galay::kernel::Task<bool> run_topology_sentinel_and_cluster_task(
+    galay::kernel::IOScheduler* scheduler,
+    uint16_t closed_port,
+    uint16_t sentinel_bad_port,
+    uint16_t sentinel_good_port,
+    uint16_t cluster1_port)
+{
+    // Part A: Dead sentinel + dead master must unwrap inner RedisError and NOT retry in vain
+    {
+        auto dead_ms = galay::redis::RedisMasterSlaveClientBuilder()
+            .scheduler(scheduler)
+            .retry_config({3})
+            .build();
+        galay::redis::RedisNodeAddress dead_addr;
+        dead_addr.host = "127.0.0.1";
+        dead_addr.port = closed_port;
+        auto dead_sconn = co_await dead_ms.add_sentinel(dead_addr);
+        auto dead_mconn = co_await dead_ms.connect_master(dead_addr);
+        if (dead_sconn.has_value() || dead_mconn.has_value()) {
+            co_return false;
+        }
+        auto dead_exec = co_await dead_ms.execute("PING", {}, false, true);
+        if (!dead_exec.has_value() || dead_exec->has_value()) {
+            co_return false;
+        }
+    }
+
+    // Part B: Multi-sentinel iteration (closed sentinel -> $-1 sentinel -> valid sentinel)
+    {
+        auto ms = galay::redis::RedisMasterSlaveClientBuilder()
+            .scheduler(scheduler)
+            .build();
+        galay::redis::RedisNodeAddress s0{"127.0.0.1", "", "", closed_port, 0, 2};
+        galay::redis::RedisNodeAddress s1{"127.0.0.1", "", "", sentinel_bad_port, 0, 2};
+        galay::redis::RedisNodeAddress s2{"127.0.0.1", "", "", sentinel_good_port, 0, 2};
+        auto c0 = co_await ms.add_sentinel(s0);
+        auto c1 = co_await ms.add_sentinel(s1);
+        auto c2 = co_await ms.add_sentinel(s2);
+        if (c0.has_value() || !c1.has_value() || !c2.has_value()) {
+            co_return false;
+        }
+        auto refreshed = co_await ms.refresh_from_sentinel();
+        if (!refreshed.has_value() || !refreshed->has_value()) {
+            co_return false;
+        }
+        auto ping_res = co_await ms.execute("PING", {}, false, false);
+        auto mclosed = co_await ms.master().close();
+        if (!ping_res.has_value() || !ping_res->has_value() ||
+            ping_res->value()[0].to_status() != "PONG" ||
+            (!mclosed.has_value() && !ms.master().is_closed())) {
+            co_return false;
+        }
+    }
+
+    // Part C: Cluster multi-seed fallback, empty CLUSTER SLOTS guard, inherited RESP3/auth,
+    //         and chained ASK -> MOVED slot_owner assignment
+    {
+        auto cluster = galay::redis::RedisClusterClientBuilder()
+            .scheduler(scheduler)
+            .refresh_config({std::chrono::milliseconds(60000)})
+            .build();
+
+        galay::redis::RedisClusterNodeAddress seed_dead;
+        seed_dead.host = "127.0.0.1";
+        seed_dead.port = closed_port;
+        seed_dead.username = "u@1";
+        seed_dead.password = "p:a/s?s#1";
+        seed_dead.version = 3;
+        seed_dead.slot_start = 16383;
+        seed_dead.slot_end = 0;
+
+        galay::redis::RedisClusterNodeAddress seed_live = seed_dead;
+        seed_live.port = cluster1_port;
+        seed_live.slot_start = 0;
+        seed_live.slot_end = 16383;
+
+        auto cd = co_await cluster.add_node(seed_dead);
+        auto cl = co_await cluster.add_node(seed_live);
+        if (cd.has_value() || !cl.has_value()) {
+            co_return false;
+        }
+
+        // Should skip dead seed 0 and succeed via live seed 1
+        auto slots1 = co_await cluster.refresh_slots();
+        if (!slots1.has_value() || !slots1->has_value()) {
+            co_return false;
+        }
+
+        // Empty *0\r\n CLUSTER SLOTS must return error and NOT wipe slot_owner
+        auto slots_empty = co_await cluster.refresh_slots();
+        if (!slots_empty.has_value() || slots_empty->has_value()) {
+            co_return false;
+        }
+
+        // Execute GET foo with auto_retry=true, auto_refresh won't fire (60s interval);
+        // wait: MOVED triggers refresh if allow_auto_refresh=true, which is best-effort and ignored on failure
+        auto get1 = co_await cluster.execute("GET", {"foo"}, "foo", true);
+        if (!get1.has_value() || !get1->has_value() || get1->value()[0].to_string() != "ok") {
+            co_return false;
+        }
+
+        // Second GET foo with auto_retry=false must route directly to node 3!
+        auto get2 = co_await cluster.execute("GET", {"foo"}, "foo", false);
+        if (!get2.has_value() || !get2->has_value() || get2->value()[0].to_string() != "ok") {
+            co_return false;
+        }
+
+        for (size_t i = 0; i < cluster.node_count(); ++i) {
+            if (auto n = cluster.node(i); n.has_value()) {
+                if (auto nc = co_await n->get().close(); !nc && !n->get().is_closed()) {
+                    co_return false;
+                }
+            }
+        }
+    }
+
+    co_return true;
+}
+
+bool test_resp3_set_and_error_merged_fastpath()
+{
+    RespParser parser;
+    RedisReply reply;
+
+    const std::string fixed_set = "~2\r\n+alpha\r\n:7\r\n";
+    auto r1 = parser.parse_fast(fixed_set.data(), fixed_set.size(), &reply);
+    if (!r1 || *r1 != fixed_set.size() || !reply.is_set() || reply.as_array().size() != 2 ||
+        reply.as_array()[0].as_string() != "alpha" || reply.as_array()[1].as_integer() != 7) {
+        std::cerr << "fixed set parse_fast mismatch\n";
+        return false;
+    }
+
+    const std::string streamed_set = "~?\r\n+one\r\n$3\r\ntwo\r\n.\r\n";
+    auto r2 = parser.parse(streamed_set.data(), streamed_set.size());
+    if (!r2 || r2->first != streamed_set.size() || !r2->second.is_set() ||
+        r2->second.as_array().size() != 2 || r2->second.as_array()[1].as_string() != "two") {
+        std::cerr << "streamed set parse mismatch\n";
+        return false;
+    }
+
+    const std::string neg_set = "~-1\r\n";
+    auto r3 = parser.parse_fast(neg_set.data(), neg_set.size(), &reply);
+    if (r3 || r3.error() != ParseError::kInvalidLength) {
+        std::cerr << "~-1 must return kInvalidLength, not Null\n";
+        return false;
+    }
+
+    const std::string streamed_push = ">?\r\n.\r\n";
+    auto r4 = parser.parse_fast(streamed_push.data(), streamed_push.size(), &reply);
+    if (r4 || r4.error() != ParseError::kInvalidFormat) {
+        std::cerr << ">? must return kInvalidFormat\n";
+        return false;
+    }
+
+    const std::string bare_cr_err = "-ERR bad\rline\r\n";
+    auto r5 = parser.parse_fast(bare_cr_err.data(), bare_cr_err.size(), &reply);
+    if (r5 || r5.error() != ParseError::kInvalidFormat) {
+        std::cerr << "-ERR with bare CR must return kInvalidFormat\n";
+        return false;
+    }
+
+    const std::string bare_lf_err = "-ERR bad\nline\r\n";
+    auto r6 = parser.parse_fast(bare_lf_err.data(), bare_lf_err.size(), &reply);
+    if (r6 || r6.error() != ParseError::kInvalidFormat) {
+        std::cerr << "-ERR with bare LF must return kInvalidFormat\n";
+        return false;
+    }
+
+    return true;
+}
+
 bool test_async_hello3_negotiation()
 {
     const int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -549,18 +912,7 @@ bool test_async_hello3_negotiation()
     }
 
     auto* scheduler = runtime.get_io_scheduler(0);
-    auto hello_fn = [&]() -> galay::kernel::Task<bool> {
-        galay::redis::RedisClient client(scheduler);
-        galay::redis::RedisConnectOptions opts;
-        opts.username = "alice";
-        opts.password = "secret";
-        opts.db_index = 2;
-        opts.version = 3;
-        auto connected = co_await client.connect("127.0.0.1", port, std::move(opts));
-        auto closed = co_await client.close();
-        co_return connected.has_value() && (closed.has_value() || client.is_closed());
-    };
-    auto join = runtime.spawn_io(hello_fn());
+    auto join = runtime.spawn_io(run_async_hello3_connect_task(scheduler, port));
     bool connected_ok = false;
     if (join) {
         auto joined = join->join();
@@ -660,66 +1012,7 @@ bool test_async_resp3_attr_push_and_topology()
     }
 
     auto* scheduler = runtime.get_io_scheduler(0);
-    auto resp3_fn = [&]() -> galay::kernel::Task<bool> {
-        // 1) Attribute + unsolicited Push skipped during pipeline reply pairing
-        galay::redis::RedisClient client(scheduler);
-        int push_count = 0;
-        client.set_push_handler([&](galay::redis::RedisValue val) {
-            if (val.is_push()) {
-                ++push_count;
-            }
-        });
-        auto conn = co_await client.connect("127.0.0.1", port);
-        if (!conn.has_value()) {
-            if (auto closed = co_await client.close(); !closed && !client.is_closed()) {
-                co_return false;
-            }
-            co_return false;
-        }
-        galay::redis::RedisCommandBuilder builder;
-        builder.append("PING").append("GET", std::array<std::string_view, 1>{"k1"});
-        auto pipe_res = co_await client.batch(builder.commands());
-        if (auto closed = co_await client.close(); !closed && !client.is_closed()) {
-            co_return false;
-        }
-        if (!pipe_res || !pipe_res->has_value() || pipe_res->value().size() != 2 ||
-            pipe_res->value()[0].to_status() != "PONG" ||
-            pipe_res->value()[1].to_string() != "v1" ||
-            push_count != 1) {
-            co_return false;
-        }
-
-        // 2) ReplicaOnly with 0 replicas in batch(..., true) returns kConnection error (no null deref)
-        auto replica_only_ms = galay::redis::RedisMasterSlaveClientBuilder()
-            .scheduler(scheduler)
-            .read_policy(galay::redis::RedisReadPolicy::ReplicaOnly)
-            .build();
-        auto empty_replica_batch = co_await replica_only_ms.batch(builder.commands(), true);
-        if (!empty_replica_batch || empty_replica_batch->has_value() ||
-            empty_replica_batch->error().type() != galay::redis::RedisErrorType::kConnection) {
-            co_return false;
-        }
-
-        // 3) connect_master marks master connected so first execute() does not double-connect
-        auto ms = galay::redis::RedisMasterSlaveClientBuilder()
-            .scheduler(scheduler)
-            .build();
-        galay::redis::RedisNodeAddress master_addr;
-        master_addr.host = "127.0.0.1";
-        master_addr.port = port;
-        auto mconn = co_await ms.connect_master(master_addr);
-        if (!mconn.has_value()) {
-            co_return false;
-        }
-        auto exec_res = co_await ms.execute("PING", {}, false, false);
-        auto master_closed = co_await ms.master().close();
-        co_return (master_closed.has_value() || ms.master().is_closed()) &&
-                  exec_res.has_value() &&
-                  exec_res->has_value() &&
-                  exec_res->value().size() == 1 &&
-                  exec_res->value()[0].to_status() == "PONG";
-    };
-    auto join = runtime.spawn_io(resp3_fn());
+    auto join = runtime.spawn_io(run_async_resp3_attr_push_task(scheduler, port));
 
     bool ok = false;
     if (join) {
@@ -833,105 +1126,7 @@ bool test_nested_attr_pipeline_closed_rejection_and_reconnect()
     }
 
     auto* scheduler = runtime.get_io_scheduler(0);
-    auto taint_fn = [&]() -> galay::kernel::Task<bool> {
-        galay::redis::RedisClient client(scheduler);
-        galay::redis::RedisCommandBuilder builder;
-        const std::string raw_ping = "*1\r\n$4\r\nPING\r\n";
-        galay::redis::RedisBorrowedCommand borrowed_ping(raw_ping, 1);
-
-        std::vector<galay::redis::RedisValue> reusable_out;
-        reusable_out.reserve(4);
-        reusable_out.emplace_back();
-        const galay::redis::RedisValue* const initial_out_ptr = reusable_out.data();
-
-        // Unconnected client must reject all exchange entry points with kConnectionClosed
-        auto pre_cmd = co_await client.command(builder.ping());
-        auto pre_borrowed = co_await client.command(borrowed_ping);
-        auto pre_borrowed_out = co_await client.command(borrowed_ping, reusable_out);
-        const bool cleared_on_pre_cmd = reusable_out.empty() && reusable_out.data() == initial_out_ptr;
-        auto pre_recv = co_await client.receive(1);
-        builder.clear();
-        builder.append("PING");
-        auto pre_batch = co_await client.batch(builder.commands());
-        auto pre_batch_borrowed = co_await client.batch(raw_ping, 1);
-        reusable_out.emplace_back();
-        auto pre_batch_borrowed_out = co_await client.batch(raw_ping, 1, reusable_out);
-        const bool cleared_on_pre_batch = reusable_out.empty() && reusable_out.data() == initial_out_ptr;
-        if (!cleared_on_pre_cmd || !cleared_on_pre_batch ||
-            pre_cmd || pre_cmd.error().type() != galay::redis::RedisErrorType::kConnectionClosed ||
-            pre_borrowed || pre_borrowed.error().type() != galay::redis::RedisErrorType::kConnectionClosed ||
-            pre_borrowed_out || pre_borrowed_out.error().type() != galay::redis::RedisErrorType::kConnectionClosed ||
-            pre_recv || pre_recv.error().type() != galay::redis::RedisErrorType::kConnectionClosed ||
-            pre_batch || pre_batch.error().type() != galay::redis::RedisErrorType::kConnectionClosed ||
-            pre_batch_borrowed || pre_batch_borrowed.error().type() != galay::redis::RedisErrorType::kConnectionClosed ||
-            pre_batch_borrowed_out || pre_batch_borrowed_out.error().type() != galay::redis::RedisErrorType::kConnectionClosed) {
-            co_return false;
-        }
-
-        auto conn1 = co_await client.connect("127.0.0.1", port);
-        if (!conn1) {
-            co_return false;
-        }
-
-        builder.clear();
-        builder.append("LRANGE", std::array<std::string_view, 3>{"list", "0", "-1"});
-        builder.append("PING");
-        auto nested_pipe = co_await client.batch(builder.commands());
-        if (!nested_pipe || !nested_pipe->has_value() || nested_pipe->value().size() != 2) {
-            co_return false;
-        }
-        const auto elems = nested_pipe->value()[0].to_array();
-        if (elems.size() != 2 || elems[0].to_string() != "foo" || elems[1].to_string() != "bar" ||
-            nested_pipe->value()[1].to_status() != "PONG") {
-            co_return false;
-        }
-
-        // Trigger parse error -> socket must be tainted closed and reject subsequent commands
-        auto bad_res = co_await client.command(builder.ping());
-        if (bad_res || bad_res.error().type() != galay::redis::RedisErrorType::kParse || !client.is_closed()) {
-            co_return false;
-        }
-        auto after_taint = co_await client.command(builder.ping());
-        if (after_taint || after_taint.error().type() != galay::redis::RedisErrorType::kConnectionClosed) {
-            co_return false;
-        }
-
-        // Reconnect after taint (Conn 2) and then reconnect while already connected (Conn 3),
-        // verifying zero-reallocation buffer reuse across command(..., out) and batch(..., out).
-        auto conn2 = co_await client.connect("127.0.0.1", port);
-        if (!conn2) {
-            co_return false;
-        }
-        auto ping2 = co_await client.command(borrowed_ping, reusable_out);
-        if (!ping2 || *ping2 != 1 || reusable_out.size() != 1 ||
-            reusable_out.data() != initial_out_ptr || reusable_out[0].to_status() != "PONG") {
-            co_return false;
-        }
-        auto conn3 = co_await client.connect("127.0.0.1", port);
-        if (!conn3) {
-            co_return false;
-        }
-        auto ping3 = co_await client.batch(raw_ping, 1, reusable_out);
-        auto closed = co_await client.close();
-        if (!ping3 || *ping3 != 1 || reusable_out.size() != 1 ||
-            reusable_out.data() != initial_out_ptr || reusable_out[0].to_status() != "PONG" ||
-            (!closed && !client.is_closed())) {
-            co_return false;
-        }
-
-#ifdef GALAY_SSL_FEATURE_ENABLED
-        // Moved-from RedissClient::close() must guard !m_impl without null dereference
-        galay::redis::RedissClient tls_src(scheduler);
-        galay::redis::RedissClient tls_dst(std::move(tls_src));
-        auto moved_close = co_await tls_src.close();
-        auto live_close = co_await tls_dst.close();
-        if (moved_close.has_value() || (!live_close.has_value() && !tls_dst.is_closed())) {
-            co_return false;
-        }
-#endif
-        co_return true;
-    };
-    auto join = runtime.spawn_io(taint_fn());
+    auto join = runtime.spawn_io(run_nested_attr_taint_reconnect_task(scheduler, port));
 
     bool ok = false;
     if (join) {
@@ -1130,119 +1325,8 @@ bool test_topology_sentinel_and_cluster_regressions()
     }
 
     auto* scheduler = runtime.get_io_scheduler(0);
-    auto topo_fn = [&]() -> galay::kernel::Task<bool> {
-        // Part A: Dead sentinel + dead master must unwrap inner RedisError and NOT retry in vain
-        {
-            auto dead_ms = galay::redis::RedisMasterSlaveClientBuilder()
-                .scheduler(scheduler)
-                .retry_config({3})
-                .build();
-            galay::redis::RedisNodeAddress dead_addr;
-            dead_addr.host = "127.0.0.1";
-            dead_addr.port = closed_port;
-            auto dead_sconn = co_await dead_ms.add_sentinel(dead_addr);
-            auto dead_mconn = co_await dead_ms.connect_master(dead_addr);
-            if (dead_sconn.has_value() || dead_mconn.has_value()) {
-                co_return false;
-            }
-            auto dead_exec = co_await dead_ms.execute("PING", {}, false, true);
-            if (!dead_exec.has_value() || dead_exec->has_value()) {
-                co_return false;
-            }
-        }
-
-        // Part B: Multi-sentinel iteration (closed sentinel -> $-1 sentinel -> valid sentinel)
-        {
-            auto ms = galay::redis::RedisMasterSlaveClientBuilder()
-                .scheduler(scheduler)
-                .build();
-            galay::redis::RedisNodeAddress s0{"127.0.0.1", "", "", closed_port, 0, 2};
-            galay::redis::RedisNodeAddress s1{"127.0.0.1", "", "", sentinel_bad_port, 0, 2};
-            galay::redis::RedisNodeAddress s2{"127.0.0.1", "", "", sentinel_good_port, 0, 2};
-            auto c0 = co_await ms.add_sentinel(s0);
-            auto c1 = co_await ms.add_sentinel(s1);
-            auto c2 = co_await ms.add_sentinel(s2);
-            if (c0.has_value() || !c1.has_value() || !c2.has_value()) {
-                co_return false;
-            }
-            auto refreshed = co_await ms.refresh_from_sentinel();
-            if (!refreshed.has_value() || !refreshed->has_value()) {
-                co_return false;
-            }
-            auto ping_res = co_await ms.execute("PING", {}, false, false);
-            auto mclosed = co_await ms.master().close();
-            if (!ping_res.has_value() || !ping_res->has_value() ||
-                ping_res->value()[0].to_status() != "PONG" ||
-                (!mclosed.has_value() && !ms.master().is_closed())) {
-                co_return false;
-            }
-        }
-
-        // Part C: Cluster multi-seed fallback, empty CLUSTER SLOTS guard, inherited RESP3/auth,
-        //         and chained ASK -> MOVED slot_owner assignment
-        {
-            auto cluster = galay::redis::RedisClusterClientBuilder()
-                .scheduler(scheduler)
-                .refresh_config({std::chrono::milliseconds(60000)})
-                .build();
-
-            galay::redis::RedisClusterNodeAddress seed_dead;
-            seed_dead.host = "127.0.0.1";
-            seed_dead.port = closed_port;
-            seed_dead.username = "u@1";
-            seed_dead.password = "p:a/s?s#1";
-            seed_dead.version = 3;
-            seed_dead.slot_start = 16383;
-            seed_dead.slot_end = 0;
-
-            galay::redis::RedisClusterNodeAddress seed_live = seed_dead;
-            seed_live.port = cluster1_port;
-            seed_live.slot_start = 0;
-            seed_live.slot_end = 16383;
-
-            auto cd = co_await cluster.add_node(seed_dead);
-            auto cl = co_await cluster.add_node(seed_live);
-            if (cd.has_value() || !cl.has_value()) {
-                co_return false;
-            }
-
-            // Should skip dead seed 0 and succeed via live seed 1
-            auto slots1 = co_await cluster.refresh_slots();
-            if (!slots1.has_value() || !slots1->has_value()) {
-                co_return false;
-            }
-
-            // Empty *0\r\n CLUSTER SLOTS must return error and NOT wipe slot_owner
-            auto slots_empty = co_await cluster.refresh_slots();
-            if (!slots_empty.has_value() || slots_empty->has_value()) {
-                co_return false;
-            }
-
-            // Execute GET foo with auto_retry=true, auto_refresh won't fire (60s interval);
-            // wait: MOVED triggers refresh if allow_auto_refresh=true, which is best-effort and ignored on failure
-            auto get1 = co_await cluster.execute("GET", {"foo"}, "foo", true);
-            if (!get1.has_value() || !get1->has_value() || get1->value()[0].to_string() != "ok") {
-                co_return false;
-            }
-
-            // Second GET foo with auto_retry=false must route directly to node 3!
-            auto get2 = co_await cluster.execute("GET", {"foo"}, "foo", false);
-            if (!get2.has_value() || !get2->has_value() || get2->value()[0].to_string() != "ok") {
-                co_return false;
-            }
-
-            for (size_t i = 0; i < cluster.node_count(); ++i) {
-                if (auto n = cluster.node(i); n.has_value()) {
-                    if (auto nc = co_await n->get().close(); !nc && !n->get().is_closed()) {
-                        co_return false;
-                    }
-                }
-            }
-        }
-
-        co_return true;
-    };
-    auto join = runtime.spawn_io(topo_fn());
+    auto join = runtime.spawn_io(run_topology_sentinel_and_cluster_task(
+        scheduler, closed_port, sentinel_bad_port, sentinel_good_port, cluster1_port));
 
     bool ok = false;
     if (join) {
@@ -1288,6 +1372,9 @@ int main()
         return 1;
     }
     if (!test_resp3_wire_types()) {
+        return 1;
+    }
+    if (!test_resp3_set_and_error_merged_fastpath()) {
         return 1;
     }
     if (!test_async_hello3_negotiation()) {

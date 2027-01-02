@@ -32,6 +32,7 @@
 #include <cstring>
 #include <expected>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <sys/socket.h>
@@ -83,25 +84,32 @@ struct ConnectionBuffers {
     }
 
     void reset_for_pool() noexcept {
-        if (read_buf.size() != kInitialReadCapacity) {
-            if (read_buf.capacity() > kMaxRetainedReadCapacity) {
-                std::vector<char>(kInitialReadCapacity).swap(read_buf);
-            } else {
-                read_buf.resize(kInitialReadCapacity);
+        try {
+            if (read_buf.size() != kInitialReadCapacity) {
+                if (read_buf.capacity() > kMaxRetainedReadCapacity) {
+                    std::vector<char>(kInitialReadCapacity).swap(read_buf);
+                } else {
+                    read_buf.resize(kInitialReadCapacity);
+                }
             }
-        }
-        write_buf.clear();
-        if (write_buf.capacity() > kMaxRetainedWriteCapacity) {
-            std::string().swap(write_buf);
-            write_buf.reserve(kInitialWriteCapacity);
-        }
-        uri_decode_scratch.clear();
-        if (uri_decode_scratch.capacity() > 4096) {
-            std::string().swap(uri_decode_scratch);
-        }
-        chunk_body_scratch.clear();
-        if (chunk_body_scratch.capacity() > 8192) {
-            std::string().swap(chunk_body_scratch);
+            write_buf.clear();
+            if (write_buf.capacity() > kMaxRetainedWriteCapacity) {
+                std::string().swap(write_buf);
+                write_buf.reserve(kInitialWriteCapacity);
+            }
+            uri_decode_scratch.clear();
+            if (uri_decode_scratch.capacity() > 4096) {
+                std::string().swap(uri_decode_scratch);
+            }
+            chunk_body_scratch.clear();
+            if (chunk_body_scratch.capacity() > 8192) {
+                std::string().swap(chunk_body_scratch);
+            }
+        } catch (...) {
+            read_buf.clear();
+            write_buf.clear();
+            uri_decode_scratch.clear();
+            chunk_body_scratch.clear();
         }
     }
 };
@@ -125,9 +133,15 @@ public:
             return;
         }
         m_buffers->reset_for_pool();
-        auto& pool = thread_pool();
-        if (pool.size() < kMaxPoolSize) {
-            pool.push_back(std::move(m_buffers));
+        if (m_buffers->read_buf.size() != ConnectionBuffers::kInitialReadCapacity) {
+            return;
+        }
+        try {
+            auto& pool = thread_pool();
+            if (pool.size() < kMaxPoolSize) {
+                pool.push_back(std::move(m_buffers));
+            }
+        } catch (...) {
         }
     }
 
@@ -572,10 +586,17 @@ protected:
         const auto& limits = m_config.policy.request_limits;
         const auto& timeouts = m_config.policy.timeouts;
         const auto& ka_policy = m_config.policy.keep_alive;
+        auto saturating_add = [](size_t a, size_t b) noexcept -> size_t {
+            return a > std::numeric_limits<size_t>::max() - b
+                ? std::numeric_limits<size_t>::max()
+                : a + b;
+        };
         const size_t max_read_buf_size =
-            std::max<size_t>(server_detail::ConnectionBuffers::kInitialReadCapacity,
-                             (limits.max_header_size > 0 ? limits.max_header_size : 65536) +
-                             (limits.max_body_size > 0 ? limits.max_body_size : 1024 * 1024) + 4096);
+            (limits.max_header_size == 0 || limits.max_body_size == 0)
+                ? std::numeric_limits<size_t>::max()
+                : std::max<size_t>(
+                      server_detail::ConnectionBuffers::kInitialReadCapacity,
+                      saturating_add(saturating_add(limits.max_header_size, limits.max_body_size), 4096));
 
         HttpRequestView req_view;
         HttpRequestParseCursor parse_cursor;
@@ -756,12 +777,21 @@ protected:
                                 ? 0
                                 : static_cast<int>(std::min<int64_t>(
                                       write_timeout_ms, std::numeric_limits<int>::max())));
-                        owned_request.populate_from_view(req_view, route_params_view);
                         const size_t rem_bytes = read_pos < read_len ? (read_len - read_pos) : 0;
+                        std::optional<RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>> conn_rb;
+                        try {
+                            owned_request.populate_from_view(req_view, route_params_view);
+                            conn_rb.emplace(std::max<size_t>(65536, rem_bytes));
+                        } catch (...) {
+                            HTTP_LOG_ERROR("[route] [oom]",
+                                           "failed to prepare route connection buffers (rem_bytes={})",
+                                           rem_bytes);
+                            keep_alive = false;
+                            break;
+                        }
                         HttpConnImpl<AsyncTcpSocket> conn(
                             std::move(socket),
-                            RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>(
-                                std::max<size_t>(65536, rem_bytes)));
+                            std::move(*conn_rb));
                         conn.set_connection_id(conn_id);
                         conn.set_default_writer_setting(writer_setting);
                         if (read_pos < read_len) {
@@ -795,10 +825,18 @@ protected:
                             const size_t rb_avail = conn.ring_buffer().readable();
                             const size_t tail_len = read_len - read_pos;
                             if (tail_len == 0) {
-                                read_pos = 0;
                                 if (read_buf.size() < rb_avail) {
-                                    read_buf.resize(rb_avail);
+                                    try {
+                                        read_buf.resize(rb_avail);
+                                    } catch (...) {
+                                        HTTP_LOG_ERROR("[route] [oom]",
+                                                       "failed to resize read buffer to {} while draining ring buffer",
+                                                       rb_avail);
+                                        keep_alive = false;
+                                        break;
+                                    }
                                 }
+                                read_pos = 0;
                                 read_len = conn.ring_buffer().try_read_batch(read_buf.data(), rb_avail);
                             } else if (read_pos >= rb_avail) {
                                 const size_t head_start = read_pos - rb_avail;
@@ -811,12 +849,25 @@ protected:
                                 }
                                 read_pos -= drained;
                             } else {
-                                if (read_buf.size() < rb_avail + tail_len) {
-                                    if (read_pos > 0) {
-                                        std::memmove(read_buf.data(), read_buf.data() + read_pos, tail_len);
-                                        read_pos = 0;
+                                if (rb_avail > std::numeric_limits<size_t>::max() - tail_len) {
+                                    HTTP_LOG_ERROR("[route] [overflow]",
+                                                   "ring buffer drain size overflow (rb_avail={}, tail_len={})",
+                                                   rb_avail,
+                                                   tail_len);
+                                    keep_alive = false;
+                                    break;
+                                }
+                                const size_t needed = rb_avail + tail_len;
+                                if (read_buf.size() < needed) {
+                                    try {
+                                        read_buf.resize(needed);
+                                    } catch (...) {
+                                        HTTP_LOG_ERROR("[route] [oom]",
+                                                       "failed to resize read buffer to {} while draining ring buffer",
+                                                       needed);
+                                        keep_alive = false;
+                                        break;
                                     }
-                                    read_buf.resize(rb_avail + tail_len);
                                 }
                                 std::memmove(read_buf.data() + rb_avail, read_buf.data() + read_pos, tail_len);
                                 const size_t drained = conn.ring_buffer().try_read_batch(
@@ -887,7 +938,12 @@ protected:
                     const size_t total_needed = prefix_needed +
                         std::min<size_t>(body_prealloc, max_read_buf_size - prefix_needed);
                     if (total_needed > read_buf.size()) {
-                        read_buf.resize(total_needed);
+                        try {
+                            read_buf.resize(total_needed);
+                        } catch (...) {
+                            HTTP_LOG_ERROR("[recv] [oom]", "failed to resize read buffer to {}", total_needed);
+                            break;
+                        }
                         parse_cursor.views_dirty = true;
                     }
                 }
@@ -902,8 +958,16 @@ protected:
                     (void)co_await flush_write_buffer(socket, write_buf, timeouts);
                     break;
                 }
-                const size_t next_size = std::min(max_read_buf_size, read_buf.size() * 2);
-                read_buf.resize(next_size);
+                const size_t doubled_size = read_buf.size() > std::numeric_limits<size_t>::max() / 2
+                    ? std::numeric_limits<size_t>::max()
+                    : read_buf.size() * 2;
+                const size_t next_size = std::min(max_read_buf_size, doubled_size);
+                try {
+                    read_buf.resize(next_size);
+                } catch (...) {
+                    HTTP_LOG_ERROR("[recv] [oom]", "failed to grow read buffer to {}", next_size);
+                    break;
+                }
                 if (parse_cursor.header_parsed) {
                     parse_cursor.views_dirty = true;
                 }

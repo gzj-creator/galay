@@ -82,7 +82,9 @@ WsFrame WsFrameBuilder::build() const
 
 WsFrame WsFrameBuilder::build_move()
 {
-    return std::move(m_frame);
+    WsFrame out = std::move(m_frame);
+    *this = WsFrameBuilder();
+    return out;
 }
 
 WsFrameBuilder WsFrameBuilder::clone() const

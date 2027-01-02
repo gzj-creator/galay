@@ -32,6 +32,7 @@
 #include <chrono>
 #include <cstdint>
 #include <coroutine>
+#include <exception>
 #include <expected>
 #include <functional>
 #include <memory>
@@ -580,83 +581,95 @@ auto AsyncEtcdClusterClient::with_client(Fn fn) -> galay::kernel::Task<
     using ValueType = details::AsyncEtcdOperationValue<Fn>;
     using ResultType = details::AsyncEtcdOperationResult<Fn>;
     using InvokeResult = std::remove_cvref_t<std::invoke_result_t<Fn&, AsyncEtcdClient&>>;
-    const size_t attempts = max_retry_attempts();
-    std::optional<EtcdRetryDecision> retry;
-    size_t endpoint_index = 0;
-    EtcdError last_error(EtcdErrorType::kConnection, "async cluster operation failed");
+    try {
+        const size_t attempts = max_retry_attempts();
+        std::optional<EtcdRetryDecision> retry;
+        size_t endpoint_index = 0;
+        EtcdError last_error(EtcdErrorType::kConnection, "async cluster operation failed");
 
-    if (has_unhealthy_endpoints()) {
-        (void)co_await probe_due_endpoints();
-    }
-
-    for (size_t attempt = 0; attempt < attempts; ++attempt) {
-        auto lease_result = acquire_for_attempt(retry, endpoint_index);
-        if (!lease_result.has_value()) {
-            co_return std::unexpected(lease_result.error());
+        if (has_unhealthy_endpoints()) {
+            (void)co_await probe_due_endpoints();
         }
 
-        auto lease = std::move(*lease_result);
-        if (!lease->connected()) {
-            auto connected = co_await lease->connect();
-            if (!connected.has_value()) {
-                last_error = connected.error();
-                const bool unhealthy = is_endpoint_unhealthy_error(last_error);
-                retry = record_attempt_failure(
-                    endpoint_index, last_error, unhealthy, attempt);
-                lease.release();
-                if (retry == EtcdRetryDecision::FailFast) {
-                    co_return std::unexpected(last_error);
-                }
-                const auto backoff = retry_backoff_for_attempt(attempt);
-                if (backoff.count() > 0) {
-                    co_await galay::kernel::sleep(backoff);
-                }
-                continue;
+        for (size_t attempt = 0; attempt < attempts; ++attempt) {
+            auto lease_result = acquire_for_attempt(retry, endpoint_index);
+            if (!lease_result.has_value()) {
+                co_return std::unexpected(lease_result.error());
             }
-        }
 
-        std::optional<ResultType> op_value_holder;
-        if constexpr (details::AsyncEtcdIsTask<InvokeResult>::value) {
-            auto operation_task_result = co_await std::invoke(fn, *lease);
-            if (!operation_task_result.has_value()) {
-                co_return std::unexpected(EtcdError(
-                    EtcdErrorType::kInternal,
-                    std::string(operation_task_result.error().message())));
+            auto lease = std::move(*lease_result);
+            if (!lease->connected()) {
+                auto connected = co_await lease->connect();
+                if (!connected.has_value()) {
+                    last_error = connected.error();
+                    const bool unhealthy = is_endpoint_unhealthy_error(last_error);
+                    retry = record_attempt_failure(
+                        endpoint_index, last_error, unhealthy, attempt);
+                    lease.release();
+                    if (retry == EtcdRetryDecision::FailFast) {
+                        co_return std::unexpected(last_error);
+                    }
+                    const auto backoff = retry_backoff_for_attempt(attempt);
+                    if (backoff.count() > 0) {
+                        co_await galay::kernel::sleep(backoff);
+                    }
+                    continue;
+                }
             }
-            op_value_holder.emplace(std::move(operation_task_result.value()));
-        } else {
-            op_value_holder.emplace(co_await std::invoke(fn, *lease));
-        }
 
-        auto& op_value = *op_value_holder;
-        if (op_value.has_value()) {
-            record_attempt_success(endpoint_index);
-            if constexpr (std::is_void_v<ValueType>) {
-                co_return std::expected<ValueType, EtcdError>{};
+            std::optional<ResultType> op_value_holder;
+            if constexpr (details::AsyncEtcdIsTask<InvokeResult>::value) {
+                auto operation_task_result = co_await std::invoke(fn, *lease);
+                if (!operation_task_result.has_value()) {
+                    co_return std::unexpected(EtcdError(
+                        EtcdErrorType::kInternal,
+                        std::string(operation_task_result.error().message())));
+                }
+                op_value_holder.emplace(std::move(operation_task_result.value()));
             } else {
-                co_return std::move(*op_value);
+                op_value_holder.emplace(co_await std::invoke(fn, *lease));
+            }
+
+            auto& op_value = *op_value_holder;
+            if (op_value.has_value()) {
+                record_attempt_success(endpoint_index);
+                if constexpr (std::is_void_v<ValueType>) {
+                    co_return std::expected<ValueType, EtcdError>{};
+                } else {
+                    co_return std::move(*op_value);
+                }
+            }
+
+            last_error = op_value.error();
+            const bool unhealthy = is_endpoint_unhealthy_error(last_error);
+            if (unhealthy) {
+                // 网络级故障时异步关闭损坏会话，确保后续尝试重建新连接。
+                [[maybe_unused]] auto close_res = co_await lease->close();
+            }
+            retry = record_attempt_failure(
+                endpoint_index, last_error, unhealthy, attempt);
+            lease.release();
+            if (retry == EtcdRetryDecision::FailFast) {
+                co_return std::unexpected(last_error);
+            }
+            const auto backoff = retry_backoff_for_attempt(attempt);
+            if (backoff.count() > 0) {
+                co_await galay::kernel::sleep(backoff);
             }
         }
 
-        last_error = op_value.error();
-        const bool unhealthy = is_endpoint_unhealthy_error(last_error);
-        if (unhealthy) {
-            // 网络级故障时异步关闭损坏会话，确保后续尝试重建新连接。
-            [[maybe_unused]] auto close_res = co_await lease->close();
+        co_return std::unexpected(last_error);
+    } catch (const std::exception& ex) {
+        EtcdError err(EtcdErrorType::kInternal);
+        try {
+            err = EtcdError(EtcdErrorType::kInternal, ex.what());
+        } catch (...) {
+            err = EtcdError(EtcdErrorType::kInternal);
         }
-        retry = record_attempt_failure(
-            endpoint_index, last_error, unhealthy, attempt);
-        lease.release();
-        if (retry == EtcdRetryDecision::FailFast) {
-            co_return std::unexpected(last_error);
-        }
-        const auto backoff = retry_backoff_for_attempt(attempt);
-        if (backoff.count() > 0) {
-            co_await galay::kernel::sleep(backoff);
-        }
+        co_return std::unexpected(std::move(err));
+    } catch (...) {
+        co_return std::unexpected(EtcdError(EtcdErrorType::kInternal));
     }
-
-    co_return std::unexpected(last_error);
 }
 
 inline AsyncEtcdClient AsyncEtcdClientBuilder::build() const

@@ -206,12 +206,63 @@ ApiResult<T> decode_scalar(std::string_view text) {
     }
 }
 
+inline ApiResult<void> validate_raw_text(std::string_view field_name,
+                                         std::string_view raw_text,
+                                         const json::FieldPolicy& policy) {
+    const std::string_view effective = (raw_text.empty() && policy.empty_object) ? std::string_view{"{}"} : raw_text;
+    auto parsed = json::parse_borrowed(effective, json::ParseOptions{});
+    if (!parsed) {
+        return std::unexpected(bad_request("default for field '" + std::string(field_name) + "': " + parsed.error()));
+    }
+    if (policy.reject_null && parsed->is_null()) {
+        return std::unexpected(bad_request("default for field '" + std::string(field_name) + "': null is not allowed"));
+    }
+    if (policy.object_only && !parsed->is_object()) {
+        return std::unexpected(bad_request("default for field '" + std::string(field_name) + "': expected JSON object"));
+    }
+    if (policy.array_only && !parsed->is_array()) {
+        return std::unexpected(bad_request("default for field '" + std::string(field_name) + "': expected JSON array"));
+    }
+    return {};
+}
+
+template<class Value>
+ApiResult<void> validate_raw_default(std::string_view field_name,
+                                     const Value& value,
+                                     const json::FieldPolicy& policy) {
+    using T = std::remove_cvref_t<Value>;
+    if constexpr (reflect::is_optional_v<T>) {
+        if (!value.has_value()) {
+            return {};
+        }
+        return validate_raw_default(field_name, *value, policy);
+    } else if constexpr (std::same_as<T, std::string>) {
+        return validate_raw_text(field_name, value, policy);
+    } else if constexpr (std::same_as<T, json::RawValue>) {
+        return validate_raw_text(field_name, value.text, policy);
+    } else if constexpr (requires(const T& v) { typename T::value_type; v.begin(); v.end(); }) {
+        for (const auto& element : value) {
+            if (auto checked = validate_raw_default(field_name, element, policy); !checked) {
+                return checked;
+            }
+        }
+        return {};
+    } else {
+        return {};
+    }
+}
+
 template<class Descriptor, class Value>
 ApiResult<void> validate_member(const Descriptor& descriptor, const Value& value, bool retained_default) {
     if (auto checked = reflect::validate_field(descriptor, value); !checked) {
         return std::unexpected(bad_request("field '" + std::string(descriptor.name) + "': " + checked.error()));
     }
     if (retained_default) {
+        if constexpr (requires { descriptor.wire_policy; }) {
+            if (descriptor.wire_policy.raw) {
+                return validate_raw_default(descriptor.name, value, descriptor.wire_policy);
+            }
+        }
         // 默认值仍可能含有嵌套枚举、非有限数值或无效 UTF-8，因此也必须验证 JSON 编码。
         const auto encoded = json::serialize(value);
         if (!encoded) {
@@ -311,90 +362,96 @@ template<class Input>
 template<auto Member>
 InputBinding<Input>& InputBinding<Input>::add(ParameterSource source, std::string name) {
     if (error_) return *this;
-    if (!binding_detail::is_valid_source(source)) {
-        error_ = binding_detail::invalid("unknown parameter source");
-    } else if (!binding_detail::valid_name(name)) {
-        error_ = binding_detail::invalid("parameter name must be nonempty UTF-8 without control characters");
-    } else if ((source == ParameterSource::header || source == ParameterSource::cookie) &&
-               !binding_detail::valid_http_token(name)) {
-        error_ = binding_detail::invalid("header and cookie parameter names must be valid HTTP tokens");
-    } else if constexpr (!reflect::StaticReflectable<Input> ||
-                         !std::is_member_object_pointer_v<decltype(Member)> ||
-                         !requires(Input& input) { input.*Member; }) {
-        error_ = binding_detail::invalid("parameter must refer to a static input DTO member");
-    } else {
-        bool found = false;
-        const auto descriptors = reflect::static_fields<Input>();
-        std::apply([&](const auto&... descriptor) {
-            ([&] {
-                if constexpr (requires { descriptor.pointer == Member; }) {
-                    if (descriptor.pointer != Member) return;
-                    if (found) {
-                        error_ = binding_detail::invalid("a DTO member is reflected more than once");
-                        return;
-                    }
-                    found = true;
-                    using Value = std::remove_cvref_t<decltype(descriptor.get(std::declval<Input&>()))>;
-                    if constexpr (!binding_detail::scalar<Value>() ||
-                                  !std::is_assignable_v<decltype(descriptor.get(std::declval<Input&>())), Value>) {
-                        error_ = binding_detail::invalid("path/query member must be an assignable scalar");
-                    } else {
-                        const std::string field_name(descriptor.name);
-                        for (const auto& previous : members_) {
-                            const bool same_source = previous.source == source &&
-                                (source == ParameterSource::header
-                                     ? binding_detail::ascii_equals_ignore_case(previous.name, name)
-                                     : previous.name == name);
-                            if (previous.field_name == field_name || same_source) {
-                                error_ = binding_detail::invalid("duplicate DTO member or parameter source");
-                                return;
-                            }
-                        }
-                        const bool optional_param =
-                            reflect::is_optional_v<Value> || binding_detail::has_optional_wire_policy(descriptor);
-                        if (source == ParameterSource::path && optional_param) {
-                            error_ = binding_detail::invalid("path parameters cannot be optional");
+    try {
+        if (!binding_detail::is_valid_source(source)) {
+            error_ = binding_detail::invalid("unknown parameter source");
+        } else if (!binding_detail::valid_name(name)) {
+            error_ = binding_detail::invalid("parameter name must be nonempty UTF-8 without control characters");
+        } else if ((source == ParameterSource::header || source == ParameterSource::cookie) &&
+                   !binding_detail::valid_http_token(name)) {
+            error_ = binding_detail::invalid("header and cookie parameter names must be valid HTTP tokens");
+        } else if constexpr (!reflect::StaticReflectable<Input> ||
+                             !std::is_member_object_pointer_v<decltype(Member)> ||
+                             !requires(Input& input) { input.*Member; }) {
+            error_ = binding_detail::invalid("parameter must refer to a static input DTO member");
+        } else {
+            bool found = false;
+            const auto descriptors = reflect::static_fields<Input>();
+            std::apply([&](const auto&... descriptor) {
+                ([&] {
+                    if constexpr (requires { descriptor.pointer == Member; }) {
+                        if (descriptor.pointer != Member) return;
+                        if (found) {
+                            error_ = binding_detail::invalid("a DTO member is reflected more than once");
                             return;
                         }
-                        if constexpr (requires { descriptor.wire_policy; }) {
-                            if (descriptor.wire_policy.raw || descriptor.wire_policy.presence_object ||
-                                descriptor.wire_policy.object_only || descriptor.wire_policy.array_only) {
-                                error_ = binding_detail::invalid("textual parameters cannot use JSON container/raw wire_policy");
+                        found = true;
+                        using Value = std::remove_cvref_t<decltype(descriptor.get(std::declval<Input&>()))>;
+                        if constexpr (!binding_detail::scalar<Value>() ||
+                                      !std::is_assignable_v<decltype(descriptor.get(std::declval<Input&>())), Value>) {
+                            error_ = binding_detail::invalid("path/query member must be an assignable scalar");
+                        } else {
+                            const std::string field_name(descriptor.name);
+                            for (const auto& previous : members_) {
+                                const bool same_source = previous.source == source &&
+                                    (source == ParameterSource::header
+                                         ? binding_detail::ascii_equals_ignore_case(previous.name, name)
+                                         : previous.name == name);
+                                if (previous.field_name == field_name || same_source) {
+                                    error_ = binding_detail::invalid("duplicate DTO member or parameter source");
+                                    return;
+                                }
+                            }
+                            const bool optional_param =
+                                reflect::is_optional_v<Value> || binding_detail::has_optional_wire_policy(descriptor);
+                            if (source == ParameterSource::path && optional_param) {
+                                error_ = binding_detail::invalid("path parameters cannot be optional");
                                 return;
                             }
-                        }
-                        members_.push_back(MemberBinding{
-                            source, name, field_name,
-                            [descriptor, source, name, field_name, optional_param]() -> ApiResult<Parameter> {
-                                auto schema = schema_for_field(descriptor, SchemaUse::input);
-                                if (!schema) return std::unexpected(std::move(schema.error()));
-                                // 文本参数没有 null token；optional 表示参数可以缺省，而不是可传 null。
-                                schema->nullable = false;
-                                return Parameter{source, name, field_name, schema->description,
-                                    source == ParameterSource::path || !optional_param, std::move(*schema)};
-                            },
-                            [descriptor, name, optional_param](
-                                Input& input, std::optional<std::string_view> text) -> ApiResult<void> {
-                                if (!text) {
-                                    if (optional_param) {
-                                        return binding_detail::validate_member(descriptor, descriptor.get(input), true);
+                            if constexpr (requires { descriptor.wire_policy; }) {
+                                if (descriptor.wire_policy.raw || descriptor.wire_policy.presence_object ||
+                                    descriptor.wire_policy.object_only || descriptor.wire_policy.array_only) {
+                                    error_ = binding_detail::invalid("textual parameters cannot use JSON container/raw wire_policy");
+                                    return;
+                                }
+                            }
+                            members_.push_back(MemberBinding{
+                                source, name, field_name,
+                                [descriptor, source, name, field_name, optional_param]() -> ApiResult<Parameter> {
+                                    auto schema = schema_for_field(descriptor, SchemaUse::input);
+                                    if (!schema) return std::unexpected(std::move(schema.error()));
+                                    // 文本参数没有 null token；optional 表示参数可以缺省，而不是可传 null。
+                                    schema->nullable = false;
+                                    return Parameter{source, name, field_name, schema->description,
+                                        source == ParameterSource::path || !optional_param, std::move(*schema)};
+                                },
+                                [descriptor, name, optional_param](
+                                    Input& input, std::optional<std::string_view> text) -> ApiResult<void> {
+                                    if (!text) {
+                                        if (optional_param) {
+                                            return binding_detail::validate_member(descriptor, descriptor.get(input), true);
+                                        }
+                                        return std::unexpected(binding_detail::bad_request("missing parameter '" + name + "'"));
                                     }
-                                    return std::unexpected(binding_detail::bad_request("missing parameter '" + name + "'"));
-                                }
-                                auto value = binding_detail::decode_scalar<Value>(*text);
-                                if (!value) {
-                                    value.error().message = "parameter '" + name + "': " + value.error().message;
-                                    return std::unexpected(std::move(value.error()));
-                                }
-                                if (auto checked = binding_detail::validate_member(descriptor, *value, false); !checked) return checked;
-                                descriptor.get(input) = std::move(*value);
-                                return {};
-                            }});
+                                    auto value = binding_detail::decode_scalar<Value>(*text);
+                                    if (!value) {
+                                        value.error().message = "parameter '" + name + "': " + value.error().message;
+                                        return std::unexpected(std::move(value.error()));
+                                    }
+                                    if (auto checked = binding_detail::validate_member(descriptor, *value, false); !checked) return checked;
+                                    descriptor.get(input) = std::move(*value);
+                                    return {};
+                                }});
+                        }
                     }
-                }
-            }(), ...);
-        }, descriptors);
-        if (!found) error_ = binding_detail::invalid("parameter member is absent from the static serde contract");
+                }(), ...);
+            }, descriptors);
+            if (!found) error_ = binding_detail::invalid("parameter member is absent from the static serde contract");
+        }
+    } catch (const std::exception& e) {
+        error_ = binding_detail::invalid(e.what());
+    } catch (...) {
+        error_ = binding_detail::invalid("unknown exception while adding parameter binding");
     }
     return *this;
 }
@@ -402,179 +459,198 @@ InputBinding<Input>& InputBinding<Input>::add(ParameterSource source, std::strin
 template<class Input>
 ApiResult<BindingPlan<Input>> InputBinding<Input>::prepare(http::HttpMethod method, std::string_view path) const {
     if (error_) return std::unexpected(*error_);
-    switch (method) {
-    case http::HttpMethod::GET: case http::HttpMethod::POST: case http::HttpMethod::HEAD:
-    case http::HttpMethod::PUT: case http::HttpMethod::DELETE: case http::HttpMethod::PATCH:
-    case http::HttpMethod::OPTIONS: case http::HttpMethod::TRACE: break;
-    default: return std::unexpected(binding_detail::invalid("unsupported HTTP method for input binding"));
-    }
-    const auto inspected = inspect_path(path);
-    if (!inspected) return std::unexpected(inspected.error());
-    if constexpr (!std::is_default_constructible_v<Input> ||
-                  (!std::same_as<Input, NoInput> && !reflect::StaticReflectable<Input>)) {
-        return std::unexpected(binding_detail::invalid("input must be a default-constructible static DTO or NoInput"));
-    } else {
-        BindingPlan<Input> plan;
-        std::vector<std::string> path_names;
-        for (const auto& member : members_) {
-            if (!binding_detail::is_valid_source(member.source)) {
-                return std::unexpected(binding_detail::invalid("unknown parameter source"));
-            }
-            auto parameter = member.describe();
-            if (!parameter) return std::unexpected(std::move(parameter.error()));
-            if (member.source == ParameterSource::path) path_names.push_back(member.name);
-            plan.parameters.push_back(std::move(*parameter));
+    try {
+        switch (method) {
+        case http::HttpMethod::GET: case http::HttpMethod::POST: case http::HttpMethod::HEAD:
+        case http::HttpMethod::PUT: case http::HttpMethod::DELETE: case http::HttpMethod::PATCH:
+        case http::HttpMethod::OPTIONS: case http::HttpMethod::TRACE: break;
+        default: return std::unexpected(binding_detail::invalid("unsupported HTTP method for input binding"));
         }
-        auto expected_names = inspected->parameters;
-        std::sort(expected_names.begin(), expected_names.end());
-        std::sort(path_names.begin(), path_names.end());
-        if (expected_names != path_names) return std::unexpected(binding_detail::invalid("path parameters must each have exactly one matching member source"));
-
-        if constexpr (reflect::StaticReflectable<Input>) {
-            const Input probe{};
-            if (auto checked = binding_detail::stable_descriptors(probe); !checked) {
-                return std::unexpected(std::move(checked.error()));
-            }
-            if (auto checked = binding_detail::unique_members<Input>(); !checked) {
-                return std::unexpected(std::move(checked.error()));
-            }
-            auto schema = schema_for<Input>(SchemaUse::input);
-            if (!schema) return std::unexpected(std::move(schema.error()));
+        const auto inspected = inspect_path(path);
+        if (!inspected) return std::unexpected(inspected.error());
+        if constexpr (!std::is_default_constructible_v<Input> ||
+                      (!std::same_as<Input, NoInput> && !reflect::StaticReflectable<Input>)) {
+            return std::unexpected(binding_detail::invalid("input must be a default-constructible static DTO or NoInput"));
+        } else {
+            BindingPlan<Input> plan;
+            std::vector<std::string> path_names;
             for (const auto& member : members_) {
-                if (schema->properties.erase(member.field_name) != 1) {
-                    return std::unexpected(binding_detail::invalid("bound member is missing from the input schema"));
+                if (!binding_detail::is_valid_source(member.source)) {
+                    return std::unexpected(binding_detail::invalid("unknown parameter source"));
                 }
-                const auto removed = std::erase(schema->required, member.field_name);
-                if (removed > 1) return std::unexpected(binding_detail::invalid("duplicate required member in the input schema"));
+                auto parameter = member.describe();
+                if (!parameter) return std::unexpected(std::move(parameter.error()));
+                if (member.source == ParameterSource::path) path_names.push_back(member.name);
+                plan.parameters.push_back(std::move(*parameter));
             }
-            if (!schema->properties.empty()) {
-                if (method == http::HttpMethod::GET || method == http::HttpMethod::HEAD) {
-                    return std::unexpected(binding_detail::invalid("GET/HEAD do not support remaining JSON body fields"));
-                }
-                plan.body_required = !schema->required.empty();
-                plan.body_schema = binding_detail::strict_body(std::move(*schema));
-            }
-        }
+            auto expected_names = inspected->parameters;
+            std::sort(expected_names.begin(), expected_names.end());
+            std::sort(path_names.begin(), path_names.end());
+            if (expected_names != path_names) return std::unexpected(binding_detail::invalid("path parameters must each have exactly one matching member source"));
 
-        auto runtime_members = members_;
-        for (auto& member : runtime_members) member.describe = {};
-        plan.decode = [members = std::move(runtime_members),
-                       has_body = plan.body_schema.has_value(),
-                       required = plan.body_required](http::HttpRequest& request) -> ApiResult<Input> {
-            Input input{};
             if constexpr (reflect::StaticReflectable<Input>) {
-                if (auto checked = binding_detail::stable_descriptors(input); !checked) {
+                const Input probe{};
+                if (auto checked = binding_detail::stable_descriptors(probe); !checked) {
                     return std::unexpected(std::move(checked.error()));
                 }
-            }
-            if (!has_body && !request.body_str().empty()) {
-                return std::unexpected(binding_detail::bad_request("this endpoint does not accept a request body"));
-            }
-            for (const auto& member : members) {
-                std::optional<std::string_view> text;
-                if (member.source == ParameterSource::path) {
-                    const auto& parameters = request.route_params();
-                    if (const auto* found = parameters.find(member.name); found != nullptr) {
-                        text = *found;
-                    }
-                } else if (member.source == ParameterSource::query) {
-                    const auto& parameters = request.header().args();
-                    if (const auto* found = parameters.find(member.name); found != nullptr) {
-                        text = *found;
-                    }
-                } else if (member.source == ParameterSource::header) {
-                    if (const auto* found = request.header().header_pairs().get_value_ptr(member.name);
-                        found != nullptr) {
-                        text = *found;
-                    }
-                } else if (member.source == ParameterSource::cookie) {
-                    if (const auto* cookie_hdr = request.header().header_pairs().get_value_ptr("Cookie");
-                        cookie_hdr != nullptr) {
-                        text = binding_detail::find_cookie_value(*cookie_hdr, member.name);
-                    }
-                } else return std::unexpected(binding_detail::invalid("unknown parameter source"));
-                if (auto decoded = member.decode(input, text); !decoded) return std::unexpected(std::move(decoded.error()));
-            }
-            if constexpr (reflect::StaticReflectable<Input>) {
-                if (has_body) {
-                    const bool absent = request.body_str().empty();
-                    if (absent && required) return std::unexpected(binding_detail::bad_request("required JSON body is missing"));
-                    if (!absent) {
-                        const auto* type = request.header().header_pairs().get_value_ptr("Content-Type");
-                        if (!type || !binding_detail::json_media_type(*type)) {
-                            return std::unexpected(ApiError{ApiErrorCode::kUnsupportedMediaType,
-                                "request body requires Content-Type application/json", 415});
-                        }
-                    }
-                    const json::ParseOptions options{.unknown_fields = json::UnknownFieldPolicy::reject};
-                    std::optional<json::Json> parsed_body;
-                    if (!absent) {
-                        auto body = json::parse_borrowed(std::string_view(request.body_str()), options);
-                        if (!body) return std::unexpected(binding_detail::bad_request(std::move(body.error())));
-                        parsed_body.emplace(std::move(*body));
-                    }
-                    const json::Json& body_ref = absent ? json::empty_object() : *parsed_body;
-                    // 复用 serde 的静态字段索引，先排除文本参数，再标记 JSON 中出现的字段。
-                    constexpr auto& names = json::detail::staticFieldNames<Input>;
-                    std::array<bool, names.size()> bound{};
-                    const auto slot_for = [&](std::string_view key) {
-                        return json::detail::staticFieldLookup<Input>.find(key, names);
-                    };
-                    for (const auto& member : members) {
-                        const auto slot = slot_for(member.field_name);
-                        if (slot == names.size()) {
-                            return std::unexpected(binding_detail::invalid("bound member is absent from the static serde contract"));
-                        }
-                        bound[slot] = true;
-                    }
-                    const auto unbound = [&](const auto& descriptor) {
-                        const auto slot = slot_for(descriptor.name);
-                        return slot < names.size() && !bound[slot];
-                    };
-                    constexpr auto fields = reflect::static_fields<Input>();
-                    if (members.empty()) {
-                        if (auto decoded = json::decode_fields_into(body_ref, input, json::detail::AllFields{}, options); !decoded) {
-                            return std::unexpected(binding_detail::bad_request(std::move(decoded.error())));
-                        }
-                    } else {
-                        // 文本参数已写入 input，serde 解码请求体前会重新读取实例描述符。
-                        if constexpr (schema_detail::HasInstanceReflectFields<Input>) {
-                            if (!schema_detail::same_fields(fields, reflect::fields(input))) {
-                                return std::unexpected(binding_detail::invalid(
-                                    "text parameters changed the input DTO's field descriptors"));
-                            }
-                        }
-                        if (auto decoded = json::decode_fields_into(body_ref, input, unbound, options); !decoded) {
-                            return std::unexpected(binding_detail::bad_request(std::move(decoded.error())));
-                        }
-                    }
-                    // 解码已拒绝重复键、未知字段和缺失的必填字段，只有部分请求体会保留默认值。
-                    if (body_ref.size() + members.size() < names.size()) {
-                        auto marked = body_ref.for_each_member([&](std::string_view key, const json::Json&) -> json::result<void> {
-                            const auto slot = slot_for(key);
-                            if (slot == names.size()) return std::unexpected("unknown JSON field '" + std::string(key) + "'");
-                            bound[slot] = true;
-                            return {};
-                        });
-                        if (!marked) return std::unexpected(binding_detail::bad_request(std::move(marked.error())));
-                        ApiResult<void> defaults;
-                        // 请求值可能改变实例描述符，校验默认值只使用注册时的静态契约。
-                        const auto validate_default = [&](const auto& descriptor) {
-                            if (defaults && unbound(descriptor)) {
-                                defaults = binding_detail::validate_member(descriptor, descriptor.get(input), true);
-                            }
-                        };
-                        std::apply([&](const auto&... field) { (validate_default(field), ...); }, fields);
-                        if (!defaults) return std::unexpected(std::move(defaults.error()));
-                    }
-                }
-                if (auto checked = binding_detail::stable_descriptors(input); !checked) {
+                if (auto checked = binding_detail::unique_members<Input>(); !checked) {
                     return std::unexpected(std::move(checked.error()));
                 }
+                auto schema = schema_for<Input>(SchemaUse::input);
+                if (!schema) return std::unexpected(std::move(schema.error()));
+                for (const auto& member : members_) {
+                    if (schema->properties.erase(member.field_name) != 1) {
+                        return std::unexpected(binding_detail::invalid("bound member is missing from the input schema"));
+                    }
+                    const auto removed = std::erase(schema->required, member.field_name);
+                    if (removed > 1) return std::unexpected(binding_detail::invalid("duplicate required member in the input schema"));
+                }
+                if (!schema->properties.empty()) {
+                    if (method == http::HttpMethod::GET || method == http::HttpMethod::HEAD) {
+                        return std::unexpected(binding_detail::invalid("GET/HEAD do not support remaining JSON body fields"));
+                    }
+                    plan.body_required = !schema->required.empty();
+                    plan.body_schema = binding_detail::strict_body(std::move(*schema));
+                }
             }
-            return input;
-        };
-        return plan;
+
+            auto runtime_members = members_;
+            for (auto& member : runtime_members) member.describe = {};
+            plan.decode = [members = std::move(runtime_members),
+                           has_body = plan.body_schema.has_value(),
+                           required = plan.body_required](http::HttpRequest& request) -> ApiResult<Input> {
+                try {
+                    ApiResult<Input> result(std::in_place);
+                    auto status = [&](Input& input) -> ApiResult<void> {
+                        if constexpr (reflect::StaticReflectable<Input>) {
+                            if (auto checked = binding_detail::stable_descriptors(input); !checked) {
+                                return std::unexpected(std::move(checked.error()));
+                            }
+                        }
+                        if (!has_body && !request.body_str().empty()) {
+                            return std::unexpected(binding_detail::bad_request("this endpoint does not accept a request body"));
+                        }
+                        for (const auto& member : members) {
+                            std::optional<std::string_view> text;
+                            if (member.source == ParameterSource::path) {
+                                const auto& parameters = request.route_params();
+                                if (const auto* found = parameters.find(member.name); found != nullptr) {
+                                    text = *found;
+                                }
+                            } else if (member.source == ParameterSource::query) {
+                                const auto& parameters = request.header().args();
+                                if (const auto* found = parameters.find(member.name); found != nullptr) {
+                                    text = *found;
+                                }
+                            } else if (member.source == ParameterSource::header) {
+                                if (const auto* found = request.header().header_pairs().get_value_ptr(member.name);
+                                    found != nullptr) {
+                                    text = *found;
+                                }
+                            } else if (member.source == ParameterSource::cookie) {
+                                if (const auto* cookie_hdr = request.header().header_pairs().get_value_ptr("Cookie");
+                                    cookie_hdr != nullptr) {
+                                    text = binding_detail::find_cookie_value(*cookie_hdr, member.name);
+                                }
+                            } else return std::unexpected(binding_detail::invalid("unknown parameter source"));
+                            if (auto decoded = member.decode(input, text); !decoded) return std::unexpected(std::move(decoded.error()));
+                        }
+                        if constexpr (reflect::StaticReflectable<Input>) {
+                            if (has_body) {
+                                const bool absent = request.body_str().empty();
+                                if (absent && required) return std::unexpected(binding_detail::bad_request("required JSON body is missing"));
+                                if (!absent) {
+                                    const auto* type = request.header().header_pairs().get_value_ptr("Content-Type");
+                                    if (!type || !binding_detail::json_media_type(*type)) {
+                                        return std::unexpected(ApiError{ApiErrorCode::kUnsupportedMediaType,
+                                            "request body requires Content-Type application/json", 415});
+                                    }
+                                }
+                                const json::ParseOptions options{.unknown_fields = json::UnknownFieldPolicy::reject};
+                                std::optional<json::Json> parsed_body;
+                                if (!absent) {
+                                    auto body = json::parse_borrowed(std::string_view(request.body_str()), options);
+                                    if (!body) return std::unexpected(binding_detail::bad_request(std::move(body.error())));
+                                    parsed_body.emplace(std::move(*body));
+                                }
+                                const json::Json& body_ref = absent ? json::empty_object() : *parsed_body;
+                                // 复用 serde 的静态字段索引，先排除文本参数，再标记 JSON 中出现的字段。
+                                constexpr auto& names = json::detail::staticFieldNames<Input>;
+                                std::array<bool, names.size()> bound{};
+                                const auto slot_for = [&](std::string_view key) {
+                                    return json::detail::staticFieldLookup<Input>.find(key, names);
+                                };
+                                for (const auto& member : members) {
+                                    const auto slot = slot_for(member.field_name);
+                                    if (slot == names.size()) {
+                                        return std::unexpected(binding_detail::invalid("bound member is absent from the static serde contract"));
+                                    }
+                                    bound[slot] = true;
+                                }
+                                const auto unbound = [&](const auto& descriptor) {
+                                    const auto slot = slot_for(descriptor.name);
+                                    return slot < names.size() && !bound[slot];
+                                };
+                                constexpr auto fields = reflect::static_fields<Input>();
+                                if (members.empty()) {
+                                    if (auto decoded = json::decode_fields_into(body_ref, input, json::detail::AllFields{}, options); !decoded) {
+                                        return std::unexpected(binding_detail::bad_request(std::move(decoded.error())));
+                                    }
+                                } else {
+                                    // 文本参数已写入 input，serde 解码请求体前会重新读取实例描述符。
+                                    if constexpr (schema_detail::HasInstanceReflectFields<Input>) {
+                                        if (!schema_detail::same_fields(fields, reflect::fields(input))) {
+                                            return std::unexpected(binding_detail::invalid(
+                                                "text parameters changed the input DTO's field descriptors"));
+                                        }
+                                    }
+                                    if (auto decoded = json::decode_fields_into(body_ref, input, unbound, options); !decoded) {
+                                        return std::unexpected(binding_detail::bad_request(std::move(decoded.error())));
+                                    }
+                                }
+                                // 解码已拒绝重复键、未知字段和缺失的必填字段，只有部分请求体会保留默认值。
+                                if (body_ref.size() + members.size() < names.size()) {
+                                    auto marked = body_ref.for_each_member([&](std::string_view key, const json::Json&) -> json::result<void> {
+                                        const auto slot = slot_for(key);
+                                        if (slot == names.size()) return std::unexpected("unknown JSON field '" + std::string(key) + "'");
+                                        bound[slot] = true;
+                                        return {};
+                                    });
+                                    if (!marked) return std::unexpected(binding_detail::bad_request(std::move(marked.error())));
+                                    ApiResult<void> defaults;
+                                    // 请求值可能改变实例描述符，校验默认值只使用注册时的静态契约。
+                                    const auto validate_default = [&](const auto& descriptor) {
+                                        if (defaults && unbound(descriptor)) {
+                                            defaults = binding_detail::validate_member(descriptor, descriptor.get(input), true);
+                                        }
+                                    };
+                                    std::apply([&](const auto&... field) { (validate_default(field), ...); }, fields);
+                                    if (!defaults) return std::unexpected(std::move(defaults.error()));
+                                }
+                            }
+                            if (auto checked = binding_detail::stable_descriptors(input); !checked) {
+                                return std::unexpected(std::move(checked.error()));
+                            }
+                        }
+                        return {};
+                    }(*result);
+                    if (!status) {
+                        result = std::unexpected(std::move(status.error()));
+                    }
+                    return result;
+                } catch (const std::exception& e) {
+                    return std::unexpected(ApiError{ApiErrorCode::kServerError, e.what(), 500});
+                } catch (...) {
+                    return std::unexpected(ApiError{ApiErrorCode::kServerError,
+                        "unknown exception while decoding request", 500});
+                }
+            };
+            return plan;
+        }
+    } catch (const std::exception& e) {
+        return std::unexpected(binding_detail::invalid(e.what()));
+    } catch (...) {
+        return std::unexpected(binding_detail::invalid("unknown exception while preparing input binding"));
     }
 }
 

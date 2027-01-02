@@ -16,6 +16,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <exception>
 #include <limits>
 #include <string>
 #include <unordered_set>
@@ -268,17 +269,39 @@ public:
             co_return false;
         }
 
-        if (shard.storage.max_entries() != target_shard_max) [[unlikely]] {
-            shard.storage.set_max_entries(target_shard_max);
+        bool allowed = false;
+        {
+            struct ShardLockGuard {
+                galay::kernel::AsyncMutex& mutex;
+                ~ShardLockGuard() noexcept { mutex.unlock(); }
+            } lock_guard{shard.mutex};
+
+            try {
+                if (shard.storage.max_entries() != target_shard_max) [[unlikely]] {
+                    shard.storage.set_max_entries(target_shard_max);
+                }
+                ConnInfo& conn_info = shard.storage.get_or_create_conn_info(host_key);
+                const auto now = std::chrono::steady_clock::now();
+                allowed = std::visit(
+                    [&](const auto& policy) {
+                        return apply_policy(conn_info, policy, now);
+                    },
+                    m_config.policy);
+            } catch (const std::exception& ex) {
+                HTTP_LOG_ERROR("[blacklist] [storage-fail]",
+                               "ip={} close={} error={}",
+                               host.ip(),
+                               m_config.close_blocked_socket,
+                               ex.what());
+                allowed = false;
+            } catch (...) {
+                HTTP_LOG_ERROR("[blacklist] [storage-fail]",
+                               "ip={} close={} error=unknown",
+                               host.ip(),
+                               m_config.close_blocked_socket);
+                allowed = false;
+            }
         }
-        ConnInfo& conn_info = shard.storage.get_or_create_conn_info(host_key);
-        const auto now = std::chrono::steady_clock::now();
-        const bool allowed = std::visit(
-            [&](const auto& policy) {
-                return apply_policy(conn_info, policy, now);
-            },
-            m_config.policy);
-        shard.mutex.unlock();
 
         if (!allowed && m_config.close_blocked_socket) {
             auto closed = co_await socket.close();

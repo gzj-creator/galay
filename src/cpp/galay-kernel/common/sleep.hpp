@@ -175,14 +175,22 @@ struct SleepAwaitable
             }
             waker = m_inline_timer.take_waker();
             m_use_inline = false;
+            try {
+                auto timer = SleepTimer::create(std::chrono::nanoseconds(m_delay_ns), std::move(waker));
+                return scheduler->add_timer(std::move(timer));
+            } catch (...) {
+                return false;
+            }
+        }
+        try {
             auto timer = SleepTimer::create(std::chrono::nanoseconds(m_delay_ns), std::move(waker));
-            return scheduler->add_timer(std::move(timer));
+            if (scheduler != nullptr) {
+                return scheduler->add_timer(std::move(timer));
+            }
+            return TimerScheduler::get_instance()->add_timer(std::move(timer));
+        } catch (...) {
+            return false;
         }
-        auto timer = SleepTimer::create(std::chrono::nanoseconds(m_delay_ns), std::move(waker));
-        if (scheduler != nullptr) {
-            return scheduler->add_timer(std::move(timer));
-        }
-        return TimerScheduler::get_instance()->add_timer(std::move(timer));
     }
 
     void await_resume() noexcept {

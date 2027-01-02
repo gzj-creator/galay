@@ -4,6 +4,7 @@
 #include <galay/cpp/galay-kernel/core/runtime.h>
 
 #include <arpa/inet.h>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -249,6 +250,114 @@ MockTaskCoro make_suspended_lease_coro(PostgresConnectionPool* pool)
     }
 }
 
+MockTaskCoro make_suspended_query_coro(AsyncPostgresClient* client)
+{
+    auto res = co_await client->query("SELECT 1");
+    (void)res;
+}
+
+MockTaskCoro make_suspended_prepare_coro(AsyncPostgresClient* client)
+{
+    auto res = co_await client->prepare("s1", "SELECT $1");
+    (void)res;
+}
+
+MockTaskCoro make_suspended_execute_coro(AsyncPostgresClient* client)
+{
+    std::array<std::optional<std::string_view>, 0> params{};
+    auto res = co_await client->execute("s1", params);
+    (void)res;
+}
+
+MockTaskCoro make_suspended_pipeline_coro(AsyncPostgresClient* client)
+{
+    std::array<std::string_view, 1> sqls{"SELECT 1"};
+    auto res = co_await client->pipeline(sqls);
+    (void)res;
+}
+
+galay::kernel::Task<bool> test_mid_flight_awaitable_cancel_poisons_pool_lease(
+    galay::kernel::IOScheduler* scheduler,
+    uint16_t port)
+{
+    PostgresConnectionPoolConfig cfg;
+    cfg.postgres_config = PostgresConfig::create("127.0.0.1", port, "postgres", "", "postgres");
+    cfg.min_connections = 0;
+    cfg.max_connections = 1;
+    PostgresConnectionPool pool(scheduler, cfg);
+
+    // 1) Dropping an unawaited command awaitable (outbound_ready == false) must keep the
+    //    leased connection clean and return it to the idle pool.
+    {
+        auto leased = co_await pool.lease();
+        if (!leased || !leased->has_value()) {
+            co_return false;
+        }
+        auto* client = (*leased)->get();
+        {
+            auto q = client->query("SELECT 1");
+            auto p = client->prepare("s0", "SELECT 1");
+            std::array<std::optional<std::string_view>, 0> params{};
+            auto e = client->execute("s0", params);
+            std::array<std::string_view, 1> sqls{"SELECT 1"};
+            auto pl = client->pipeline(sqls);
+            (void)q;
+            (void)p;
+            (void)e;
+            (void)pl;
+        }
+        if (client->is_closed()) {
+            co_return false;
+        }
+    }
+    if (pool.idle_count() != 1) {
+        co_return false;
+    }
+
+    // 2) Destroying each command awaitable mid-flight (outbound_ready == true, phase != Done)
+    //    must poison the connection so PostgresPoolLease retires it (idle_count() == 0)
+    //    and the next lease() establishes a fresh connection.
+    using CoroFactory = MockTaskCoro (*)(AsyncPostgresClient*);
+    const std::array<CoroFactory, 4> factories = {
+        &make_suspended_query_coro,
+        &make_suspended_prepare_coro,
+        &make_suspended_execute_coro,
+        &make_suspended_pipeline_coro,
+    };
+    for (CoroFactory factory : factories) {
+        auto leased = co_await pool.lease();
+        if (!leased || !leased->has_value()) {
+            co_return false;
+        }
+        auto* client = (*leased)->get();
+        {
+            auto current_ref = co_await CurrentTaskRefAwaitable{};
+            MockTaskCoro in_flight = factory(client);
+            in_flight.handle.promise().task_ref = std::move(current_ref);
+            in_flight.handle.resume();
+            if (in_flight.handle.done()) {
+                co_return false;
+            }
+            // Destroy in_flight while suspended mid-flight!
+        }
+        if (!client->is_closed()) {
+            co_return false;
+        }
+        leased->value().release();
+        if (pool.idle_count() != 0) {
+            co_return false;
+        }
+    }
+
+    // Next lease must cleanly reconnect a fresh healthy connection.
+    auto fresh = co_await pool.lease();
+    if (!fresh || !fresh->has_value() || (*fresh)->get()->is_closed()) {
+        co_return false;
+    }
+    auto cl = co_await (*fresh)->get()->close();
+    co_return cl.has_value() && (cl->has_value() || (*fresh)->get()->is_closed());
+}
+
 galay::kernel::Task<bool> test_pool_awaitable_cancellation_and_stopped_waiter_skip(
     galay::kernel::IOScheduler* scheduler0,
     galay::kernel::IOScheduler* scheduler1,
@@ -401,12 +510,92 @@ galay::kernel::Task<bool> test_pool_awaitable_cancellation_and_stopped_waiter_sk
               (final_close->has_value() || (*final_lease)->get()->is_closed());
 }
 
+
+galay::kernel::Task<void> off_owner_release_task(
+    PostgresPoolLease lease,
+    std::shared_ptr<galay::kernel::AsyncWaiter<void>> done)
+{
+    lease.release();
+    done->notify();
+    co_return;
+}
+
+galay::kernel::Task<bool> test_pool_release_boundaries(
+    galay::kernel::IOScheduler* scheduler0,
+    galay::kernel::IOScheduler* scheduler1,
+    uint16_t port)
+{
+    PostgresConnectionPoolConfig cfg;
+    cfg.postgres_config = PostgresConfig::create("127.0.0.1", port, "postgres", "", "postgres");
+    cfg.min_connections = 0;
+    cfg.max_connections = 2;
+
+    // 1) Null, closed/disconnected lease explicit release() and destructor ~PostgresPoolLease()
+    {
+        PostgresConnectionPool pool(scheduler0, cfg);
+        pool.release(nullptr);
+
+        auto leased1 = co_await pool.lease();
+        if (!leased1 || !leased1->has_value()) {
+            co_return false;
+        }
+        auto cl1 = co_await (*leased1)->get()->close();
+        if (!cl1 || (!cl1->has_value() && !(*leased1)->get()->is_closed())) {
+            co_return false;
+        }
+        leased1->value().release();
+        leased1->value().release(); // idempotent
+
+        {
+            auto leased2 = co_await pool.lease();
+            if (!leased2 || !leased2->has_value()) {
+                co_return false;
+            }
+            auto cl2 = co_await (*leased2)->get()->close();
+            if (!cl2 || (!cl2->has_value() && !(*leased2)->get()->is_closed())) {
+                co_return false;
+            }
+            // Destroy disconnected lease via ~PostgresPoolLease()
+        }
+
+        // 2) Off-owner scheduler release
+        auto leased3 = co_await pool.lease();
+        if (!leased3 || !leased3->has_value()) {
+            co_return false;
+        }
+        auto done = std::make_shared<galay::kernel::AsyncWaiter<void>>();
+        if (!galay::kernel::schedule_task(
+                scheduler1,
+                off_owner_release_task(std::move(leased3->value()), done))) {
+            co_return false;
+        }
+        auto waited = co_await done->wait().timeout(3s);
+        if (!waited.has_value()) {
+            co_return false;
+        }
+    }
+
+    // 3) Pool-outliving lease: destroy pool while lease is still held, then release cleanly
+    {
+        auto temp_pool = std::make_unique<PostgresConnectionPool>(scheduler0, cfg);
+        auto outliving = co_await temp_pool->lease();
+        if (!outliving || !outliving->has_value()) {
+            co_return false;
+        }
+        temp_pool.reset();
+        outliving->value().release();
+    }
+    co_return true;
+}
+
+
 } // namespace
 
 static_assert(!std::is_copy_constructible_v<PostgresPoolLease>);
 static_assert(!std::is_copy_assignable_v<PostgresPoolLease>);
 static_assert(std::is_nothrow_move_constructible_v<PostgresPoolLease>);
 static_assert(std::is_nothrow_move_assignable_v<PostgresPoolLease>);
+static_assert(noexcept(std::declval<PostgresPoolLease&>().release()));
 
 int main()
 {
@@ -461,9 +650,21 @@ int main()
     auto cancel_ok = runtime.block_on_io(
         test_pool_awaitable_cancellation_and_stopped_waiter_skip(
             scheduler0, scheduler1, mock_pg.port()));
-    runtime.stop();
     if (!cancel_ok || !*cancel_ok) {
+        runtime.stop();
         return 8;
+    }
+    auto poison_ok = runtime.block_on_io(
+        test_mid_flight_awaitable_cancel_poisons_pool_lease(
+            scheduler0, mock_pg.port()));
+    auto release_ok = runtime.block_on_io(
+        test_pool_release_boundaries(scheduler0, scheduler1, mock_pg.port()));
+    runtime.stop();
+    if (!poison_ok || !*poison_ok) {
+        return 9;
+    }
+    if (!release_ok || !*release_ok) {
+        return 10;
     }
     return 0;
 }

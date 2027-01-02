@@ -305,7 +305,10 @@ public:
      */
     std::vector<char> serialize(RpcMessageType type) const {
         const RpcPayloadView payload_view = this->payload_view();
-        size_t body_size = payload_view.size();
+        const size_t body_size = payload_view.size();
+        if (body_size > RPC_MAX_BODY_SIZE) {
+            return {};
+        }
         std::vector<char> buffer(RPC_HEADER_SIZE + body_size);
 
         RpcHeader header;
@@ -478,7 +481,13 @@ public:
     void method_name(std::string_view name) { m_method_name = name; }
 
     std::vector<char> serialize() const {
-        size_t body_size = 2 + m_service_name.size() + 2 + m_method_name.size();
+        if (m_service_name.size() > UINT16_MAX || m_method_name.size() > UINT16_MAX) {
+            return {};
+        }
+        const size_t body_size = 2 + m_service_name.size() + 2 + m_method_name.size();
+        if (body_size > RPC_MAX_BODY_SIZE) {
+            return {};
+        }
         std::vector<char> buffer(RPC_HEADER_SIZE + body_size);
 
         RpcHeader header;

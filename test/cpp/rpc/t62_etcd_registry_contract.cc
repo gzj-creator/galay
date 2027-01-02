@@ -1,6 +1,8 @@
 #include <galay/cpp/galay-rpc/discovery/etcd_service_registry.h>
+#include <galay/cpp/galay-kernel/async/async_waiter.h>
 
 #include <atomic>
+#include <functional>
 #include <cstdlib>
 #include <unistd.h>
 #include <iostream>
@@ -29,6 +31,94 @@ RpcEndpointInfo endpoint()
     info.weight = 100;
     info.status = RpcEndpointStatus::Serving;
     return info;
+}
+
+// RPC-010 mock registry whose watch_async suspends indefinitely when hang_watch is true.
+struct HangingWatchRegistry {
+    bool hang_watch = true;
+    std::atomic<int> watch_attempts{0};
+    galay::kernel::AsyncWaiter<std::expected<uint64_t, RpcError>> hang_waiter;
+
+    std::expected<std::vector<RpcEndpointInfo>, RpcError> discover(const std::string& service) const {
+        RpcEndpointInfo info = endpoint();
+        info.service = service;
+        return std::vector<RpcEndpointInfo>{info};
+    }
+
+    galay::kernel::Task<std::expected<std::vector<RpcEndpointInfo>, RpcError>>
+    discover_async(std::string service) const {
+        co_return discover(service);
+    }
+
+    std::expected<uint64_t, RpcError> watch(
+        const std::string&,
+        std::function<void(const RpcEndpointEvent&)>) {
+        return uint64_t{77};
+    }
+
+    galay::kernel::Task<std::expected<uint64_t, RpcError>>
+    watch_async(std::string, std::function<void(const RpcEndpointEvent&)>) {
+        watch_attempts.fetch_add(1, std::memory_order_relaxed);
+        if (hang_watch) {
+            auto waited = co_await hang_waiter.wait();
+            if (!waited.has_value()) {
+                co_return std::unexpected(RpcError(RpcErrorCode::kInternalError, "wait failed"));
+            }
+            co_return *waited;
+        }
+        co_return uint64_t{77};
+    }
+
+    void unwatch(const std::string&, uint64_t) noexcept {}
+};
+
+galay::kernel::Task<bool> run_rpc010_early_destroy_on_io(
+    RpcRegistryDiscovery<HangingWatchRegistry>* discovery,
+    HangingWatchRegistry* reg)
+{
+    auto pending = discovery->resolve_infos_async("HangSvc");
+    galay::kernel::TaskRef ref =
+        galay::kernel::detail::TaskAccess::detach_task(std::move(pending));
+    auto* sched = galay::kernel::detail::current_scheduler();
+    ref.state()->m_scheduler = sched;
+    ref.state()->m_handle.resume();
+    // Wait until discover_async completes and watch_async parks on hang_waiter
+    for (int i = 0; i < 50 && reg->watch_attempts.load(std::memory_order_acquire) == 0; ++i) {
+        galay::kernel::AsyncWaiter<void> pause_waiter;
+        (void)co_await pause_waiter.wait().timeout(std::chrono::milliseconds(5));
+    }
+    const bool parked = reg->watch_attempts.load(std::memory_order_acquire) == 1;
+    // Destroy resolve_infos_async frame early while suspended in watch_async
+    galay::kernel::detail::destroy_task_frame(ref.state());
+    co_return parked;
+}
+
+bool test_rpc010_watch_placeholder_raii_cleanup()
+{
+    HangingWatchRegistry reg;
+    RpcRegistryDiscovery<HangingWatchRegistry> discovery(reg);
+
+    galay::kernel::Runtime rt = galay::kernel::RuntimeBuilder()
+        .io_scheduler_count(1)
+        .parallel_scheduler_count(0)
+        .build();
+    if (!rt.start().has_value()) {
+        return false;
+    }
+
+    auto early_ok = rt.block_on_io(run_rpc010_early_destroy_on_io(&discovery, &reg));
+    if (!early_ok || !*early_ok) {
+        rt.stop();
+        return false;
+    }
+
+    // Now allow watch_async() to succeed; WatchPlaceholderGuard must have cleared the 0 placeholder
+    // so the second resolve_infos_async() installs the real watch!
+    reg.hang_watch = false;
+    auto res = rt.block_on_io(discovery.resolve_infos_async("HangSvc"));
+    rt.stop();
+    return res.has_value() && res->has_value() && !(*res)->empty() &&
+           reg.watch_attempts.load(std::memory_order_relaxed) == 2;
 }
 
 bool integration_enabled()
@@ -91,6 +181,11 @@ int main()
         return rc;
     }
     fake.unwatch("Echo", *watch);
+
+    if (auto rc = expect(test_rpc010_watch_placeholder_raii_cleanup(),
+                         "RPC-010 WatchPlaceholderGuard did not clean up 0 placeholder on early destroy")) {
+        return rc;
+    }
 
     const char* endpoint_env = std::getenv("GALAY_ETCD_ENDPOINT");
     if (endpoint_env == nullptr || endpoint_env[0] == '\0' || !integration_enabled()) {

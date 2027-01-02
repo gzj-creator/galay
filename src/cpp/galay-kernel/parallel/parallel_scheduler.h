@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <thread>
 #include <atomic>
+#include <mutex>
 #include <galay/thirdparty/concurrentqueue/moodycamel/concurrentqueue.h>
 
 namespace galay::kernel
@@ -285,13 +286,15 @@ private:
     }
 
 private:
+    std::mutex m_lifecycle_mutex;                                      ///< 控制面 start/stop 串行化互斥锁（热路径不触碰）
+    std::atomic<uint32_t> m_worker_start_gen{0};                       ///< worker 启动单调代数（避免 2 状态 wait 竞态）
     std::thread m_thread;                                              ///< 工作线程
     moodycamel::ConcurrentQueue<ParallelTask> m_queue;                 ///< 任务队列（无锁）
     moodycamel::ConcurrentQueue<ParallelWorkItem> m_workQueue;         ///< 同步计算工作队列（无锁）
     detail::TaskResumeQueue m_resumeQueue;                             ///< Waker 专用无分配恢复队列
     alignas(::galay::utils::kCacheLineSize) std::atomic<uint32_t> m_wake_seq{0};  ///< 统一 futex/ulock 唤醒代数
     std::atomic<bool> m_sleeping{false};                               ///< worker 是否正在睡眠等待
-    alignas(::galay::utils::kCacheLineSize) std::atomic<bool> m_running{false};   ///< 运行状态（worker 就绪后置为 true）
+    alignas(::galay::utils::kCacheLineSize) std::atomic<bool> m_running{false};   ///< 运行状态（start_impl 原子抢占后置为 true，失败或 stop 时回滚为 false）
     std::atomic<bool> m_worker_active{false};                          ///< worker 线程仍在执行（含停机排空阶段）
     alignas(::galay::utils::kCacheLineSize) std::atomic<std::size_t> m_submission_count{0}; ///< 正在进入普通队列的提交者数量
 };

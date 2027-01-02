@@ -463,7 +463,11 @@ public:
     // 8 字节不透明数据
     const uint8_t* opaque_data() const { return m_opaque_data; }
     void set_opaque_data(const uint8_t* data) {
-        std::memcpy(m_opaque_data, data, 8);
+        if (data == nullptr) {
+            std::memset(m_opaque_data, 0, sizeof(m_opaque_data));
+            return;
+        }
+        std::memcpy(m_opaque_data, data, sizeof(m_opaque_data));
     }
 
     std::string serialize() const override;

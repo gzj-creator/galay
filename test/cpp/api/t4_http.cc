@@ -14,6 +14,7 @@
 #include <limits>
 #include <memory>
 #include <netinet/in.h>
+#include <stdexcept>
 #include <string>
 #include <sys/socket.h>
 #include <thread>
@@ -43,6 +44,53 @@ struct Lifetime {
     std::atomic<int> completed{0};
     std::string label = "kept-alive";
 };
+
+struct ThrowDecodeInput {
+    static inline std::atomic<bool> throw_now{false};
+    int value = 1;
+    ThrowDecodeInput() {
+        if (throw_now.load(std::memory_order_relaxed)) {
+            throw std::runtime_error("decode input boom");
+        }
+    }
+};
+constexpr auto reflect_fields(std::type_identity<ThrowDecodeInput>) {
+    return std::make_tuple(reflect::make_field("value", &ThrowDecodeInput::value));
+}
+inline auto reflect_fields(const ThrowDecodeInput&) {
+    return std::make_tuple(reflect::make_field("value", &ThrowDecodeInput::value));
+}
+
+struct ThrowMoveInput {
+    static inline std::atomic<bool> throw_on_move{false};
+    int value = 1;
+    ThrowMoveInput() = default;
+    ThrowMoveInput(const ThrowMoveInput&) = default;
+    ThrowMoveInput& operator=(const ThrowMoveInput&) = default;
+    ThrowMoveInput(ThrowMoveInput&& other) : value(other.value) {
+        if (throw_on_move.load(std::memory_order_relaxed)) {
+            throw std::runtime_error("move input boom");
+        }
+    }
+    ThrowMoveInput& operator=(ThrowMoveInput&&) = default;
+};
+#define THROW_MOVE_FIELDS(X) X(value)
+REFLECT_FIELDS(ThrowMoveInput, THROW_MOVE_FIELDS)
+#undef THROW_MOVE_FIELDS
+
+struct ThrowContractOutput {
+    static inline std::atomic<bool> throw_now{false};
+    int value = 7;
+};
+constexpr auto reflect_fields(std::type_identity<ThrowContractOutput>) {
+    return std::make_tuple(reflect::make_field("value", &ThrowContractOutput::value));
+}
+inline auto reflect_fields(const ThrowContractOutput&) {
+    if (ThrowContractOutput::throw_now.load(std::memory_order_relaxed)) {
+        throw std::runtime_error("output contract boom");
+    }
+    return std::make_tuple(reflect::make_field("value", &ThrowContractOutput::value));
+}
 
 } // namespace fixture
 
@@ -208,6 +256,42 @@ Task<ApiResult<fixture::Output>> post(ApiContext&, fixture::PostInput input) {
 Task<ApiResult<NoContent>> no_content(ApiContext&, NoInput) {
     co_return NoContent{};
 }
+Task<ApiResult<fixture::Output>> async_user(std::shared_ptr<fixture::Lifetime> lifetime,
+                                            ApiContext& context,
+                                            fixture::GetInput input) {
+    lifetime->calls.fetch_add(1);
+    co_yield true;
+    co_yield true;
+    require(context.request.body_str().empty(), "request survives async handler");
+    require(lifetime->label == "kept-alive" && input.id > 0, "closure/input survive async handler");
+    lifetime->completed.fetch_add(1);
+    co_return fixture::Output{input.id, lifetime->label, input.verbose.value_or(false)};
+}
+Task<ApiResult<fixture::Output>> business_error(ApiContext&, NoInput) {
+    co_return std::unexpected(ApiError{ApiErrorCode::kBusinessError, "missing \"user\"\n", 404});
+}
+Task<ApiResult<fixture::Output>> undeclared_error(ApiContext&, NoInput) {
+    co_return std::unexpected(ApiError{ApiErrorCode::kBusinessError, "undeclared", 409});
+}
+Task<ApiResult<std::string_view>> borrowed_request(ApiContext& context, fixture::PostInput) {
+    co_yield true;
+    co_return std::string_view(context.request.body_str());
+}
+Task<ApiResult<fixture::Number>> encoding_error(ApiContext&, NoInput) {
+    co_return fixture::Number{std::numeric_limits<double>::infinity()};
+}
+Task<ApiResult<fixture::Output>> empty_output(ApiContext&, NoInput) {
+    co_return fixture::Output{};
+}
+Task<ApiResult<NoContent>> accept_decode_throw(ApiContext&, fixture::ThrowDecodeInput) {
+    co_return NoContent{};
+}
+Task<ApiResult<NoContent>> accept_move_throw(ApiContext&, fixture::ThrowMoveInput) {
+    co_return NoContent{};
+}
+Task<ApiResult<fixture::ThrowContractOutput>> produce_contract_throw(ApiContext&, NoInput) {
+    co_return fixture::ThrowContractOutput{7};
+}
 
 router_detail::PreparedRoutes prepared(std::shared_ptr<fixture::Lifetime> lifetime) {
     fixture::ContractRoutes builder(ApiInfo{.title = "P2 loopback", .version = "1.0.0"});
@@ -220,17 +304,11 @@ router_detail::PreparedRoutes prepared(std::shared_ptr<fixture::Lifetime> lifeti
     require(builder.add_api<HttpMethod::POST, fixture::PostInput, fixture::Output>(
         "/users/:id", post, Operation{.id = "postUser", .success_status = 201}, post_binding).has_value(), "register POST");
 
-    // The passed coroutine lambda is temporary. Its closure must stay alive through suspension.
+    // The passed capturing lambda is temporary and non-coroutine; state is passed by value into async_user's coroutine frame.
     require(builder.add_api<HttpMethod::GET, fixture::GetInput, fixture::Output>(
-        "/async/:id", [lifetime](ApiContext& context, fixture::GetInput input) -> Task<ApiResult<fixture::Output>> {
-            lifetime->calls.fetch_add(1);
-            co_yield true;
-            co_yield true;
-            require(context.request.body_str().empty(), "request survives async handler");
-            require(lifetime->label == "kept-alive" && input.id > 0, "closure/input survive async handler");
-            lifetime->completed.fetch_add(1);
-            co_return fixture::Output{input.id, lifetime->label, input.verbose.value_or(false)};
-        }, Operation{.id = "asyncUser"}, get_binding).has_value(), "temporary coroutine lambda");
+        "/async/:id", [lifetime](ApiContext& context, fixture::GetInput input) {
+            return async_user(lifetime, context, std::move(input));
+        }, Operation{.id = "asyncUser"}, get_binding).has_value(), "temporary capturing handler lambda");
 
     require(builder.add_api<HttpMethod::GET, NoInput, NoContent>(
         "/empty", no_content, Operation{.id = "empty"}).has_value(), "NoContent 200");
@@ -241,13 +319,9 @@ router_detail::PreparedRoutes prepared(std::shared_ptr<fixture::Lifetime> lifeti
     require(builder.add_api<HttpMethod::HEAD, fixture::GetInput, fixture::Output>(
         "/head/:id", get, Operation{.id = "headUser"}, get_binding).has_value(), "HEAD typed output");
     require(builder.add_api<HttpMethod::GET, NoInput, fixture::Output>(
-        "/business", [](ApiContext&, NoInput) -> Task<ApiResult<fixture::Output>> {
-            co_return std::unexpected(ApiError{ApiErrorCode::kBusinessError, "missing \"user\"\n", 404});
-        }, Operation{.id = "business", .errors = {{404, "Not found"}}}).has_value(), "business error");
+        "/business", business_error, Operation{.id = "business", .errors = {{404, "Not found"}}}).has_value(), "business error");
     require(builder.add_api<HttpMethod::GET, NoInput, fixture::Output>(
-        "/undeclared", [](ApiContext&, NoInput) -> Task<ApiResult<fixture::Output>> {
-            co_return std::unexpected(ApiError{ApiErrorCode::kBusinessError, "undeclared", 409});
-        }, Operation{.id = "undeclared"}).has_value(), "undeclared business error");
+        "/undeclared", undeclared_error, Operation{.id = "undeclared"}).has_value(), "undeclared business error");
     require(builder.add_api<HttpMethod::GET, NoInput, fixture::Output>(
         "/task-error", [](ApiContext&, NoInput) -> Task<ApiResult<fixture::Output>> { return {}; },
         Operation{.id = "taskError"}).has_value(), "empty Task scheduling failure");
@@ -262,14 +336,20 @@ router_detail::PreparedRoutes prepared(std::shared_ptr<fixture::Lifetime> lifeti
             return task;
         }, Operation{.id = "scheduleError"}, get_binding).has_value(), "typed scheduling error boundary");
     require(builder.add_api<HttpMethod::POST, fixture::PostInput, std::string_view>(
-        "/borrowed/:id", [](ApiContext& context, fixture::PostInput) -> Task<ApiResult<std::string_view>> {
-            co_yield true;
-            co_return std::string_view(context.request.body_str());
-        }, Operation{.id = "borrowedRequest"}, post_binding).has_value(), "request body borrow through suspension");
+        "/borrowed/:id", borrowed_request, Operation{.id = "borrowedRequest"}, post_binding).has_value(),
+        "request body borrow through suspension");
     require(builder.add_api<HttpMethod::GET, NoInput, fixture::Number>(
-        "/encoding-error", [](ApiContext&, NoInput) -> Task<ApiResult<fixture::Number>> {
-            co_return fixture::Number{std::numeric_limits<double>::infinity()};
-        }, Operation{.id = "encodingError"}).has_value(), "encoding error");
+        "/encoding-error", encoding_error, Operation{.id = "encodingError"}).has_value(), "encoding error");
+    require(builder.add_api<HttpMethod::GET, NoInput, fixture::Output>(
+        "/sync-throw", [](ApiContext&, NoInput) -> Task<ApiResult<fixture::Output>> {
+            throw std::runtime_error("sync handler boom");
+        }, Operation{.id = "syncThrow"}).has_value(), "sync throwing wrapper handler");
+    require(builder.add_api<HttpMethod::POST, fixture::ThrowDecodeInput, NoContent>(
+        "/decode-throw", accept_decode_throw, Operation{.id = "decodeThrow"}).has_value(), "decode throwing route");
+    require(builder.add_api<HttpMethod::POST, fixture::ThrowMoveInput, NoContent>(
+        "/move-throw", accept_move_throw, Operation{.id = "moveThrow"}).has_value(), "move throwing route");
+    require(builder.add_api<HttpMethod::GET, NoInput, fixture::ThrowContractOutput>(
+        "/output-throw", produce_contract_throw, Operation{.id = "outputThrow"}).has_value(), "output contract throwing route");
 
     auto result = builder.prepare();
     require(result.has_value(), "build API");
@@ -284,10 +364,10 @@ router_detail::PreparedRoutes prepared(std::shared_ptr<fixture::Lifetime> lifeti
 void test_registration_errors() {
     fixture::ContractRoutes builder;
     const auto typed_204 = builder.add_api<HttpMethod::GET, NoInput, fixture::Output>(
-        "/typed-204", [](ApiContext&, NoInput) -> Task<ApiResult<fixture::Output>> { co_return fixture::Output{}; },
+        "/typed-204", empty_output,
         Operation{.id = "typed204", .success_status = 204});
     const auto typed_205 = builder.add_api<HttpMethod::GET, NoInput, fixture::Output>(
-        "/typed-205", [](ApiContext&, NoInput) -> Task<ApiResult<fixture::Output>> { co_return fixture::Output{}; },
+        "/typed-205", empty_output,
         Operation{.id = "typed205", .success_status = 205});
     require(!typed_204 && !typed_205, "typed outputs on 204/205 rejected instead of discarded");
     require(builder.add_api<HttpMethod::GET, NoInput, NoContent>(
@@ -298,6 +378,12 @@ void test_registration_errors() {
     const auto duplicate_id = builder.add_api<HttpMethod::GET, NoInput, NoContent>(
         "/other", no_content, Operation{.id = "first"});
     require(!duplicate_id && duplicate_id.error().code == ApiErrorCode::kDuplicateOperation, "duplicate operation rejected");
+    fixture::ThrowDecodeInput::throw_now.store(true, std::memory_order_relaxed);
+    const auto throwing_add = builder.add_api<HttpMethod::POST, fixture::ThrowDecodeInput, NoContent>(
+        "/throwing-add", accept_decode_throw, Operation{.id = "throwingAdd"});
+    fixture::ThrowDecodeInput::throw_now.store(false, std::memory_order_relaxed);
+    require(!throwing_add && throwing_add.error().code == ApiErrorCode::kInvalidBinding &&
+            throwing_add.error().status == 500, "DOC-002 add_api catches throwing DTO without escaping exception");
     const auto built = builder.prepare();
     require(built && built->endpoints.size() == 1, "failed adds do not leave partial routes");
 }
@@ -357,6 +443,16 @@ void test_loopback() {
     require(borrowed.status == 200 && echoed && *echoed == R"({"display-title":"Ada"})",
             "ApiContext request remains valid through handler completion and response encoding");
     expect_error(call(port, "GET", "/encoding-error"), 500, "encoding_error");
+    expect_error(call(port, "GET", "/sync-throw"), 500, "task_error");
+    fixture::ThrowDecodeInput::throw_now.store(true, std::memory_order_relaxed);
+    expect_error(call(port, "POST", "/decode-throw", R"({"value":1})", "application/json"), 500, "server_error");
+    fixture::ThrowDecodeInput::throw_now.store(false, std::memory_order_relaxed);
+    fixture::ThrowMoveInput::throw_on_move.store(true, std::memory_order_relaxed);
+    expect_error(call(port, "POST", "/move-throw", R"({"value":1})", "application/json"), 500, "task_error");
+    fixture::ThrowMoveInput::throw_on_move.store(false, std::memory_order_relaxed);
+    fixture::ThrowContractOutput::throw_now.store(true, std::memory_order_relaxed);
+    expect_error(call(port, "GET", "/output-throw"), 500, "encoding_error");
+    fixture::ThrowContractOutput::throw_now.store(false, std::memory_order_relaxed);
     for (const auto& [method, path, status] : std::vector<std::tuple<std::string, std::string, int>>{
             {"GET", "/empty", 200}, {"GET", "/no-content", 204}, {"POST", "/reset-content", 205}}) {
         const auto empty = call(port, method, path);

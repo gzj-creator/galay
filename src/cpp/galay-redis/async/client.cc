@@ -79,15 +79,22 @@ namespace galay::redis
                 run_cold_dns_lookup_task(std::move(host), port, std::move(live_token), op));
         }
 
-        RedisError map_io_error_to_redis_error(const IOError& io_error, RedisErrorType fallback)
+        RedisError map_io_error_to_redis_error(const IOError& io_error, RedisErrorType fallback) noexcept
         {
+            RedisErrorType target_type = fallback;
             if (IOError::contains(io_error.code(), galay::kernel::kTimeout)) {
-                return RedisError(RedisErrorType::kTimeout, io_error.message());
+                target_type = RedisErrorType::kTimeout;
+            } else if (IOError::contains(io_error.code(), galay::kernel::kDisconnectError) ||
+                       IOError::contains(io_error.code(), galay::kernel::kClosed)) {
+                target_type = RedisErrorType::kConnectionClosed;
+            } else if (IOError::contains(io_error.code(), galay::kernel::kOutOfMemory)) {
+                target_type = RedisErrorType::kInternal;
             }
-            if (IOError::contains(io_error.code(), galay::kernel::kDisconnectError)) {
-                return RedisError(RedisErrorType::kConnectionClosed, io_error.message());
+            try {
+                return RedisError(target_type, io_error.message());
+            } catch (...) {
+                return RedisError(target_type);
             }
-            return RedisError(fallback, io_error.message());
         }
 
         template<typename SocketT>
@@ -186,160 +193,186 @@ namespace galay::redis
                 return out;
             }
 
-            size_t pos = 0;
-            size_t computed_replies = 0;
-            size_t commands_parsed = 0;
-            size_t projected_channels = tracker.subscribed_channels.size();
-            size_t projected_patterns = tracker.subscribed_patterns.size();
-            size_t projected_shards = tracker.subscribed_shard_channels.size();
+            try {
+                enum class PubSubOp : uint8_t {
+                    None,
+                    Subscribe,
+                    Unsubscribe,
+                    PSubscribe,
+                    PUnsubscribe,
+                    SSubscribe,
+                    SUnsubscribe
+                };
 
-            while (pos < encoded.size()) {
-                if (encoded[pos] != '*') {
-                    out.expected_replies = fallback_expected_replies;
-                    return out;
-                }
-                ++pos;
-                size_t argc = 0;
-                if (!parse_resp_unsigned_crlf(encoded, pos, argc) || argc == 0) {
-                    out.expected_replies = fallback_expected_replies;
-                    return out;
-                }
+                size_t pos = 0;
+                size_t computed_replies = 0;
+                size_t commands_parsed = 0;
+                std::optional<std::unordered_set<std::string_view>> projected_channels;
+                std::optional<std::unordered_set<std::string_view>> projected_patterns;
+                std::optional<std::unordered_set<std::string_view>> projected_shards;
 
-                std::string_view cmd_name;
-                for (size_t i = 0; i < argc; ++i) {
-                    if (pos >= encoded.size() || encoded[pos] != '$') {
+                const auto ensure_projected = [](
+                    std::optional<std::unordered_set<std::string_view>>& projected,
+                    const std::unordered_set<std::string>& source) -> std::unordered_set<std::string_view>& {
+                    if (!projected.has_value()) {
+                        auto& set = projected.emplace();
+                        set.reserve(source.size());
+                        for (const auto& item : source) {
+                            set.emplace(item);
+                        }
+                    }
+                    return *projected;
+                };
+
+                while (pos < encoded.size()) {
+                    if (encoded[pos] != '*') {
                         out.expected_replies = fallback_expected_replies;
                         return out;
                     }
                     ++pos;
-                    size_t bulk_len = 0;
-                    if (!parse_resp_unsigned_crlf(encoded, pos, bulk_len)) {
+                    size_t argc = 0;
+                    if (!parse_resp_unsigned_crlf(encoded, pos, argc) || argc == 0) {
                         out.expected_replies = fallback_expected_replies;
                         return out;
                     }
-                    if (encoded.size() - pos < bulk_len + 2 ||
-                        encoded[pos + bulk_len] != '\r' ||
-                        encoded[pos + bulk_len + 1] != '\n') {
-                        out.expected_replies = fallback_expected_replies;
-                        return out;
+
+                    std::string_view cmd_name;
+                    PubSubOp pubsub_op = PubSubOp::None;
+                    std::unordered_set<std::string_view>* active_set = nullptr;
+
+                    for (size_t i = 0; i < argc; ++i) {
+                        if (pos >= encoded.size() || encoded[pos] != '$') {
+                            out.expected_replies = fallback_expected_replies;
+                            return out;
+                        }
+                        ++pos;
+                        size_t bulk_len = 0;
+                        if (!parse_resp_unsigned_crlf(encoded, pos, bulk_len)) {
+                            out.expected_replies = fallback_expected_replies;
+                            return out;
+                        }
+                        if (encoded.size() - pos < 2 ||
+                            bulk_len > encoded.size() - pos - 2 ||
+                            encoded[pos + bulk_len] != '\r' ||
+                            encoded[pos + bulk_len + 1] != '\n') {
+                            out.expected_replies = fallback_expected_replies;
+                            return out;
+                        }
+                        const std::string_view arg_view = encoded.substr(pos, bulk_len);
+                        pos += bulk_len + 2;
+
+                        if (i == 0) {
+                            cmd_name = arg_view;
+                            switch (cmd_name.size()) {
+                            case 9:
+                                if (ascii_iequals_cmd(cmd_name, "SUBSCRIBE")) {
+                                    pubsub_op = PubSubOp::Subscribe;
+                                    active_set = &ensure_projected(
+                                        projected_channels, tracker.subscribed_channels);
+                                }
+                                break;
+                            case 10:
+                                if (ascii_iequals_cmd(cmd_name, "PSUBSCRIBE")) {
+                                    pubsub_op = PubSubOp::PSubscribe;
+                                    active_set = &ensure_projected(
+                                        projected_patterns, tracker.subscribed_patterns);
+                                } else if (ascii_iequals_cmd(cmd_name, "SSUBSCRIBE")) {
+                                    pubsub_op = PubSubOp::SSubscribe;
+                                    active_set = &ensure_projected(
+                                        projected_shards, tracker.subscribed_shard_channels);
+                                }
+                                break;
+                            case 11:
+                                if (ascii_iequals_cmd(cmd_name, "UNSUBSCRIBE")) {
+                                    pubsub_op = PubSubOp::Unsubscribe;
+                                    active_set = &ensure_projected(
+                                        projected_channels, tracker.subscribed_channels);
+                                }
+                                break;
+                            case 12:
+                                if (ascii_iequals_cmd(cmd_name, "PUNSUBSCRIBE")) {
+                                    pubsub_op = PubSubOp::PUnsubscribe;
+                                    active_set = &ensure_projected(
+                                        projected_patterns, tracker.subscribed_patterns);
+                                } else if (ascii_iequals_cmd(cmd_name, "SUNSUBSCRIBE")) {
+                                    pubsub_op = PubSubOp::SUnsubscribe;
+                                    active_set = &ensure_projected(
+                                        projected_shards, tracker.subscribed_shard_channels);
+                                }
+                                break;
+                            default:
+                                break;
+                            }
+                        } else if (active_set != nullptr) {
+                            if (pubsub_op == PubSubOp::Subscribe ||
+                                pubsub_op == PubSubOp::PSubscribe ||
+                                pubsub_op == PubSubOp::SSubscribe) {
+                                active_set->insert(arg_view);
+                            } else {
+                                active_set->erase(arg_view);
+                            }
+                        }
                     }
-                    if (i == 0) {
-                        cmd_name = encoded.substr(pos, bulk_len);
+
+                    ++commands_parsed;
+                    if (pubsub_op != PubSubOp::None) {
+                        out.has_pubsub_command = true;
+                        if (pubsub_op == PubSubOp::Subscribe ||
+                            pubsub_op == PubSubOp::PSubscribe ||
+                            pubsub_op == PubSubOp::SSubscribe) {
+                            computed_replies += (argc > 1 ? (argc - 1) : 1);
+                        } else if (argc == 1) {
+                            computed_replies += std::max<size_t>(1, active_set->size());
+                            active_set->clear();
+                        } else {
+                            computed_replies += (argc - 1);
+                        }
+                        continue;
                     }
-                    pos += bulk_len + 2;
+
+                    computed_replies += 1;
+                    switch (cmd_name.size()) {
+                    case 4:
+                        if (ascii_iequals_cmd(cmd_name, "EXEC")) {
+                            out.clears_transaction = true;
+                            out.sets_transaction = false;
+                            out.clears_watch = true;
+                            out.sets_watch = false;
+                        }
+                        break;
+                    case 5:
+                        if (ascii_iequals_cmd(cmd_name, "MULTI")) {
+                            out.sets_transaction = true;
+                            out.clears_transaction = false;
+                        } else if (ascii_iequals_cmd(cmd_name, "WATCH")) {
+                            out.sets_watch = true;
+                            out.clears_watch = false;
+                        }
+                        break;
+                    case 7:
+                        if (ascii_iequals_cmd(cmd_name, "DISCARD")) {
+                            out.clears_transaction = true;
+                            out.sets_transaction = false;
+                            out.clears_watch = true;
+                            out.sets_watch = false;
+                        } else if (ascii_iequals_cmd(cmd_name, "UNWATCH")) {
+                            out.clears_watch = true;
+                            out.sets_watch = false;
+                        }
+                        break;
+                    default:
+                        break;
+                    }
                 }
 
-                ++commands_parsed;
-                switch (cmd_name.size()) {
-                case 4:
-                    computed_replies += 1;
-                    if (ascii_iequals_cmd(cmd_name, "EXEC")) {
-                        out.clears_transaction = true;
-                        out.sets_transaction = false;
-                        out.clears_watch = true;
-                        out.sets_watch = false;
-                    }
-                    break;
-                case 5:
-                    computed_replies += 1;
-                    if (ascii_iequals_cmd(cmd_name, "MULTI")) {
-                        out.sets_transaction = true;
-                        out.clears_transaction = false;
-                    } else if (ascii_iequals_cmd(cmd_name, "WATCH")) {
-                        out.sets_watch = true;
-                        out.clears_watch = false;
-                    }
-                    break;
-                case 7:
-                    computed_replies += 1;
-                    if (ascii_iequals_cmd(cmd_name, "DISCARD")) {
-                        out.clears_transaction = true;
-                        out.sets_transaction = false;
-                        out.clears_watch = true;
-                        out.sets_watch = false;
-                    } else if (ascii_iequals_cmd(cmd_name, "UNWATCH")) {
-                        out.clears_watch = true;
-                        out.sets_watch = false;
-                    }
-                    break;
-                case 9:
-                    if (ascii_iequals_cmd(cmd_name, "SUBSCRIBE")) {
-                        out.has_pubsub_command = true;
-                        const size_t targets = argc > 1 ? (argc - 1) : 1;
-                        computed_replies += targets;
-                        projected_channels += (argc > 1 ? (argc - 1) : 0);
-                    } else {
-                        computed_replies += 1;
-                    }
-                    break;
-                case 10:
-                    if (ascii_iequals_cmd(cmd_name, "PSUBSCRIBE")) {
-                        out.has_pubsub_command = true;
-                        const size_t targets = argc > 1 ? (argc - 1) : 1;
-                        computed_replies += targets;
-                        projected_patterns += (argc > 1 ? (argc - 1) : 0);
-                    } else if (ascii_iequals_cmd(cmd_name, "SSUBSCRIBE")) {
-                        out.has_pubsub_command = true;
-                        const size_t targets = argc > 1 ? (argc - 1) : 1;
-                        computed_replies += targets;
-                        projected_shards += (argc > 1 ? (argc - 1) : 0);
-                    } else {
-                        computed_replies += 1;
-                    }
-                    break;
-                case 11:
-                    if (ascii_iequals_cmd(cmd_name, "UNSUBSCRIBE")) {
-                        out.has_pubsub_command = true;
-                        if (argc == 1) {
-                            computed_replies += std::max<size_t>(1, projected_channels);
-                            projected_channels = 0;
-                        } else {
-                            computed_replies += (argc - 1);
-                            projected_channels = projected_channels > (argc - 1)
-                                ? (projected_channels - (argc - 1))
-                                : 0;
-                        }
-                    } else {
-                        computed_replies += 1;
-                    }
-                    break;
-                case 12:
-                    if (ascii_iequals_cmd(cmd_name, "PUNSUBSCRIBE")) {
-                        out.has_pubsub_command = true;
-                        if (argc == 1) {
-                            computed_replies += std::max<size_t>(1, projected_patterns);
-                            projected_patterns = 0;
-                        } else {
-                            computed_replies += (argc - 1);
-                            projected_patterns = projected_patterns > (argc - 1)
-                                ? (projected_patterns - (argc - 1))
-                                : 0;
-                        }
-                    } else if (ascii_iequals_cmd(cmd_name, "SUNSUBSCRIBE")) {
-                        out.has_pubsub_command = true;
-                        if (argc == 1) {
-                            computed_replies += std::max<size_t>(1, projected_shards);
-                            projected_shards = 0;
-                        } else {
-                            computed_replies += (argc - 1);
-                            projected_shards = projected_shards > (argc - 1)
-                                ? (projected_shards - (argc - 1))
-                                : 0;
-                        }
-                    } else {
-                        computed_replies += 1;
-                    }
-                    break;
-                default:
-                    computed_replies += 1;
-                    break;
+                if (commands_parsed > 0 && out.has_pubsub_command) {
+                    out.expected_replies = computed_replies;
                 }
+                return out;
+            } catch (...) {
+                out.expected_replies = fallback_expected_replies;
+                return out;
             }
-
-            if (commands_parsed > 0 && out.has_pubsub_command) {
-                out.expected_replies = computed_replies;
-            }
-            return out;
         }
 
         [[nodiscard]] bool is_text_reply_item(const protocol::RedisReply& item) noexcept
@@ -549,7 +582,10 @@ namespace galay::redis
             const int fd = m_socket.handle().fd;
             if (fd >= 0) {
                 if (::shutdown(fd, SHUT_RDWR) != 0 && errno != ENOTCONN && errno != EBADF) {
-                    REDIS_LOG_DEBUG("[client]", "Shutdown TCP socket failed: {}", errno);
+                    try {
+                        REDIS_LOG_DEBUG("[client]", "Shutdown TCP socket failed: {}", errno);
+                    } catch (...) {
+                    }
                 }
             }
         }
@@ -592,6 +628,37 @@ namespace galay::redis
         return result;
     }
 
+    namespace detail
+    {
+        template<typename ResultT = RedisExchangeResult, typename MakeStateFn>
+        BasicRedisExchangeOperation<RedisExchangeTraits<ResultT>>
+        build_redis_exchange_from_state(RedisClient& client,
+                                        MakeStateFn&& make_state,
+                                        bool recv_only)
+        {
+            try {
+                if (!client.is_connected()) {
+                    return BasicRedisExchangeOperation<RedisExchangeTraits<ResultT>>(
+                        std::unexpected(RedisError(
+                            RedisErrorType::kConnectionClosed,
+                            "Redis client is not connected")));
+                }
+                auto sm = galay::kernel::AwaitableBuilder<ResultT>::from_state_machine(
+                              client.socket().controller(),
+                              RedisExchangeMachine<ResultT>(make_state()))
+                              .build();
+                const auto& cfg = client.async_config();
+                return BasicRedisExchangeOperation<RedisExchangeTraits<ResultT>>(
+                    std::move(sm),
+                    recv_only ? std::chrono::milliseconds(-1) : cfg.send_timeout,
+                    cfg.recv_timeout);
+            } catch (...) {
+                return BasicRedisExchangeOperation<RedisExchangeTraits<ResultT>>(
+                    std::unexpected(RedisError(RedisErrorType::kInternal)));
+            }
+        }
+    } // namespace detail
+
     RedisClient::RedisClient(RedisClient&& other) noexcept
         : m_socket(std::move(other.m_socket))
         , m_config(other.m_config)
@@ -601,19 +668,27 @@ namespace galay::redis
         , m_scheduler(other.m_scheduler)
         , m_socket_ip_type(other.m_socket_ip_type)
         , m_socket_used(other.m_socket_used)
-        , m_state(other.m_state.exchange(ConnectionState::kClosed, std::memory_order_relaxed))
+        , m_state(other.m_state.exchange(ConnectionState::kClosed, std::memory_order_acq_rel))
         , m_parser(std::move(other.m_parser))
     {
-        other.m_socket_used = true;
+        other.m_close_generation.fetch_add(1, std::memory_order_acq_rel);
+        other.m_dns_owner.store(nullptr, std::memory_order_release);
+        other.m_socket_used = false;
+        other.m_push_handler = nullptr;
+        other.m_ring_buffer.clear();
+        other.m_parser.reset();
+        other.m_state_tracker.reset();
     }
 
     RedisClient& RedisClient::operator=(RedisClient&& other) noexcept
     {
         if (this != &other) {
+            m_close_generation.fetch_add(1, std::memory_order_acq_rel);
+            m_dns_owner.store(nullptr, std::memory_order_release);
             m_socket_ip_type = other.m_socket_ip_type;
             m_socket_used = other.m_socket_used;
-            m_state.store(other.m_state.exchange(ConnectionState::kClosed, std::memory_order_relaxed),
-                          std::memory_order_relaxed);
+            m_state.store(other.m_state.exchange(ConnectionState::kClosed, std::memory_order_acq_rel),
+                          std::memory_order_release);
             m_socket = std::move(other.m_socket);
             m_scheduler = other.m_scheduler;
             m_parser = std::move(other.m_parser);
@@ -621,30 +696,29 @@ namespace galay::redis
             m_ring_buffer = std::move(other.m_ring_buffer);
             m_push_handler = std::move(other.m_push_handler);
             m_state_tracker = std::move(other.m_state_tracker);
-            other.m_socket_used = true;
+            other.m_close_generation.fetch_add(1, std::memory_order_acq_rel);
+            other.m_dns_owner.store(nullptr, std::memory_order_release);
+            other.m_socket_used = false;
+            other.m_push_handler = nullptr;
+            other.m_ring_buffer.clear();
+            other.m_parser.reset();
+            other.m_state_tracker.reset();
         }
         return *this;
     }
 
     RedisExchangeOperation RedisClient::command(RedisEncodedCommand command_packet)
     {
-        if (!is_connected()) {
-            return make_error_exchange(
-                RedisError(RedisErrorType::kConnectionClosed, "Redis client is not connected"));
-        }
-        auto sm = galay::kernel::AwaitableBuilder<detail::RedisExchangeResult>::from_state_machine(
-                      m_socket.controller(),
-                      detail::RedisExchangeMachine<detail::RedisExchangeResult>(
-                          detail::RedisExchangeSharedState<detail::RedisExchangeResult>(
-                              *this,
-                              std::move(command_packet.encoded),
-                              command_packet.expected_replies,
-                              false,
-                              nullptr,
-                              command_packet.state_flags)))
-                      .build();
-        return RedisExchangeOperation(
-            std::move(sm), m_config.send_timeout, m_config.recv_timeout);
+        return detail::build_redis_exchange_from_state<detail::RedisExchangeResult>(
+            *this,
+            [this,
+             pkt = std::move(command_packet.encoded),
+             replies = command_packet.expected_replies,
+             flags = command_packet.state_flags]() mutable {
+                return detail::RedisExchangeSharedState<detail::RedisExchangeResult>(
+                    *this, std::move(pkt), replies, false, nullptr, flags);
+            },
+            false);
     }
 
     RedisBufferExchangeOperation RedisClient::command(
@@ -652,44 +726,31 @@ namespace galay::redis
         std::vector<RedisValue>& out)
     {
         out.clear();
-        if (!is_connected()) {
-            return make_error_buffer_exchange(
-                RedisError(RedisErrorType::kConnectionClosed, "Redis client is not connected"));
-        }
-        auto sm = galay::kernel::AwaitableBuilder<detail::RedisBufferExchangeResult>::from_state_machine(
-                      m_socket.controller(),
-                      detail::RedisExchangeMachine<detail::RedisBufferExchangeResult>(
-                          detail::RedisExchangeSharedState<detail::RedisBufferExchangeResult>(
-                              *this,
-                              std::move(command_packet.encoded),
-                              command_packet.expected_replies,
-                              false,
-                              &out,
-                              command_packet.state_flags)))
-                      .build();
-        return RedisBufferExchangeOperation(
-            std::move(sm), m_config.send_timeout, m_config.recv_timeout);
+        return detail::build_redis_exchange_from_state<detail::RedisBufferExchangeResult>(
+            *this,
+            [this,
+             pkt = std::move(command_packet.encoded),
+             replies = command_packet.expected_replies,
+             flags = command_packet.state_flags,
+             out_ptr = &out]() mutable {
+                return detail::RedisExchangeSharedState<detail::RedisBufferExchangeResult>(
+                    *this, std::move(pkt), replies, false, out_ptr, flags);
+            },
+            false);
     }
 
     RedisExchangeOperation RedisClient::command(const RedisBorrowedCommand& packet)
     {
-        if (!is_connected()) {
-            return make_error_exchange(
-                RedisError(RedisErrorType::kConnectionClosed, "Redis client is not connected"));
-        }
-        auto sm = galay::kernel::AwaitableBuilder<detail::RedisExchangeResult>::from_state_machine(
-                      m_socket.controller(),
-                      detail::RedisExchangeMachine<detail::RedisExchangeResult>(
-                          detail::RedisExchangeSharedState<detail::RedisExchangeResult>(
-                              *this,
-                              packet.encoded(),
-                              packet.expected_replies(),
-                              false,
-                              nullptr,
-                              packet.state_flags())))
-                      .build();
-        return RedisExchangeOperation(
-            std::move(sm), m_config.send_timeout, m_config.recv_timeout);
+        return detail::build_redis_exchange_from_state<detail::RedisExchangeResult>(
+            *this,
+            [this,
+             encoded = packet.encoded(),
+             replies = packet.expected_replies(),
+             flags = packet.state_flags()]() {
+                return detail::RedisExchangeSharedState<detail::RedisExchangeResult>(
+                    *this, encoded, replies, false, nullptr, flags);
+            },
+            false);
     }
 
     RedisBufferExchangeOperation RedisClient::command(
@@ -697,39 +758,28 @@ namespace galay::redis
         std::vector<RedisValue>& out)
     {
         out.clear();
-        if (!is_connected()) {
-            return make_error_buffer_exchange(
-                RedisError(RedisErrorType::kConnectionClosed, "Redis client is not connected"));
-        }
-        auto sm = galay::kernel::AwaitableBuilder<detail::RedisBufferExchangeResult>::from_state_machine(
-                      m_socket.controller(),
-                      detail::RedisExchangeMachine<detail::RedisBufferExchangeResult>(
-                          detail::RedisExchangeSharedState<detail::RedisBufferExchangeResult>(
-                              *this,
-                              packet.encoded(),
-                              packet.expected_replies(),
-                              false,
-                              &out,
-                              packet.state_flags())))
-                      .build();
-        return RedisBufferExchangeOperation(
-            std::move(sm), m_config.send_timeout, m_config.recv_timeout);
+        return detail::build_redis_exchange_from_state<detail::RedisBufferExchangeResult>(
+            *this,
+            [this,
+             encoded = packet.encoded(),
+             replies = packet.expected_replies(),
+             flags = packet.state_flags(),
+             out_ptr = &out]() {
+                return detail::RedisExchangeSharedState<detail::RedisBufferExchangeResult>(
+                    *this, encoded, replies, false, out_ptr, flags);
+            },
+            false);
     }
 
     RedisExchangeOperation RedisClient::receive(size_t expected_replies)
     {
-        if (!is_connected()) {
-            return make_error_exchange(
-                RedisError(RedisErrorType::kConnectionClosed, "Redis client is not connected"));
-        }
-        auto sm = galay::kernel::AwaitableBuilder<detail::RedisExchangeResult>::from_state_machine(
-                      m_socket.controller(),
-                      detail::RedisExchangeMachine<detail::RedisExchangeResult>(
-                          detail::RedisExchangeSharedState<detail::RedisExchangeResult>(
-                              *this, std::string(), expected_replies, true)))
-                      .build();
-        return RedisExchangeOperation(
-            std::move(sm), std::chrono::milliseconds(-1), m_config.recv_timeout);
+        return detail::build_redis_exchange_from_state<detail::RedisExchangeResult>(
+            *this,
+            [this, expected_replies]() {
+                return detail::RedisExchangeSharedState<detail::RedisExchangeResult>(
+                    *this, std::string(), expected_replies, true);
+            },
+            true);
     }
 
     RedisBufferExchangeOperation RedisClient::receive(
@@ -737,33 +787,23 @@ namespace galay::redis
         std::vector<RedisValue>& out)
     {
         out.clear();
-        if (!is_connected()) {
-            return make_error_buffer_exchange(
-                RedisError(RedisErrorType::kConnectionClosed, "Redis client is not connected"));
-        }
-        auto sm = galay::kernel::AwaitableBuilder<detail::RedisBufferExchangeResult>::from_state_machine(
-                      m_socket.controller(),
-                      detail::RedisExchangeMachine<detail::RedisBufferExchangeResult>(
-                          detail::RedisExchangeSharedState<detail::RedisBufferExchangeResult>(
-                              *this, std::string(), expected_replies, true, &out)))
-                      .build();
-        return RedisBufferExchangeOperation(
-            std::move(sm), std::chrono::milliseconds(-1), m_config.recv_timeout);
+        return detail::build_redis_exchange_from_state<detail::RedisBufferExchangeResult>(
+            *this,
+            [this, expected_replies, out_ptr = &out]() {
+                return detail::RedisExchangeSharedState<detail::RedisBufferExchangeResult>(
+                    *this, std::string(), expected_replies, true, out_ptr);
+            },
+            true);
     }
 
     RedisExchangeOperation RedisClient::batch(std::span<const RedisCommandView> commands)
     {
-        if (!is_connected()) {
-            return make_error_exchange(
-                RedisError(RedisErrorType::kConnectionClosed, "Redis client is not connected"));
-        }
-        auto sm = galay::kernel::AwaitableBuilder<detail::RedisExchangeResult>::from_state_machine(
-                      m_socket.controller(),
-                      detail::RedisExchangeMachine<detail::RedisExchangeResult>(
-                          detail::RedisExchangeSharedState<detail::RedisExchangeResult>(*this, commands)))
-                      .build();
-        return RedisExchangeOperation(
-            std::move(sm), m_config.send_timeout, m_config.recv_timeout);
+        return detail::build_redis_exchange_from_state<detail::RedisExchangeResult>(
+            *this,
+            [this, commands]() {
+                return detail::RedisExchangeSharedState<detail::RedisExchangeResult>(*this, commands);
+            },
+            false);
     }
 
     RedisBufferExchangeOperation RedisClient::batch(
@@ -771,35 +811,25 @@ namespace galay::redis
         std::vector<RedisValue>& out)
     {
         out.clear();
-        if (!is_connected()) {
-            return make_error_buffer_exchange(
-                RedisError(RedisErrorType::kConnectionClosed, "Redis client is not connected"));
-        }
-        auto sm = galay::kernel::AwaitableBuilder<detail::RedisBufferExchangeResult>::from_state_machine(
-                      m_socket.controller(),
-                      detail::RedisExchangeMachine<detail::RedisBufferExchangeResult>(
-                          detail::RedisExchangeSharedState<detail::RedisBufferExchangeResult>(
-                              *this, commands, &out)))
-                      .build();
-        return RedisBufferExchangeOperation(
-            std::move(sm), m_config.send_timeout, m_config.recv_timeout);
+        return detail::build_redis_exchange_from_state<detail::RedisBufferExchangeResult>(
+            *this,
+            [this, commands, out_ptr = &out]() {
+                return detail::RedisExchangeSharedState<detail::RedisBufferExchangeResult>(
+                    *this, commands, out_ptr);
+            },
+            false);
     }
 
     RedisExchangeOperation RedisClient::batch(const std::string& encoded,
                                               size_t expected_replies)
     {
-        if (!is_connected()) {
-            return make_error_exchange(
-                RedisError(RedisErrorType::kConnectionClosed, "Redis client is not connected"));
-        }
-        auto sm = galay::kernel::AwaitableBuilder<detail::RedisExchangeResult>::from_state_machine(
-                      m_socket.controller(),
-                      detail::RedisExchangeMachine<detail::RedisExchangeResult>(
-                          detail::RedisExchangeSharedState<detail::RedisExchangeResult>(
-                              *this, std::string_view(encoded), expected_replies, false)))
-                      .build();
-        return RedisExchangeOperation(
-            std::move(sm), m_config.send_timeout, m_config.recv_timeout);
+        return detail::build_redis_exchange_from_state<detail::RedisExchangeResult>(
+            *this,
+            [this, view = std::string_view(encoded), expected_replies]() {
+                return detail::RedisExchangeSharedState<detail::RedisExchangeResult>(
+                    *this, view, expected_replies, false);
+            },
+            false);
     }
 
     RedisBufferExchangeOperation RedisClient::batch(
@@ -808,44 +838,23 @@ namespace galay::redis
         std::vector<RedisValue>& out)
     {
         out.clear();
-        if (!is_connected()) {
-            return make_error_buffer_exchange(
-                RedisError(RedisErrorType::kConnectionClosed, "Redis client is not connected"));
-        }
-        auto sm = galay::kernel::AwaitableBuilder<detail::RedisBufferExchangeResult>::from_state_machine(
-                      m_socket.controller(),
-                      detail::RedisExchangeMachine<detail::RedisBufferExchangeResult>(
-                          detail::RedisExchangeSharedState<detail::RedisBufferExchangeResult>(
-                              *this, std::string_view(encoded), expected_replies, false, &out)))
-                      .build();
-        return RedisBufferExchangeOperation(
-            std::move(sm), m_config.send_timeout, m_config.recv_timeout);
+        return detail::build_redis_exchange_from_state<detail::RedisBufferExchangeResult>(
+            *this,
+            [this, view = std::string_view(encoded), expected_replies, out_ptr = &out]() {
+                return detail::RedisExchangeSharedState<detail::RedisBufferExchangeResult>(
+                    *this, view, expected_replies, false, out_ptr);
+            },
+            false);
     }
 
     RedisExchangeOperation RedisClient::make_error_exchange(RedisError error)
     {
-        detail::RedisExchangeSharedState<detail::RedisExchangeResult> state(
-            *this, std::string(), 0, false);
-        state.core.result = std::unexpected(std::move(error));
-        state.core.phase = detail::RedisExchangePhase::Done;
-        auto sm = galay::kernel::AwaitableBuilder<detail::RedisExchangeResult>::from_state_machine(
-                      m_socket.controller(),
-                      detail::RedisExchangeMachine<detail::RedisExchangeResult>(std::move(state)))
-                      .build();
-        return RedisExchangeOperation(std::move(sm));
+        return RedisExchangeOperation(std::unexpected(std::move(error)));
     }
 
     RedisBufferExchangeOperation RedisClient::make_error_buffer_exchange(RedisError error)
     {
-        detail::RedisExchangeSharedState<detail::RedisBufferExchangeResult> state(
-            *this, std::string(), 0, false);
-        state.core.result = std::unexpected(std::move(error));
-        state.core.phase = detail::RedisExchangePhase::Done;
-        auto sm = galay::kernel::AwaitableBuilder<detail::RedisBufferExchangeResult>::from_state_machine(
-                      m_socket.controller(),
-                      detail::RedisExchangeMachine<detail::RedisBufferExchangeResult>(std::move(state)))
-                      .build();
-        return RedisBufferExchangeOperation(std::move(sm));
+        return RedisBufferExchangeOperation(std::unexpected(std::move(error)));
     }
 
     detail::RedisConnectOperation::StateMachineOp
@@ -899,85 +908,95 @@ namespace galay::redis
 
     RedisConnectOperation RedisClient::connect(const std::string& url)
     {
-        auto parsed = detail::parse_redis_url(url, "redis", 6379);
-        if (!parsed.has_value()) {
-            set_closed(true);
-            return RedisConnectOperation(std::unexpected(parsed.error()));
-        }
+        try {
+            auto parsed = detail::parse_redis_url(url, "redis", 6379);
+            if (!parsed.has_value()) {
+                set_closed(true);
+                return RedisConnectOperation(std::unexpected(parsed.error()));
+            }
 
-        RedisConnectOptions options;
-        options.username = std::move(parsed->username);
-        options.password = std::move(parsed->password);
-        options.client_name = std::move(parsed->client_name);
-        options.db_index = parsed->db_index;
-        options.version = parsed->version;
-        return connect(parsed->host, parsed->port, std::move(options));
+            RedisConnectOptions options;
+            options.username = std::move(parsed->username);
+            options.password = std::move(parsed->password);
+            options.client_name = std::move(parsed->client_name);
+            options.db_index = parsed->db_index;
+            options.version = parsed->version;
+            return connect(parsed->host, parsed->port, std::move(options));
+        } catch (...) {
+            set_closed(true);
+            return RedisConnectOperation(std::unexpected(RedisError(RedisErrorType::kInternal)));
+        }
     }
 
     RedisConnectOperation RedisClient::connect(const std::string& ip,
                                                int32_t port,
                                                RedisConnectOptions options)
     {
-        if (ip.empty()) {
-            set_closed(true);
-            return RedisConnectOperation(
-                std::unexpected(RedisError(RedisErrorType::kHostInvalid, "Redis host cannot be empty")));
-        }
-        if (port <= 0 || port > 65535) {
-            set_closed(true);
-            return RedisConnectOperation(
-                std::unexpected(RedisError(RedisErrorType::kPortInvalid, "Redis port out of range")));
-        }
-        if (options.db_index < 0) {
-            set_closed(true);
-            return RedisConnectOperation(
-                std::unexpected(RedisError(RedisErrorType::kDbIndexInvalid, "Redis db_index cannot be negative")));
-        }
-        if (options.version != 2 && options.version != 3) {
-            set_closed(true);
-            return RedisConnectOperation(
-                std::unexpected(RedisError(RedisErrorType::kVersionInvalid, "Unsupported RESP protocol version")));
-        }
-        if (!detail::is_valid_redis_client_name(options.client_name)) {
-            set_closed(true);
-            return RedisConnectOperation(
-                std::unexpected(RedisError(RedisErrorType::kInvalid,
-                                           "Redis client_name must not contain whitespace or control characters")));
-        }
-
-        std::expected<Host, IOError> fast_host{
-            std::unexpected(IOError(galay::kernel::kNotReady, 0))};
-        if (galay::kernel::detail::try_resolve_host_fast(
-                ip, static_cast<uint16_t>(port), IPType::AUTO, fast_host)) {
-            if (!fast_host || !fast_host->valid()) {
+        try {
+            if (ip.empty()) {
                 set_closed(true);
                 return RedisConnectOperation(
-                    std::unexpected(RedisError(RedisErrorType::kHostInvalid,
-                                               "Failed to resolve redis host: " + ip)));
+                    std::unexpected(RedisError(RedisErrorType::kHostInvalid, "Redis host cannot be empty")));
             }
-            return RedisConnectOperation(
-                build_resolved_connect_sm(*fast_host, ip, port, std::move(options)));
-        }
-
-        // Cold DNS miss: reset client protocol state and resolve asynchronously on BlockingExecutor.
-        if (is_connected() || m_socket_used) {
-            if (const int old_fd = m_socket.handle().fd; old_fd >= 0) {
-                (void)::shutdown(old_fd, SHUT_RDWR); // Best-effort shutdown before reconnect.
+            if (port <= 0 || port > 65535) {
+                set_closed(true);
+                return RedisConnectOperation(
+                    std::unexpected(RedisError(RedisErrorType::kPortInvalid, "Redis port out of range")));
             }
-        }
-        set_connected(false);
-        m_parser.reset();
-        m_ring_buffer.clear();
-        m_state_tracker.reset();
+            if (options.db_index < 0) {
+                set_closed(true);
+                return RedisConnectOperation(
+                    std::unexpected(RedisError(RedisErrorType::kDbIndexInvalid, "Redis db_index cannot be negative")));
+            }
+            if (options.version != 2 && options.version != 3) {
+                set_closed(true);
+                return RedisConnectOperation(
+                    std::unexpected(RedisError(RedisErrorType::kVersionInvalid, "Unsupported RESP protocol version")));
+            }
+            if (!detail::is_valid_redis_client_name(options.client_name)) {
+                set_closed(true);
+                return RedisConnectOperation(
+                    std::unexpected(RedisError(RedisErrorType::kInvalid,
+                                               "Redis client_name must not contain whitespace or control characters")));
+            }
 
-        auto cold_params = std::make_unique<detail::RedisConnectOperation::ColdDnsParams>();
-        cold_params->client = this;
-        cold_params->dns_owner = &m_dns_owner;
-        cold_params->close_generation = m_close_generation;
-        cold_params->host = ip;
-        cold_params->port = port;
-        cold_params->options = std::move(options);
-        return RedisConnectOperation(std::move(cold_params));
+            std::expected<Host, IOError> fast_host{
+                std::unexpected(IOError(galay::kernel::kNotReady, 0))};
+            if (galay::kernel::detail::try_resolve_host_fast(
+                    ip, static_cast<uint16_t>(port), IPType::AUTO, fast_host)) {
+                if (!fast_host || !fast_host->valid()) {
+                    set_closed(true);
+                    return RedisConnectOperation(
+                        std::unexpected(RedisError(RedisErrorType::kHostInvalid,
+                                                   "Failed to resolve redis host: " + ip)));
+                }
+                return RedisConnectOperation(
+                    build_resolved_connect_sm(*fast_host, ip, port, std::move(options)));
+            }
+
+            // Cold DNS miss: reset client protocol state and resolve asynchronously on BlockingExecutor.
+            if (is_connected() || m_socket_used) {
+                if (const int old_fd = m_socket.handle().fd; old_fd >= 0) {
+                    (void)::shutdown(old_fd, SHUT_RDWR); // Best-effort shutdown before reconnect.
+                }
+            }
+            set_connected(false);
+            m_parser.reset();
+            m_ring_buffer.clear();
+            m_state_tracker.reset();
+
+            auto cold_params = std::make_unique<detail::RedisConnectOperation::ColdDnsParams>();
+            cold_params->client = this;
+            cold_params->dns_owner = &m_dns_owner;
+            cold_params->close_generation = m_close_generation;
+            cold_params->host = ip;
+            cold_params->port = port;
+            cold_params->options = std::move(options);
+            return RedisConnectOperation(std::move(cold_params));
+        } catch (...) {
+            set_closed(true);
+            return RedisConnectOperation(std::unexpected(RedisError(RedisErrorType::kInternal)));
+        }
     }
 
     template struct detail::RedisExchangeProtocolCore<detail::RedisExchangeResult>;
@@ -1012,6 +1031,8 @@ namespace galay::redis
 
         struct RedissClientImpl
         {
+            enum class ConnectionState : uint8_t { kIdle, kConnected, kClosed };
+
             RedissClientImpl(IOScheduler* scheduler_in,
                              AsyncRedisConfig config_in,
                              RedissClientConfig tls_config_in)
@@ -1019,7 +1040,6 @@ namespace galay::redis
                 , config(std::move(config_in))
                 , tls_config(std::move(tls_config_in))
                 , ring_buffer(config.buffer_size)
-                , ready_socket(GHandle::invalid())
                 , ssl_context(galay::ssl::SslMethod::TLS_Client)
             {
                 if (!ssl_context.is_valid()) {
@@ -1045,11 +1065,37 @@ namespace galay::redis
                 }
             }
 
-            void reset_protocol_state()
+            void reset_protocol_state() noexcept
             {
                 parser.reset();
                 ring_buffer.clear();
                 state_tracker.reset();
+            }
+
+            void set_closed(bool closed) noexcept
+            {
+                state.store(closed ? ConnectionState::kClosed : ConnectionState::kIdle,
+                            std::memory_order_release);
+                if (closed) {
+                    reset_protocol_state();
+                }
+            }
+
+            void set_connected(bool connected) noexcept
+            {
+                state.store(connected ? ConnectionState::kConnected : ConnectionState::kIdle,
+                            std::memory_order_release);
+            }
+
+            [[nodiscard]] bool is_closed() const noexcept
+            {
+                return state.load(std::memory_order_acquire) == ConnectionState::kClosed;
+            }
+
+            [[nodiscard]] bool is_connected() const noexcept
+            {
+                return state.load(std::memory_order_acquire) == ConnectionState::kConnected &&
+                       socket.has_value();
             }
 
             std::expected<void, RedisError> reset_socket(IPType ip_type, std::string_view server_name)
@@ -1068,7 +1114,11 @@ namespace galay::redis
                     return std::unexpected(RedisError(RedisErrorType::kConnection, "Failed to create TLS socket"));
                 }
                 if (auto opts = configure_client_socket_options(*socket, config.tcp_no_delay); !opts) {
+                    socket.reset();
                     return opts;
+                }
+                if (auto* ctrl = socket->controller(); ctrl != nullptr) {
+                    ctrl->m_track_owner_scheduler = true;
                 }
                 if (!server_name.empty()) {
                     if (const auto sni_result = socket->set_hostname(std::string(server_name)); !sni_result) {
@@ -1081,22 +1131,16 @@ namespace galay::redis
                     }
                 }
                 reset_protocol_state();
-                is_closed = true;
+                set_connected(false);
                 return {};
             }
 
             galay::ssl::SslSocket& socket_ref() { return *socket; }
 
-            galay::kernel::IOController* ready_controller()
-            {
-                return socket.has_value() ? socket_ref().controller() : ready_socket.controller();
-            }
-
             IOScheduler* scheduler = nullptr;
             AsyncRedisConfig config;
             RedissClientConfig tls_config;
             galay::utils::RingBuffer<RingBufferBackendStrategy::Vector, std::dynamic_extent> ring_buffer;
-            AsyncTcpSocket ready_socket;
             std::optional<RedisError> boot_error;
             galay::ssl::SslContext ssl_context;
             std::optional<galay::ssl::SslSocket> socket;
@@ -1105,7 +1149,7 @@ namespace galay::redis
             ExchangePhaseTimerHook active_phase_timer_hook{};
             protocol::RespParser parser;
             bool active_exchange_in_send = false;
-            std::atomic<bool> is_closed{true};
+            std::atomic<ConnectionState> state{ConnectionState::kIdle};
             std::atomic<IOScheduler*> dns_owner{nullptr};
             std::atomic<uint64_t> close_generation{0};
         };
@@ -1177,8 +1221,7 @@ namespace galay::redis
         void RedissExchangeMachineT<ResultT>::set_error(RedisError error) noexcept
         {
             if (m_state.impl != nullptr && invalidates_redis_connection(error)) {
-                m_state.impl->is_closed = true;
-                m_state.impl->reset_protocol_state();
+                m_state.impl->set_closed(true);
             }
             m_state.core.fail(std::move(error));
         }
@@ -1187,20 +1230,26 @@ namespace galay::redis
         void RedissExchangeMachineT<ResultT>::set_send_error(const galay::ssl::SslError& ssl_error) noexcept
         {
             if (m_state.impl != nullptr) {
-                m_state.impl->is_closed = true;
-                m_state.impl->reset_protocol_state();
+                m_state.impl->set_closed(true);
             }
-            set_error(RedisError(ssl_error));
+            try {
+                set_error(RedisError(ssl_error));
+            } catch (...) {
+                set_error(RedisError(RedisErrorType::kConnection));
+            }
         }
 
         template<typename ResultT>
         void RedissExchangeMachineT<ResultT>::set_recv_error(const galay::ssl::SslError& ssl_error) noexcept
         {
             if (m_state.impl != nullptr) {
-                m_state.impl->is_closed = true;
-                m_state.impl->reset_protocol_state();
+                m_state.impl->set_closed(true);
             }
-            set_error(RedisError(ssl_error));
+            try {
+                set_error(RedisError(ssl_error));
+            } catch (...) {
+                set_error(RedisError(RedisErrorType::kConnection));
+            }
         }
 
         template<typename ResultT>
@@ -1222,61 +1271,70 @@ namespace galay::redis
         RedissExchangeMachineT<ResultT>::advance()
         {
             using Action = galay::ssl::SslMachineAction<result_type>;
-            if (m_state.core.result.has_value()) {
-                return Action::complete(std::move(*m_state.core.result));
-            }
-
-            const std::string_view encoded_view = m_state.active_encoded_view();
-            switch (m_state.core.phase) {
-            case RedisExchangePhase::Invalid:
-                set_error(RedisError(RedisErrorType::kInternal, "Rediss exchange machine in invalid state"));
-                return Action::complete(std::move(*m_state.core.result));
-            case RedisExchangePhase::Start:
-                if (m_state.impl == nullptr || m_state.impl->is_closed) {
-                    set_error(RedisError(RedisErrorType::kConnectionClosed,
-                                         "Rediss client is not connected"));
+            try {
+                if (m_state.core.result.has_value()) {
                     return Action::complete(std::move(*m_state.core.result));
                 }
-                m_state.core.enter_initial_phase(m_state.impl->state_tracker);
-                m_state.impl->active_exchange_in_send =
-                    (m_state.core.phase == RedisExchangePhase::Send);
-                return Action::continue_();
-            case RedisExchangePhase::Send:
-                if (m_state.core.sent >= encoded_view.size()) {
+
+                const std::string_view encoded_view = m_state.active_encoded_view();
+                switch (m_state.core.phase) {
+                case RedisExchangePhase::Invalid:
+                    set_error(RedisError(RedisErrorType::kInternal, "Rediss exchange machine in invalid state"));
+                    return Action::complete(std::move(*m_state.core.result));
+                case RedisExchangePhase::Start:
+                    if (m_state.impl == nullptr || !m_state.impl->is_connected()) {
+                        set_error(RedisError(RedisErrorType::kConnectionClosed,
+                                             "Rediss client is not connected"));
+                        return Action::complete(std::move(*m_state.core.result));
+                    }
+                    m_state.core.enter_initial_phase(m_state.impl->state_tracker);
+                    m_state.impl->active_exchange_in_send =
+                        (m_state.core.phase == RedisExchangePhase::Send);
+                    return Action::continue_();
+                case RedisExchangePhase::Send:
+                    if (m_state.core.sent >= encoded_view.size()) {
+                        m_state.impl->active_exchange_in_send = false;
+                        (void)m_state.core.advance_after_send(0, m_state.impl->state_tracker);
+                        return Action::continue_();
+                    }
+                    m_state.impl->active_exchange_in_send = true;
+                    return Action::send(encoded_view.data() + m_state.core.sent,
+                                        encoded_view.size() - m_state.core.sent);
+                case RedisExchangePhase::Parse: {
                     m_state.impl->active_exchange_in_send = false;
-                    (void)m_state.core.advance_after_send(0, m_state.impl->state_tracker);
-                    return Action::continue_();
+                    auto parsed = m_state.core.try_parse_replies(
+                        m_state.impl->ring_buffer,
+                        m_state.impl->parser,
+                        m_state.impl->state_tracker,
+                        m_state.impl->push_handler);
+                    if (!parsed.has_value()) {
+                        set_error(std::move(parsed.error()));
+                        return Action::complete(std::move(*m_state.core.result));
+                    }
+                    if (parsed.value()) {
+                        m_state.core.apply_command_state_on_complete(m_state.impl->state_tracker);
+                        m_state.core.complete_values();
+                        return Action::continue_();
+                    }
+                    if (!prepare_read_window()) {
+                        return Action::complete(std::move(*m_state.core.result));
+                    }
+                    return Action::recv(m_state.read_buffer, m_state.read_length);
                 }
-                m_state.impl->active_exchange_in_send = true;
-                return Action::send(encoded_view.data() + m_state.core.sent,
-                                    encoded_view.size() - m_state.core.sent);
-            case RedisExchangePhase::Parse: {
-                m_state.impl->active_exchange_in_send = false;
-                auto parsed = m_state.core.try_parse_replies(
-                    m_state.impl->ring_buffer,
-                    m_state.impl->parser,
-                    m_state.impl->state_tracker,
-                    m_state.impl->push_handler);
-                if (!parsed.has_value()) {
-                    set_error(std::move(parsed.error()));
+                case RedisExchangePhase::Done:
                     return Action::complete(std::move(*m_state.core.result));
                 }
-                if (parsed.value()) {
-                    m_state.core.apply_command_state_on_complete(m_state.impl->state_tracker);
-                    m_state.core.complete_values();
-                    return Action::continue_();
+
+                set_error(RedisError(RedisErrorType::kInternal, "Unknown rediss exchange state"));
+                return Action::complete(std::move(*m_state.core.result));
+            } catch (...) {
+                if (m_state.impl != nullptr) {
+                    m_state.impl->active_exchange_in_send = false;
+                    m_state.impl->set_closed(true);
                 }
-                if (!prepare_read_window()) {
-                    return Action::complete(std::move(*m_state.core.result));
-                }
-                return Action::recv(m_state.read_buffer, m_state.read_length);
-            }
-            case RedisExchangePhase::Done:
+                set_error(RedisError(RedisErrorType::kInternal));
                 return Action::complete(std::move(*m_state.core.result));
             }
-
-            set_error(RedisError(RedisErrorType::kInternal, "Unknown rediss exchange state"));
-            return Action::complete(std::move(*m_state.core.result));
         }
 
         template<typename ResultT>
@@ -1342,7 +1400,7 @@ namespace galay::redis
                 return;
             }
             impl->reset_protocol_state();
-            impl->is_closed = true;
+            impl->set_connected(false);
         }
 
         RedissConnectMachine::RedissConnectMachine(RedissConnectSharedState state)
@@ -1362,8 +1420,7 @@ namespace galay::redis
                         (void)::shutdown(fd, SHUT_RDWR); // Best-effort teardown on handshake/auth/select failure.
                     }
                 }
-                m_state.impl->is_closed = true;
-                m_state.impl->reset_protocol_state();
+                m_state.impl->set_closed(true);
             }
             m_state.result = std::unexpected(std::move(error));
             m_state.phase = RedissConnectSharedState::Phase::Invalid;
@@ -1377,12 +1434,20 @@ namespace galay::redis
 
         void RedissConnectMachine::set_send_error(const galay::ssl::SslError& ssl_error) noexcept
         {
-            set_error(RedisError(ssl_error));
+            try {
+                set_error(RedisError(ssl_error));
+            } catch (...) {
+                set_error(RedisError(RedisErrorType::kConnection));
+            }
         }
 
         void RedissConnectMachine::set_recv_error(const galay::ssl::SslError& ssl_error) noexcept
         {
-            set_error(RedisError(ssl_error));
+            try {
+                set_error(RedisError(ssl_error));
+            } catch (...) {
+                set_error(RedisError(RedisErrorType::kConnection));
+            }
         }
 
         bool RedissConnectMachine::prepare_read_window()
@@ -1413,7 +1478,7 @@ namespace galay::redis
                 m_state.phase = RedissConnectSharedState::Phase::Send;
             } else {
                 m_state.phase = RedissConnectSharedState::Phase::Done;
-                m_state.impl->is_closed = false;
+                m_state.impl->set_connected(true);
                 m_state.result = RedisVoidResult{};
             }
             return true;
@@ -1459,7 +1524,7 @@ namespace galay::redis
                 m_state.phase = RedissConnectSharedState::Phase::Send;
             } else {
                 m_state.phase = RedissConnectSharedState::Phase::Done;
-                m_state.impl->is_closed = false;
+                m_state.impl->set_connected(true);
                 m_state.result = RedisVoidResult{};
             }
         }
@@ -1500,61 +1565,66 @@ namespace galay::redis
         RedissConnectMachine::advance()
         {
             using Action = galay::kernel::MachineAction<result_type>;
-            if (m_state.result.has_value()) {
-                return Action::complete(std::move(*m_state.result));
-            }
-
-            switch (m_state.phase) {
-            case RedissConnectSharedState::Phase::Invalid:
-                set_error(RedisError(RedisErrorType::kInternal, "Rediss connect machine in invalid state"));
-                return Action::complete(std::move(*m_state.result));
-            case RedissConnectSharedState::Phase::Connect:
-                return Action::wait_connect(m_state.host);
-            case RedissConnectSharedState::Phase::Handshake:
-                if (!m_ssl_active) {
-                    m_driver.start_handshake();
-                    m_ssl_active = true;
-                }
-                return advance_ssl();
-            case RedissConnectSharedState::Phase::Send:
-                if (m_state.handshake.sent >= m_state.handshake.encoded_cmd.size()) {
-                    m_state.phase = RedissConnectSharedState::Phase::Parse;
-                    m_ssl_active = false;
-                    return Action::continue_();
-                }
-                if (!m_ssl_active) {
-                    m_driver.start_send(m_state.handshake.encoded_cmd.data() + m_state.handshake.sent,
-                                        m_state.handshake.encoded_cmd.size() - m_state.handshake.sent);
-                    m_ssl_active = true;
-                }
-                return advance_ssl();
-            case RedissConnectSharedState::Phase::Parse: {
-                auto parsed = try_parse_reply();
-                if (!parsed.has_value()) {
-                    set_error(std::move(parsed.error()));
+            try {
+                if (m_state.result.has_value()) {
                     return Action::complete(std::move(*m_state.result));
                 }
-                if (parsed.value()) {
-                    return Action::continue_();
+
+                switch (m_state.phase) {
+                case RedissConnectSharedState::Phase::Invalid:
+                    set_error(RedisError(RedisErrorType::kInternal, "Rediss connect machine in invalid state"));
+                    return Action::complete(std::move(*m_state.result));
+                case RedissConnectSharedState::Phase::Connect:
+                    return Action::wait_connect(m_state.host);
+                case RedissConnectSharedState::Phase::Handshake:
+                    if (!m_ssl_active) {
+                        m_driver.start_handshake();
+                        m_ssl_active = true;
+                    }
+                    return advance_ssl();
+                case RedissConnectSharedState::Phase::Send:
+                    if (m_state.handshake.sent >= m_state.handshake.encoded_cmd.size()) {
+                        m_state.phase = RedissConnectSharedState::Phase::Parse;
+                        m_ssl_active = false;
+                        return Action::continue_();
+                    }
+                    if (!m_ssl_active) {
+                        m_driver.start_send(m_state.handshake.encoded_cmd.data() + m_state.handshake.sent,
+                                            m_state.handshake.encoded_cmd.size() - m_state.handshake.sent);
+                        m_ssl_active = true;
+                    }
+                    return advance_ssl();
+                case RedissConnectSharedState::Phase::Parse: {
+                    auto parsed = try_parse_reply();
+                    if (!parsed.has_value()) {
+                        set_error(std::move(parsed.error()));
+                        return Action::complete(std::move(*m_state.result));
+                    }
+                    if (parsed.value()) {
+                        return Action::continue_();
+                    }
+                    if (!prepare_read_window()) {
+                        return Action::complete(std::move(*m_state.result));
+                    }
+                    if (!m_ssl_active) {
+                        m_driver.start_recv(m_state.read_buffer, m_state.read_length);
+                        m_ssl_active = true;
+                    }
+                    return advance_ssl();
                 }
-                if (!prepare_read_window()) {
+                case RedissConnectSharedState::Phase::Done:
+                    if (!m_state.result.has_value()) {
+                        m_state.result = RedisVoidResult{};
+                    }
                     return Action::complete(std::move(*m_state.result));
                 }
-                if (!m_ssl_active) {
-                    m_driver.start_recv(m_state.read_buffer, m_state.read_length);
-                    m_ssl_active = true;
-                }
-                return advance_ssl();
-            }
-            case RedissConnectSharedState::Phase::Done:
-                if (!m_state.result.has_value()) {
-                    m_state.result = RedisVoidResult{};
-                }
+
+                set_error(RedisError(RedisErrorType::kInternal, "Unknown rediss connect state"));
+                return Action::complete(std::move(*m_state.result));
+            } catch (...) {
+                set_error(RedisError(RedisErrorType::kInternal));
                 return Action::complete(std::move(*m_state.result));
             }
-
-            set_error(RedisError(RedisErrorType::kInternal, "Unknown rediss connect state"));
-            return Action::complete(std::move(*m_state.result));
         }
 
         void RedissConnectMachine::on_connect(std::expected<void, IOError> result)
@@ -1621,7 +1691,8 @@ namespace galay::redis
 
         // ==================== RedissConnectTraits ====================
 
-        RedissConnectOperation::StateMachineOp build_resolved_rediss_connect_sm(
+        std::expected<RedissConnectOperation::StateMachineOp, RedisError>
+        build_resolved_rediss_connect_sm(
             RedissClientImpl* impl,
             const galay::kernel::Host& resolved_host,
             std::string host_label,
@@ -1629,22 +1700,24 @@ namespace galay::redis
             RedisConnectOptions options,
             std::string_view server_name)
         {
-            const IPType ip_type = resolved_host.is_ipv6() ? IPType::IPV6 : IPType::IPV4;
-            if (const auto reset = impl->reset_socket(ip_type, server_name); !reset) {
-                RedissConnectSharedState err_state(nullptr, Host{}, std::string(), 0, RedisConnectOptions{});
-                err_state.result = std::unexpected(reset.error());
-                err_state.phase = RedissConnectSharedState::Phase::Done;
+            try {
+                const IPType ip_type = resolved_host.is_ipv6() ? IPType::IPV6 : IPType::IPV4;
+                if (const auto reset = impl->reset_socket(ip_type, server_name); !reset) {
+                    impl->set_closed(true);
+                    return std::unexpected(reset.error());
+                }
                 return galay::kernel::AwaitableBuilder<RedisVoidResult>::from_state_machine(
-                           impl->ready_controller(),
-                           RedissConnectMachine(std::move(err_state)))
+                           impl->socket_ref().controller(),
+                           RedissConnectMachine(
+                               RedissConnectSharedState(
+                                   impl, resolved_host, std::move(host_label), port, std::move(options))))
                     .build();
+            } catch (...) {
+                if (impl != nullptr) {
+                    impl->set_closed(true);
+                }
+                return std::unexpected(RedisError(RedisErrorType::kInternal));
             }
-            return galay::kernel::AwaitableBuilder<RedisVoidResult>::from_state_machine(
-                       impl->socket_ref().controller(),
-                       RedissConnectMachine(
-                           RedissConnectSharedState(
-                               impl, resolved_host, std::move(host_label), port, std::move(options))))
-                .build();
         }
 
         bool RedissConnectTraits::is_current(const ColdDnsParams& params) noexcept
@@ -1655,12 +1728,12 @@ namespace galay::redis
         void RedissConnectTraits::on_cold_dns_error(ColdDnsParams& params) noexcept
         {
             if (params.impl != nullptr) {
-                params.impl->is_closed = true;
-                params.impl->reset_protocol_state();
+                params.impl->set_closed(true);
             }
         }
 
-        RedissConnectTraits::StateMachineOp RedissConnectTraits::build_resolved_sm(
+        std::expected<RedissConnectTraits::StateMachineOp, RedisError>
+        RedissConnectTraits::build_resolved_sm(
             ColdDnsParams& params,
             const galay::kernel::Host& resolved_host)
         {
@@ -1673,55 +1746,41 @@ namespace galay::redis
                 params.server_name);
         }
 
-        template<typename ResultT>
-        RedissExchangeOperationT<ResultT> make_ready_exchange_operation(
-            galay::kernel::IOController* controller,
-            galay::ssl::SslSocket* socket,
-            ResultT result)
-        {
-            RedissExchangeSharedStateT<ResultT> state(nullptr, std::string(), 0, false);
-            state.core.result = std::move(result);
-            state.core.phase = RedisExchangePhase::Done;
-            auto sm = galay::ssl::SslAwaitableBuilder<ResultT>::from_state_machine(
-                          controller, socket, RedissExchangeMachineT<ResultT>(std::move(state)))
-                          .build();
-            return RedissExchangeOperationT<ResultT>(std::move(sm));
-        }
-
         template<typename ResultT = RedissCommandResult, typename MakeStateFn>
         RedissExchangeOperationT<ResultT> build_rediss_exchange_from_state(
             RedissClientImpl* impl,
             MakeStateFn&& make_state,
             bool recv_only)
         {
-            if (!impl) {
-                return make_ready_exchange_operation<ResultT>(
-                    nullptr, nullptr,
-                    std::unexpected(RedisError(RedisErrorType::kInternal, "Rediss client impl is null")));
+            try {
+                if (!impl) {
+                    return RedissExchangeOperationT<ResultT>(
+                        std::unexpected(RedisError(RedisErrorType::kInternal, "Rediss client impl is null")));
+                }
+                if (impl->boot_error.has_value()) {
+                    return RedissExchangeOperationT<ResultT>(std::unexpected(*impl->boot_error));
+                }
+                if (!impl->is_connected()) {
+                    return RedissExchangeOperationT<ResultT>(
+                        std::unexpected(RedisError(RedisErrorType::kConnectionClosed,
+                                                   "Rediss client is not connected")));
+                }
+                RedissExchangeSharedStateT<ResultT> state = make_state();
+                const bool has_send_payload = !recv_only && !state.active_encoded_view().empty();
+                auto sm = galay::ssl::SslAwaitableBuilder<ResultT>::from_state_machine(
+                              impl->socket_ref().controller(),
+                              &impl->socket_ref(),
+                              RedissExchangeMachineT<ResultT>(std::move(state)))
+                              .build();
+                return RedissExchangeOperationT<ResultT>(
+                    std::move(sm),
+                    recv_only ? std::chrono::milliseconds(-1) : impl->config.send_timeout,
+                    impl->config.recv_timeout,
+                    RedissExchangeHookState{impl, has_send_payload});
+            } catch (...) {
+                return RedissExchangeOperationT<ResultT>(
+                    std::unexpected(RedisError(RedisErrorType::kInternal)));
             }
-            auto* sock = impl->socket.has_value() ? &impl->socket_ref() : nullptr;
-            if (impl->boot_error.has_value()) {
-                return make_ready_exchange_operation<ResultT>(
-                    impl->ready_controller(), sock, std::unexpected(*impl->boot_error));
-            }
-            if (impl->is_closed) {
-                return make_ready_exchange_operation<ResultT>(
-                    impl->ready_controller(), sock,
-                    std::unexpected(RedisError(RedisErrorType::kConnectionClosed,
-                                               "Rediss client is not connected")));
-            }
-            RedissExchangeSharedStateT<ResultT> state = make_state();
-            const bool has_send_payload = !recv_only && !state.active_encoded_view().empty();
-            auto sm = galay::ssl::SslAwaitableBuilder<ResultT>::from_state_machine(
-                          impl->socket_ref().controller(),
-                          &impl->socket_ref(),
-                          RedissExchangeMachineT<ResultT>(std::move(state)))
-                          .build();
-            return RedissExchangeOperationT<ResultT>(
-                std::move(sm),
-                recv_only ? std::chrono::milliseconds(-1) : impl->config.send_timeout,
-                impl->config.recv_timeout,
-                RedissExchangeHookState{impl, has_send_payload});
         }
 
         RedissConnectOperation build_rediss_connect(RedissClientImpl* impl,
@@ -1730,72 +1789,83 @@ namespace galay::redis
                                                     RedisConnectOptions options,
                                                     std::string server_name)
         {
-            if (!impl) {
-                return RedissConnectOperation(
-                    std::unexpected(RedisError(RedisErrorType::kInternal, "Rediss client impl is null")));
-            }
-            if (impl->boot_error.has_value()) {
-                return RedissConnectOperation(std::unexpected(*impl->boot_error));
-            }
-            if (host.empty()) {
-                impl->is_closed = true;
-                return RedissConnectOperation(
-                    std::unexpected(RedisError(RedisErrorType::kHostInvalid, "Empty redis host")));
-            }
-            if (port <= 0 || port > 65535) {
-                impl->is_closed = true;
-                return RedissConnectOperation(
-                    std::unexpected(RedisError(RedisErrorType::kPortInvalid, "Redis port out of range")));
-            }
-            if (options.db_index < 0) {
-                impl->is_closed = true;
-                return RedissConnectOperation(
-                    std::unexpected(RedisError(RedisErrorType::kDbIndexInvalid, "Redis db_index cannot be negative")));
-            }
-            if (options.version != 2 && options.version != 3) {
-                impl->is_closed = true;
-                return RedissConnectOperation(
-                    std::unexpected(RedisError(RedisErrorType::kVersionInvalid, "Unsupported RESP protocol version")));
-            }
-            if (!is_valid_redis_client_name(options.client_name)) {
-                impl->is_closed = true;
-                return RedissConnectOperation(
-                    std::unexpected(RedisError(RedisErrorType::kInvalid,
-                                               "Redis client_name must not contain whitespace or control characters")));
-            }
-
-            std::expected<Host, IOError> fast_host{
-                std::unexpected(IOError(galay::kernel::kNotReady, 0))};
-            if (galay::kernel::detail::try_resolve_host_fast(
-                    host, static_cast<uint16_t>(port), IPType::AUTO, fast_host)) {
-                if (!fast_host || !fast_host->valid()) {
-                    impl->is_closed = true;
-                    impl->reset_protocol_state();
+            try {
+                if (!impl) {
                     return RedissConnectOperation(
-                        std::unexpected(RedisError(RedisErrorType::kHostInvalid,
-                                                   "Failed to resolve redis host: " + host)));
+                        std::unexpected(RedisError(RedisErrorType::kInternal, "Rediss client impl is null")));
                 }
-                return RedissConnectOperation(build_resolved_rediss_connect_sm(
-                    impl, *fast_host, std::move(host), port, std::move(options), server_name));
-            }
-
-            if (impl->socket.has_value()) {
-                if (const int old_fd = impl->socket->handle().fd; old_fd >= 0) {
-                    (void)::shutdown(old_fd, SHUT_RDWR); // Best-effort shutdown before reconnect.
+                if (impl->boot_error.has_value()) {
+                    impl->set_closed(true);
+                    return RedissConnectOperation(std::unexpected(*impl->boot_error));
                 }
-            }
-            impl->is_closed = true;
-            impl->reset_protocol_state();
+                if (host.empty()) {
+                    impl->set_closed(true);
+                    return RedissConnectOperation(
+                        std::unexpected(RedisError(RedisErrorType::kHostInvalid, "Empty redis host")));
+                }
+                if (port <= 0 || port > 65535) {
+                    impl->set_closed(true);
+                    return RedissConnectOperation(
+                        std::unexpected(RedisError(RedisErrorType::kPortInvalid, "Redis port out of range")));
+                }
+                if (options.db_index < 0) {
+                    impl->set_closed(true);
+                    return RedissConnectOperation(
+                        std::unexpected(RedisError(RedisErrorType::kDbIndexInvalid, "Redis db_index cannot be negative")));
+                }
+                if (options.version != 2 && options.version != 3) {
+                    impl->set_closed(true);
+                    return RedissConnectOperation(
+                        std::unexpected(RedisError(RedisErrorType::kVersionInvalid, "Unsupported RESP protocol version")));
+                }
+                if (!is_valid_redis_client_name(options.client_name)) {
+                    impl->set_closed(true);
+                    return RedissConnectOperation(
+                        std::unexpected(RedisError(RedisErrorType::kInvalid,
+                                                   "Redis client_name must not contain whitespace or control characters")));
+                }
 
-            auto cold_params = std::make_unique<RedissConnectOperation::ColdDnsParams>();
-            cold_params->impl = impl;
-            cold_params->dns_owner = &impl->dns_owner;
-            cold_params->close_generation = impl->close_generation;
-            cold_params->host = std::move(host);
-            cold_params->server_name = std::move(server_name);
-            cold_params->port = port;
-            cold_params->options = std::move(options);
-            return RedissConnectOperation(std::move(cold_params));
+                std::expected<Host, IOError> fast_host{
+                    std::unexpected(IOError(galay::kernel::kNotReady, 0))};
+                if (galay::kernel::detail::try_resolve_host_fast(
+                        host, static_cast<uint16_t>(port), IPType::AUTO, fast_host)) {
+                    if (!fast_host || !fast_host->valid()) {
+                        impl->set_closed(true);
+                        return RedissConnectOperation(
+                            std::unexpected(RedisError(RedisErrorType::kHostInvalid,
+                                                       "Failed to resolve redis host: " + host)));
+                    }
+                    auto built_sm = build_resolved_rediss_connect_sm(
+                        impl, *fast_host, std::move(host), port, std::move(options), server_name);
+                    if (!built_sm) {
+                        return RedissConnectOperation(std::unexpected(std::move(built_sm.error())));
+                    }
+                    return RedissConnectOperation(std::move(*built_sm));
+                }
+
+                if (impl->socket.has_value()) {
+                    if (const int old_fd = impl->socket->handle().fd; old_fd >= 0) {
+                        (void)::shutdown(old_fd, SHUT_RDWR); // Best-effort shutdown before reconnect.
+                    }
+                }
+                impl->set_connected(false);
+                impl->reset_protocol_state();
+
+                auto cold_params = std::make_unique<RedissConnectOperation::ColdDnsParams>();
+                cold_params->impl = impl;
+                cold_params->dns_owner = &impl->dns_owner;
+                cold_params->close_generation = impl->close_generation;
+                cold_params->host = std::move(host);
+                cold_params->server_name = std::move(server_name);
+                cold_params->port = port;
+                cold_params->options = std::move(options);
+                return RedissConnectOperation(std::move(cold_params));
+            } catch (...) {
+                if (impl != nullptr) {
+                    impl->set_closed(true);
+                }
+                return RedissConnectOperation(std::unexpected(RedisError(RedisErrorType::kInternal)));
+            }
         }
     } // namespace detail
 
@@ -1812,7 +1882,13 @@ namespace galay::redis
 
     RedissClient& RedissClient::operator=(RedissClient&& other) noexcept
     {
-        m_impl = std::move(other.m_impl);
+        if (this != &other) {
+            if (m_impl) {
+                m_impl->close_generation.fetch_add(1, std::memory_order_acq_rel);
+                m_impl->dns_owner.store(nullptr, std::memory_order_release);
+            }
+            m_impl = std::move(other.m_impl);
+        }
         return *this;
     }
 
@@ -1820,56 +1896,72 @@ namespace galay::redis
 
     detail::RedissConnectOperation RedissClient::connect(const std::string& url)
     {
-        if (!m_impl) {
-            return detail::RedissConnectOperation(
-                std::unexpected(RedisError(RedisErrorType::kInternal, "Rediss client impl is null")));
-        }
-        if (m_impl->boot_error.has_value()) {
-            return detail::RedissConnectOperation(std::unexpected(*m_impl->boot_error));
-        }
-        auto parsed = detail::parse_redis_url(url, "rediss", 6380);
-        if (!parsed.has_value()) {
-            m_impl->is_closed = true;
-            return detail::RedissConnectOperation(std::unexpected(parsed.error()));
-        }
+        try {
+            if (!m_impl) {
+                return detail::RedissConnectOperation(
+                    std::unexpected(RedisError(RedisErrorType::kInternal, "Rediss client impl is null")));
+            }
+            if (m_impl->boot_error.has_value()) {
+                m_impl->set_closed(true);
+                return detail::RedissConnectOperation(std::unexpected(*m_impl->boot_error));
+            }
+            auto parsed = detail::parse_redis_url(url, "rediss", 6380);
+            if (!parsed.has_value()) {
+                m_impl->set_closed(true);
+                return detail::RedissConnectOperation(std::unexpected(parsed.error()));
+            }
 
-        RedisConnectOptions options;
-        options.username = std::move(parsed->username);
-        options.password = std::move(parsed->password);
-        options.client_name = std::move(parsed->client_name);
-        options.db_index = parsed->db_index;
-        options.version = parsed->version;
+            RedisConnectOptions options;
+            options.username = std::move(parsed->username);
+            options.password = std::move(parsed->password);
+            options.client_name = std::move(parsed->client_name);
+            options.db_index = parsed->db_index;
+            options.version = parsed->version;
 
-        std::string sni_name = !m_impl->tls_config.server_name.empty()
-            ? m_impl->tls_config.server_name
-            : parsed->host;
-        return detail::build_rediss_connect(
-            m_impl.get(), std::move(parsed->host), parsed->port,
-            std::move(options), std::move(sni_name));
+            std::string sni_name = !m_impl->tls_config.server_name.empty()
+                ? m_impl->tls_config.server_name
+                : parsed->host;
+            return detail::build_rediss_connect(
+                m_impl.get(), std::move(parsed->host), parsed->port,
+                std::move(options), std::move(sni_name));
+        } catch (...) {
+            if (m_impl) {
+                m_impl->set_closed(true);
+            }
+            return detail::RedissConnectOperation(std::unexpected(RedisError(RedisErrorType::kInternal)));
+        }
     }
 
     detail::RedissConnectOperation RedissClient::connect(const std::string& ip,
                                                          int32_t port,
                                                          RedisConnectOptions options)
     {
-        if (!m_impl) {
-            return detail::RedissConnectOperation(
-                std::unexpected(RedisError(RedisErrorType::kInternal, "Rediss client impl is null")));
-        }
-        if (m_impl->boot_error.has_value()) {
-            return detail::RedissConnectOperation(std::unexpected(*m_impl->boot_error));
-        }
+        try {
+            if (!m_impl) {
+                return detail::RedissConnectOperation(
+                    std::unexpected(RedisError(RedisErrorType::kInternal, "Rediss client impl is null")));
+            }
+            if (m_impl->boot_error.has_value()) {
+                m_impl->set_closed(true);
+                return detail::RedissConnectOperation(std::unexpected(*m_impl->boot_error));
+            }
 
-        std::string_view clean_host = ip;
-        if (clean_host.size() >= 2 && clean_host.front() == '[' && clean_host.back() == ']') {
-            clean_host.remove_prefix(1);
-            clean_host.remove_suffix(1);
+            std::string_view clean_host = ip;
+            if (clean_host.size() >= 2 && clean_host.front() == '[' && clean_host.back() == ']') {
+                clean_host.remove_prefix(1);
+                clean_host.remove_suffix(1);
+            }
+            std::string sni_name = !m_impl->tls_config.server_name.empty()
+                ? m_impl->tls_config.server_name
+                : std::string(clean_host);
+            return detail::build_rediss_connect(
+                m_impl.get(), ip, port, std::move(options), std::move(sni_name));
+        } catch (...) {
+            if (m_impl) {
+                m_impl->set_closed(true);
+            }
+            return detail::RedissConnectOperation(std::unexpected(RedisError(RedisErrorType::kInternal)));
         }
-        std::string sni_name = !m_impl->tls_config.server_name.empty()
-            ? m_impl->tls_config.server_name
-            : std::string(clean_host);
-        return detail::build_rediss_connect(
-            m_impl.get(), ip, port, std::move(options), std::move(sni_name));
     }
 
     detail::RedissExchangeOperation RedissClient::command(RedisEncodedCommand command_packet)
@@ -2006,18 +2098,12 @@ namespace galay::redis
 
     detail::RedissExchangeOperation RedissClient::make_error_exchange(RedisError error)
     {
-        return detail::make_ready_exchange_operation<detail::RedissCommandResult>(
-            m_impl ? m_impl->ready_controller() : nullptr,
-            (m_impl && m_impl->socket.has_value()) ? &m_impl->socket_ref() : nullptr,
-            std::unexpected(std::move(error)));
+        return detail::RedissExchangeOperation(std::unexpected(std::move(error)));
     }
 
     detail::RedissBufferExchangeOperation RedissClient::make_error_buffer_exchange(RedisError error)
     {
-        return detail::make_ready_exchange_operation<detail::RedisBufferExchangeResult>(
-            m_impl ? m_impl->ready_controller() : nullptr,
-            (m_impl && m_impl->socket.has_value()) ? &m_impl->socket_ref() : nullptr,
-            std::unexpected(std::move(error)));
+        return detail::RedissBufferExchangeOperation(std::unexpected(std::move(error)));
     }
 
     template struct detail::RedissExchangeSharedStateT<detail::RedissCommandResult>;
@@ -2035,7 +2121,7 @@ namespace galay::redis
         }
     }
 
-    bool RedissClient::is_connected() const { return !is_closed(); }
+    bool RedissClient::is_connected() const { return m_impl != nullptr && m_impl->is_connected(); }
 
     size_t RedissClient::subscribed_channel_count() const noexcept
     {
@@ -2072,9 +2158,25 @@ namespace galay::redis
                m_impl->parser.has_pending_state();
     }
 
-    const AsyncRedisConfig& RedissClient::async_config() const { return m_impl->config; }
-    const RedissClientConfig& RedissClient::tls_config() const { return m_impl->tls_config; }
-    bool RedissClient::is_closed() const { return !m_impl || m_impl->is_closed; }
+    const AsyncRedisConfig& RedissClient::async_config() const
+    {
+        if (!m_impl) {
+            static const AsyncRedisConfig kDefaultConfig = AsyncRedisConfig::no_timeout();
+            return kDefaultConfig;
+        }
+        return m_impl->config;
+    }
+
+    const RedissClientConfig& RedissClient::tls_config() const
+    {
+        if (!m_impl) {
+            static const RedissClientConfig kDefaultTlsConfig{};
+            return kDefaultTlsConfig;
+        }
+        return m_impl->tls_config;
+    }
+
+    bool RedissClient::is_closed() const { return !m_impl || m_impl->is_closed(); }
 
     bool RedissClient::has_active_socket() const noexcept
     {
@@ -2088,12 +2190,16 @@ namespace galay::redis
         if (!m_impl) {
             return;
         }
-        m_impl->is_closed.store(true, std::memory_order_release);
+        m_impl->state.store(detail::RedissClientImpl::ConnectionState::kClosed,
+                            std::memory_order_release);
         if (m_impl->socket.has_value()) {
             const int fd = m_impl->socket->handle().fd;
             if (fd >= 0) {
                 if (::shutdown(fd, SHUT_RDWR) != 0 && errno != ENOTCONN && errno != EBADF) {
-                    REDIS_LOG_DEBUG("[client]", "Shutdown TLS socket failed: {}", errno);
+                    try {
+                        REDIS_LOG_DEBUG("[client]", "Shutdown TLS socket failed: {}", errno);
+                    } catch (...) {
+                    }
                 }
             }
         }
@@ -2102,10 +2208,7 @@ namespace galay::redis
     void RedissClient::set_closed(bool closed)
     {
         if (m_impl) {
-            m_impl->is_closed = closed;
-            if (closed) {
-                m_impl->reset_protocol_state();
-            }
+            m_impl->set_closed(closed);
         }
     }
 

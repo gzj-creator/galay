@@ -7,20 +7,98 @@ namespace galay::http2
 inline H2cUpgradeAwaitable::H2cUpgradeAwaitable(
     H2cClient& client,
     const std::string& path)
-    : SequenceAwaitableBase(client.m_socket ? client.m_socket->controller() : nullptr)
+    : SequenceAwaitableBase(
+        (client.m_conn == nullptr && client.m_socket != nullptr)
+            ? client.m_socket->controller()
+            : nullptr)
     , m_client(&client)
 {
-    if (client.m_socket == nullptr || client.m_ring_buffer == nullptr) {
-        m_ready = true;
-        m_error = Http2Error(Http2ErrorCode::kConnectError, "not connected");
-        return;
-    }
+    try {
+        if (client.m_scheduler != nullptr &&
+            client.m_scheduler != galay::kernel::detail::current_scheduler()) {
+            m_ready = true;
+            m_error = Http2Error(Http2ErrorCode::kInternalError, "wrong I/O scheduler");
+            return;
+        }
+        if (client.m_conn != nullptr) {
+            m_ready = true;
+            m_error = Http2Error(
+                Http2ErrorCode::kProtocolError,
+                client.m_upgraded ? "already upgraded" : "shutdown in progress");
+            return;
+        }
+        if (client.m_socket == nullptr || client.m_ring_buffer == nullptr) {
+            m_ready = true;
+            m_error = Http2Error(Http2ErrorCode::kConnectError, "not connected");
+            return;
+        }
 
-    m_inner_operation = std::make_unique<InnerOperation>(
-        AwaitableBuilder<ResultType>::from_state_machine(
-            client.m_socket->controller(),
-            H2cUpgradeMachine(client, path))
-            .build());
+        m_can_discard_transport = true;
+        m_inner_operation = std::make_unique<InnerOperation>(
+            AwaitableBuilder<ResultType>::from_state_machine(
+                client.m_socket->controller(),
+                H2cUpgradeMachine(client, path))
+                .build());
+    } catch (...) {
+        m_ready = true;
+        m_inner_operation.reset();
+        m_error = Http2Error(Http2ErrorCode::kInternalError);
+    }
+}
+
+inline H2cUpgradeAwaitable::H2cUpgradeAwaitable(H2cUpgradeAwaitable&& other) noexcept
+    : SequenceAwaitableBase(other)
+    , m_result(std::move(other.m_result))
+    , m_client(std::exchange(other.m_client, nullptr))
+    , m_inner_operation(std::move(other.m_inner_operation))
+    , m_error(std::move(other.m_error))
+    , m_scheduler(std::exchange(other.m_scheduler, nullptr))
+    , m_ready(std::exchange(other.m_ready, true))
+    , m_inner_armed(std::exchange(other.m_inner_armed, false))
+    , m_inner_completed(std::exchange(other.m_inner_completed, false))
+    , m_can_discard_transport(std::exchange(other.m_can_discard_transport, false))
+{
+    other.SequenceAwaitableBase::bind_timeout_timer(nullptr);
+    other.SequenceAwaitableBase::m_error.reset();
+    other.m_controller = nullptr;
+    other.m_waker = {};
+    other.m_registered = 0;
+    other.m_completed = false;
+    other.m_in_await_suspend = false;
+    other.m_error.reset();
+    other.m_result = true;
+}
+
+inline H2cUpgradeAwaitable& H2cUpgradeAwaitable::operator=(H2cUpgradeAwaitable&& other) noexcept
+{
+    if (this == &other) {
+        return *this;
+    }
+    this->cleanup_inner_if_armed();
+    this->cancel_bound_timeout_timer();
+    if (this->m_registered) {
+        this->release_registered_domain();
+    }
+    SequenceAwaitableBase::operator=(other);
+    m_result = std::move(other.m_result);
+    m_client = std::exchange(other.m_client, nullptr);
+    m_inner_operation = std::move(other.m_inner_operation);
+    m_error = std::move(other.m_error);
+    m_scheduler = std::exchange(other.m_scheduler, nullptr);
+    m_ready = std::exchange(other.m_ready, true);
+    m_inner_armed = std::exchange(other.m_inner_armed, false);
+    m_inner_completed = std::exchange(other.m_inner_completed, false);
+    m_can_discard_transport = std::exchange(other.m_can_discard_transport, false);
+    other.SequenceAwaitableBase::bind_timeout_timer(nullptr);
+    other.SequenceAwaitableBase::m_error.reset();
+    other.m_controller = nullptr;
+    other.m_waker = {};
+    other.m_registered = 0;
+    other.m_completed = false;
+    other.m_in_await_suspend = false;
+    other.m_error.reset();
+    other.m_result = true;
+    return *this;
 }
 
 inline H2cUpgradeAwaitable::~H2cUpgradeAwaitable()
@@ -159,18 +237,28 @@ H2cUpgradeAwaitable::resume_inner()
 
 inline void H2cUpgradeAwaitable::cleanup_inner_if_armed()
 {
-    if (m_inner_operation != nullptr && m_inner_armed && !m_inner_completed) {
-        m_inner_operation->on_completed();
+    try {
+        if (m_inner_operation != nullptr && m_inner_armed && !m_inner_completed) {
+            m_inner_operation->on_completed();
+            m_inner_completed = true;
+        }
+    } catch (...) {
         m_inner_completed = true;
     }
 }
 
 inline void H2cUpgradeAwaitable::discard_transport(H2cClient& client)
 {
+    // 已进入 HTTP/2 运行态或 shutdown 阶段时严禁销毁活跃 m_conn，避免后台协程 UAF。
+    if (client.m_conn != nullptr) {
+        return;
+    }
     // AsyncTcpSocket 析构函数自动单次关闭 fd 并置 invalid，避免手工 ::close 触发 Double-Close
-    client.m_conn.reset();
     client.m_socket.reset();
     client.m_ring_buffer.reset();
+    client.m_pending_peer_settings.reset();
+    client.m_upgrade_stream.reset();
+    client.m_scheduler = nullptr;
     client.m_upgraded = false;
 }
 
@@ -185,14 +273,21 @@ inline bool H2cUpgradeAwaitable::finalize_transport(
         return false;
     }
 
+    auto rollback_partial = [&client]() {
+        client.m_upgrade_stream.reset();
+        client.m_conn.reset();
+    };
+
     client.m_conn = std::make_unique<Http2ConnImpl<AsyncTcpSocket>>(
         std::move(*client.m_socket), std::move(*client.m_ring_buffer));
     auto local_settings = Http2Conn::make_settings_frame_from_config(client.m_config, 0);
     if (client.m_conn->apply_local_settings(local_settings) != Http2ErrorCode::kNoError) {
+        rollback_partial();
         return false;
     }
     if (client.m_pending_peer_settings.has_value() &&
         client.m_conn->apply_peer_settings(*client.m_pending_peer_settings) != Http2ErrorCode::kNoError) {
+        rollback_partial();
         return false;
     }
     client.m_conn->runtime_config().from(client.m_config);
@@ -202,6 +297,7 @@ inline bool H2cUpgradeAwaitable::finalize_transport(
 
     auto* manager = client.m_conn->stream_manager();
     if (manager == nullptr) {
+        rollback_partial();
         return false;
     }
     // RFC 9113 / RFC 7540 §3.2: HTTP/1.1 Upgrade request occupies Stream 1
@@ -209,12 +305,16 @@ inline bool H2cUpgradeAwaitable::finalize_transport(
     client.m_next_stream_id = 3;
     manager->set_next_local_stream_id(3);
     auto upgrade_stream = client.m_conn->create_stream(1);
+    if (!upgrade_stream) {
+        rollback_partial();
+        return false;
+    }
     upgrade_stream->set_state(Http2StreamState::HalfClosedLocal);
     upgrade_stream->set_end_stream_sent();
     client.m_upgrade_stream = std::move(upgrade_stream);
 
     if (!manager->start_with_scheduler(scheduler)) {
-        client.m_upgrade_stream.reset();
+        rollback_partial();
         return false;
     }
 
@@ -239,35 +339,43 @@ inline Http2Error H2cUpgradeAwaitable::translate_io_error(const IOError& error)
 inline std::expected<bool, Http2Error> H2cUpgradeAwaitable::await_resume()
 {
     const auto fail = [this](Http2Error error) -> ResultType {
-        discard_transport(*m_client);
+        if (m_can_discard_transport && m_client != nullptr && m_client->m_conn == nullptr &&
+            (m_client->m_scheduler == nullptr ||
+             m_client->m_scheduler == galay::kernel::detail::current_scheduler())) {
+            discard_transport(*m_client);
+        }
         return std::unexpected(std::move(error));
     };
 
-    if (!m_result.has_value()) {
-        cleanup_inner_if_armed();
-        return fail(translate_io_error(m_result.error()));
-    }
-    if (m_error.has_value()) {
-        cleanup_inner_if_armed();
-        return fail(*m_error);
-    }
-    if (m_ready) {
-        return fail(Http2Error(Http2ErrorCode::kConnectError, "not connected"));
-    }
-    if (m_inner_operation != nullptr && m_inner_operation->m_error.has_value()) {
-        cleanup_inner_if_armed();
-        return fail(translate_io_error(*m_inner_operation->m_error));
-    }
+    try {
+        if (!m_result.has_value()) {
+            cleanup_inner_if_armed();
+            return fail(translate_io_error(m_result.error()));
+        }
+        if (m_error.has_value()) {
+            cleanup_inner_if_armed();
+            return fail(*m_error);
+        }
+        if (m_ready || m_client == nullptr || m_inner_operation == nullptr) {
+            return fail(Http2Error(Http2ErrorCode::kConnectError, "not connected"));
+        }
+        if (m_inner_operation->m_error.has_value()) {
+            cleanup_inner_if_armed();
+            return fail(translate_io_error(*m_inner_operation->m_error));
+        }
 
-    auto result = resume_inner();
-    if (!result) {
-        return fail(result.error());
+        auto result = resume_inner();
+        if (!result) {
+            return fail(result.error());
+        }
+        if (!finalize_transport(*m_client, m_scheduler)) {
+            return fail(Http2Error(Http2ErrorCode::kInternalError,
+                                   "failed to finalize h2c transport"));
+        }
+        return result;
+    } catch (...) {
+        return fail(Http2Error(Http2ErrorCode::kInternalError));
     }
-    if (!finalize_transport(*m_client, m_scheduler)) {
-        return fail(Http2Error(Http2ErrorCode::kInternalError,
-                               "failed to finalize h2c transport"));
-    }
-    return result;
 }
 
 inline H2cUpgradeAwaitable H2cClient::upgrade(const std::string& path)

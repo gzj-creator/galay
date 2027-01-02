@@ -17,6 +17,8 @@
 #include <chrono>
 #include <future>
 #include <limits>
+#include <new>
+#include <system_error>
 #include <utility>
 
 #include <cerrno>
@@ -279,26 +281,53 @@ TimerScheduler::start(const std::optional<TimerSchedulerConfig>& config,
     m_wake_seq.store(0, std::memory_order_release);
     m_planned_wake_ns.store(kAwake, std::memory_order_relaxed);
 
-    std::promise<std::expected<void, TimerSchedulerError>> thread_ready;
-    auto ready = thread_ready.get_future();
-    m_thread = std::thread([this, effective,
-                            avoid = std::vector<unsigned>(avoid_cpus.begin(), avoid_cpus.end()),
-                            thread_ready = std::move(thread_ready)]() mutable {
-        if (const auto slack = apply_timer_slack(effective.timer_slack_ns); !slack) {
-            thread_ready.set_value(std::unexpected(slack.error()));
+    auto cleanup_thread = [this]() noexcept {
+        if (!m_thread.joinable()) {
             return;
         }
-        if (effective.mode == TimerSchedulerMode::kBlocking) {
-            thread_ready.set_value({});
-            timer_loop();
-        } else {
-            run_busy_poll(effective, std::move(avoid),
-                          [&thread_ready](std::expected<void, TimerSchedulerError> result) {
-                              thread_ready.set_value(result);
-                          });
-        }
-    });
-    const auto started = ready.get();
+        m_stopFlag.store(true, std::memory_order_release);
+        m_wake_seq.fetch_or(1u, std::memory_order_release);
+#if defined(__linux__)
+        timer_futex_wake(m_wake_seq, INT_MAX);
+#else
+        m_wake_sem.signal();
+#endif
+        m_thread.join();
+    };
+
+    std::expected<void, TimerSchedulerError> started;
+    try {
+        std::promise<std::expected<void, TimerSchedulerError>> thread_ready;
+        auto ready = thread_ready.get_future();
+        m_thread = std::thread([this, effective,
+                                avoid = std::vector<unsigned>(avoid_cpus.begin(), avoid_cpus.end()),
+                                thread_ready = std::move(thread_ready)]() mutable {
+            if (const auto slack = apply_timer_slack(effective.timer_slack_ns); !slack) {
+                thread_ready.set_value(std::unexpected(slack.error()));
+                return;
+            }
+            if (effective.mode == TimerSchedulerMode::kBlocking) {
+                thread_ready.set_value({});
+                timer_loop();
+            } else {
+                run_busy_poll(effective, std::move(avoid),
+                              [&thread_ready](std::expected<void, TimerSchedulerError> result) {
+                                  thread_ready.set_value(result);
+                              });
+            }
+        });
+        started = ready.get();
+    } catch (const std::system_error& ex) {
+        cleanup_thread();
+        const int err = ex.code().value() != 0 ? ex.code().value() : EAGAIN;
+        return std::unexpected(TimerSchedulerError(TimerSchedulerErrorCode::kCpuBindFailed, err));
+    } catch (const std::bad_alloc&) {
+        cleanup_thread();
+        return std::unexpected(TimerSchedulerError(TimerSchedulerErrorCode::kCpuBindFailed, ENOMEM));
+    } catch (...) {
+        cleanup_thread();
+        return std::unexpected(TimerSchedulerError(TimerSchedulerErrorCode::kCpuBindFailed, EAGAIN));
+    }
     if (!started) {
         m_thread.join();
         return std::unexpected(started.error());

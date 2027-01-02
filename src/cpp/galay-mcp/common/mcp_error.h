@@ -406,6 +406,8 @@ public:
             mcpCode = McpErrorCode::kInvalidParams;
         } else if (code == -32603) {
             mcpCode = McpErrorCode::kInternalError;
+        } else if (code <= -32000 && code >= -32099) {
+            mcpCode = McpErrorCode::kProtocolError;
         } else {
             mcpCode = McpErrorCode::kUnknown;
         }

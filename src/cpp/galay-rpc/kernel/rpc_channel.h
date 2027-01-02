@@ -16,6 +16,7 @@
 #include "rpc_call.h"
 #include "rpc_metrics.h"
 #include "../common/rpc_log.h"
+#include "../details/rpc_spin_guard.h"
 #include "../protoc/rpc_error.h"
 #include "../protoc/rpc_message.h"
 #include "../../galay-kernel/common/sleep.hpp"
@@ -863,7 +864,7 @@ public:
             co_return std::unexpected(resolved_host.error());
         }
         const IPType sock_ip_type = resolved_host->is_ipv6() ? IPType::IPV6 : IPType::IPV4;
-        m_socket = std::make_unique<SocketType>(sock_ip_type);
+        m_socket = std::make_shared<SocketType>(sock_ip_type);
         m_ring_buffer = std::make_unique<RpcRingBuffer>(m_ring_buffer_size);
         auto nonblock_result = m_socket->option().handle_non_block();
         if (!nonblock_result) {
@@ -1078,6 +1079,12 @@ public:
                 });
         }
 
+        if (cancelled_by_caller) {
+            m_outbound_backpressure.release(outbound.reserved_bytes);
+            co_return RpcHeartbeatResult(std::unexpected(
+                RpcError(RpcErrorCode::kCancelled, "RPC heartbeat cancelled")));
+        }
+
         const size_t reserved_bytes = outbound.reserved_bytes;
         m_outbound_inflight.fetch_add(1, std::memory_order_acq_rel);
         if (!m_outbound.send(std::move(outbound))) {
@@ -1196,18 +1203,22 @@ public:
             if (current_sched == nullptr) {
                 current_sched = galay::kernel::detail::current_scheduler();
             }
-            bool closed_on_owner = false;
+            bool scheduled_on_owner = false;
             if (owner != nullptr && owner != current_sched) {
                 auto waiter = std::make_shared<AsyncWaiter<OwnerCloseSignal>>();
-                if (schedule_task(owner, close_socket_on_owner(m_socket.get(), OwnerCloseGuard(waiter)))) {
+                if (schedule_task(owner, close_socket_on_owner(m_socket, OwnerCloseGuard(waiter)))) {
+                    scheduled_on_owner = true;
                     auto wait_res = co_await waiter->wait();
-                    if (wait_res.has_value() && wait_res->executed && wait_res->close_result.has_value()) {
+                    if (!wait_res.has_value()) {
+                        close_result = std::unexpected(wait_res.error());
+                    } else if (!wait_res->executed || !wait_res->close_result.has_value()) {
+                        close_result = std::unexpected(IOError(kDisconnectError, 0));
+                    } else {
                         close_result = std::move(*wait_res->close_result);
-                        closed_on_owner = true;
                     }
                 }
             }
-            if (!closed_on_owner) {
+            if (!scheduled_on_owner) {
                 close_result = co_await m_socket->close();
             }
         }
@@ -1331,25 +1342,7 @@ private:
         bool already_registered = false;
     };
 
-    static void spin_pause() noexcept {
-#if defined(__x86_64__) || defined(__i386__)
-        __builtin_ia32_pause();
-#elif defined(__aarch64__)
-        __asm__ __volatile__("yield" ::: "memory");
-#endif
-    }
-
-    struct CleanupSpinGuard {
-        std::atomic_flag& flag;
-        explicit CleanupSpinGuard(std::atomic_flag& f) noexcept : flag(f) {
-            while (flag.test_and_set(std::memory_order_acquire)) {
-                spin_pause();
-            }
-        }
-        ~CleanupSpinGuard() { flag.clear(std::memory_order_release); }
-        CleanupSpinGuard(const CleanupSpinGuard&) = delete;
-        CleanupSpinGuard& operator=(const CleanupSpinGuard&) = delete;
-    };
+    using CleanupSpinGuard = detail::SpinGuard;
 
     PendingNode* acquire_pending_node(uint32_t request_id) {
         const size_t shard_idx = current_pending_pool_shard();
@@ -1800,7 +1793,11 @@ private:
         OwnerCloseSignal m_signal{};
     };
 
-    static Task<void> close_socket_on_owner(SocketType* socket, OwnerCloseGuard guard) {
+    static Task<void> close_socket_on_owner(std::shared_ptr<SocketType> socket, OwnerCloseGuard guard) {
+        if (!socket) {
+            guard.complete(std::expected<void, IOError>{});
+            co_return;
+        }
         auto res = co_await socket->close();
         guard.complete(std::move(res));
         co_return;
@@ -2514,7 +2511,14 @@ private:
                     response.request_id(header.m_request_id);
                     response.call_mode(rpc_decode_call_mode(header.m_flags));
                     response.end_of_stream(rpc_is_end_stream(header.m_flags));
-                    if (!response.deserialize_body(body_scratch.data(), header.m_body_length)) {
+                    const bool parsed = response.deserialize_body(body_scratch.data(), header.m_body_length);
+                    static constexpr size_t kMaxRetainedBodyScratchCapacity = 64 * 1024;
+                    if (body_scratch.capacity() > kMaxRetainedBodyScratchCapacity) {
+                        std::vector<char>().swap(body_scratch);
+                    } else {
+                        body_scratch.clear();
+                    }
+                    if (!parsed) {
                         fatal_error = RpcError(RpcErrorCode::kDeserializationError, "Failed to parse response body");
                         break;
                     }
@@ -2923,7 +2927,7 @@ private:
     std::vector<uint32_t> m_direct_remainder_ids;              ///< 尾部余量关联的请求ID
     std::atomic<size_t> m_outbound_inflight{0};                ///< 已入队未由writer取出的条目数
     std::atomic<bool> m_cleanup_wakeup_queued{false};          ///< 是否已排队清理唤醒标记
-    std::unique_ptr<SocketType> m_socket;       ///< 底层socket
+    std::shared_ptr<SocketType> m_socket;       ///< 底层socket
     std::unique_ptr<RpcRingBuffer> m_ring_buffer;  ///< 读取ring buffer
     RpcReaderSetting m_reader_setting;         ///< 读取配置
     RpcWriterSetting m_writer_setting;         ///< 写入配置

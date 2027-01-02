@@ -155,16 +155,19 @@ struct HttpSessionState {
             // Fast contiguous single-pass response parser on fresh responses (skips iovec build + char FSM).
             // Never switch back to the fast parser once the incremental slow parser has already consumed
             // partial header bytes for the current response (e.g. across a ring-buffer wrap).
-            const size_t max_header_size = m_session->get_reader_setting().get_max_header_size();
+            const auto& reader_setting = m_session->get_reader_setting();
+            const size_t max_header_size = reader_setting.get_max_header_size();
             if (!m_response.is_header_parsed() && !m_slow_header_started &&
                 read_iovecs.size() == 1 && read_iovecs[0].iov_len > 0) {
-                auto [error_code, consumed] = parse_http1_response_fast(
+                auto [error_code, consumed] = fast_detail::parse_http1_response_fast_impl(
                     static_cast<const char*>(read_iovecs[0].iov_base),
                     read_iovecs[0].iov_len,
-                    m_session->get_reader_setting().get_max_body_size(),
+                    reader_setting.get_max_body_size(),
                     m_request.header().method(),
                     m_response,
-                    max_header_size);
+                    max_header_size,
+                    reader_setting.get_max_header_count(),
+                    reader_setting.get_max_header_line_size());
                 if (consumed > 0) {
                     m_session->get_ring_buffer().consume(consumed);
                 }
@@ -211,8 +214,12 @@ struct HttpSessionState {
             }
 
             const bool was_header_parsed = m_response.is_header_parsed();
+            detail::set_response_header_parse_limits(
+                m_response.header(),
+                reader_setting.get_max_header_count(),
+                reader_setting.get_max_header_line_size());
             auto [error_code, consumed] =
-                m_response.from_io_vec(m_parse_iovecs, m_session->get_reader_setting().get_max_body_size(),
+                m_response.from_io_vec(m_parse_iovecs, reader_setting.get_max_body_size(),
                                        m_request.header().method());
             if (consumed > 0) {
                 m_session->get_ring_buffer().consume(static_cast<size_t>(consumed));
@@ -306,6 +313,10 @@ struct HttpSessionState {
             return;
         }
         if (IOError::contains(io_error.code(), kDisconnectError)) {
+            if ((io_error.code() >> 32) == 0) {
+                on_peer_closed();
+                return;
+            }
             m_error = HttpError(kConnectionClose);
             return;
         }

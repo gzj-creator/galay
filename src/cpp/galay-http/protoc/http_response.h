@@ -144,6 +144,15 @@ private:
         HttpMethod request_method,
         HttpResponse& out,
         size_t max_header_size);
+    friend std::pair<HttpErrorCode, size_t> fast_detail::parse_http1_response_fast_impl(
+        const char* data,
+        size_t len,
+        size_t max_body_size,
+        HttpMethod request_method,
+        HttpResponse& out,
+        size_t max_header_size,
+        size_t max_header_count,
+        size_t max_header_line_size);
     HttpResponse(const HttpResponse&) = delete;
     HttpResponse& operator=(const HttpResponse&) = delete;
 

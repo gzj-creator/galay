@@ -30,6 +30,7 @@
 #define GALAY_RPC_CLIENT_H
 
 #include "../common/rpc_log.h"
+#include "../details/rpc_spin_guard.h"
 #include "rpc_channel.h"
 #include "rpc_call.h"
 #include "rpc_conn.h"
@@ -162,14 +163,15 @@ public:
      * @details 启用重连策略时会在失败后通过协程sleep异步退避并重试，不阻塞OS线程。
      */
     Task<std::expected<void, IOError>> connect(const std::string& host, uint16_t port) {
-        RPC_LOG_INFO("[client] [connect]", "host={} port={}", host, port);
+        std::string target_host = host;
+        RPC_LOG_INFO("[client] [connect]", "host={} port={}", target_host, port);
         auto lock_res = co_await m_connect_mutex.lock();
         if (!lock_res.has_value()) {
             co_return std::unexpected(lock_res.error());
         }
         UnlockGuard guard{&m_connect_mutex};
 
-        m_host = host;
+        m_host = std::move(target_host);
         m_port = port;
         m_has_endpoint.store(true, std::memory_order_release);
         auto result = co_await connect_with_policy_locked();
@@ -505,25 +507,7 @@ private:
         }
     };
 
-    static void spin_pause() noexcept {
-#if defined(__x86_64__) || defined(__i386__)
-        __builtin_ia32_pause();
-#elif defined(__aarch64__)
-        __asm__ __volatile__("yield" ::: "memory");
-#endif
-    }
-
-    struct ChannelSpinGuard {
-        std::atomic_flag& flag;
-        explicit ChannelSpinGuard(std::atomic_flag& f) noexcept : flag(f) {
-            while (flag.test_and_set(std::memory_order_acquire)) {
-                spin_pause();
-            }
-        }
-        ~ChannelSpinGuard() { flag.clear(std::memory_order_release); }
-        ChannelSpinGuard(const ChannelSpinGuard&) = delete;
-        ChannelSpinGuard& operator=(const ChannelSpinGuard&) = delete;
-    };
+    using ChannelSpinGuard = detail::SpinGuard;
 
     std::shared_ptr<ChannelType> load_channel() const noexcept {
         ChannelSpinGuard lock(m_channel_lock);
@@ -673,7 +657,8 @@ private:
         const size_t attempts = m_reconnect_policy.max_attempts == 0 ? 1 : m_reconnect_policy.max_attempts;
         for (size_t attempt = 0; attempt < attempts; ++attempt) {
             m_connected.store(false, std::memory_order_release);
-            if (auto old_channel = exchange_channel(nullptr)) {
+            auto channel = make_channel();
+            if (auto old_channel = exchange_channel(channel)) {
                 auto close_result = co_await old_channel->close();
                 // kClosed 表示旧通道已被之前的 close() 释放，重连可直接继续
                 if (!close_result.has_value() ||
@@ -683,7 +668,6 @@ private:
                 }
             }
             m_stream_created.store(false, std::memory_order_release);
-            auto channel = make_channel();
             auto task_result = co_await channel->connect(m_host, m_port);
             if (!task_result.has_value()) {
                 last_error = std::unexpected(IOError(kConnectFailed, 0));
@@ -696,7 +680,6 @@ private:
 
             auto result = std::move(task_result.value());
             if (result.has_value()) {
-                store_channel(std::move(channel));
                 m_stream_created.store(false, std::memory_order_release);
                 m_connected.store(true, std::memory_order_release);
                 co_return std::move(result);

@@ -38,16 +38,13 @@ class AtomicSpinLock {
 public:
     void lock() noexcept
     {
-        std::size_t spins = 0;
         while (m_flag.test_and_set(std::memory_order_acquire)) {
+            while (m_flag.test(std::memory_order_relaxed)) {
 #if defined(__x86_64__) || defined(__i386__)
-            __builtin_ia32_pause();
+                __builtin_ia32_pause();
 #elif defined(__aarch64__) || defined(__arm__)
-            asm volatile("yield" ::: "memory");
+                asm volatile("yield" ::: "memory");
 #endif
-            if (++spins > 64) {
-                m_flag.wait(true, std::memory_order_relaxed);
-                spins = 0;
             }
         }
     }
@@ -55,7 +52,6 @@ public:
     void unlock() noexcept
     {
         m_flag.clear(std::memory_order_release);
-        m_flag.notify_one();
     }
 
 private:
@@ -212,10 +208,19 @@ public:
 
         auto it = shard.index.find(fd);
         if (it == shard.index.end()) {
-            shard.lru.emplace_back(fd, HttpConnectionRecord{conn_id, peer, 0, now});
-            auto list_it = std::prev(shard.lru.end());
-            shard.index.emplace(fd, list_it);
-            return HttpConnectionLease{fd, conn_id, peer, 1};
+            bool pushed_lru = false;
+            try {
+                shard.lru.emplace_back(fd, HttpConnectionRecord{conn_id, peer, 0, now});
+                pushed_lru = true;
+                auto list_it = std::prev(shard.lru.end());
+                shard.index.emplace(fd, list_it);
+                return HttpConnectionLease{fd, conn_id, peer, 1};
+            } catch (...) {
+                if (pushed_lru) {
+                    shard.lru.pop_back();
+                }
+                return HttpConnectionLease{fd, conn_id, PeerEndpoint{}, 1};
+            }
         }
 
         auto& rec = it->second->second;
@@ -472,15 +477,15 @@ inline galay::kernel::Task<void> send_http_json(http::HttpConn& conn,
     std::string overflow_header;
     std::string_view header_view;
 
-    auto format_headers = [&](auto&& append_fn) {
+    auto format_headers = [&](auto&& append_fn, auto&& append_sanitized_fn) {
         append_fn("HTTP/1.1 ");
         append_fn(status_sv);
         append_fn(" ");
         append_fn(reason_text);
         append_fn("\r\nServer: ");
-        append_fn(server_name);
+        append_sanitized_fn(server_name);
         append_fn("/");
-        append_fn(server_version);
+        append_sanitized_fn(server_version);
         if (!omit_content_type) {
             append_fn("\r\nContent-Type: application/json");
         }
@@ -493,18 +498,36 @@ inline galay::kernel::Task<void> send_http_json(http::HttpConn& conn,
 
     if (header_estimate <= stack_header.size()) {
         std::size_t pos = 0;
-        format_headers([&](std::string_view part) noexcept {
+        auto append_raw = [&](std::string_view part) noexcept {
             if (!part.empty()) {
                 std::memcpy(stack_header.data() + pos, part.data(), part.size());
                 pos += part.size();
             }
-        });
+        };
+        auto append_clean = [&](std::string_view part) noexcept {
+            for (const char ch : part) {
+                const auto uch = static_cast<unsigned char>(ch);
+                if (uch >= 0x20U && uch != 0x7FU) {
+                    stack_header[pos++] = ch;
+                }
+            }
+        };
+        format_headers(append_raw, append_clean);
         header_view = std::string_view(stack_header.data(), pos);
     } else {
         overflow_header.reserve(header_estimate);
-        format_headers([&](std::string_view part) {
+        auto append_raw = [&](std::string_view part) {
             overflow_header.append(part.data(), part.size());
-        });
+        };
+        auto append_clean = [&](std::string_view part) {
+            for (const char ch : part) {
+                const auto uch = static_cast<unsigned char>(ch);
+                if (uch >= 0x20U && uch != 0x7FU) {
+                    overflow_header.push_back(ch);
+                }
+            }
+        };
+        format_headers(append_raw, append_clean);
         header_view = overflow_header;
     }
 
@@ -524,22 +547,21 @@ inline galay::kernel::Task<void> send_http_json(http::HttpConn& conn,
     };
 
     auto writer = conn.get_writer();
-    while (true) {
-        auto sent = co_await writer.send(wire_views);
+    auto sent = co_await writer.send(wire_views);
+    if (!sent || !sent.value()) {
         if (!sent) {
             MCP_LOG_DEBUG("[http_server]", "response send failed error={}",
                           sent.error().message());
-            erase_tracked_connection();
-            auto close_res = co_await conn.close();
-            if (!close_res) {
-                MCP_LOG_DEBUG("[http_server]", "connection close after send failure failed error={}",
-                              close_res.error().message());
-            }
-            co_return;
+        } else {
+            MCP_LOG_DEBUG("[http_server]", "response send incomplete");
         }
-        if (sent.value()) {
-            break;
+        erase_tracked_connection();
+        auto close_res = co_await conn.close();
+        if (!close_res) {
+            MCP_LOG_DEBUG("[http_server]", "connection close after send failure failed error={}",
+                          close_res.error().message());
         }
+        co_return;
     }
     if (close_after_send) {
         erase_tracked_connection();

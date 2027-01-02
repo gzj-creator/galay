@@ -91,8 +91,19 @@ public:
     static constexpr size_t kWordsPerBlock = 8;  ///< 每个 block 中的 32-bit word 数
     static constexpr size_t kHashCount = 8;      ///< 每次 add/query 设置或检查的 bit 数
 
-    BloomFilter(BloomFilter&&) noexcept = default;
-    BloomFilter& operator=(BloomFilter&&) noexcept = default;
+    BloomFilter(BloomFilter&& other) noexcept
+        : m_blocks(std::move(other.m_blocks))
+        , m_hash(std::move(other.m_hash))
+        , m_insertions(std::exchange(other.m_insertions, 0)) {}
+
+    BloomFilter& operator=(BloomFilter&& other) noexcept {
+        if (this != &other) {
+            m_blocks = std::move(other.m_blocks);
+            m_hash = std::move(other.m_hash);
+            m_insertions = std::exchange(other.m_insertions, 0);
+        }
+        return *this;
+    }
 
     /**
      * @brief 显式深拷贝 Bloom Filter 状态
@@ -179,6 +190,9 @@ public:
      * @brief 加入一个已计算好的 64-bit hash
      */
     void add_hash(uint64_t hash64) {
+        if (m_blocks.empty()) {
+            return;
+        }
         auto& block = m_blocks[block_index(hash64)];
         const auto mask = make_mask(static_cast<uint32_t>(hash64));
         for (size_t i = 0; i < kWordsPerBlock; ++i) {
@@ -198,6 +212,9 @@ public:
      * @brief 判断一个 64-bit hash 是否可能已加入
      */
     bool possibly_contains_hash(uint64_t hash64) const {
+        if (m_blocks.empty()) {
+            return false;
+        }
         const auto& block = m_blocks[block_index(hash64)];
         const auto mask = make_mask(static_cast<uint32_t>(hash64));
         for (size_t i = 0; i < kWordsPerBlock; ++i) {

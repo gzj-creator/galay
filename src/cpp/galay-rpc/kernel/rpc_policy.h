@@ -25,6 +25,7 @@
 #include <functional>
 #include <optional>
 #include <random>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -215,7 +216,7 @@ public:
             return base;
         }
 
-        thread_local std::minstd_rand rng{std::random_device{}()};
+        thread_local std::minstd_rand rng{make_thread_rng_seed()};
         const double raw_spread = static_cast<double>(base.count()) * policy.jitter_ratio;
         const int64_t max_spread = std::numeric_limits<int64_t>::max() - base.count();
         const auto spread = raw_spread >= static_cast<double>(max_spread)
@@ -229,6 +230,19 @@ public:
     }
 
 private:
+    static std::minstd_rand::result_type make_thread_rng_seed() noexcept {
+        try {
+            return static_cast<std::minstd_rand::result_type>(std::random_device{}());
+        } catch (...) {
+            const auto ticks = static_cast<uint64_t>(
+                std::chrono::steady_clock::now().time_since_epoch().count());
+            const auto tid_hash = static_cast<uint64_t>(
+                std::hash<std::thread::id>{}(std::this_thread::get_id()));
+            return static_cast<std::minstd_rand::result_type>(
+                ticks ^ (tid_hash + 0x9e3779b97f4a7c15ULL));
+        }
+    }
+
     template<typename Result, typename AwaitResult>
     static Result unwrap_task_result(AwaitResult&& await_result) {
         if constexpr (requires { await_result.has_value(); await_result.error().message(); }) {

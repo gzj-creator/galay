@@ -34,7 +34,10 @@ namespace galay::redis::protocol
         , m_socket_fd(-1)
         , m_connected(false)
     {
-        m_recv_buffer.resize(BUFFER_SIZE);
+        try {
+            m_recv_buffer.resize(BUFFER_SIZE);
+        } catch (...) {
+        }
     }
 
     Connection::Connection(Connection&& other) noexcept
@@ -71,6 +74,7 @@ namespace galay::redis::protocol
                                                         uint32_t timeout_ms,
                                                         bool tcp_no_delay)
     {
+        try {
         // Close any previously open socket and clear residual parser/buffer state before reconnecting.
         disconnect();
         if (m_recv_buffer.size() < BUFFER_SIZE) {
@@ -216,11 +220,16 @@ namespace galay::redis::protocol
             return timeouts;
         }
         return {};
+        } catch (...) {
+            disconnect();
+            return std::unexpected(RedisError(RedisErrorType::kInternal));
+        }
     }
 
     std::expected<void, RedisError> Connection::set_io_timeouts(uint32_t send_timeout_ms,
                                                                 uint32_t recv_timeout_ms)
     {
+        try {
         if (!m_connected || m_socket_fd < 0) {
             return std::unexpected(RedisError(RedisErrorType::kConnection, "Not connected"));
         }
@@ -237,6 +246,9 @@ namespace galay::redis::protocol
                 "Failed to set SO_RCVTIMEO: " + std::string(std::strerror(saved_errno))));
         }
         return {};
+        } catch (...) {
+            return std::unexpected(RedisError(RedisErrorType::kInternal));
+        }
     }
 
     void Connection::disconnect() noexcept
@@ -254,6 +266,7 @@ namespace galay::redis::protocol
 
     std::expected<void, RedisError> Connection::send(std::string_view data)
     {
+        try {
         if (!m_connected || m_socket_fd < 0) {
             return std::unexpected(RedisError(RedisErrorType::kConnection, "Not connected"));
         }
@@ -292,10 +305,15 @@ namespace galay::redis::protocol
         }
 
         return {};
+        } catch (...) {
+            disconnect();
+            return std::unexpected(RedisError(RedisErrorType::kInternal));
+        }
     }
 
     std::expected<RedisReply, RedisError> Connection::receive_reply()
     {
+        try {
         if (!m_connected || m_socket_fd < 0) {
             return std::unexpected(RedisError(RedisErrorType::kConnection, "Not connected"));
         }
@@ -353,15 +371,24 @@ namespace galay::redis::protocol
             m_recv_offset = 0;
             m_recv_size = static_cast<size_t>(received);
         }
+        } catch (...) {
+            disconnect();
+            return std::unexpected(RedisError(RedisErrorType::kInternal));
+        }
     }
 
     std::expected<RedisReply, RedisError> Connection::execute(const std::string& encoded_command)
     {
-        auto send_result = send(encoded_command);
-        if (!send_result) {
-            return std::unexpected(send_result.error());
-        }
+        try {
+            auto send_result = send(encoded_command);
+            if (!send_result) {
+                return std::unexpected(send_result.error());
+            }
 
-        return receive_reply();
+            return receive_reply();
+        } catch (...) {
+            disconnect();
+            return std::unexpected(RedisError(RedisErrorType::kInternal));
+        }
     }
 }

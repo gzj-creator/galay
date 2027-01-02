@@ -79,6 +79,12 @@ public:
     void cancel_bound_timeout_timer() noexcept;
 
 private:
+    friend class galay::postgres::AsyncPostgresClient;
+    struct ErrorTag {};
+    PostgresConnectAwaitable(AsyncPostgresClient& client,
+                             PostgresErrorType error_type,
+                             ErrorTag);
+
     enum class AuthStage
     {
         SendStartup,
@@ -108,6 +114,14 @@ private:
     struct SharedState
     {
         SharedState(AsyncPostgresClient& client, PostgresConfig config);
+        SharedState(AsyncPostgresClient& client,
+                    PostgresErrorType error_type,
+                    ErrorTag) noexcept;
+        SharedState(SharedState&& other) noexcept;
+        SharedState& operator=(SharedState&& other) noexcept;
+        SharedState(const SharedState&) = delete;
+        SharedState& operator=(const SharedState&) = delete;
+        ~SharedState() noexcept;
 
         AsyncPostgresClient* client = nullptr;
         PostgresConfig config;
@@ -123,6 +137,7 @@ private:
         AuthStage auth_stage = AuthStage::SendStartup;
         char ssl_reply_byte = 0;
         bool host_resolved = false;
+        bool started = false;
         bool authentication_ok = false;
         bool server_signature_verified = false;
     };
@@ -167,6 +182,7 @@ private:
     using SlowDnsBridge =
         galay::kernel::detail::SlowDnsConnectBridge<AsyncPostgresClient, Result>;
 
+    void release_slow_target_client() noexcept;
     void cancel_slow_bridge() noexcept;
 
     std::optional<InnerAwaitable> m_inner;
@@ -244,6 +260,12 @@ public:
     }
 
 private:
+    friend class galay::postgres::AsyncPostgresClient;
+    struct ErrorTag {};
+    PostgresQueryAwaitable(AsyncPostgresClient& client,
+                           PostgresErrorType error_type,
+                           ErrorTag);
+
     enum class Phase { Invalid, SendCommand, Receiving, Done };
 
     struct SharedState
@@ -252,6 +274,14 @@ private:
                     std::string_view sql,
                     PostgresRowViewCallback row_view_callback = {},
                     bool is_commit_cmd = false);
+        SharedState(AsyncPostgresClient& client,
+                    PostgresErrorType error_type,
+                    ErrorTag) noexcept;
+        SharedState(SharedState&& other) noexcept;
+        SharedState& operator=(SharedState&& other) noexcept;
+        SharedState(const SharedState&) = delete;
+        SharedState& operator=(const SharedState&) = delete;
+        ~SharedState() noexcept;
 
         AsyncPostgresClient* client = nullptr;
         std::string encoded_cmd;
@@ -379,6 +409,12 @@ public:
     }
 
 private:
+    friend class galay::postgres::AsyncPostgresClient;
+    struct ErrorTag {};
+    PostgresPrepareAwaitable(AsyncPostgresClient& client,
+                             PostgresErrorType error_type,
+                             ErrorTag);
+
     enum class Phase { Invalid, SendCommand, Receiving, Done };
 
     struct SharedState
@@ -387,6 +423,14 @@ private:
                     std::string_view name,
                     std::string_view sql,
                     std::span<const uint32_t> parameter_types);
+        SharedState(AsyncPostgresClient& client,
+                    PostgresErrorType error_type,
+                    ErrorTag) noexcept;
+        SharedState(SharedState&& other) noexcept;
+        SharedState& operator=(SharedState&& other) noexcept;
+        SharedState(const SharedState&) = delete;
+        SharedState& operator=(const SharedState&) = delete;
+        ~SharedState() noexcept;
 
         AsyncPostgresClient* client = nullptr;
         std::string encoded_cmd;
@@ -494,6 +538,12 @@ public:
     }
 
 private:
+    friend class galay::postgres::AsyncPostgresClient;
+    struct ErrorTag {};
+    PostgresExecuteAwaitable(AsyncPostgresClient& client,
+                             PostgresErrorType error_type,
+                             ErrorTag);
+
     enum class Phase { Invalid, SendCommand, Receiving, Done };
 
     struct SharedState
@@ -502,6 +552,14 @@ private:
                     std::string_view name,
                     std::span<const std::optional<std::string_view>> params,
                     PostgresRowViewCallback row_view_callback = {});
+        SharedState(AsyncPostgresClient& client,
+                    PostgresErrorType error_type,
+                    ErrorTag) noexcept;
+        SharedState(SharedState&& other) noexcept;
+        SharedState& operator=(SharedState&& other) noexcept;
+        SharedState(const SharedState&) = delete;
+        SharedState& operator=(const SharedState&) = delete;
+        ~SharedState() noexcept;
 
         AsyncPostgresClient* client = nullptr;
         std::string statement_name;
@@ -613,6 +671,12 @@ public:
     }
 
 private:
+    friend class galay::postgres::AsyncPostgresClient;
+    struct ErrorTag {};
+    PostgresPipelineAwaitable(AsyncPostgresClient& client,
+                              PostgresErrorType error_type,
+                              ErrorTag);
+
     enum class Phase { Invalid, SendCommands, Receiving, Done };
 
     struct SharedState
@@ -622,6 +686,14 @@ private:
         SharedState(AsyncPostgresClient& client,
                     protocol::PostgresEncodedBatch batch,
                     bool empty_batch_allowed);
+        SharedState(AsyncPostgresClient& client,
+                    PostgresErrorType error_type,
+                    ErrorTag) noexcept;
+        SharedState(SharedState&& other) noexcept;
+        SharedState& operator=(SharedState&& other) noexcept;
+        SharedState(const SharedState&) = delete;
+        SharedState& operator=(const SharedState&) = delete;
+        ~SharedState() noexcept;
 
         AsyncPostgresClient* client = nullptr;
         std::string encoded_commands;
@@ -715,60 +787,74 @@ bool PostgresConnectAwaitable::await_suspend(std::coroutine_handle<Promise> hand
         return false;
     }
 
-    auto bridge = std::make_shared<SlowDnsBridge>();
-    bridge->timeout_timer = std::move(m_bound_timeout_timer);
-    if (bridge->timeout_timer == nullptr) {
-        bridge->waker.set_waker(std::move(waker));
-    }
-    m_slow_bridge = bridge;
-
-    const auto timeout_ms = m_explicit_timeout.has_value()
-        ? *m_explicit_timeout
-        : (m_cfg_timeout.enabled() ? m_cfg_timeout.default_timeout : std::chrono::milliseconds(-1));
     AsyncPostgresClient* client_ptr = m_pending_state->client;
-    m_slow_target_client = client_ptr;
-    auto* io_sched = static_cast<galay::kernel::IOScheduler*>(sched);
-    galay::kernel::IOScheduler* client_sched =
-        client_ptr->scheduler() != nullptr ? client_ptr->scheduler() : io_sched;
-    AsyncPostgresConfig client_async_cfg = client_ptr->async_config();
-    PostgresConfig cfg_copy = std::move(m_pending_state->config);
-    m_pending_state.reset();
+    try {
+        auto bridge = std::make_shared<SlowDnsBridge>();
+        bridge->timeout_timer = std::move(m_bound_timeout_timer);
+        if (bridge->timeout_timer == nullptr) {
+            bridge->waker.set_waker(std::move(waker));
+        }
+        m_slow_bridge = bridge;
 
-    auto make_dns_err = [](const galay::kernel::IOError& io_err) {
-        const PostgresErrorType err_type =
-            galay::kernel::IOError::contains(io_err.code(), galay::kernel::kTimeout)
-                ? PostgresErrorType::kTimeout
-                : PostgresErrorType::kConnection;
-        return PostgresError(err_type, "PostgreSQL DNS resolve failed: " + io_err.message());
-    };
-    auto make_fast_connect = [](AsyncPostgresClient& tmp,
-                                PostgresConfig cfg,
-                                const galay::kernel::Host& resolved_host) {
-        return PostgresConnectAwaitable(
-            tmp, std::move(cfg), resolved_host, PreResolvedTag{});
-    };
+        const auto timeout_ms = m_explicit_timeout.has_value()
+            ? *m_explicit_timeout
+            : (m_cfg_timeout.enabled() ? m_cfg_timeout.default_timeout : std::chrono::milliseconds(-1));
+        m_slow_target_client = client_ptr;
+        client_ptr->m_slow_connect_in_flight.store(true, std::memory_order_release);
+        auto* io_sched = static_cast<galay::kernel::IOScheduler*>(sched);
+        galay::kernel::IOScheduler* client_sched =
+            client_ptr->scheduler() != nullptr ? client_ptr->scheduler() : io_sched;
+        AsyncPostgresConfig client_async_cfg = client_ptr->async_config();
+        PostgresConfig cfg_copy = std::move(m_pending_state->config);
+        m_pending_state.reset();
 
-    if (!galay::kernel::schedule_task(
-            io_sched,
-            galay::kernel::detail::run_slow_dns_connect<AsyncPostgresClient, Result>(
-                bridge,
+        auto make_dns_err = [](const galay::kernel::IOError& io_err) {
+            const PostgresErrorType err_type =
+                galay::kernel::IOError::contains(io_err.code(), galay::kernel::kTimeout)
+                    ? PostgresErrorType::kTimeout
+                    : PostgresErrorType::kConnection;
+            try {
+                return PostgresError(err_type, "PostgreSQL DNS resolve failed: " + io_err.message());
+            } catch (...) {
+                return PostgresError(err_type);
+            }
+        };
+        auto make_fast_connect = [](AsyncPostgresClient& tmp,
+                                    PostgresConfig cfg,
+                                    const galay::kernel::Host& resolved_host) {
+            return PostgresConnectAwaitable(
+                tmp, std::move(cfg), resolved_host, PreResolvedTag{});
+        };
+
+        if (!galay::kernel::schedule_task(
                 client_sched,
-                std::move(client_async_cfg),
-                std::move(cfg_copy),
-                timeout_ms,
-                make_dns_err,
-                make_fast_connect))) {
-        bridge->timeout_timer.reset();
-        bridge->waker.clear_waker();
+                galay::kernel::detail::run_slow_dns_connect<AsyncPostgresClient, Result>(
+                    bridge,
+                    client_sched,
+                    std::move(client_async_cfg),
+                    std::move(cfg_copy),
+                    timeout_ms,
+                    make_dns_err,
+                    make_fast_connect))) {
+            bridge->timeout_timer.reset();
+            bridge->waker.clear_waker();
+            release_slow_target_client();
+            m_slow_bridge.reset();
+            m_pending_state.emplace(*client_ptr, PostgresErrorType::kInternal, ErrorTag{});
+            return false;
+        }
+        return bridge->arm_suspend();
+    } catch (...) {
+        m_bound_timeout_timer.reset();
+        if (m_slow_bridge != nullptr) {
+            m_slow_bridge->timeout_timer.reset();
+            m_slow_bridge->waker.clear_waker();
+        }
+        release_slow_target_client();
         m_slow_bridge.reset();
-        m_slow_target_client = nullptr;
-        m_pending_state.emplace(*client_ptr, PostgresConfig{});
-        m_pending_state->result = std::unexpected(
-            PostgresError(PostgresErrorType::kInternal, "Failed to schedule async DNS connect task"));
-        m_pending_state->phase = Phase::Invalid;
+        m_pending_state.emplace(*client_ptr, PostgresErrorType::kInternal, ErrorTag{});
         return false;
     }
-    return bridge->arm_suspend();
 }
 
 } // namespace galay::postgres::details

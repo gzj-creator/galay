@@ -150,6 +150,7 @@ namespace galay::redis
             std::shared_ptr<WaiterType> m_waiter;
             galay::kernel::InlineIoTimeoutTimer m_config_inline_timer{};
             galay::kernel::TimeoutTimer::ptr m_config_fallback_timer{};
+            galay::kernel::Timer::ptr m_wait_fallback_timer{};
             galay::kernel::Scheduler* m_config_scheduler = nullptr;
             std::shared_ptr<typename PoolT::State> m_pool;
             std::chrono::steady_clock::time_point m_start_time{};

@@ -43,6 +43,7 @@ struct TaskStateFreeNode
 
 thread_local TaskStateFreeNode* g_taskStateFreeList = nullptr;
 thread_local size_t g_taskStateFreeCount = 0;
+thread_local bool g_taskStateFreeListDestroyed = false;
 // 让 TaskState 驻留量与 frame 缓存上限保持同量级。
 constexpr size_t kTaskStateFreeListLimit = 256;
 
@@ -50,6 +51,7 @@ struct TaskStateFreeListCleanup
 {
     ~TaskStateFreeListCleanup() noexcept
     {
+        g_taskStateFreeListDestroyed = true;
         while (g_taskStateFreeList != nullptr) {
             auto* node = g_taskStateFreeList;
             g_taskStateFreeList = node->next;
@@ -474,8 +476,11 @@ void destroy_task_frame_for_state_teardown(TaskState* state) noexcept
     handle.destroy();
 }
 
-void* allocate_task_state_storage(std::size_t size, std::align_val_t alignment)
+void* try_pop_task_state_free_list(std::size_t size, std::align_val_t alignment) noexcept
 {
+    if (g_taskStateFreeListDestroyed) {
+        return nullptr;
+    }
     ensure_task_state_free_list_cleanup();
     if (size == sizeof(TaskState) &&
         alignment == std::align_val_t(alignof(TaskState)) &&
@@ -484,6 +489,14 @@ void* allocate_task_state_storage(std::size_t size, std::align_val_t alignment)
         g_taskStateFreeList = node->next;
         --g_taskStateFreeCount;
         return node;
+    }
+    return nullptr;
+}
+
+void* allocate_task_state_storage(std::size_t size, std::align_val_t alignment)
+{
+    if (void* recycled = try_pop_task_state_free_list(size, alignment); recycled != nullptr) {
+        return recycled;
     }
     return ::operator new(size, alignment);
 }
@@ -494,14 +507,15 @@ void release_task_state_storage(void* ptr, std::size_t size, std::align_val_t al
         return;
     }
 
-    ensure_task_state_free_list_cleanup();
-
-    if (size != sizeof(TaskState) ||
+    if (g_taskStateFreeListDestroyed ||
+        size != sizeof(TaskState) ||
         alignment != std::align_val_t(alignof(TaskState)) ||
         g_taskStateFreeCount >= kTaskStateFreeListLimit) {
         ::operator delete(ptr, alignment);
         return;
     }
+
+    ensure_task_state_free_list_cleanup();
 
     auto* node = static_cast<TaskStateFreeNode*>(ptr);
     node->next = g_taskStateFreeList;
@@ -522,7 +536,9 @@ void* allocate_frame_storage(std::size_t size, std::size_t alignment) noexcept
     if (g_failFrameAllocationForTesting) {
         return nullptr;
     }
-    if (g_frameRecyclerEnabled && alignment <= kFrameDefaultAlignment) {
+    if (g_frameRecyclerEnabled &&
+        !g_frameFreeListsDestroyed &&
+        alignment <= kFrameDefaultAlignment) {
         const auto index = frame_size_class_index(size);
         if (index < kFrameSizeClassCount) {
             ensure_frame_free_list_cleanup();
@@ -756,15 +772,13 @@ void* TaskState::operator new(std::size_t size, std::align_val_t alignment)
 
 void* TaskState::operator new(std::size_t size, const std::nothrow_t&) noexcept
 {
-    ensure_task_state_free_list_cleanup();
     if (g_failTaskStateAllocationForTesting) {
         return nullptr;
     }
-    if (size == sizeof(TaskState) && g_taskStateFreeList != nullptr) {
-        auto* node = g_taskStateFreeList;
-        g_taskStateFreeList = node->next;
-        --g_taskStateFreeCount;
-        return node;
+    if (void* recycled = try_pop_task_state_free_list(
+            size, std::align_val_t(alignof(TaskState)));
+        recycled != nullptr) {
+        return recycled;
     }
     return ::operator new(size,
                           std::align_val_t(alignof(TaskState)),
@@ -775,17 +789,12 @@ void* TaskState::operator new(std::size_t size,
                               std::align_val_t alignment,
                               const std::nothrow_t&) noexcept
 {
-    ensure_task_state_free_list_cleanup();
     if (g_failTaskStateAllocationForTesting) {
         return nullptr;
     }
-    if (size == sizeof(TaskState) &&
-        alignment == std::align_val_t(alignof(TaskState)) &&
-        g_taskStateFreeList != nullptr) {
-        auto* node = g_taskStateFreeList;
-        g_taskStateFreeList = node->next;
-        --g_taskStateFreeCount;
-        return node;
+    if (void* recycled = try_pop_task_state_free_list(size, alignment);
+        recycled != nullptr) {
+        return recycled;
     }
     return ::operator new(size, alignment, std::nothrow);
 }

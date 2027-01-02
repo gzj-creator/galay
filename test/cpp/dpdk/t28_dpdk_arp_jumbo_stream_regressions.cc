@@ -15,10 +15,81 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
+#include <cstdlib>
 #include <cstring>
+#include <new>
 #include <string>
 #include <thread>
 #include <vector>
+
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define GALAY_TEST_HAS_SANITIZER 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#define GALAY_TEST_HAS_SANITIZER 1
+#endif
+#endif
+
+#ifndef GALAY_TEST_HAS_SANITIZER
+namespace {
+
+thread_local int g_t28_fail_after_allocs = -1;
+
+struct ScopedAllocFailure {
+    explicit ScopedAllocFailure(int fail_after = 0) noexcept { g_t28_fail_after_allocs = fail_after; }
+    ~ScopedAllocFailure() { g_t28_fail_after_allocs = -1; }
+};
+
+bool should_inject_t28_alloc_failure() noexcept {
+    if (g_t28_fail_after_allocs < 0) {
+        return false;
+    }
+    if (g_t28_fail_after_allocs == 0) {
+        g_t28_fail_after_allocs = -1;
+        return true;
+    }
+    --g_t28_fail_after_allocs;
+    return false;
+}
+
+} // namespace
+
+void* operator new(std::size_t size) {
+    if (should_inject_t28_alloc_failure()) {
+        throw std::bad_alloc{};
+    }
+    if (void* ptr = std::malloc(size == 0 ? 1 : size)) {
+        return ptr;
+    }
+    throw std::bad_alloc{};
+}
+
+void* operator new[](std::size_t size) { return ::operator new(size); }
+void operator delete(void* ptr) noexcept { std::free(ptr); }
+void operator delete[](void* ptr) noexcept { std::free(ptr); }
+void operator delete(void* ptr, std::size_t) noexcept { std::free(ptr); }
+void operator delete[](void* ptr, std::size_t) noexcept { std::free(ptr); }
+
+void* operator new(std::size_t size, std::align_val_t alignment) {
+    if (should_inject_t28_alloc_failure()) {
+        throw std::bad_alloc{};
+    }
+    const std::size_t align = std::max<std::size_t>(static_cast<std::size_t>(alignment), sizeof(void*));
+    const std::size_t rounded = ((size == 0 ? 1 : size) + align - 1) & ~(align - 1);
+    void* ptr = nullptr;
+    if (::posix_memalign(&ptr, align, rounded) == 0 && ptr != nullptr) {
+        return ptr;
+    }
+    throw std::bad_alloc{};
+}
+
+void* operator new[](std::size_t size, std::align_val_t alignment) { return ::operator new(size, alignment); }
+void operator delete(void* ptr, std::align_val_t) noexcept { std::free(ptr); }
+void operator delete[](void* ptr, std::align_val_t) noexcept { std::free(ptr); }
+void operator delete(void* ptr, std::size_t, std::align_val_t) noexcept { std::free(ptr); }
+void operator delete[](void* ptr, std::size_t, std::align_val_t) noexcept { std::free(ptr); }
+#endif
 
 namespace net = galay::net;
 namespace arp = galay::arp;
@@ -576,6 +647,363 @@ int test_p1_return_ring_teardown_race_and_shared_mbuf_release() {
     return 0;
 }
 
+galay::kernel::Task<std::expected<size_t, galay::kernel::IOError>>
+send_oom_probe_task(DpdkAsyncByteStream& stream, const char* data, size_t len) {
+    co_return co_await stream.send(data, len);
+}
+
+// DPDK-R1-01: map_tcp_error(kCapacity) -> kSendFailed/ENOMEM, and flush_channel_write OOM completes write_slot to kDone.
+int test_stream_hub_send_oom_and_kcapacity() {
+    const auto mapped = dpdk::tcp::detail::map_tcp_error(tcp::TcpErrorCode::kCapacity);
+    CHECK(galay::kernel::IOError::contains(mapped.code(), galay::kernel::kSendFailed));
+    CHECK(static_cast<uint32_t>(mapped.code() >> 32) == ENOMEM);
+
+#ifndef GALAY_TEST_HAS_SANITIZER
+    auto srv_stack = tcp::TcpStack::create(fixture::tcp_config(), 100);
+    auto cli_stack = tcp::TcpStack::create(fixture::tcp_config(fixture::kClientIp), 100);
+    CHECK(srv_stack && cli_stack);
+    fixture::Connection conn{*cli_stack, *srv_stack};
+    CHECK(conn.open());
+
+    DpdkStreamHub hub{cli_stack->slot_capacity()};
+    hub.on_tcp_event(*cli_stack, tcp::TcpEvent{.type = tcp::TcpEventType::kConnected, .connection = conn.client_id});
+    auto stream_opt = hub.try_take_stream();
+    CHECK(stream_opt.has_value());
+    auto stream = std::move(*stream_opt);
+    auto* ch = hub.m_slots[conn.client_id.slot].get();
+    CHECK(ch != nullptr);
+
+    galay::kernel::RuntimeConfig rt_cfg;
+    rt_cfg.io_scheduler_count = 1;
+    rt_cfg.parallel_scheduler_count = 0;
+    galay::kernel::Runtime runtime(rt_cfg);
+    CHECK(runtime.start().has_value());
+
+    const std::string payload(1024, 'Z'); // >256B forces heap allocation in TcpPayload::copy
+    auto join_handle = runtime.spawn_io(send_oom_probe_task(stream, payload.data(), payload.size()));
+    CHECK(join_handle.has_value());
+
+    while (ch->write_slot.state.load(std::memory_order_acquire) != DpdkStreamHub::WaitState::kPending) {
+        std::this_thread::yield();
+    }
+    {
+        ScopedAllocFailure fail_flush{0};
+        hub.drive_commands(*cli_stack);
+    }
+    const auto slot_state_after = ch->write_slot.state.load(std::memory_order_acquire);
+    CHECK(slot_state_after != DpdkStreamHub::WaitState::kProcessing);
+    CHECK(slot_state_after != DpdkStreamHub::WaitState::kPending);
+
+    const auto joined = join_handle->join();
+    runtime.stop();
+    CHECK(joined.has_value());
+    const auto& send_res = *joined;
+    CHECK(!send_res);
+    CHECK(galay::kernel::IOError::contains(send_res.error().code(), galay::kernel::kSendFailed));
+    CHECK(static_cast<uint32_t>(send_res.error().code() >> 32) == ENOMEM);
+#endif
+    return 0;
+}
+
+// DPDK-R1-08, DPDK-R1-09 & DPDK-R1-RED-01:
+// 1) ArpResolver::resolve_for_tx preserves sole remaining TX slot (tx_burst == 1) in >=45s pre-refresh window;
+// 2) transmit_segment rejects l3 + l4 + payload > 65535 with kPacketEncodeFailed (EMSGSIZE);
+// 3) Regression-verifies all 4 merged finalize_and_submit_tcp_packet branches.
+int test_arp_last_tx_slot_and_transmit_segment_bounds(dpdk::Port& client_port,
+                                                      dpdk::QueueContext& local_ctx,
+                                                      dpdk::QueueContext& peer_ctx) {
+    constexpr net::Ipv4Address kSrcIp{192, 0, 2, 1};
+    constexpr net::Ipv4Address kDstIp{192, 0, 2, 2};
+    constexpr net::MacAddress kSrcMac{2, 0, 0, 0, 0, 1};
+    constexpr net::MacAddress kDstMac{2, 0, 0, 0, 0, 2};
+    const uint64_t hz = 1000000;
+
+    // 1) DPDK-R1-08: tx_burst = 1 (tx_free_slots() == 1) during [45s, 60s) pre-refresh window.
+    {
+        auto single_slot_ctx = dpdk::QueueContext::create(client_port, 0, 1);
+        CHECK(single_slot_ctx && single_slot_ctx->tx_free_slots() == 1);
+        stack::ArpResolver arp{kSrcIp, kSrcMac, hz};
+        single_slot_ctx->set_now_tsc(1000000);
+        CHECK(arp.learn(*single_slot_ctx, kDstIp, kDstMac));
+
+        // Advance 50s (>= 45s pre-refresh threshold, < 60s TTL).
+        single_slot_ctx->set_now_tsc(1000000 + 50 * hz);
+        const std::array<std::byte, 16> body{std::byte{'D'}, std::byte{'A'}, std::byte{'T'}, std::byte{'A'}};
+        tcp::TcpSegment seg{
+            .flow = {kSrcIp, kDstIp, 41000, 8080},
+            .sequence = 1234,
+            .acknowledgement = 5678,
+            .window = 16384,
+            .flags = {.psh = true, .ack = true},
+            .payload = tcp::TcpPayload::borrow(body),
+        };
+        const auto tx_res = dpdk::tcp::detail::transmit_segment(*single_slot_ctx, arp, kSrcMac, seg, nullptr);
+        CHECK(tx_res.has_value());
+        CHECK(single_slot_ctx->flush().sent == 1);
+        std::array<dpdk::Mbuf, 1> rx;
+        CHECK(peer_ctx.receive(rx) == 1);
+        const auto eth = net::parse_ethernet(rx[0].data());
+        CHECK(eth && eth->ether_type() == net::kEtherTypeIpv4 && eth->destination() == kDstMac);
+        const auto ip = net::parse_ipv4(eth->payload(), false);
+        const auto tw = ip ? tcp::parse_tcp(ip->payload(), kSrcIp, kDstIp, false)
+                           : std::unexpected(ip.error());
+        CHECK(tw && tw->sequence() == 1234 && std::ranges::equal(tw->payload(), body));
+    }
+
+    // 2) DPDK-R1-09: Oversized l3 + l4 + payload > 65535 rejected with kPacketEncodeFailed (EMSGSIZE), 0 packets sent.
+    {
+        stack::ArpResolver arp{kSrcIp, kSrcMac, hz};
+        CHECK(arp.learn(local_ctx, kDstIp, kDstMac));
+        std::vector<std::byte> over_payload(65535 - 20 - 32 + 1, std::byte{0x7e}); // 20B IP + 32B TCP(TS) + 65484 = 65536
+        tcp::TcpSegment over_seg{
+            .flow = {kSrcIp, kDstIp, 41001, 8080},
+            .sequence = 1,
+            .acknowledgement = 1,
+            .window = 32768,
+            .flags = {.ack = true},
+            .timestamp = {{100, 90}},
+            .payload = tcp::TcpPayload::borrow(over_payload),
+        };
+        const auto over_res = dpdk::tcp::detail::transmit_segment(local_ctx, arp, kSrcMac, over_seg, nullptr);
+        CHECK(!over_res && over_res.error().code() == dpdk::DpdkErrorCode::kPacketEncodeFailed);
+        CHECK(over_res.error().rte_errno_value() == EMSGSIZE);
+        CHECK(local_ctx.flush().sent == 0);
+    }
+
+    // 3) DPDK-R1-RED-01: Verify all 4 merged encoding branches (control frame, attach_payload_chain,
+    // allocate_chain, and single contiguous mbuf).
+    {
+        stack::ArpResolver arp{kSrcIp, kSrcMac, hz};
+        CHECK(arp.learn(local_ctx, kDstIp, kDstMac));
+        std::array<dpdk::Mbuf, 1> rx;
+
+        // Branch A: Pure control frame (SYN+ACK with MSS + TS + WS + SACK_PERMITTED)
+        tcp::TcpSegment ctrl_seg{
+            .flow = {kSrcIp, kDstIp, 8080, 41002},
+            .sequence = 700,
+            .acknowledgement = 800,
+            .window = 65535,
+            .flags = {.syn = true, .ack = true},
+            .maximum_segment_size = 1460,
+            .window_scale = 7,
+            .timestamp = {{111, 222}},
+            .sack_permitted = true,
+        };
+        CHECK(dpdk::tcp::detail::transmit_segment(local_ctx, arp, kSrcMac, ctrl_seg, nullptr));
+        CHECK(local_ctx.flush().sent == 1 && peer_ctx.receive(rx) == 1);
+        auto ip_a = net::parse_ipv4(rx[0].data().subspan(14), false);
+        auto tcp_a = ip_a ? tcp::parse_tcp(ip_a->payload(), kSrcIp, kDstIp, false) : std::unexpected(ip_a.error());
+        CHECK(tcp_a && tcp_a->flags().syn && tcp_a->flags().ack && tcp_a->maximum_segment_size() == 1460);
+
+        // Branch B: attach_payload_chain (zero-copy DPDK mbuf payload via retain_input)
+        auto zc_src = local_ctx.allocate(64, 96);
+        CHECK(zc_src);
+        for (size_t i = 0; i < 96; ++i) {
+            zc_src->data()[i] = static_cast<std::byte>((i * 3 + 1) & 0xff);
+        }
+        std::vector<std::byte> expected_b(zc_src->data().begin() + 8, zc_src->data().begin() + 72);
+        auto zc_payload = dpdk::tcp::detail::retain_input(*zc_src, zc_src->data().subspan(8, 64));
+        tcp::TcpSegment attach_seg{
+            .flow = {kSrcIp, kDstIp, 41002, 8080},
+            .sequence = 900,
+            .acknowledgement = 701,
+            .window = 32768,
+            .flags = {.psh = true, .ack = true},
+            .payload = std::move(zc_payload),
+        };
+        CHECK(dpdk::tcp::detail::transmit_segment(local_ctx, arp, kSrcMac, attach_seg, nullptr));
+        CHECK(local_ctx.flush().sent == 1 && peer_ctx.receive(rx, 0, true) == 1);
+        CHECK(rx[0].segment_count() == 2);
+        std::vector<std::byte> lin_b;
+        rx[0].for_each_segment([&](std::span<const std::byte> s) { lin_b.insert(lin_b.end(), s.begin(), s.end()); });
+        auto ip_b = net::parse_ipv4(std::span{lin_b}.subspan(14), false);
+        auto tcp_b = ip_b ? tcp::parse_tcp(ip_b->payload(), kSrcIp, kDstIp, false) : std::unexpected(ip_b.error());
+        CHECK(tcp_b && std::ranges::equal(tcp_b->payload(), expected_b));
+
+        // Branch C: allocate_chain (> single mbuf data room) is verified in test_endpoint_tso_floor_and_non_tso_jumbo;
+        // Branch D: single contiguous mbuf with scattered payload spans
+        std::array<std::byte, 40> p1{};
+        std::array<std::byte, 60> p2{};
+        std::ranges::fill(p1, std::byte{0x31});
+        std::ranges::fill(p2, std::byte{0x32});
+        const std::array<std::span<const std::byte>, 2> spans{p1, p2};
+        tcp::TcpSegment single_seg{
+            .flow = {kSrcIp, kDstIp, 41002, 8080},
+            .sequence = 964,
+            .acknowledgement = 701,
+            .window = 32768,
+            .flags = {.psh = true, .ack = true},
+            .payload = tcp::TcpPayload::borrow_spans(spans),
+        };
+        CHECK(dpdk::tcp::detail::transmit_segment(local_ctx, arp, kSrcMac, single_seg, nullptr));
+        CHECK(local_ctx.flush().sent == 1 && peer_ctx.receive(rx) == 1);
+        CHECK(rx[0].segment_count() == 1);
+        auto ip_d = net::parse_ipv4(rx[0].data().subspan(14), false);
+        auto tcp_d = ip_d ? tcp::parse_tcp(ip_d->payload(), kSrcIp, kDstIp, false) : std::unexpected(ip_d.error());
+        CHECK(tcp_d && tcp_d->payload().size() == 100 &&
+              tcp_d->payload().front() == std::byte{0x31} && tcp_d->payload().back() == std::byte{0x32});
+    }
+    return 0;
+}
+
+// DPDK-R2-01: ArpResolver::m_solicitations pre-reservation, zero-alloc TX hot path (>16 neighbors),
+// and bounded oldest non-pending eviction past kMaxSolicitations (384).
+int test_arp_solicitation_zero_alloc_and_bound(dpdk::QueueContext& local, dpdk::QueueContext& peer) {
+    constexpr net::Ipv4Address kLocalIp{10, 0, 0, 1};
+    constexpr net::MacAddress kLocalMac{2, 0, 0, 0, 0, 1};
+    constexpr net::MacAddress kPeerMac{2, 0, 0, 0, 0, 2};
+    const uint64_t hz = 1000000;
+    const stack::Ipv4RouteConfig route{.netmask = {255, 255, 0, 0}};
+
+    const auto drain_wire = [&]() {
+        static_cast<void>(local.flush());
+        std::array<dpdk::Mbuf, 32> rx;
+        while (peer.receive(rx) != 0) {}
+    };
+
+    // 1) >16 (32) distinct unknown same-subnet neighbors calling transmit() within 1s perform zero heap allocations.
+    {
+        stack::ArpResolver resolver{kLocalIp, kLocalMac, hz, nullptr, route};
+        uint64_t tsc = 10 * hz;
+        local.set_now_tsc(tsc);
+        for (uint8_t i = 0; i < 32; ++i) {
+            const net::Ipv4Address target{10, 0, 0, static_cast<uint8_t>(10 + i)};
+            auto pkt = local.allocate(0, 60);
+            CHECK(pkt.has_value());
+            {
+#ifndef GALAY_TEST_HAS_SANITIZER
+                ScopedAllocFailure no_alloc{0};
+#endif
+                CHECK(resolver.transmit(local, target, std::move(*pkt)).has_value());
+            }
+            if ((i + 1) % 8 == 0) {
+                drain_wire();
+            }
+        }
+        drain_wire();
+        for (uint8_t i = 0; i < 32; ++i) {
+            const net::Ipv4Address target{10, 0, 0, static_cast<uint8_t>(10 + i)};
+            CHECK(resolver.is_solicited_or_known(target, tsc + hz / 2));
+        }
+        tsc += 2 * hz;
+        local.set_now_tsc(tsc);
+        resolver.on_tick(local);
+        drain_wire();
+        CHECK(!resolver.has_pending());
+        CHECK(resolver.pending_drops() == 32);
+
+        // 2) >16 (32) distinct cached neighbors past 75% lifetime triggering pre-refresh in resolve_for_tx()
+        // perform zero heap allocations.
+        tsc = 20 * hz;
+        local.set_now_tsc(tsc);
+        for (uint8_t i = 0; i < 32; ++i) {
+            const net::Ipv4Address target{10, 0, 0, static_cast<uint8_t>(100 + i)};
+            CHECK(resolver.learn(local, target, kPeerMac));
+        }
+        tsc += 50 * hz;
+        local.set_now_tsc(tsc);
+        for (uint8_t i = 0; i < 32; ++i) {
+            const net::Ipv4Address target{10, 0, 0, static_cast<uint8_t>(100 + i)};
+            arp::ArpLookupResult res{};
+            {
+#ifndef GALAY_TEST_HAS_SANITIZER
+                ScopedAllocFailure no_alloc{0};
+#endif
+                res = resolver.resolve_for_tx(local, target);
+            }
+            CHECK(res.mac == kPeerMac && res.should_refresh);
+            if ((i + 1) % 8 == 0) {
+                drain_wire();
+            }
+        }
+        drain_wire();
+    }
+
+    // 3) Saturation past kMaxSolicitations (384): 2 active pending neighbors + 400 distinct pre-refreshes
+    // across 10.0.1.x / 10.0.2.x perform zero heap allocations, evict oldest non-pending trackers, and preserve
+    // active pending trackers.
+    {
+        stack::ArpResolver sat_resolver{kLocalIp, kLocalMac, hz, nullptr, route};
+        constexpr net::Ipv4Address kPendingA{10, 0, 0, 2};
+        constexpr net::Ipv4Address kPendingB{10, 0, 0, 3};
+
+        const uint64_t t_wave1_learn = 100 * hz;
+        local.set_now_tsc(t_wave1_learn);
+        for (uint16_t i = 1; i <= 200; ++i) {
+            CHECK(sat_resolver.learn(local, {10, 0, 1, static_cast<uint8_t>(i)}, kPeerMac));
+        }
+
+        const uint64_t t_pending = 150 * hz;
+        local.set_now_tsc(t_pending);
+        for (const auto pending_ip : {kPendingA, kPendingB}) {
+            auto pkt = local.allocate(0, 60);
+            CHECK(pkt.has_value());
+            {
+#ifndef GALAY_TEST_HAS_SANITIZER
+                ScopedAllocFailure no_alloc{0};
+#endif
+                CHECK(sat_resolver.transmit(local, pending_ip, std::move(*pkt)).has_value());
+            }
+        }
+        drain_wire();
+
+        for (uint16_t i = 1; i <= 200; ++i) {
+            local.set_now_tsc(t_pending + 1000 + i);
+            arp::ArpLookupResult res{};
+            {
+#ifndef GALAY_TEST_HAS_SANITIZER
+                ScopedAllocFailure no_alloc{0};
+#endif
+                res = sat_resolver.resolve_for_tx(local, {10, 0, 1, static_cast<uint8_t>(i)});
+            }
+            CHECK(res.mac == kPeerMac && res.should_refresh);
+            if (i % 16 == 0) {
+                drain_wire();
+            }
+        }
+        drain_wire();
+
+        const uint64_t t_wave2_learn = t_pending + 50000;
+        local.set_now_tsc(t_wave2_learn);
+        for (uint16_t i = 1; i <= 200; ++i) {
+            CHECK(sat_resolver.learn(local, {10, 0, 2, static_cast<uint8_t>(i)}, kPeerMac));
+        }
+
+        const uint64_t t_wave2_refresh = t_wave2_learn + 50 * hz;
+        for (uint16_t i = 1; i <= 200; ++i) {
+            local.set_now_tsc(t_wave2_refresh + i);
+            arp::ArpLookupResult res{};
+            {
+#ifndef GALAY_TEST_HAS_SANITIZER
+                ScopedAllocFailure no_alloc{0};
+#endif
+                res = sat_resolver.resolve_for_tx(local, {10, 0, 2, static_cast<uint8_t>(i)});
+            }
+            CHECK(res.mac == kPeerMac && res.should_refresh);
+            if (i % 16 == 0) {
+                drain_wire();
+            }
+        }
+        drain_wire();
+
+        // 2 pending + 200 Wave 1 + 200 Wave 2 = 402 > 384 -> exactly 18 oldest non-pending entries
+        // (10.0.1.1 .. 10.0.1.18) evicted while 10.0.1.19 and the 2 older pending trackers remain.
+        CHECK(!sat_resolver.lookup({10, 0, 1, 18}, t_pending + 1018).has_value());
+        CHECK(!sat_resolver.is_solicited_or_known({10, 0, 1, 18}, t_pending + 1018));
+        CHECK(!sat_resolver.lookup({10, 0, 1, 19}, t_pending + 1019).has_value());
+        CHECK(sat_resolver.is_solicited_or_known({10, 0, 1, 19}, t_pending + 1019));
+        CHECK(sat_resolver.is_solicited_or_known(kPendingA, t_wave2_refresh));
+        CHECK(sat_resolver.is_solicited_or_known(kPendingB, t_wave2_refresh));
+
+        local.set_now_tsc(t_wave2_refresh + 2 * hz);
+        sat_resolver.on_tick(local);
+        drain_wire();
+        CHECK(!sat_resolver.has_pending());
+        CHECK(sat_resolver.pending_drops() == 2);
+    }
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -598,8 +1026,11 @@ int main() {
     auto server_ctx = dpdk::QueueContext::create(*server_port, 0);
     CHECK(client_ctx && server_ctx);
 
+    CHECK(test_stream_hub_send_oom_and_kcapacity() == 0);
     CHECK(test_arp_and_router_security(*client_ctx, *server_ctx) == 0);
     CHECK(test_endpoint_tso_floor_and_non_tso_jumbo(*client_ctx, *server_ctx) == 0);
+    CHECK(test_arp_last_tx_slot_and_transmit_segment_bounds(*client_port, *client_ctx, *server_ctx) == 0);
+    CHECK(test_arp_solicitation_zero_alloc_and_bound(*client_ctx, *server_ctx) == 0);
 
     // B16: select_source_port & SourcePortPool prefer free ports first, then reuse >=1000ms TIME_WAIT on exhaustion.
     {

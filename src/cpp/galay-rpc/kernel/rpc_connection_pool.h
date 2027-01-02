@@ -13,6 +13,7 @@
 #define GALAY_RPC_CONNECTION_POOL_H
 
 #include "rpc_channel.h"
+#include "../details/rpc_spin_guard.h"
 #include "../protoc/rpc_error.h"
 #include "../../galay-kernel/async/async_waiter.h"
 #include "../../galay-kernel/core/task.h"
@@ -385,25 +386,7 @@ public:
 private:
     static constexpr size_t kShardCount = 64;
 
-    static void spin_pause() noexcept {
-#if defined(__x86_64__) || defined(__i386__)
-        __builtin_ia32_pause();
-#elif defined(__aarch64__)
-        __asm__ __volatile__("yield" ::: "memory");
-#endif
-    }
-
-    struct SpinGuard {
-        std::atomic_flag& flag;
-        explicit SpinGuard(std::atomic_flag& f) noexcept : flag(f) {
-            while (flag.test_and_set(std::memory_order_acquire)) {
-                spin_pause();
-            }
-        }
-        ~SpinGuard() { flag.clear(std::memory_order_release); }
-        SpinGuard(const SpinGuard&) = delete;
-        SpinGuard& operator=(const SpinGuard&) = delete;
-    };
+    using SpinGuard = detail::SpinGuard;
 
     struct PoolWaiter {
         AsyncWaiter<void> waiter;
@@ -728,7 +711,10 @@ private:
                 waiter.delivered.reset();
                 if (abandoned.has_value() && !m_shutdown.load(std::memory_order_acquire)) {
                     return_lease_locked(bucket, abandoned->id(), abandoned->broken());
-                    collect_wake_waiters_locked(bucket, rebound_wake);
+                    try {
+                        collect_wake_waiters_locked(bucket, rebound_wake);
+                    } catch (...) {
+                    }
                     sync_bucket_atomics_locked(bucket);
                 }
             }

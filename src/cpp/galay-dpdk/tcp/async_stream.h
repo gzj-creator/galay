@@ -45,6 +45,8 @@ inline galay::kernel::IOError map_tcp_error(galay::tcp::TcpErrorCode code) noexc
         return galay::kernel::IOError(galay::kernel::kDisconnectError, ECONNRESET);
     case galay::tcp::TcpErrorCode::kTimedOut:
         return galay::kernel::IOError(galay::kernel::kTimeout, ETIMEDOUT);
+    case galay::tcp::TcpErrorCode::kCapacity:
+        return galay::kernel::IOError(galay::kernel::kSendFailed, ENOMEM);
     case galay::tcp::TcpErrorCode::kInvalidState:
         return galay::kernel::IOError(galay::kernel::kClosed, EPIPE);
     default:
@@ -714,7 +716,15 @@ private:
         }
         const auto bytes = std::span<const std::byte>(
             reinterpret_cast<const std::byte*>(channel.write_data), channel.write_length);
-        const auto sent = stack.send(channel.id, bytes);
+        std::expected<size_t, galay::tcp::TcpErrorCode> sent{
+            std::unexpect, galay::tcp::TcpErrorCode::kCapacity};
+        try {
+            sent = stack.send(channel.id, bytes);
+        } catch (...) {
+            channel.write_error = IOError(galay::kernel::kSendFailed, ENOMEM);
+            channel.write_slot.finish_complete(m_stats);
+            return;
+        }
         if (!sent) {
             if (sent.error() == galay::tcp::TcpErrorCode::kWouldBlock) {
                 channel.write_slot.restore_pending();

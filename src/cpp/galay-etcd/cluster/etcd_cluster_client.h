@@ -16,6 +16,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <expected>
 #include <functional>
 #include <memory>
@@ -318,70 +319,80 @@ public:
             EtcdError>
     {
         using ValueType = typename std::invoke_result_t<Fn&, EtcdClient&>::value_type;
-        const size_t attempts = max_retry_attempts();
-        std::optional<EtcdRetryDecision> retry;
-        size_t endpoint_index = 0;
-        EtcdError last_error(EtcdErrorType::kConnection, "cluster operation failed");
+        try {
+            const size_t attempts = max_retry_attempts();
+            std::optional<EtcdRetryDecision> retry;
+            size_t endpoint_index = 0;
+            EtcdError last_error(EtcdErrorType::kConnection, "cluster operation failed");
 
-        if (has_unhealthy_endpoints()) {
-            probe_due_endpoints();
-        }
-
-        for (size_t attempt = 0; attempt < attempts; ++attempt) {
-            auto lease_res = acquire_for_attempt(retry, endpoint_index);
-            if (!lease_res.has_value()) {
-                return std::unexpected(lease_res.error());
+            if (has_unhealthy_endpoints()) {
+                probe_due_endpoints();
             }
 
-            auto lease = std::move(*lease_res);
-            if (!lease->connected()) {
-                auto connected = lease->connect();
-                if (!connected.has_value()) {
-                    last_error = connected.error();
-                    const bool unhealthy = is_endpoint_unhealthy_error(last_error);
-                    retry = record_attempt_failure(
-                        endpoint_index, last_error, unhealthy, attempt);
-                    lease.release();
-                    if (retry == EtcdRetryDecision::FailFast) {
-                        return std::unexpected(last_error);
+            for (size_t attempt = 0; attempt < attempts; ++attempt) {
+                auto lease_res = acquire_for_attempt(retry, endpoint_index);
+                if (!lease_res.has_value()) {
+                    return std::unexpected(lease_res.error());
+                }
+
+                auto lease = std::move(*lease_res);
+                if (!lease->connected()) {
+                    auto connected = lease->connect();
+                    if (!connected.has_value()) {
+                        last_error = connected.error();
+                        const bool unhealthy = is_endpoint_unhealthy_error(last_error);
+                        retry = record_attempt_failure(
+                            endpoint_index, last_error, unhealthy, attempt);
+                        lease.release();
+                        if (retry == EtcdRetryDecision::FailFast) {
+                            return std::unexpected(last_error);
+                        }
+                        const auto backoff = retry_backoff_for_attempt(attempt);
+                        if (backoff.count() > 0) {
+                            std::this_thread::sleep_for(backoff);
+                        }
+                        continue;
                     }
-                    const auto backoff = retry_backoff_for_attempt(attempt);
-                    if (backoff.count() > 0) {
-                        std::this_thread::sleep_for(backoff);
+                }
+
+                auto op_res = std::invoke(fn, *lease);
+                if (op_res.has_value()) {
+                    record_attempt_success(endpoint_index);
+                    if constexpr (std::is_void_v<ValueType>) {
+                        return {};
+                    } else {
+                        return std::move(*op_res);
                     }
-                    continue;
+                }
+
+                last_error = op_res.error();
+                const bool unhealthy = is_endpoint_unhealthy_error(last_error);
+                if (unhealthy) {
+                    // 网络错误主动关闭底层坏连接，确保下次重连重建干净会话。
+                    (void)lease->close();
+                }
+                retry = record_attempt_failure(
+                    endpoint_index, last_error, unhealthy, attempt);
+                lease.release();
+                if (retry == EtcdRetryDecision::FailFast) {
+                    return std::unexpected(last_error);
+                }
+                const auto backoff = retry_backoff_for_attempt(attempt);
+                if (backoff.count() > 0) {
+                    std::this_thread::sleep_for(backoff);
                 }
             }
 
-            auto op_res = std::invoke(fn, *lease);
-            if (op_res.has_value()) {
-                record_attempt_success(endpoint_index);
-                if constexpr (std::is_void_v<ValueType>) {
-                    return {};
-                } else {
-                    return std::move(*op_res);
-                }
+            return std::unexpected(last_error);
+        } catch (const std::exception& ex) {
+            try {
+                return std::unexpected(EtcdError(EtcdErrorType::kInternal, ex.what()));
+            } catch (...) {
+                return std::unexpected(EtcdError(EtcdErrorType::kInternal));
             }
-
-            last_error = op_res.error();
-            const bool unhealthy = is_endpoint_unhealthy_error(last_error);
-            if (unhealthy) {
-                // 网络错误主动关闭底层坏连接，确保下次重连重建干净会话。
-                (void)lease->close();
-            }
-            retry = record_attempt_failure(
-                endpoint_index, last_error, unhealthy, attempt);
-            lease.release();
-            if (retry == EtcdRetryDecision::FailFast) {
-                return std::unexpected(last_error);
-            }
-            const auto backoff = retry_backoff_for_attempt(attempt);
-            if (backoff.count() > 0) {
-                std::this_thread::sleep_for(backoff);
-            }
+        } catch (...) {
+            return std::unexpected(EtcdError(EtcdErrorType::kInternal));
         }
-
-        return std::unexpected(last_error);
     }
 
     EtcdBoolResult put(const std::string& key,

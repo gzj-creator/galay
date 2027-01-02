@@ -1,4 +1,5 @@
 #include "postgres_client.h"
+#include "../details/wire_frame_utils.h"
 #include "../../galay-kernel/async/async_dns.h"
 
 #include <algorithm>
@@ -13,6 +14,7 @@
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <system_error>
 #include <unistd.h>
 
 namespace galay::postgres
@@ -27,12 +29,10 @@ constexpr int kSyncSendFlags = MSG_NOSIGNAL;
 constexpr int kSyncSendFlags = 0;
 #endif
 
-constexpr size_t kMaxRetainedSyncScratchBytes = 1024 * 1024;
-
 PostgresError system_error(PostgresErrorType type, std::string_view prefix, int error_number)
 {
     return PostgresError(type,
-                         std::string(prefix) + ": " + std::string(std::strerror(error_number)));
+                         std::string(prefix) + ": " + std::generic_category().message(error_number));
 }
 
 PostgresError map_socket_io_errno(PostgresErrorType fallback,
@@ -48,22 +48,12 @@ PostgresError map_socket_io_errno(PostgresErrorType fallback,
 
 PostgresError protocol_error(std::string_view message)
 {
-    return PostgresError(PostgresErrorType::kProtocol, std::string(message));
+    return details::wire::make_protocol_error(message);
 }
 
 PostgresError server_error(protocol::ErrorFields fields, PostgresErrorType type)
 {
-    std::string message = std::move(fields.message);
-    if (!fields.detail.empty()) {
-        message += "; detail: " + fields.detail;
-    }
-    if (!fields.hint.empty()) {
-        message += "; hint: " + fields.hint;
-    }
-    return PostgresError(type,
-                         std::move(fields.sql_state),
-                         std::move(fields.severity),
-                         std::move(message));
+    return details::wire::make_server_error(std::move(fields), type);
 }
 
 std::expected<protocol::ErrorFields, PostgresError>
@@ -118,7 +108,7 @@ PostgresClient::PostgresClient(PostgresClient&& other) noexcept
     , m_large_frame_buf(std::move(other.m_large_frame_buf))
     , m_large_frame_expected(std::exchange(other.m_large_frame_expected, 0))
     , m_max_packet_size(other.m_max_packet_size)
-    , m_backend_key_data(std::move(other.m_backend_key_data))
+    , m_backend_key_data(std::exchange(other.m_backend_key_data, std::nullopt))
     , m_parser(std::move(other.m_parser))
     , m_encoder(std::move(other.m_encoder))
     , m_socket_fd(std::exchange(other.m_socket_fd, -1))
@@ -138,7 +128,7 @@ PostgresClient& PostgresClient::operator=(PostgresClient&& other) noexcept
         m_large_frame_buf = std::move(other.m_large_frame_buf);
         m_large_frame_expected = std::exchange(other.m_large_frame_expected, 0);
         m_max_packet_size = other.m_max_packet_size;
-        m_backend_key_data = std::move(other.m_backend_key_data);
+        m_backend_key_data = std::exchange(other.m_backend_key_data, std::nullopt);
         m_parser = std::move(other.m_parser);
         m_encoder = std::move(other.m_encoder);
         m_socket_fd = std::exchange(other.m_socket_fd, -1);
@@ -293,6 +283,9 @@ PostgresVoidResult PostgresClient::connect_socket(const PostgresConfig& config)
                                             saved_errno));
     }
 
+    if (m_recv_ring_buffer.capacity() < kRecvBufferCapacity) {
+        m_recv_ring_buffer = decltype(m_recv_ring_buffer)(kRecvBufferCapacity);
+    }
     m_connected = true;
     m_recv_ring_buffer.clear();
     m_parse_scratch.clear();
@@ -313,8 +306,14 @@ void PostgresClient::close_socket() noexcept
     m_transaction_status = 'I';
     m_recv_ring_buffer.clear();
     m_parse_scratch.clear();
+    if (m_parse_scratch.capacity() > details::wire::kMaxRetainedScratchBytes) {
+        std::string().swap(m_parse_scratch);
+    }
     m_large_frame_buf.clear();
     m_large_frame_expected = 0;
+    if (m_large_frame_buf.capacity() > details::wire::kMaxRetainedScratchBytes) {
+        std::string().swap(m_large_frame_buf);
+    }
     m_server_parameters.clear();
     m_backend_key_data.reset();
 }
@@ -354,6 +353,8 @@ PostgresVoidResult PostgresClient::consume_async_message(const protocol::Message
 
 PostgresVoidResult PostgresClient::connect(const PostgresConfig& config)
 {
+    bool wire_started = false;
+    try {
     if (config.host.empty() || config.username.empty() || config.port == 0) {
         return std::unexpected(PostgresError(PostgresErrorType::kInvalidParam,
                                              "Host, username, and port are required"));
@@ -363,6 +364,11 @@ PostgresVoidResult PostgresClient::connect(const PostgresConfig& config)
             PostgresErrorType::kConnection,
             "PostgreSQL synchronous client does not support SSL/TLS; use AsyncPostgresClient or PostgresSslMode::kDisable"));
     }
+    const std::string startup = m_encoder.encode_startup_message(config);
+    if (startup.empty()) {
+        return std::unexpected(PostgresError(PostgresErrorType::kInvalidParam,
+                                             "Invalid PostgreSQL startup parameters"));
+    }
     m_max_packet_size = config.max_packet_size > 0
         ? config.max_packet_size
         : protocol::kDefaultMaxPacketSize;
@@ -371,13 +377,8 @@ PostgresVoidResult PostgresClient::connect(const PostgresConfig& config)
     if (!socket_result) {
         return std::unexpected(socket_result.error());
     }
+    wire_started = true;
 
-    const std::string startup = m_encoder.encode_startup_message(config);
-    if (startup.empty()) {
-        close_socket();
-        return std::unexpected(PostgresError(PostgresErrorType::kInvalidParam,
-                                             "Invalid PostgreSQL startup parameters"));
-    }
     auto sent = send_all(startup);
     if (!sent) {
         close_socket();
@@ -600,6 +601,12 @@ PostgresVoidResult PostgresClient::connect(const PostgresConfig& config)
         close_socket();
         return std::unexpected(protocol_error("Unexpected message during PostgreSQL startup"));
     }
+    } catch (...) {
+        if (wire_started) {
+            close_socket();
+        }
+        return std::unexpected(PostgresError(PostgresErrorType::kInternal));
+    }
 }
 
 PostgresVoidResult PostgresClient::connect(const std::string& host,
@@ -608,7 +615,11 @@ PostgresVoidResult PostgresClient::connect(const std::string& host,
                                            const std::string& password,
                                            const std::string& database)
 {
-    return connect(PostgresConfig::create(host, port, user, password, database));
+    try {
+        return connect(PostgresConfig::create(host, port, user, password, database));
+    } catch (...) {
+        return std::unexpected(PostgresError(PostgresErrorType::kInternal));
+    }
 }
 
 PostgresVoidResult PostgresClient::send_all(std::string_view data)
@@ -742,168 +753,25 @@ PostgresVoidResult PostgresClient::recv_into_ring_buffer()
 std::expected<std::optional<protocol::MessageView>, PostgresError>
 PostgresClient::peek_message()
 {
-    auto drain_into_large = [this]() {
-        std::array<struct iovec, 2> iovecs{};
-        const size_t count = m_recv_ring_buffer.get_read_iovecs(iovecs);
-        if (count == 0 || m_large_frame_buf.size() >= m_large_frame_expected) {
-            return;
-        }
-        size_t remaining = m_large_frame_expected - m_large_frame_buf.size();
-        size_t avail_to_take = 0;
-        for (size_t i = 0; i < count && avail_to_take < remaining; ++i) {
-            avail_to_take += std::min(iovecs[i].iov_len, remaining - avail_to_take);
-        }
-        if (avail_to_take > 0) {
-            const size_t needed = m_large_frame_buf.size() + avail_to_take;
-            if (needed > m_large_frame_buf.capacity()) {
-                const size_t doubled = m_large_frame_buf.capacity() > (m_large_frame_expected / 2)
-                    ? m_large_frame_expected
-                    : std::max<size_t>(1ULL << 20, m_large_frame_buf.capacity() * 2);
-                m_large_frame_buf.reserve(
-                    std::min(m_large_frame_expected, std::max(needed, doubled)));
-            }
-        }
-        size_t consumed = 0;
-        for (size_t i = 0; i < count && remaining > 0; ++i) {
-            const size_t take = std::min(iovecs[i].iov_len, remaining);
-            m_large_frame_buf.append(static_cast<const char*>(iovecs[i].iov_base), take);
-            consumed += take;
-            remaining -= take;
-        }
-        if (consumed > 0) {
-            m_recv_ring_buffer.consume(consumed);
-        }
-    };
-
-    if (m_large_frame_expected != 0) {
-        drain_into_large();
-        if (m_large_frame_buf.size() < m_large_frame_expected) {
-            return std::optional<protocol::MessageView>{};
-        }
-        const uint32_t payload_len = static_cast<uint32_t>(
-            m_large_frame_expected - protocol::kMessageHeaderSize);
-        return std::optional<protocol::MessageView>(protocol::MessageView{
-            .payload = m_large_frame_buf.data() + protocol::kMessageHeaderSize,
-            .consumed = 0,
-            .payload_len = payload_len,
-            .type = m_large_frame_buf[0],
-        });
-    }
-
-    std::array<struct iovec, 2> iovecs{};
-    const size_t count = m_recv_ring_buffer.get_read_iovecs(iovecs);
-    if (count == 0) {
-        return std::optional<protocol::MessageView>{};
-    }
-
-    const size_t first_len = iovecs[0].iov_len;
-    const size_t second_len = count > 1 ? iovecs[1].iov_len : 0;
-    const size_t total_readable = first_len + second_len;
-    if (total_readable < protocol::kMessageHeaderSize) {
-        return std::optional<protocol::MessageView>{};
-    }
-
-    const char* first_ptr = static_cast<const char*>(iovecs[0].iov_base);
-    std::expected<protocol::MessageHeader, protocol::ParseError> header =
-        std::unexpected(protocol::ParseError::kIncomplete);
-    if (first_len >= protocol::kMessageHeaderSize) {
-        header = m_parser.parse_header(first_ptr, first_len);
-    } else {
-        char hdr_buf[protocol::kMessageHeaderSize];
-        std::memcpy(hdr_buf, first_ptr, first_len);
-        std::memcpy(hdr_buf + first_len,
-                    iovecs[1].iov_base,
-                    protocol::kMessageHeaderSize - first_len);
-        header = m_parser.parse_header(hdr_buf, sizeof(hdr_buf));
-    }
-    if (!header) {
+    auto res = details::wire::peek_wire_message(m_recv_ring_buffer,
+                                                m_parser,
+                                                m_max_packet_size,
+                                                m_parse_scratch,
+                                                m_large_frame_buf,
+                                                m_large_frame_expected);
+    if (!res) {
         close_socket();
-        return std::unexpected(protocol_error("Malformed PostgreSQL message frame"));
     }
-
-    const uint32_t payload_len =
-        header->length - static_cast<uint32_t>(protocol::kLengthFieldSize);
-    if (static_cast<size_t>(payload_len) > m_max_packet_size) {
-        close_socket();
-        return std::unexpected(PostgresError(
-            PostgresErrorType::kBufferOverflow,
-            "PostgreSQL message payload exceeds max_packet_size"));
-    }
-
-    const size_t total_length = 1 + static_cast<size_t>(header->length);
-    if (total_length > m_recv_ring_buffer.capacity()) {
-        m_large_frame_expected = total_length;
-        m_large_frame_buf.clear();
-        m_large_frame_buf.reserve(std::min<size_t>(total_length, 1ULL << 20));
-        drain_into_large();
-        if (m_large_frame_buf.size() < total_length) {
-            return std::optional<protocol::MessageView>{};
-        }
-        return std::optional<protocol::MessageView>(protocol::MessageView{
-            .payload = m_large_frame_buf.data() + protocol::kMessageHeaderSize,
-            .consumed = 0,
-            .payload_len = payload_len,
-            .type = m_large_frame_buf[0],
-        });
-    }
-
-    if (total_readable < total_length) {
-        return std::optional<protocol::MessageView>{};
-    }
-
-    if (first_len >= total_length) {
-        return std::optional<protocol::MessageView>(protocol::MessageView{
-            .payload = first_ptr + protocol::kMessageHeaderSize,
-            .consumed = total_length,
-            .payload_len = payload_len,
-            .type = header->type,
-        });
-    }
-    if (first_len < protocol::kMessageHeaderSize) {
-        const size_t second_offset = protocol::kMessageHeaderSize - first_len;
-        return std::optional<protocol::MessageView>(protocol::MessageView{
-            .payload = static_cast<const char*>(iovecs[1].iov_base) + second_offset,
-            .consumed = total_length,
-            .payload_len = payload_len,
-            .type = header->type,
-        });
-    }
-
-    const size_t first_payload = first_len - protocol::kMessageHeaderSize;
-    m_parse_scratch.clear();
-    m_parse_scratch.reserve(payload_len);
-    if (first_payload > 0) {
-        m_parse_scratch.append(first_ptr + protocol::kMessageHeaderSize, first_payload);
-    }
-    m_parse_scratch.append(static_cast<const char*>(iovecs[1].iov_base),
-                           static_cast<size_t>(payload_len) - first_payload);
-    return std::optional<protocol::MessageView>(protocol::MessageView{
-        .payload = m_parse_scratch.data(),
-        .consumed = total_length,
-        .payload_len = payload_len,
-        .type = header->type,
-    });
+    return res;
 }
 
 void PostgresClient::consume_extracted_message(const protocol::MessageView& message) noexcept
 {
-    if (message.consumed != 0) {
-        if (m_recv_ring_buffer.readable() >= message.consumed) {
-            m_recv_ring_buffer.consume(message.consumed);
-        }
-        if (!m_parse_scratch.empty()) {
-            m_parse_scratch.clear();
-            if (m_parse_scratch.capacity() > kMaxRetainedSyncScratchBytes) {
-                std::string().swap(m_parse_scratch);
-            }
-        }
-    } else if (m_large_frame_expected != 0) {
-        m_large_frame_buf.clear();
-        m_large_frame_expected = 0;
-        if (m_large_frame_buf.capacity() > kMaxRetainedSyncScratchBytes) {
-            std::string().swap(m_large_frame_buf);
-        }
-    }
+    details::wire::consume_wire_message(m_recv_ring_buffer,
+                                        m_parse_scratch,
+                                        m_large_frame_buf,
+                                        m_large_frame_expected,
+                                        message);
 }
 
 std::expected<protocol::MessageView, PostgresError> PostgresClient::recv_message()
@@ -995,6 +863,10 @@ PostgresResult PostgresClient::receive_result_until_ready()
             break;
         }
         case protocol::kMsgEmptyQueryResponse:
+            if (message.payload_len != 0) {
+                close_socket();
+                return std::unexpected(protocol_error("Malformed EmptyQueryResponse"));
+            }
             if (command_completed) {
                 result.clear_for_next_result();
             }
@@ -1008,10 +880,35 @@ PostgresResult PostgresClient::receive_result_until_ready()
             break;
         }
         case protocol::kMsgParseComplete:
+            if (!m_parser.parse_parse_complete(message.payload, message.payload_len)) {
+                close_socket();
+                return std::unexpected(protocol_error("Malformed ParseComplete"));
+            }
+            break;
         case protocol::kMsgBindComplete:
+            if (!m_parser.parse_bind_complete(message.payload, message.payload_len)) {
+                close_socket();
+                return std::unexpected(protocol_error("Malformed BindComplete"));
+            }
+            break;
         case protocol::kMsgNoData:
+            if (!m_parser.parse_no_data(message.payload, message.payload_len)) {
+                close_socket();
+                return std::unexpected(protocol_error("Malformed NoData"));
+            }
+            break;
         case protocol::kMsgPortalSuspended:
+            if (!m_parser.parse_portal_suspended(message.payload, message.payload_len)) {
+                close_socket();
+                return std::unexpected(protocol_error("Malformed PortalSuspended"));
+            }
+            break;
         case protocol::kMsgCloseComplete:
+            if (!m_parser.parse_close_complete(message.payload, message.payload_len)) {
+                close_socket();
+                return std::unexpected(protocol_error("Malformed CloseComplete"));
+            }
+            break;
         case protocol::kMsgNoticeResponse:
             break;
         case protocol::kMsgParameterStatus:
@@ -1053,89 +950,125 @@ PostgresResult PostgresClient::receive_result_until_ready()
 
 PostgresResult PostgresClient::query(std::string_view sql)
 {
-    std::string command;
-    if (!m_encoder.encode_query_into(command, sql) ||
-        command.size() - protocol::kMessageHeaderSize > m_max_packet_size) {
-        return std::unexpected(PostgresError(PostgresErrorType::kInvalidParam,
-                                             "Invalid PostgreSQL query"));
+    bool wire_started = false;
+    try {
+        if (m_max_packet_size == 0 || sql.size() > m_max_packet_size - 1) {
+            return std::unexpected(PostgresError(PostgresErrorType::kInvalidParam,
+                                                 "Invalid PostgreSQL query"));
+        }
+        std::string command;
+        if (!m_encoder.encode_query_into(command, sql) ||
+            command.size() < protocol::kMessageHeaderSize ||
+            command.size() - protocol::kMessageHeaderSize > m_max_packet_size) {
+            return std::unexpected(PostgresError(PostgresErrorType::kInvalidParam,
+                                                 "Invalid PostgreSQL query"));
+        }
+        wire_started = true;
+        auto sent = send_all(command);
+        if (!sent) {
+            return std::unexpected(sent.error());
+        }
+        return receive_result_until_ready();
+    } catch (...) {
+        if (wire_started) {
+            close_socket();
+        }
+        return std::unexpected(PostgresError(PostgresErrorType::kInternal));
     }
-    auto sent = send_all(command);
-    if (!sent) {
-        return std::unexpected(sent.error());
-    }
-    return receive_result_until_ready();
 }
 
 PostgresBatchResult PostgresClient::batch(std::span<const protocol::PostgresCommandView> commands)
 {
-    if (commands.empty()) {
-        return std::vector<PostgresResultSet>{};
-    }
-    std::vector<struct iovec> iovecs;
-    iovecs.reserve(commands.size());
-    size_t expected_ready = 0;
-    protocol::detail::BatchBoundary boundary;
-    for (const auto& command : commands) {
-        if (command.encoded.empty() ||
-            command.encoded.size() > m_max_packet_size + protocol::kMessageHeaderSize ||
-            !boundary.accept(command.kind)) {
-            return std::unexpected(PostgresError(PostgresErrorType::kInvalidParam,
-                                                 "Batch contains an invalid command"));
+    bool wire_started = false;
+    try {
+        if (commands.empty()) {
+            return std::vector<PostgresResultSet>{};
         }
-        if (!boundary.needs_sync) {
-            ++expected_ready;
+        std::vector<struct iovec> iovecs;
+        iovecs.reserve(commands.size());
+        size_t expected_ready = 0;
+        protocol::detail::BatchBoundary boundary;
+        for (const auto& command : commands) {
+            auto validated = details::wire::validate_batch_command_view(command, m_max_packet_size);
+            if (!validated || !boundary.accept(validated->effective_kind)) {
+                return std::unexpected(PostgresError(PostgresErrorType::kInvalidParam,
+                                                     "Batch contains an invalid command"));
+            }
+            if (!boundary.needs_sync) {
+                ++expected_ready;
+            }
+            iovecs.push_back({.iov_base = const_cast<char*>(command.encoded.data()),
+                              .iov_len = command.encoded.size()});
         }
-        iovecs.push_back({.iov_base = const_cast<char*>(command.encoded.data()),
-                          .iov_len = command.encoded.size()});
-    }
-    if (boundary.needs_sync) {
-        return std::unexpected(PostgresError(
-            PostgresErrorType::kInvalidParam,
-            "Batch must terminate with a Query or Sync ReadyForQuery boundary"));
-    }
-    auto sent = send_allv(iovecs);
-    if (!sent) {
-        return std::unexpected(sent.error());
-    }
+        if (boundary.needs_sync) {
+            return std::unexpected(PostgresError(
+                PostgresErrorType::kInvalidParam,
+                "Batch must terminate with a Query or Sync ReadyForQuery boundary"));
+        }
+        wire_started = true;
+        auto sent = send_allv(iovecs);
+        if (!sent) {
+            return std::unexpected(sent.error());
+        }
 
-    std::vector<PostgresResultSet> results;
-    results.reserve(expected_ready);
-    std::optional<PostgresError> first_error;
-    for (size_t index = 0; index < expected_ready; ++index) {
-        auto result = receive_result_until_ready();
-        if (result) {
-            results.push_back(std::move(*result));
-        } else {
-            if (!first_error) {
-                first_error = result.error();
-            }
-            if (!m_connected) {
-                break;
+        std::vector<PostgresResultSet> results;
+        results.reserve(expected_ready);
+        std::optional<PostgresError> first_error;
+        for (size_t index = 0; index < expected_ready; ++index) {
+            auto result = receive_result_until_ready();
+            if (result) {
+                results.push_back(std::move(*result));
+            } else {
+                if (!first_error) {
+                    first_error = result.error();
+                }
+                if (!m_connected) {
+                    break;
+                }
             }
         }
+        if (first_error) {
+            return std::unexpected(std::move(*first_error));
+        }
+        return results;
+    } catch (...) {
+        if (wire_started) {
+            close_socket();
+        }
+        return std::unexpected(PostgresError(PostgresErrorType::kInternal));
     }
-    if (first_error) {
-        return std::unexpected(std::move(*first_error));
-    }
-    return results;
 }
 
 PostgresBatchResult PostgresClient::pipeline(std::span<const std::string_view> sqls)
 {
-    size_t encoded_bytes = 0;
-    for (std::string_view sql : sqls) {
-        if (sql.size() + 1 > m_max_packet_size) {
-            return std::unexpected(PostgresError(PostgresErrorType::kInvalidParam,
-                                                 "Invalid PostgreSQL pipeline query"));
+    try {
+        size_t encoded_bytes = 0;
+        for (std::string_view sql : sqls) {
+            if (m_max_packet_size == 0 || sql.size() > m_max_packet_size - 1) {
+                return std::unexpected(PostgresError(PostgresErrorType::kInvalidParam,
+                                                     "Invalid PostgreSQL pipeline query"));
+            }
+            const size_t overhead = protocol::kMessageHeaderSize + 1;
+            if (sql.size() > std::numeric_limits<size_t>::max() - overhead) {
+                return std::unexpected(PostgresError(PostgresErrorType::kInvalidParam,
+                                                     "Invalid PostgreSQL pipeline query"));
+            }
+            const size_t frame_bytes = sql.size() + overhead;
+            if (frame_bytes > std::numeric_limits<size_t>::max() - encoded_bytes) {
+                return std::unexpected(PostgresError(PostgresErrorType::kInvalidParam,
+                                                     "Invalid PostgreSQL pipeline query"));
+            }
+            encoded_bytes += frame_bytes;
         }
-        encoded_bytes += protocol::kMessageHeaderSize + sql.size() + 1;
+        protocol::PostgresCommandBuilder builder;
+        builder.reserve(sqls.size(), encoded_bytes);
+        for (std::string_view sql : sqls) {
+            builder.append_query(sql);
+        }
+        return batch(builder.commands());
+    } catch (...) {
+        return std::unexpected(PostgresError(PostgresErrorType::kInternal));
     }
-    protocol::PostgresCommandBuilder builder;
-    builder.reserve(sqls.size(), encoded_bytes);
-    for (std::string_view sql : sqls) {
-        builder.append_query(sql);
-    }
-    return batch(builder.commands());
 }
 
 std::expected<PostgresClient::PrepareResult, PostgresError>
@@ -1143,6 +1076,8 @@ PostgresClient::prepare(std::string_view name,
                         std::string_view sql,
                         std::span<const uint32_t> parameter_types)
 {
+    bool wire_started = false;
+    try {
     std::string command;
     command.reserve(protocol::kMessageHeaderSize * 3 + name.size() * 2 + sql.size() +
                     parameter_types.size() * 4 + 8);
@@ -1152,6 +1087,7 @@ PostgresClient::prepare(std::string_view name,
         return std::unexpected(PostgresError(PostgresErrorType::kInvalidParam,
                                              "Invalid prepared statement"));
     }
+    wire_started = true;
     auto sent = send_all(command);
     if (!sent) {
         return std::unexpected(sent.error());
@@ -1180,6 +1116,11 @@ PostgresClient::prepare(std::string_view name,
             }
             break;
         case protocol::kMsgNoData:
+            if (!m_parser.parse_no_data(message.payload, message.payload_len)) {
+                close_socket();
+                return std::unexpected(protocol_error("Malformed NoData"));
+            }
+            break;
         case protocol::kMsgNoticeResponse:
             break;
         case protocol::kMsgParameterStatus:
@@ -1245,45 +1186,69 @@ PostgresClient::prepare(std::string_view name,
             return std::unexpected(protocol_error("Unexpected prepared statement response"));
         }
     }
+    } catch (...) {
+        if (wire_started) {
+            close_socket();
+        }
+        return std::unexpected(PostgresError(PostgresErrorType::kInternal));
+    }
 }
 
 PostgresResult PostgresClient::execute(
     std::string_view name,
     const std::vector<std::optional<std::string>>& params)
 {
-    std::string command;
-    if (!m_encoder.encode_bind_into(command, {}, name, params) ||
-        !m_encoder.encode_describe_portal_into(command, {}) ||
-        !m_encoder.encode_execute_into(command, {}) ||
-        !m_encoder.encode_sync_into(command)) {
-        return std::unexpected(PostgresError(PostgresErrorType::kInvalidParam,
-                                             "Invalid prepared statement execution"));
+    bool wire_started = false;
+    try {
+        std::string command;
+        if (!m_encoder.encode_bind_into(command, {}, name, params) ||
+            !m_encoder.encode_describe_portal_into(command, {}) ||
+            !m_encoder.encode_execute_into(command, {}) ||
+            !m_encoder.encode_sync_into(command)) {
+            return std::unexpected(PostgresError(PostgresErrorType::kInvalidParam,
+                                                 "Invalid prepared statement execution"));
+        }
+        wire_started = true;
+        auto sent = send_all(command);
+        if (!sent) {
+            return std::unexpected(sent.error());
+        }
+        return receive_result_until_ready();
+    } catch (...) {
+        if (wire_started) {
+            close_socket();
+        }
+        return std::unexpected(PostgresError(PostgresErrorType::kInternal));
     }
-    auto sent = send_all(command);
-    if (!sent) {
-        return std::unexpected(sent.error());
-    }
-    return receive_result_until_ready();
 }
 
 PostgresVoidResult PostgresClient::close_prepared(std::string_view name)
 {
-    std::string command;
-    command.reserve(protocol::kMessageHeaderSize * 2 + name.size() + 2);
-    if (!m_encoder.encode_close_statement_into(command, name) ||
-        !m_encoder.encode_sync_into(command)) {
-        return std::unexpected(PostgresError(PostgresErrorType::kInvalidParam,
-                                             "Invalid prepared statement name"));
+    bool wire_started = false;
+    try {
+        std::string command;
+        command.reserve(protocol::kMessageHeaderSize * 2 + name.size() + 2);
+        if (!m_encoder.encode_close_statement_into(command, name) ||
+            !m_encoder.encode_sync_into(command)) {
+            return std::unexpected(PostgresError(PostgresErrorType::kInvalidParam,
+                                                 "Invalid prepared statement name"));
+        }
+        wire_started = true;
+        auto sent = send_all(command);
+        if (!sent) {
+            return std::unexpected(sent.error());
+        }
+        auto result = receive_result_until_ready();
+        if (!result) {
+            return std::unexpected(result.error());
+        }
+        return {};
+    } catch (...) {
+        if (wire_started) {
+            close_socket();
+        }
+        return std::unexpected(PostgresError(PostgresErrorType::kInternal));
     }
-    auto sent = send_all(command);
-    if (!sent) {
-        return std::unexpected(sent.error());
-    }
-    auto result = receive_result_until_ready();
-    if (!result) {
-        return std::unexpected(result.error());
-    }
-    return {};
 }
 
 PostgresVoidResult PostgresClient::run_simple_statement(std::string_view sql)
@@ -1299,19 +1264,23 @@ PostgresVoidResult PostgresClient::begin_transaction() { return run_simple_state
 
 PostgresVoidResult PostgresClient::commit()
 {
-    const bool was_failed_tx = (m_transaction_status == 'E');
-    auto result = query("COMMIT");
-    if (!result) {
-        return std::unexpected(result.error());
+    try {
+        const bool was_failed_tx = (m_transaction_status == 'E');
+        auto result = query("COMMIT");
+        if (!result) {
+            return std::unexpected(result.error());
+        }
+        if (was_failed_tx || result->command_tag() == "ROLLBACK") {
+            return std::unexpected(PostgresError(
+                PostgresErrorType::kTransaction,
+                "25P02",
+                "ERROR",
+                "Transaction was implicitly rolled back on COMMIT"));
+        }
+        return {};
+    } catch (...) {
+        return std::unexpected(PostgresError(PostgresErrorType::kInternal));
     }
-    if (was_failed_tx || result->command_tag() == "ROLLBACK") {
-        return std::unexpected(PostgresError(
-            PostgresErrorType::kTransaction,
-            "25P02",
-            "ERROR",
-            "Transaction was implicitly rolled back on COMMIT"));
-    }
-    return {};
 }
 
 PostgresVoidResult PostgresClient::rollback() { return run_simple_statement("ROLLBACK"); }
@@ -1319,11 +1288,23 @@ PostgresVoidResult PostgresClient::ping() { return run_simple_statement("SELECT 
 
 void PostgresClient::close() noexcept
 {
-    if (m_connected) {
-        const std::string terminate = m_encoder.encode_terminate();
-        // Terminate is best-effort because the public cleanup boundary is noexcept.
-        const auto ignored = send_all(terminate);
-        (void)ignored;
+    if (m_connected && m_socket_fd >= 0) {
+        // Best-effort allocation-free Terminate frame before closing the socket.
+        static constexpr char kTerminateFrame[5] = {'X', 0, 0, 0, 4};
+        size_t sent = 0;
+        while (sent < sizeof(kTerminateFrame)) {
+            const ssize_t n = ::send(m_socket_fd,
+                                     kTerminateFrame + sent,
+                                     sizeof(kTerminateFrame) - sent,
+                                     kSyncSendFlags);
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
+            if (n <= 0) {
+                break;
+            }
+            sent += static_cast<size_t>(n);
+        }
     }
     close_socket();
 }

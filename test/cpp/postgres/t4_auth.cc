@@ -132,6 +132,29 @@ void test_state_ordering_and_strict_server_final_parsing()
     }
 }
 
+void test_move_resets_and_wipes_source()
+{
+    ScramSha256 src = make_ready_for_final();
+    ScramSha256 moved_ctor(std::move(src));
+    require(!src.verify_server_final(kExpectedServerFinal),
+            "moved-from ScramSha256 must reject verify_server_final");
+    auto fresh_first = src.client_first_message("user", kClientNonce);
+    require(fresh_first.has_value(),
+            "moved-from ScramSha256 must be reset to initial state");
+    require(moved_ctor.verify_server_final(kExpectedServerFinal).has_value(),
+            "move-constructed ScramSha256 must verify server final");
+
+    ScramSha256 src2 = make_ready_for_final();
+    ScramSha256 moved_assign;
+    moved_assign = std::move(src2);
+    require(!src2.verify_server_final(kExpectedServerFinal),
+            "move-assigned-from ScramSha256 must reject verify_server_final");
+    require(src2.client_first_message("user", kClientNonce).has_value(),
+            "move-assigned-from ScramSha256 must be reset to initial state");
+    require(moved_assign.verify_server_final(kExpectedServerFinal).has_value(),
+            "move-assigned ScramSha256 must verify server final");
+}
+
 } // namespace
 
 int main()
@@ -140,5 +163,6 @@ int main()
     test_rfc7677_vector_and_server_verification();
     test_strict_server_first_parsing();
     test_state_ordering_and_strict_server_final_parsing();
+    test_move_resets_and_wipes_source();
     return EXIT_SUCCESS;
 }

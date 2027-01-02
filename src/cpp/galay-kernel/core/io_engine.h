@@ -184,9 +184,6 @@ private:
     static constexpr size_t kStagedSendLimit        = 2048;
     static constexpr size_t kReadyRecvHighWaterMark = 16;
 
-    int close_controller_detached(IOController* controller,
-                                  std::vector<ResumeCapability>& accept_resumes,
-                                  std::vector<Waker>& non_accept_wakers);
     int submit_multishot_accept(IOController* controller);
     int submit_buffer_recv(IOController* controller, size_t length = 0);
     int submit_multishot_recv_from(IOController* controller);

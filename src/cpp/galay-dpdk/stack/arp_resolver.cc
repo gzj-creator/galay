@@ -21,6 +21,7 @@ namespace galay::dpdk::stack {
 namespace {
 
 constexpr size_t kMaxPending = 128;
+constexpr size_t kMaxSolicitations = 256 + kMaxPending;
 constexpr uint8_t kMaxSolicitAttempts = 4;
 constexpr net::MacAddress kBroadcast{255, 255, 255, 255, 255, 255};
 
@@ -58,18 +59,22 @@ std::expected<ArpFanout, DpdkError> ArpFanout::create(const std::string& name, u
     if (name.empty() || workers == 0) {
         return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
     }
-    auto state = std::make_shared<detail::ArpFanoutState>();
-    state->rings.reserve(workers);
-    const int numa = socket_id < 0 ? SOCKET_ID_ANY : socket_id;
-    for (uint16_t worker = 0; worker < workers; ++worker) {
-        const auto ring_name = name + "_" + std::to_string(worker);
-        auto* ring = rte_ring_create_elem(ring_name.c_str(), sizeof(ArpUpdate), 256, numa, RING_F_SC_DEQ);
-        if (!ring) {
-            return std::unexpected(DpdkError{DpdkErrorCode::kRingCreateFailed, rte_errno});
+    try {
+        auto state = std::make_shared<detail::ArpFanoutState>();
+        state->rings.reserve(workers);
+        const int numa = socket_id < 0 ? SOCKET_ID_ANY : socket_id;
+        for (uint16_t worker = 0; worker < workers; ++worker) {
+            const auto ring_name = name + "_" + std::to_string(worker);
+            auto* ring = rte_ring_create_elem(ring_name.c_str(), sizeof(ArpUpdate), 256, numa, RING_F_SC_DEQ);
+            if (!ring) {
+                return std::unexpected(DpdkError{DpdkErrorCode::kRingCreateFailed, rte_errno});
+            }
+            state->rings.push_back(ring);
         }
-        state->rings.push_back(ring);
+        return ArpFanout{std::move(state)};
+    } catch (...) {
+        return std::unexpected(DpdkError{DpdkErrorCode::kResourceAllocFailed, ENOMEM});
     }
-    return ArpFanout{std::move(state)};
 }
 
 size_t ArpFanout::publish(size_t sender, ArpUpdate update) noexcept {
@@ -93,7 +98,7 @@ ArpResolver::ArpResolver(net::Ipv4Address ip, net::MacAddress mac, uint64_t tsc_
       m_retry_interval(std::max<uint64_t>(m_second / 4, 1)), m_table(m_second * 60),
       m_fanout(fanout ? fanout->m_state : nullptr) {
     m_pending.reserve(kMaxPending);
-    m_solicitations.reserve(16);
+    m_solicitations.reserve(kMaxSolicitations);
 }
 
 net::Ipv4Address ArpResolver::resolve_next_hop(net::Ipv4Address destination) const noexcept {
@@ -112,13 +117,31 @@ bool ArpResolver::within_solicitation_window(const SolicitTracker& tracker, uint
     return now < tracker.last_solicited || now - tracker.last_solicited < m_second;
 }
 
-void ArpResolver::record_solicitation(net::Ipv4Address ip, uint64_t now, uint8_t attempts) {
+void ArpResolver::record_solicitation(net::Ipv4Address ip, uint64_t now, uint8_t attempts) noexcept {
     const auto tracker = std::ranges::find(m_solicitations, ip, &SolicitTracker::address);
     if (tracker != m_solicitations.end()) {
         *tracker = SolicitTracker{ip, now, now, now, attempts};
         return;
     }
-    m_solicitations.push_back(SolicitTracker{ip, now, now, now, attempts});
+    if (m_solicitations.size() < kMaxSolicitations) {
+        m_solicitations.push_back(SolicitTracker{ip, now, now, now, attempts});
+        return;
+    }
+    auto oldest_non_pending = m_solicitations.end();
+    auto oldest_any = m_solicitations.begin();
+    for (auto it = m_solicitations.begin(); it != m_solicitations.end(); ++it) {
+        if (it->last_solicited < oldest_any->last_solicited) {
+            oldest_any = it;
+        }
+        if (it->attempts == 0 || !has_pending_for(it->address)) {
+            if (oldest_non_pending == m_solicitations.end() ||
+                it->last_solicited < oldest_non_pending->last_solicited) {
+                oldest_non_pending = it;
+            }
+        }
+    }
+    const auto victim = oldest_non_pending != m_solicitations.end() ? oldest_non_pending : oldest_any;
+    *victim = SolicitTracker{ip, now, now, now, attempts};
 }
 
 void ArpResolver::erase_solicitation(net::Ipv4Address ip) noexcept {
@@ -236,7 +259,7 @@ arp::ArpLookupResult ArpResolver::resolve_for_tx(QueueContext& context, net::Ipv
     }
     const uint64_t now = context.now_tsc();
     const auto status = m_table.lookup_status(next_hop, now);
-    if (status.mac && status.should_refresh && !context.tx_is_full()) {
+    if (status.mac && status.should_refresh && context.tx_free_slots() >= 2) {
         if (solicit(context, next_hop, status.mac)) {
             record_solicitation(next_hop, now, 0);
         } else {

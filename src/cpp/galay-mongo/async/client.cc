@@ -1,5 +1,6 @@
 #include "client.h"
 
+#include "../base/wire_codec.h"
 #include "../protoc/builder.h"
 #include "../protoc/scram_sha256.h"
 
@@ -13,6 +14,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -24,24 +26,6 @@ namespace galay::mongo
 
 namespace
 {
-
-int32_t read_int32_le(const char* p)
-{
-    return static_cast<int32_t>(
-        (static_cast<uint32_t>(static_cast<uint8_t>(p[0]))      ) |
-        (static_cast<uint32_t>(static_cast<uint8_t>(p[1])) <<  8) |
-        (static_cast<uint32_t>(static_cast<uint8_t>(p[2])) << 16) |
-        (static_cast<uint32_t>(static_cast<uint8_t>(p[3])) << 24));
-}
-
-void write_int32_le(char* p, int32_t value)
-{
-    const auto u = static_cast<uint32_t>(value);
-    p[0] = static_cast<char>(u & 0xFF);
-    p[1] = static_cast<char>((u >> 8) & 0xFF);
-    p[2] = static_cast<char>((u >> 16) & 0xFF);
-    p[3] = static_cast<char>((u >> 24) & 0xFF);
-}
 
 MongoError map_io_error(const IOError& io_error, MongoErrorType fallback)
 {
@@ -105,7 +89,7 @@ prepare_decode_view(std::span<const struct iovec> read_iovecs, std::string& pars
 
     int32_t msg_len = 0;
     if (first.iov_len >= 4) {
-        msg_len = read_int32_le(static_cast<const char*>(first.iov_base));
+        msg_len = detail::read_int32_le(static_cast<const char*>(first.iov_base));
     } else {
         char header_bytes[4];
         size_t copied = 0;
@@ -117,7 +101,7 @@ prepare_decode_view(std::span<const struct iovec> read_iovecs, std::string& pars
             std::memcpy(header_bytes + copied, iov.iov_base, chunk);
             copied += chunk;
         }
-        msg_len = read_int32_le(header_bytes);
+        msg_len = detail::read_int32_le(header_bytes);
     }
 
     if (msg_len < 16) {
@@ -187,35 +171,31 @@ size_t fill_send_iovecs_from_segments(std::array<struct iovec, 3>& iovecs,
 
 bool is_simple_ping_command(const MongoDocument& command, const std::string& database)
 {
-    if (command.empty() || command.size() > 2) {
+    const auto& fields = command.fields();
+    if (fields.empty() || fields.size() > 2) {
         return false;
     }
-
-    const MongoValue* ping = command.find("ping");
-    if (ping == nullptr) {
+    if (fields[0].first != "ping") {
         return false;
     }
-
-    const MongoValue* db = command.find("$db");
-    if (db != nullptr) {
-        if (command.size() != 2) {
+    if (fields.size() == 2) {
+        if (fields[1].first != "$db" ||
+            !fields[1].second.is_string() ||
+            fields[1].second.to_string() != database) {
             return false;
         }
-        if (!db->is_string() || db->to_string() != database) {
-            return false;
-        }
-    } else if (command.size() != 1) {
-        return false;
     }
 
-    if (ping->is_int32()) {
-        return ping->to_int32() == 1;
+    const MongoValue& ping = fields[0].second;
+    if (ping.is_int32()) {
+        return ping.to_int32() == 1;
     }
-    if (ping->is_int64()) {
-        return ping->to_int64() == 1;
+    if (ping.is_int64()) {
+        return ping.to_int64() == 1;
     }
-    if (ping->is_double()) {
-        return std::abs(ping->to_double() - 1.0) < 1e-12;
+    if (ping.is_double()) {
+        const double d = ping.to_double();
+        return std::isfinite(d) && std::abs(d - 1.0) < 1e-12;
     }
     return false;
 }
@@ -244,17 +224,11 @@ int32_t reserve_session_request_id_block(MongoAsyncSession& session, size_t coun
     }
 
     const int64_t max_request_id = std::numeric_limits<int32_t>::max();
-    const int64_t first_candidate = static_cast<int64_t>(session.next_request_id);
-    if (first_candidate + static_cast<int64_t>(count) - 1 > max_request_id) {
+    if (static_cast<int64_t>(session.next_request_id) + static_cast<int64_t>(count) - 1 >
+        max_request_id) {
         session.next_request_id = 1;
     }
-
-    const int32_t first = session.next_request_id;
-    const int64_t next_candidate = static_cast<int64_t>(first) + static_cast<int64_t>(count);
-    session.next_request_id = (next_candidate > max_request_id)
-        ? 1
-        : static_cast<int32_t>(next_candidate);
-    return first;
+    return detail::allocate_request_id_block(session.next_request_id, count);
 }
 
 } // namespace detail
@@ -486,6 +460,7 @@ struct AsyncMongoClientInternals
     static void mark_closed(detail::MongoAsyncSession& session) noexcept
     {
         session.is_closed.store(true, std::memory_order_release);
+        session.protocol_dirty.store(false, std::memory_order_release);
         session.last_server_request_id = 0;
         session.ring_buffer.clear();
         session.decode_scratch.clear();
@@ -504,7 +479,15 @@ struct AsyncMongoClientInternals
         if (session.m_socket.handle() == GHandle::invalid()) {
             return {};
         }
-        auto* owner = session.scheduler.load(std::memory_order_relaxed);
+        auto* owner = session.scheduler.load(std::memory_order_acquire);
+        if (owner == nullptr) {
+            try {
+                session.m_socket = AsyncTcpSocket{GHandle::invalid()};
+            } catch (...) {
+                AsyncTcpSocket dropped(std::move(session.m_socket));
+            }
+            return {};
+        }
         const int result = galay::kernel::detail::register_io_scheduler_close(
             owner, session.m_socket.controller());
         if (result != 0) {
@@ -678,6 +661,33 @@ struct AsyncMongoClientInternals
         }
         client.socket_used = true;
 
+        struct ConnectSocketCleanupGuard
+        {
+            detail::MongoAsyncSession& session;
+            bool active = true;
+
+            explicit ConnectSocketCleanupGuard(detail::MongoAsyncSession& s) noexcept : session(s) {}
+            ConnectSocketCleanupGuard(const ConnectSocketCleanupGuard&) = delete;
+            ConnectSocketCleanupGuard& operator=(const ConnectSocketCleanupGuard&) = delete;
+
+            void release() noexcept
+            {
+                active = false;
+            }
+
+            ~ConnectSocketCleanupGuard() noexcept
+            {
+                if (active) {
+                    if (auto closed = close_transport(session); !closed) {
+                        MONGO_LOG_DEBUG("[client]", "failed to cleanup failed connect socket: {}",
+                                        closed.error().message());
+                    }
+                    mark_closed(session);
+                }
+            }
+        };
+        ConnectSocketCleanupGuard cleanup_guard(client);
+
         auto non_block_result = client.m_socket.option().handle_non_block();
         if (!non_block_result.has_value()) {
             co_return std::unexpected(map_io_error(non_block_result.error(), MongoErrorType::kConnection));
@@ -703,6 +713,7 @@ struct AsyncMongoClientInternals
                 co_return std::unexpected(map_io_error(nodelay_result.error(), MongoErrorType::kConnection));
             }
         }
+        cleanup_guard.release();
         co_return std::expected<void, MongoError>{};
     }
 
@@ -743,10 +754,10 @@ struct AsyncMongoClientInternals
                  std::string_view no_space_message)
     {
         while (true) {
-            if (session.ring_buffer.readable() >= 16) {
-                char header_bytes[16]{};
+            if (session.ring_buffer.readable() >= 4) {
+                char header_bytes[4]{};
                 copy_ring_prefix(session.ring_buffer, header_bytes, sizeof(header_bytes));
-                const int32_t frame_len = read_int32_le(header_bytes);
+                const int32_t frame_len = detail::read_int32_le(header_bytes);
                 if (frame_len < 16) {
                     mark_closed(session);
                     co_return std::unexpected(MongoError(
@@ -764,11 +775,10 @@ struct AsyncMongoClientInternals
                 if (frame_size > session.ring_buffer.capacity()) {
                     const size_t buffered = std::min(session.ring_buffer.readable(), frame_size);
                     std::vector<char> large_frame;
-                    const size_t initial_alloc = std::min(
-                        frame_size,
-                        buffered <= frame_size - kLargeFrameInitialChunkBytes
+                    const size_t initial_alloc =
+                        (frame_size - buffered >= kLargeFrameInitialChunkBytes)
                             ? buffered + kLargeFrameInitialChunkBytes
-                            : frame_size);
+                            : frame_size;
                     large_frame.resize(initial_alloc);
                     if (buffered > 0) {
                         copy_ring_prefix(session.ring_buffer, large_frame.data(), buffered);
@@ -781,9 +791,10 @@ struct AsyncMongoClientInternals
                             const size_t doubled = large_frame.size() <= (frame_size / 2)
                                 ? large_frame.size() * 2
                                 : frame_size;
-                            const size_t min_step = got <= frame_size - kLargeFrameInitialChunkBytes
-                                ? got + kLargeFrameInitialChunkBytes
-                                : frame_size;
+                            const size_t min_step =
+                                (frame_size - got >= kLargeFrameInitialChunkBytes)
+                                    ? got + kLargeFrameInitialChunkBytes
+                                    : frame_size;
                             large_frame.resize(std::min(frame_size, std::max(doubled, min_step)));
                         }
                         std::array<struct iovec, 2> direct_iovecs{};
@@ -930,6 +941,10 @@ struct AsyncMongoClientInternals
         }
         OpSessionGuard session_guard(*session, true);
 
+        if (auto closed = close_transport(*session); !closed) {
+            mark_closed(*session);
+            co_return std::unexpected(map_io_error(closed.error(), MongoErrorType::kConnection));
+        }
         mark_closed(*session);
 
         ConnectFlowState state(*session, std::move(config));
@@ -1003,6 +1018,8 @@ struct AsyncMongoClientInternals
                         "Mongo client closed during connect"));
                 }
                 flight_guard.finish_cleanly();
+                session->protocol_dirty.store(
+                    session->ring_buffer.readable() > 0, std::memory_order_release);
                 session->is_closed.store(false, std::memory_order_release);
                 if (state.auth_enabled) {
                     MONGO_LOG_INFO("[client]", "Mongo connected and authenticated successfully to {}:{}",
@@ -1043,23 +1060,26 @@ struct AsyncMongoClientInternals
 
         const int32_t request_id = detail::reserve_session_request_id_block(*session, 1);
         std::array<char, 4> request_id_le{};
-        write_int32_le(request_id_le.data(), request_id);
+        detail::write_int32_le(request_id_le.data(), request_id);
 
         std::array<SendSegment, 3> send_segments{};
         size_t send_segment_count = 0;
 
         if (is_simple_ping_command(command, database)) {
             if (session->ping_encoded_template.empty() || session->ping_template_db != database) {
-                session->ping_template_db = database;
-                session->ping_encoded_template.clear();
+                std::string next_template;
+                MongoDocument canonical_ping;
+                canonical_ping.append("ping", int32_t(1));
                 auto encoded = protocol::MongoProtocol::append_op_msg_with_database(
-                    session->ping_encoded_template,
+                    next_template,
                     0,
-                    command,
+                    canonical_ping,
                     database);
                 if (!encoded) {
                     co_return std::unexpected(MongoError(MongoErrorType::kInvalidParam, encoded.error()));
                 }
+                session->ping_encoded_template = std::move(next_template);
+                session->ping_template_db = database;
             }
 
             if (session->ping_encoded_template.size() < 8) {
@@ -1119,6 +1139,9 @@ struct AsyncMongoClientInternals
                 "Response responseTo does not match sent requestId"));
         }
         session->last_server_request_id = message_result->header.request_id;
+        session->protocol_dirty.store(
+            message_result->more_to_come() || session->ring_buffer.readable() > 0,
+            std::memory_order_release);
         flight_guard.finish_cleanly();
 
         MongoReply reply(std::move(message_result->body), message_result->flags);
@@ -1179,6 +1202,9 @@ struct AsyncMongoClientInternals
         if (!send_result.has_value()) {
             co_return std::unexpected(std::move(send_result.error()));
         }
+        if (session->ring_buffer.readable() > 0) {
+            session->protocol_dirty.store(true, std::memory_order_release);
+        }
         flight_guard.finish_cleanly();
         co_return std::expected<void, MongoError>{};
     }
@@ -1223,6 +1249,9 @@ struct AsyncMongoClientInternals
                 "Continuation responseTo does not match previous server requestId"));
         }
         session->last_server_request_id = message_result->header.request_id;
+        session->protocol_dirty.store(
+            message_result->more_to_come() || session->ring_buffer.readable() > 0,
+            std::memory_order_release);
         flight_guard.finish_cleanly();
 
         MongoReply reply(std::move(message_result->body), message_result->flags);
@@ -1234,7 +1263,7 @@ struct AsyncMongoClientInternals
 
     static MongoPipelineAwaitable pipeline(std::shared_ptr<detail::MongoAsyncSession> session,
                                            std::string database,
-                                           std::span<const MongoDocument> commands)
+                                           std::vector<MongoDocument> commands)
     {
         if (database.empty()) {
             co_return std::unexpected(MongoError(MongoErrorType::kInvalidParam,
@@ -1273,8 +1302,8 @@ struct AsyncMongoClientInternals
         }
 
         session->encode_scratch.clear();
-        const size_t reserve_hint =
-            std::max<size_t>(32, session->pipeline_reserve_per_command) * commands.size();
+        const size_t reserve_hint = detail::compute_pipeline_reserve_hint(
+            commands.size(), session->pipeline_reserve_per_command);
         if (session->encode_scratch.capacity() < reserve_hint) {
             session->encode_scratch.reserve(reserve_hint);
         }
@@ -1306,6 +1335,7 @@ struct AsyncMongoClientInternals
         }
 
         size_t received = 0;
+        bool any_more_to_come = false;
         while (received < responses.size()) {
             auto message_result = flatten_mongo_task_result(
                 co_await recv_message(
@@ -1349,6 +1379,7 @@ struct AsyncMongoClientInternals
                     "Pipeline received duplicate response for the same requestId"));
             }
             session->last_server_request_id = message_result->header.request_id;
+            any_more_to_come = any_more_to_come || message_result->more_to_come();
 
             MongoReply reply(std::move(message_result->body), message_result->flags);
             if (reply.ok()) {
@@ -1360,6 +1391,9 @@ struct AsyncMongoClientInternals
             ++received;
         }
 
+        session->protocol_dirty.store(
+            any_more_to_come || session->ring_buffer.readable() > 0,
+            std::memory_order_release);
         flight_guard.finish_cleanly();
         co_return std::move(responses);
     }
@@ -1392,8 +1426,13 @@ AsyncMongoClient::AsyncMongoClient(IOScheduler* scheduler,
                                    AsyncMongoConfig config)
     : m_scheduler(scheduler)
     , m_config(std::move(config))
-    , m_session(std::make_shared<detail::MongoAsyncSession>(m_scheduler, m_config))
+    , m_session(nullptr)
 {
+    try {
+        m_session = std::make_shared<detail::MongoAsyncSession>(m_scheduler, m_config);
+    } catch (...) {
+        m_session.reset();
+    }
 }
 
 AsyncMongoClient::~AsyncMongoClient() noexcept
@@ -1421,8 +1460,14 @@ AsyncMongoClient& AsyncMongoClient::operator=(AsyncMongoClient&& other) noexcept
 
 MongoCloseAwaitable AsyncMongoClient::close() noexcept
 {
-    auto* owner = m_session ? m_session->scheduler.load(std::memory_order_acquire) : nullptr;
+    if (m_session == nullptr) {
+        return MongoCloseAwaitable(std::expected<void, IOError>{});
+    }
+    auto* owner = m_session->scheduler.load(std::memory_order_acquire);
     if (owner == nullptr) {
+        if (m_session->m_socket.handle() != GHandle::invalid()) {
+            return MongoCloseAwaitable(AsyncMongoClientInternals::close_on_owner(*m_session));
+        }
         return MongoCloseAwaitable(std::expected<void, IOError>{});
     }
     if (owner == galay::kernel::detail::current_scheduler()) {
@@ -1443,8 +1488,16 @@ MongoCloseAwaitable AsyncMongoClient::close() noexcept
 
 void AsyncMongoClient::close_detached() noexcept
 {
-    auto* owner = m_session ? m_session->scheduler.load(std::memory_order_acquire) : nullptr;
+    if (m_session == nullptr) {
+        return;
+    }
+    auto* owner = m_session->scheduler.load(std::memory_order_acquire);
     if (owner == nullptr) {
+        if (m_session->m_socket.handle() != GHandle::invalid()) {
+            if (auto closed = AsyncMongoClientInternals::close_on_owner(*m_session); !closed) {
+                MONGO_LOG_DEBUG("[client]", "detached Mongo close failed: {}", closed.error().message());
+            }
+        }
         return;
     }
     if (owner == galay::kernel::detail::current_scheduler()) {
@@ -1458,56 +1511,63 @@ void AsyncMongoClient::close_detached() noexcept
     }
 }
 
-MongoConnectAwaitable AsyncMongoClient::connect(MongoConfig config)
-{
-    const auto& session = ensure_session();
-    return AsyncMongoClientInternals::bind_operation(
-        session, AsyncMongoClientInternals::connect(session, std::move(config)));
-}
-
-MongoConnectAwaitable AsyncMongoClient::connect(std::string_view host,
-                                                uint16_t port,
-                                                std::string_view database)
-{
-    MongoConfig config;
-    config.host.assign(host.data(), host.size());
-    config.port = port;
-    config.database.assign(database.data(), database.size());
-    return connect(std::move(config));
-}
-
-MongoCommandAwaitable AsyncMongoClient::command(std::string database, MongoDocument command)
-{
-    return AsyncMongoClientInternals::bind_operation(m_session, AsyncMongoClientInternals::command(
-        m_session, std::move(database), std::move(command)));
-}
-
-MongoVoidCommandAwaitable AsyncMongoClient::send_more_to_come(std::string database,
-                                                              MongoDocument command)
-{
-    return AsyncMongoClientInternals::bind_operation(m_session, AsyncMongoClientInternals::send_more_to_come(
-        m_session, std::move(database), std::move(command)));
-}
-
-MongoCommandAwaitable AsyncMongoClient::recv_reply(bool check_ok)
-{
-    return AsyncMongoClientInternals::bind_operation(
-        m_session, AsyncMongoClientInternals::recv_reply(m_session, check_ok));
-}
-
-MongoCommandAwaitable AsyncMongoClient::ping(std::string database)
-{
-    MongoDocument ping_doc;
-    ping_doc.append("ping", int32_t(1));
-    return command(std::move(database), std::move(ping_doc));
-}
-
 namespace
 {
+
+MongoConnectAwaitable make_connect_error_task(MongoError error)
+{
+    co_return std::unexpected(std::move(error));
+}
 
 MongoCommandAwaitable immediate_command_error(MongoError error)
 {
     co_return std::unexpected(std::move(error));
+}
+
+MongoVoidCommandAwaitable make_void_command_error_task(MongoError error)
+{
+    co_return std::unexpected(std::move(error));
+}
+
+MongoPipelineAwaitable make_pipeline_error_task(MongoError error)
+{
+    co_return std::unexpected(std::move(error));
+}
+
+MongoConnectAwaitable safe_connect_error_task(MongoError error) noexcept
+{
+    try {
+        return make_connect_error_task(std::move(error));
+    } catch (...) {
+        return {};
+    }
+}
+
+MongoCommandAwaitable safe_command_error_task(MongoError error) noexcept
+{
+    try {
+        return immediate_command_error(std::move(error));
+    } catch (...) {
+        return {};
+    }
+}
+
+MongoVoidCommandAwaitable safe_void_command_error_task(MongoError error) noexcept
+{
+    try {
+        return make_void_command_error_task(std::move(error));
+    } catch (...) {
+        return {};
+    }
+}
+
+MongoPipelineAwaitable safe_pipeline_error_task(MongoError error) noexcept
+{
+    try {
+        return make_pipeline_error_task(std::move(error));
+    } catch (...) {
+        return {};
+    }
 }
 
 MongoDocument build_update_command(std::string collection,
@@ -1552,15 +1612,115 @@ MongoDocument build_delete_command(std::string collection,
 
 } // namespace
 
+MongoConnectAwaitable AsyncMongoClient::connect(MongoConfig config)
+{
+    try {
+        const auto& session = ensure_session();
+        return AsyncMongoClientInternals::bind_operation(
+            session, AsyncMongoClientInternals::connect(session, std::move(config)));
+    } catch (const std::bad_alloc&) {
+        return safe_connect_error_task(detail::make_oom_mongo_error());
+    } catch (const std::exception& e) {
+        return safe_connect_error_task(detail::make_exception_mongo_error(e));
+    } catch (...) {
+        return safe_connect_error_task(detail::make_unknown_mongo_error());
+    }
+}
+
+MongoConnectAwaitable AsyncMongoClient::connect(std::string_view host,
+                                                uint16_t port,
+                                                std::string_view database)
+{
+    try {
+        MongoConfig config;
+        config.host.assign(host.data(), host.size());
+        config.port = port;
+        config.database.assign(database.data(), database.size());
+        return connect(std::move(config));
+    } catch (const std::bad_alloc&) {
+        return safe_connect_error_task(detail::make_oom_mongo_error());
+    } catch (const std::exception& e) {
+        return safe_connect_error_task(detail::make_exception_mongo_error(e));
+    } catch (...) {
+        return safe_connect_error_task(detail::make_unknown_mongo_error());
+    }
+}
+
+MongoCommandAwaitable AsyncMongoClient::command(std::string database, MongoDocument command)
+{
+    try {
+        return AsyncMongoClientInternals::bind_operation(m_session, AsyncMongoClientInternals::command(
+            m_session, std::move(database), std::move(command)));
+    } catch (const std::bad_alloc&) {
+        return safe_command_error_task(detail::make_oom_mongo_error());
+    } catch (const std::exception& e) {
+        return safe_command_error_task(detail::make_exception_mongo_error(e));
+    } catch (...) {
+        return safe_command_error_task(detail::make_unknown_mongo_error());
+    }
+}
+
+MongoVoidCommandAwaitable AsyncMongoClient::send_more_to_come(std::string database,
+                                                              MongoDocument command)
+{
+    try {
+        return AsyncMongoClientInternals::bind_operation(m_session, AsyncMongoClientInternals::send_more_to_come(
+            m_session, std::move(database), std::move(command)));
+    } catch (const std::bad_alloc&) {
+        return safe_void_command_error_task(detail::make_oom_mongo_error());
+    } catch (const std::exception& e) {
+        return safe_void_command_error_task(detail::make_exception_mongo_error(e));
+    } catch (...) {
+        return safe_void_command_error_task(detail::make_unknown_mongo_error());
+    }
+}
+
+MongoCommandAwaitable AsyncMongoClient::recv_reply(bool check_ok)
+{
+    try {
+        return AsyncMongoClientInternals::bind_operation(
+            m_session, AsyncMongoClientInternals::recv_reply(m_session, check_ok));
+    } catch (const std::bad_alloc&) {
+        return safe_command_error_task(detail::make_oom_mongo_error());
+    } catch (const std::exception& e) {
+        return safe_command_error_task(detail::make_exception_mongo_error(e));
+    } catch (...) {
+        return safe_command_error_task(detail::make_unknown_mongo_error());
+    }
+}
+
+MongoCommandAwaitable AsyncMongoClient::ping(std::string database)
+{
+    try {
+        MongoDocument ping_doc;
+        ping_doc.append("ping", int32_t(1));
+        return command(std::move(database), std::move(ping_doc));
+    } catch (const std::bad_alloc&) {
+        return safe_command_error_task(detail::make_oom_mongo_error());
+    } catch (const std::exception& e) {
+        return safe_command_error_task(detail::make_exception_mongo_error(e));
+    } catch (...) {
+        return safe_command_error_task(detail::make_unknown_mongo_error());
+    }
+}
+
 MongoCommandAwaitable AsyncMongoClient::find_one(std::string database,
                                                  std::string collection,
                                                  MongoDocument filter,
                                                  MongoDocument projection)
 {
-    MongoFindOptions options;
-    options.projection = std::move(projection);
-    options.limit = int64_t(1);
-    return find(std::move(database), std::move(collection), std::move(filter), std::move(options));
+    try {
+        MongoFindOptions options;
+        options.projection = std::move(projection);
+        options.limit = int64_t(1);
+        return find(std::move(database), std::move(collection), std::move(filter), std::move(options));
+    } catch (const std::bad_alloc&) {
+        return safe_command_error_task(detail::make_oom_mongo_error());
+    } catch (const std::exception& e) {
+        return safe_command_error_task(detail::make_exception_mongo_error(e));
+    } catch (...) {
+        return safe_command_error_task(detail::make_unknown_mongo_error());
+    }
 }
 
 MongoCommandAwaitable AsyncMongoClient::find(std::string database,
@@ -1568,47 +1728,63 @@ MongoCommandAwaitable AsyncMongoClient::find(std::string database,
                                              MongoDocument filter,
                                              MongoFindOptions options)
 {
-    if (collection.empty()) {
-        return immediate_command_error(MongoError(MongoErrorType::kInvalidParam,
-                                                  "collection name must not be empty"));
+    try {
+        if (collection.empty()) {
+            return immediate_command_error(MongoError(MongoErrorType::kInvalidParam,
+                                                      "collection name must not be empty"));
+        }
+        MongoDocument cmd;
+        cmd.append("find", std::move(collection));
+        cmd.append("filter", std::move(filter));
+        if (!options.projection.empty()) {
+            cmd.append("projection", std::move(options.projection));
+        }
+        if (!options.sort.empty()) {
+            cmd.append("sort", std::move(options.sort));
+        }
+        if (options.limit.has_value()) {
+            cmd.append("limit", *options.limit);
+        }
+        if (options.skip.has_value()) {
+            cmd.append("skip", *options.skip);
+        }
+        if (options.batch_size.has_value()) {
+            cmd.append("batchSize", *options.batch_size);
+        }
+        return command(std::move(database), std::move(cmd));
+    } catch (const std::bad_alloc&) {
+        return safe_command_error_task(detail::make_oom_mongo_error());
+    } catch (const std::exception& e) {
+        return safe_command_error_task(detail::make_exception_mongo_error(e));
+    } catch (...) {
+        return safe_command_error_task(detail::make_unknown_mongo_error());
     }
-    MongoDocument cmd;
-    cmd.append("find", std::move(collection));
-    cmd.append("filter", std::move(filter));
-    if (!options.projection.empty()) {
-        cmd.append("projection", std::move(options.projection));
-    }
-    if (!options.sort.empty()) {
-        cmd.append("sort", std::move(options.sort));
-    }
-    if (options.limit.has_value()) {
-        cmd.append("limit", *options.limit);
-    }
-    if (options.skip.has_value()) {
-        cmd.append("skip", *options.skip);
-    }
-    if (options.batch_size.has_value()) {
-        cmd.append("batchSize", *options.batch_size);
-    }
-    return command(std::move(database), std::move(cmd));
 }
 
 MongoCommandAwaitable AsyncMongoClient::insert_one(std::string database,
                                                    std::string collection,
                                                    MongoDocument document)
 {
-    if (collection.empty()) {
-        return immediate_command_error(MongoError(MongoErrorType::kInvalidParam,
-                                                  "collection name must not be empty"));
-    }
-    MongoArray documents;
-    documents.append(std::move(document));
+    try {
+        if (collection.empty()) {
+            return immediate_command_error(MongoError(MongoErrorType::kInvalidParam,
+                                                      "collection name must not be empty"));
+        }
+        MongoArray documents;
+        documents.append(std::move(document));
 
-    MongoDocument cmd;
-    cmd.append("insert", std::move(collection));
-    cmd.append("documents", std::move(documents));
-    cmd.append("ordered", true);
-    return command(std::move(database), std::move(cmd));
+        MongoDocument cmd;
+        cmd.append("insert", std::move(collection));
+        cmd.append("documents", std::move(documents));
+        cmd.append("ordered", true);
+        return command(std::move(database), std::move(cmd));
+    } catch (const std::bad_alloc&) {
+        return safe_command_error_task(detail::make_oom_mongo_error());
+    } catch (const std::exception& e) {
+        return safe_command_error_task(detail::make_exception_mongo_error(e));
+    } catch (...) {
+        return safe_command_error_task(detail::make_unknown_mongo_error());
+    }
 }
 
 MongoCommandAwaitable AsyncMongoClient::insert_many(std::string database,
@@ -1616,24 +1792,32 @@ MongoCommandAwaitable AsyncMongoClient::insert_many(std::string database,
                                                     std::vector<MongoDocument> documents,
                                                     bool ordered)
 {
-    if (collection.empty()) {
-        return immediate_command_error(MongoError(MongoErrorType::kInvalidParam,
-                                                  "collection name must not be empty"));
-    }
-    if (documents.empty()) {
-        return immediate_command_error(MongoError(MongoErrorType::kInvalidParam,
-                                                  "insert_many requires at least one document"));
-    }
-    MongoArray array;
-    for (auto& doc : documents) {
-        array.append(std::move(doc));
-    }
+    try {
+        if (collection.empty()) {
+            return immediate_command_error(MongoError(MongoErrorType::kInvalidParam,
+                                                      "collection name must not be empty"));
+        }
+        if (documents.empty()) {
+            return immediate_command_error(MongoError(MongoErrorType::kInvalidParam,
+                                                      "insert_many requires at least one document"));
+        }
+        MongoArray array;
+        for (auto& doc : documents) {
+            array.append(std::move(doc));
+        }
 
-    MongoDocument cmd;
-    cmd.append("insert", std::move(collection));
-    cmd.append("documents", std::move(array));
-    cmd.append("ordered", ordered);
-    return command(std::move(database), std::move(cmd));
+        MongoDocument cmd;
+        cmd.append("insert", std::move(collection));
+        cmd.append("documents", std::move(array));
+        cmd.append("ordered", ordered);
+        return command(std::move(database), std::move(cmd));
+    } catch (const std::bad_alloc&) {
+        return safe_command_error_task(detail::make_oom_mongo_error());
+    } catch (const std::exception& e) {
+        return safe_command_error_task(detail::make_exception_mongo_error(e));
+    } catch (...) {
+        return safe_command_error_task(detail::make_unknown_mongo_error());
+    }
 }
 
 MongoCommandAwaitable AsyncMongoClient::update_one(std::string database,
@@ -1642,16 +1826,24 @@ MongoCommandAwaitable AsyncMongoClient::update_one(std::string database,
                                                    MongoDocument update,
                                                    bool upsert)
 {
-    if (collection.empty()) {
-        return immediate_command_error(MongoError(MongoErrorType::kInvalidParam,
-                                                  "collection name must not be empty"));
+    try {
+        if (collection.empty()) {
+            return immediate_command_error(MongoError(MongoErrorType::kInvalidParam,
+                                                      "collection name must not be empty"));
+        }
+        return command(std::move(database),
+                       build_update_command(std::move(collection),
+                                            std::move(filter),
+                                            std::move(update),
+                                            false,
+                                            upsert));
+    } catch (const std::bad_alloc&) {
+        return safe_command_error_task(detail::make_oom_mongo_error());
+    } catch (const std::exception& e) {
+        return safe_command_error_task(detail::make_exception_mongo_error(e));
+    } catch (...) {
+        return safe_command_error_task(detail::make_unknown_mongo_error());
     }
-    return command(std::move(database),
-                   build_update_command(std::move(collection),
-                                        std::move(filter),
-                                        std::move(update),
-                                        false,
-                                        upsert));
 }
 
 MongoCommandAwaitable AsyncMongoClient::update_many(std::string database,
@@ -1660,40 +1852,64 @@ MongoCommandAwaitable AsyncMongoClient::update_many(std::string database,
                                                     MongoDocument update,
                                                     bool upsert)
 {
-    if (collection.empty()) {
-        return immediate_command_error(MongoError(MongoErrorType::kInvalidParam,
-                                                  "collection name must not be empty"));
+    try {
+        if (collection.empty()) {
+            return immediate_command_error(MongoError(MongoErrorType::kInvalidParam,
+                                                      "collection name must not be empty"));
+        }
+        return command(std::move(database),
+                       build_update_command(std::move(collection),
+                                            std::move(filter),
+                                            std::move(update),
+                                            true,
+                                            upsert));
+    } catch (const std::bad_alloc&) {
+        return safe_command_error_task(detail::make_oom_mongo_error());
+    } catch (const std::exception& e) {
+        return safe_command_error_task(detail::make_exception_mongo_error(e));
+    } catch (...) {
+        return safe_command_error_task(detail::make_unknown_mongo_error());
     }
-    return command(std::move(database),
-                   build_update_command(std::move(collection),
-                                        std::move(filter),
-                                        std::move(update),
-                                        true,
-                                        upsert));
 }
 
 MongoCommandAwaitable AsyncMongoClient::delete_one(std::string database,
                                                    std::string collection,
                                                    MongoDocument filter)
 {
-    if (collection.empty()) {
-        return immediate_command_error(MongoError(MongoErrorType::kInvalidParam,
-                                                  "collection name must not be empty"));
+    try {
+        if (collection.empty()) {
+            return immediate_command_error(MongoError(MongoErrorType::kInvalidParam,
+                                                      "collection name must not be empty"));
+        }
+        return command(std::move(database),
+                       build_delete_command(std::move(collection), std::move(filter), int32_t(1)));
+    } catch (const std::bad_alloc&) {
+        return safe_command_error_task(detail::make_oom_mongo_error());
+    } catch (const std::exception& e) {
+        return safe_command_error_task(detail::make_exception_mongo_error(e));
+    } catch (...) {
+        return safe_command_error_task(detail::make_unknown_mongo_error());
     }
-    return command(std::move(database),
-                   build_delete_command(std::move(collection), std::move(filter), int32_t(1)));
 }
 
 MongoCommandAwaitable AsyncMongoClient::delete_many(std::string database,
                                                     std::string collection,
                                                     MongoDocument filter)
 {
-    if (collection.empty()) {
-        return immediate_command_error(MongoError(MongoErrorType::kInvalidParam,
-                                                  "collection name must not be empty"));
+    try {
+        if (collection.empty()) {
+            return immediate_command_error(MongoError(MongoErrorType::kInvalidParam,
+                                                      "collection name must not be empty"));
+        }
+        return command(std::move(database),
+                       build_delete_command(std::move(collection), std::move(filter), int32_t(0)));
+    } catch (const std::bad_alloc&) {
+        return safe_command_error_task(detail::make_oom_mongo_error());
+    } catch (const std::exception& e) {
+        return safe_command_error_task(detail::make_exception_mongo_error(e));
+    } catch (...) {
+        return safe_command_error_task(detail::make_unknown_mongo_error());
     }
-    return command(std::move(database),
-                   build_delete_command(std::move(collection), std::move(filter), int32_t(0)));
 }
 
 MongoCommandAwaitable AsyncMongoClient::get_more(std::string database,
@@ -1701,50 +1917,95 @@ MongoCommandAwaitable AsyncMongoClient::get_more(std::string database,
                                                  int64_t cursor_id,
                                                  std::optional<int32_t> batch_size)
 {
-    if (collection.empty()) {
-        return immediate_command_error(MongoError(MongoErrorType::kInvalidParam,
-                                                  "collection name must not be empty"));
+    try {
+        if (collection.empty()) {
+            return immediate_command_error(MongoError(MongoErrorType::kInvalidParam,
+                                                      "collection name must not be empty"));
+        }
+        if (cursor_id <= 0) {
+            return immediate_command_error(MongoError(MongoErrorType::kInvalidParam,
+                                                      "get_more requires a positive cursor id"));
+        }
+        MongoDocument cmd;
+        cmd.append("getMore", cursor_id);
+        cmd.append("collection", std::move(collection));
+        if (batch_size.has_value()) {
+            cmd.append("batchSize", *batch_size);
+        }
+        return command(std::move(database), std::move(cmd));
+    } catch (const std::bad_alloc&) {
+        return safe_command_error_task(detail::make_oom_mongo_error());
+    } catch (const std::exception& e) {
+        return safe_command_error_task(detail::make_exception_mongo_error(e));
+    } catch (...) {
+        return safe_command_error_task(detail::make_unknown_mongo_error());
     }
-    if (cursor_id <= 0) {
-        return immediate_command_error(MongoError(MongoErrorType::kInvalidParam,
-                                                  "get_more requires a positive cursor id"));
-    }
-    MongoDocument cmd;
-    cmd.append("getMore", cursor_id);
-    cmd.append("collection", std::move(collection));
-    if (batch_size.has_value()) {
-        cmd.append("batchSize", *batch_size);
-    }
-    return command(std::move(database), std::move(cmd));
 }
 
 MongoCommandAwaitable AsyncMongoClient::kill_cursors(std::string database,
                                                      std::string collection,
                                                      std::vector<int64_t> cursor_ids)
 {
-    if (collection.empty()) {
-        return immediate_command_error(MongoError(MongoErrorType::kInvalidParam,
-                                                  "collection name must not be empty"));
+    try {
+        if (collection.empty()) {
+            return immediate_command_error(MongoError(MongoErrorType::kInvalidParam,
+                                                      "collection name must not be empty"));
+        }
+        if (cursor_ids.empty()) {
+            return immediate_command_error(MongoError(MongoErrorType::kInvalidParam,
+                                                      "kill_cursors requires at least one cursor id"));
+        }
+        MongoArray cursors;
+        for (int64_t id : cursor_ids) {
+            cursors.append(id);
+        }
+        MongoDocument cmd;
+        cmd.append("killCursors", std::move(collection));
+        cmd.append("cursors", std::move(cursors));
+        return command(std::move(database), std::move(cmd));
+    } catch (const std::bad_alloc&) {
+        return safe_command_error_task(detail::make_oom_mongo_error());
+    } catch (const std::exception& e) {
+        return safe_command_error_task(detail::make_exception_mongo_error(e));
+    } catch (...) {
+        return safe_command_error_task(detail::make_unknown_mongo_error());
     }
-    if (cursor_ids.empty()) {
-        return immediate_command_error(MongoError(MongoErrorType::kInvalidParam,
-                                                  "kill_cursors requires at least one cursor id"));
-    }
-    MongoArray cursors;
-    for (int64_t id : cursor_ids) {
-        cursors.append(id);
-    }
-    MongoDocument cmd;
-    cmd.append("killCursors", std::move(collection));
-    cmd.append("cursors", std::move(cursors));
-    return command(std::move(database), std::move(cmd));
 }
 
 MongoPipelineAwaitable AsyncMongoClient::pipeline(std::string database,
                                                   std::span<const MongoDocument> commands)
 {
-    return AsyncMongoClientInternals::bind_operation(
-        m_session, AsyncMongoClientInternals::pipeline(m_session, std::move(database), commands));
+    try {
+        if (database.empty()) {
+            return make_pipeline_error_task(MongoError(MongoErrorType::kInvalidParam,
+                                                       "database name must not be empty"));
+        }
+        if (commands.empty()) {
+            return make_pipeline_error_task(MongoError(MongoErrorType::kInvalidParam,
+                                                       "Pipeline commands must not be empty"));
+        }
+        if (commands.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+            return make_pipeline_error_task(MongoError(MongoErrorType::kInvalidParam,
+                                                       "Pipeline commands exceed supported size"));
+        }
+
+        std::vector<MongoDocument> owned_commands;
+        owned_commands.reserve(commands.size());
+        for (const auto& cmd : commands) {
+            owned_commands.push_back(cmd.clone());
+        }
+
+        return AsyncMongoClientInternals::bind_operation(
+            m_session,
+            AsyncMongoClientInternals::pipeline(
+                m_session, std::move(database), std::move(owned_commands)));
+    } catch (const std::bad_alloc&) {
+        return safe_pipeline_error_task(detail::make_oom_mongo_error());
+    } catch (const std::exception& e) {
+        return safe_pipeline_error_task(detail::make_exception_mongo_error(e));
+    } catch (...) {
+        return safe_pipeline_error_task(detail::make_unknown_mongo_error());
+    }
 }
 
 } // namespace galay::mongo

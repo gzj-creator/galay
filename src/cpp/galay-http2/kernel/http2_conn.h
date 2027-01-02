@@ -779,6 +779,28 @@ parse_buffered_frame_view_batch(Http2RingBuffer& ring_buffer,
     return frames;
 }
 
+inline size_t compute_ring_buffer_growth_capacity(
+    size_t current_capacity,
+    size_t required_capacity) noexcept {
+    size_t target = std::max<size_t>(size_t{65536}, required_capacity);
+    if (current_capacity > 0) {
+        const size_t doubled =
+            current_capacity <= (std::numeric_limits<size_t>::max() / 2)
+                ? (current_capacity * 2)
+                : std::numeric_limits<size_t>::max();
+        target = std::max(target, doubled);
+    }
+    return target;
+}
+
+inline std::string format_http2_authority(const std::string& host, uint16_t port) {
+    if (host.find(':') != std::string::npos &&
+        !(host.size() >= 2 && host.front() == '[' && host.back() == ']')) {
+        return "[" + host + "]:" + std::to_string(port);
+    }
+    return host + ":" + std::to_string(port);
+}
+
 inline void grow_ring_buffer_preserving_unread(
     Http2RingBuffer& buffer,
     size_t min_capacity) {
@@ -1652,58 +1674,62 @@ public:
      */
     static std::expected<Http2SettingsFrame, Http2ErrorCode>
     decode_h2c_upgrade_settings_header(std::string_view header_value) {
-        std::string base64_value(header_value);
-        for (char& ch : base64_value) {
-            if (ch == '-') {
-                ch = '+';
-            } else if (ch == '_') {
-                ch = '/';
+        try {
+            std::string base64_value(header_value);
+            for (char& ch : base64_value) {
+                if (ch == '-') {
+                    ch = '+';
+                } else if (ch == '_') {
+                    ch = '/';
+                }
             }
-        }
-        switch (base64_value.size() % 4) {
-            case 0:
-                break;
-            case 2:
-                base64_value.append("==");
-                break;
-            case 3:
-                base64_value.push_back('=');
-                break;
-            default:
+            switch (base64_value.size() % 4) {
+                case 0:
+                    break;
+                case 2:
+                    base64_value.append("==");
+                    break;
+                case 3:
+                    base64_value.push_back('=');
+                    break;
+                default:
+                    return std::unexpected(Http2ErrorCode::kProtocolError);
+            }
+
+            auto decoded = galay::utils::Base64Util::base64_decode_expected(base64_value);
+            if (!decoded) {
                 return std::unexpected(Http2ErrorCode::kProtocolError);
-        }
+            }
+            std::string payload = std::move(*decoded);
+            if (payload.size() % 6 != 0) {
+                return std::unexpected(Http2ErrorCode::kProtocolError);
+            }
 
-        auto decoded = galay::utils::Base64Util::base64_decode_expected(base64_value);
-        if (!decoded) {
-            return std::unexpected(Http2ErrorCode::kProtocolError);
-        }
-        std::string payload = std::move(*decoded);
-        if (payload.size() % 6 != 0) {
-            return std::unexpected(Http2ErrorCode::kProtocolError);
-        }
+            Http2SettingsFrame frame;
+            frame.header().stream_id = 0;
+            for (size_t offset = 0; offset < payload.size(); offset += 6) {
+                const auto* bytes =
+                    reinterpret_cast<const uint8_t*>(payload.data() + offset);
+                const auto id = static_cast<Http2SettingsId>(
+                    (static_cast<uint16_t>(bytes[0]) << 8) |
+                    static_cast<uint16_t>(bytes[1]));
+                const uint32_t value =
+                    (static_cast<uint32_t>(bytes[2]) << 24) |
+                    (static_cast<uint32_t>(bytes[3]) << 16) |
+                    (static_cast<uint32_t>(bytes[4]) << 8) |
+                    static_cast<uint32_t>(bytes[5]);
+                frame.add_setting(id, value);
+            }
 
-        Http2SettingsFrame frame;
-        frame.header().stream_id = 0;
-        for (size_t offset = 0; offset < payload.size(); offset += 6) {
-            const auto* bytes =
-                reinterpret_cast<const uint8_t*>(payload.data() + offset);
-            const auto id = static_cast<Http2SettingsId>(
-                (static_cast<uint16_t>(bytes[0]) << 8) |
-                static_cast<uint16_t>(bytes[1]));
-            const uint32_t value =
-                (static_cast<uint32_t>(bytes[2]) << 24) |
-                (static_cast<uint32_t>(bytes[3]) << 16) |
-                (static_cast<uint32_t>(bytes[4]) << 8) |
-                static_cast<uint32_t>(bytes[5]);
-            frame.add_setting(id, value);
+            Http2Settings validator;
+            auto error = validator.apply_settings(frame);
+            if (error != Http2ErrorCode::kNoError) {
+                return std::unexpected(error);
+            }
+            return frame;
+        } catch (...) {
+            return std::unexpected(Http2ErrorCode::kInternalError);
         }
-
-        Http2Settings validator;
-        auto error = validator.apply_settings(frame);
-        if (error != Http2ErrorCode::kNoError) {
-            return std::unexpected(error);
-        }
-        return frame;
     }
 
     void ensure_ring_buffer_capacity_for_local_settings() {
@@ -1721,22 +1747,26 @@ public:
      * @return SETTINGS 值非法时返回对应 HTTP/2 错误码。
      */
     Http2ErrorCode apply_local_settings(const Http2SettingsFrame& frame) {
-        auto frame_error = validate_settings_frame(frame);
-        if (frame_error != Http2ErrorCode::kNoError) {
-            return frame_error;
-        }
-        if (frame.is_ack()) {
-            return Http2ErrorCode::kNoError;
-        }
+        try {
+            auto frame_error = validate_settings_frame(frame);
+            if (frame_error != Http2ErrorCode::kNoError) {
+                return frame_error;
+            }
+            if (frame.is_ack()) {
+                return Http2ErrorCode::kNoError;
+            }
 
-        auto settings_error = m_local_settings.apply_settings(frame);
-        if (settings_error != Http2ErrorCode::kNoError) {
-            return settings_error;
+            auto settings_error = m_local_settings.apply_settings(frame);
+            if (settings_error != Http2ErrorCode::kNoError) {
+                return settings_error;
+            }
+            ensure_ring_buffer_capacity_for_local_settings();
+            m_decoder.set_max_table_size(m_local_settings.header_table_size);
+            m_decoder.set_max_header_list_size(m_local_settings.max_header_list_size);
+            return Http2ErrorCode::kNoError;
+        } catch (...) {
+            return Http2ErrorCode::kInternalError;
         }
-        ensure_ring_buffer_capacity_for_local_settings();
-        m_decoder.set_max_table_size(m_local_settings.header_table_size);
-        m_decoder.set_max_header_list_size(m_local_settings.max_header_list_size);
-        return Http2ErrorCode::kNoError;
     }
 
     /**
@@ -1745,20 +1775,24 @@ public:
      * @return SETTINGS 值非法时返回对应 HTTP/2 错误码。
      */
     Http2ErrorCode apply_peer_settings(const Http2SettingsFrame& frame) {
-        auto frame_error = validate_settings_frame(frame);
-        if (frame_error != Http2ErrorCode::kNoError) {
-            return frame_error;
-        }
-        if (frame.is_ack()) {
-            return Http2ErrorCode::kNoError;
-        }
+        try {
+            auto frame_error = validate_settings_frame(frame);
+            if (frame_error != Http2ErrorCode::kNoError) {
+                return frame_error;
+            }
+            if (frame.is_ack()) {
+                return Http2ErrorCode::kNoError;
+            }
 
-        auto settings_error = m_peer_settings.apply_settings(frame);
-        if (settings_error != Http2ErrorCode::kNoError) {
-            return settings_error;
+            auto settings_error = m_peer_settings.apply_settings(frame);
+            if (settings_error != Http2ErrorCode::kNoError) {
+                return settings_error;
+            }
+            m_encoder.set_max_table_size(m_peer_settings.header_table_size);
+            return Http2ErrorCode::kNoError;
+        } catch (...) {
+            return Http2ErrorCode::kInternalError;
         }
-        m_encoder.set_max_table_size(m_peer_settings.header_table_size);
-        return Http2ErrorCode::kNoError;
     }
     
     // HPACK 编解码器
@@ -1771,20 +1805,29 @@ public:
     }
     
     Http2Stream::ptr create_stream(uint32_t stream_id, Http2Stream::ptr stream = nullptr) {
-        if (stream_id == 0 || stream_id > kMaxStreamId) {
+        try {
+            if (stream_id == 0 || stream_id > kMaxStreamId) {
+                return nullptr;
+            }
+            auto [entry, inserted] = m_streams.try_emplace(stream_id);
+            if (entry == nullptr) {
+                return nullptr;
+            }
+            if (inserted || !entry->stream) {
+                entry->stream = stream ? std::move(stream) : Http2Stream::create(stream_id);
+                entry->stream->m_send_window = static_cast<int32_t>(m_peer_settings.initial_window_size);
+                entry->stream->m_recv_window = static_cast<int32_t>(m_local_settings.initial_window_size);
+                entry->stream->set_frame_queue_enabled(m_runtime_config.stream_frame_queue_enabled);
+            }
+            const bool is_local_stream =
+                m_is_client ? ((stream_id & 1u) == 1u) : ((stream_id & 1u) == 0u);
+            if (is_local_stream && stream_id > m_last_local_stream_id) {
+                m_last_local_stream_id = stream_id;
+            }
+            return entry->stream;
+        } catch (...) {
             return nullptr;
         }
-        auto [entry, inserted] = m_streams.try_emplace(stream_id);
-        if (entry == nullptr) {
-            return nullptr;
-        }
-        if (inserted || !entry->stream) {
-            entry->stream = stream ? std::move(stream) : Http2Stream::create(stream_id);
-            entry->stream->m_send_window = static_cast<int32_t>(m_peer_settings.initial_window_size);
-            entry->stream->m_recv_window = static_cast<int32_t>(m_local_settings.initial_window_size);
-            entry->stream->set_frame_queue_enabled(m_runtime_config.stream_frame_queue_enabled);
-        }
-        return entry->stream;
     }
     
     void remove_stream(uint32_t stream_id) {
@@ -1956,15 +1999,30 @@ public:
      * @return 无返回值
      */
     void feed_data(const char* data, size_t len) {
-        auto write_iovecs = borrow_write_iovecs(m_ring_buffer);
-        size_t copied = 0;
-        for (const auto& iov : write_iovecs) {
-            size_t to_copy = std::min(iov.iov_len, len - copied);
-            std::memcpy(iov.iov_base, data + copied, to_copy);
-            copied += to_copy;
-            if (copied >= len) break;
+        if (data == nullptr || len == 0) {
+            return;
         }
-        m_ring_buffer.produce(copied);
+        try {
+            if (m_ring_buffer.writable() < len) {
+                const size_t readable = m_ring_buffer.readable();
+                if (readable > std::numeric_limits<size_t>::max() - len) {
+                    return;
+                }
+                const size_t target_cap = detail::compute_ring_buffer_growth_capacity(
+                    m_ring_buffer.capacity(), readable + len);
+                detail::grow_ring_buffer_preserving_unread(m_ring_buffer, target_cap);
+            }
+            auto write_iovecs = borrow_write_iovecs(m_ring_buffer);
+            size_t copied = 0;
+            for (const auto& iov : write_iovecs) {
+                size_t to_copy = std::min(iov.iov_len, len - copied);
+                std::memcpy(iov.iov_base, data + copied, to_copy);
+                copied += to_copy;
+                if (copied >= len) break;
+            }
+            m_ring_buffer.produce(copied);
+        } catch (...) {
+        }
     }
 
     /**
@@ -1979,23 +2037,31 @@ public:
      */
     std::expected<std::vector<Http2Frame::uptr>, Http2ErrorCode>
     parse_buffered_frames(size_t max_count = std::numeric_limits<size_t>::max()) {
-        return detail::parse_buffered_frame_batch(
-            m_ring_buffer,
-            m_local_settings.max_frame_size,
-            max_count,
-            m_parse_buffer,
-            m_expecting_continuation,
-            m_continuation_stream_id);
+        try {
+            return detail::parse_buffered_frame_batch(
+                m_ring_buffer,
+                m_local_settings.max_frame_size,
+                max_count,
+                m_parse_buffer,
+                m_expecting_continuation,
+                m_continuation_stream_id);
+        } catch (...) {
+            return std::unexpected(Http2ErrorCode::kInternalError);
+        }
     }
 
     std::expected<std::vector<Http2RawFrameView>, Http2ErrorCode>
     parse_buffered_frame_views(size_t max_count = std::numeric_limits<size_t>::max()) {
-        return detail::parse_buffered_frame_view_batch(
-            m_ring_buffer,
-            m_local_settings.max_frame_size,
-            max_count,
-            m_expecting_continuation,
-            m_continuation_stream_id);
+        try {
+            return detail::parse_buffered_frame_view_batch(
+                m_ring_buffer,
+                m_local_settings.max_frame_size,
+                max_count,
+                m_expecting_continuation,
+                m_continuation_stream_id);
+        } catch (...) {
+            return std::unexpected(Http2ErrorCode::kInternalError);
+        }
     }
 
     // ==================== 帧读写（返回可 co_await 的 operation） ====================
@@ -2235,6 +2301,13 @@ public:
         uint32_t promised_stream_id,
         const std::vector<Http2HeaderField>& headers)
     {
+        if (promised_stream_id > 0 && promised_stream_id <= kMaxStreamId) {
+            const bool is_local_stream =
+                m_is_client ? ((promised_stream_id & 1u) == 1u) : ((promised_stream_id & 1u) == 0u);
+            if (is_local_stream && promised_stream_id > m_last_local_stream_id) {
+                m_last_local_stream_id = promised_stream_id;
+            }
+        }
         std::string header_block = m_encoder.encode(headers);
         const size_t max_frame = std::max<size_t>(m_peer_settings.max_frame_size, kMinFrameSize);
         const size_t first_cap = max_frame - 4;
@@ -2430,28 +2503,31 @@ Http2ConnImpl<SocketType>::Http2ConnImpl(Http2ConnImpl&& other) noexcept
     , m_peer_settings(std::move(other.m_peer_settings))
     , m_runtime_config(std::move(other.m_runtime_config))
     , m_streams(std::move(other.m_streams))
-    , m_last_peer_stream_id(other.m_last_peer_stream_id)
-    , m_last_local_stream_id(other.m_last_local_stream_id)
+    , m_last_peer_stream_id(std::exchange(other.m_last_peer_stream_id, 0))
+    , m_last_local_stream_id(std::exchange(other.m_last_local_stream_id, 0))
     , m_encoder(std::move(other.m_encoder))
     , m_decoder(std::move(other.m_decoder))
-    , m_conn_send_window(other.m_conn_send_window)
-    , m_conn_recv_window(other.m_conn_recv_window)
-    , m_goaway_sent(other.m_goaway_sent)
-    , m_goaway_received(other.m_goaway_received)
-    , m_draining(other.m_draining)
-    , m_goaway_last_stream_id(other.m_goaway_last_stream_id)
-    , m_goaway_error_code(other.m_goaway_error_code)
+    , m_conn_send_window(std::exchange(other.m_conn_send_window, kDefaultInitialWindowSize))
+    , m_conn_recv_window(std::exchange(other.m_conn_recv_window, kDefaultInitialWindowSize))
+    , m_goaway_sent(std::exchange(other.m_goaway_sent, false))
+    , m_goaway_received(std::exchange(other.m_goaway_received, false))
+    , m_draining(std::exchange(other.m_draining, false))
+    , m_goaway_last_stream_id(std::exchange(other.m_goaway_last_stream_id, 0))
+    , m_goaway_error_code(std::exchange(other.m_goaway_error_code, Http2ErrorCode::kNoError))
     , m_goaway_debug_data(std::move(other.m_goaway_debug_data))
-    , m_settings_ack_pending(other.m_settings_ack_pending)
-    , m_settings_sent_at(other.m_settings_sent_at)
-    , m_is_client(other.m_is_client)
-    , m_peer_closed(other.m_peer_closed)
-    , m_closing(other.m_closing)
+    , m_settings_ack_pending(std::exchange(other.m_settings_ack_pending, false))
+    , m_settings_sent_at(std::exchange(other.m_settings_sent_at, std::chrono::steady_clock::time_point{}))
+    , m_is_client(std::exchange(other.m_is_client, false))
+    , m_peer_closed(std::exchange(other.m_peer_closed, false))
+    , m_closing(std::exchange(other.m_closing, false))
     , m_last_read_error(std::move(other.m_last_read_error))
-    , m_expecting_continuation(other.m_expecting_continuation)
-    , m_continuation_stream_id(other.m_continuation_stream_id)
+    , m_expecting_continuation(std::exchange(other.m_expecting_continuation, false))
+    , m_continuation_stream_id(std::exchange(other.m_continuation_stream_id, 0))
     , m_stream_manager(std::move(other.m_stream_manager))
 {
+    other.m_parse_buffer.clear();
+    other.m_goaway_debug_data.clear();
+    other.m_last_read_error.clear();
     rebind_attached_state();
 }
 
@@ -2470,30 +2546,79 @@ Http2ConnImpl<SocketType>& Http2ConnImpl<SocketType>::operator=(
     m_peer_settings = std::move(other.m_peer_settings);
     m_runtime_config = std::move(other.m_runtime_config);
     m_streams = std::move(other.m_streams);
-    m_last_peer_stream_id = other.m_last_peer_stream_id;
-    m_last_local_stream_id = other.m_last_local_stream_id;
+    m_last_peer_stream_id = std::exchange(other.m_last_peer_stream_id, 0);
+    m_last_local_stream_id = std::exchange(other.m_last_local_stream_id, 0);
     m_encoder = std::move(other.m_encoder);
     m_decoder = std::move(other.m_decoder);
-    m_conn_send_window = other.m_conn_send_window;
-    m_conn_recv_window = other.m_conn_recv_window;
-    m_goaway_sent = other.m_goaway_sent;
-    m_goaway_received = other.m_goaway_received;
-    m_draining = other.m_draining;
-    m_goaway_last_stream_id = other.m_goaway_last_stream_id;
-    m_goaway_error_code = other.m_goaway_error_code;
+    m_conn_send_window = std::exchange(other.m_conn_send_window, kDefaultInitialWindowSize);
+    m_conn_recv_window = std::exchange(other.m_conn_recv_window, kDefaultInitialWindowSize);
+    m_goaway_sent = std::exchange(other.m_goaway_sent, false);
+    m_goaway_received = std::exchange(other.m_goaway_received, false);
+    m_draining = std::exchange(other.m_draining, false);
+    m_goaway_last_stream_id = std::exchange(other.m_goaway_last_stream_id, 0);
+    m_goaway_error_code = std::exchange(other.m_goaway_error_code, Http2ErrorCode::kNoError);
     m_goaway_debug_data = std::move(other.m_goaway_debug_data);
-    m_settings_ack_pending = other.m_settings_ack_pending;
-    m_settings_sent_at = other.m_settings_sent_at;
-    m_is_client = other.m_is_client;
-    m_peer_closed = other.m_peer_closed;
-    m_closing = other.m_closing;
+    m_settings_ack_pending = std::exchange(other.m_settings_ack_pending, false);
+    m_settings_sent_at = std::exchange(other.m_settings_sent_at, std::chrono::steady_clock::time_point{});
+    m_is_client = std::exchange(other.m_is_client, false);
+    m_peer_closed = std::exchange(other.m_peer_closed, false);
+    m_closing = std::exchange(other.m_closing, false);
     m_last_read_error = std::move(other.m_last_read_error);
-    m_expecting_continuation = other.m_expecting_continuation;
-    m_continuation_stream_id = other.m_continuation_stream_id;
+    m_expecting_continuation = std::exchange(other.m_expecting_continuation, false);
+    m_continuation_stream_id = std::exchange(other.m_continuation_stream_id, 0);
     m_stream_manager = std::move(other.m_stream_manager);
+    other.m_parse_buffer.clear();
+    other.m_goaway_debug_data.clear();
+    other.m_last_read_error.clear();
     rebind_attached_state();
     return *this;
 }
+
+namespace detail {
+
+template<typename SocketType>
+inline Http2Stream::ptr open_client_request_stream(
+    Http2ConnImpl<SocketType>& conn,
+    uint32_t& next_stream_id,
+    std::string_view method,
+    std::string_view scheme,
+    const std::string& authority,
+    const std::string& path,
+    const std::string* body = nullptr,
+    const std::string* content_type = nullptr) {
+    auto* mgr = conn.stream_manager();
+    if (mgr == nullptr) {
+        return nullptr;
+    }
+    auto stream = mgr->allocate_stream();
+    next_stream_id = mgr->next_local_stream_id_value();
+    if (!stream) {
+        return nullptr;
+    }
+    std::vector<Http2HeaderField> headers;
+    headers.reserve(content_type != nullptr ? 5 : 4);
+    headers.push_back({":method", std::string(method)});
+    headers.push_back({":scheme", std::string(scheme)});
+    headers.push_back({":authority", authority});
+    headers.push_back({":path", path.empty() ? "/" : path});
+    if (content_type != nullptr) {
+        headers.push_back({"content-type", *content_type});
+    }
+    const bool has_body = (body != nullptr && !body->empty());
+    if (!stream->try_send_headers(headers, !has_body)) {
+        conn.remove_stream(stream->stream_id());
+        return nullptr;
+    }
+    if (has_body && !stream->try_send_data(*body, true)) {
+        stream->send_rst_stream(Http2ErrorCode::kInternalError);
+        stream->close_frame_queue();
+        conn.remove_stream(stream->stream_id());
+        return nullptr;
+    }
+    return stream;
+}
+
+} // namespace detail
 
 } // namespace galay::http2
 

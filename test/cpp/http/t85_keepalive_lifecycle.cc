@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <iostream>
 #include <netinet/in.h>
+#include <new>
 #include <signal.h>
 #include <string>
 #include <string_view>
@@ -24,6 +25,34 @@
 using namespace galay::http;
 using namespace std::chrono_literals;
 namespace fs = std::filesystem;
+
+namespace {
+std::atomic<bool> g_fail_large_alloc_once{false};
+} // namespace
+
+void* operator new(std::size_t size)
+{
+    if (size >= 65536 && g_fail_large_alloc_once.exchange(false, std::memory_order_acq_rel)) {
+        throw std::bad_alloc();
+    }
+    if (size == 0) {
+        size = 1;
+    }
+    if (void* ptr = std::malloc(size)) {
+        return ptr;
+    }
+    throw std::bad_alloc();
+}
+
+void operator delete(void* ptr) noexcept
+{
+    std::free(ptr);
+}
+
+void operator delete(void* ptr, std::size_t) noexcept
+{
+    std::free(ptr);
+}
 
 namespace {
 
@@ -499,6 +528,29 @@ void verify_response_write_timeout_interrupts_large_handler_send()
     server.stop();
 }
 
+Task<void> run_wrapped_static_handler(HttpRouteHandler static_handler, HttpConn& conn, HttpRequest req)
+{
+    co_await static_handler(conn, std::move(req));
+    g_static_sendfile_finished.store(true);
+    co_return;
+}
+
+Task<std::expected<HttpResponse, HttpError>> handle_after_unmanaged_request(
+    std::atomic<bool>* second_entered,
+    std::atomic<bool>* stop_returned,
+    std::atomic<bool>* second_completed_before_stop)
+{
+    second_entered->store(true, std::memory_order_release);
+    co_await galay::kernel::sleep(120ms);
+    second_completed_before_stop->store(
+        !stop_returned->load(std::memory_order_acquire),
+        std::memory_order_release);
+    co_return Http1_1ResponseBuilder::ok()
+        .header("Connection", "close")
+        .text("drained")
+        .build_move();
+}
+
 void verify_static_sendfile_write_timeout_closes_hung_connection()
 {
     g_static_sendfile_finished.store(false);
@@ -523,10 +575,8 @@ void verify_static_sendfile_write_timeout_closes_hung_connection()
             "mounted static sendfile route should resolve before wrapping the handler");
     HttpRouteHandler static_handler = *match.handler;
     router.add_handler<HttpMethod::GET>("/static/large.bin",
-        [static_handler](HttpConn& conn, HttpRequest req) -> Task<void> {
-            co_await static_handler(conn, std::move(req));
-            g_static_sendfile_finished.store(true);
-            co_return;
+        [static_handler](HttpConn& conn, HttpRequest req) {
+            return run_wrapped_static_handler(static_handler, conn, std::move(req));
         });
 
     const uint16_t port = pick_free_port();
@@ -613,16 +663,9 @@ void verify_unmanaged_route_reattaches_connection_scope_for_keep_alive_stop()
         router.add_handler<HttpMethod::GET>("/ok", ok_handler);
         router.add_request_handler<HttpMethod::GET>(
             "/after-unmanaged",
-            [&](HttpRequest) -> Task<std::expected<HttpResponse, HttpError>> {
-                second_entered.store(true, std::memory_order_release);
-                co_await galay::kernel::sleep(120ms);
-                second_completed_before_stop.store(
-                    !stop_returned.load(std::memory_order_acquire),
-                    std::memory_order_release);
-                co_return Http1_1ResponseBuilder::ok()
-                    .header("Connection", "close")
-                    .text("drained")
-                    .build_move();
+            [&second_entered, &stop_returned, &second_completed_before_stop](HttpRequest) {
+                return handle_after_unmanaged_request(
+                    &second_entered, &stop_returned, &second_completed_before_stop);
             });
 
         const uint16_t port = pick_free_port();
@@ -662,6 +705,95 @@ void verify_unmanaged_route_reattaches_connection_scope_for_keep_alive_stop()
     }
 }
 
+void verify_legacy_route_pipelined_ring_buffer_drain()
+{
+    g_request_count.store(0);
+
+    HttpServerPolicy policy;
+    policy.timeouts.request_header_timeout = 2s;
+    policy.keep_alive.keep_alive_idle_timeout = 2s;
+
+    const uint16_t port = pick_free_port();
+    auto server = make_server(port, policy);
+
+    g_stage = 24;
+    server.start(make_router());
+
+    g_stage = 25;
+    int fd = connect_with_retry(port, 1500ms);
+    send_all(fd,
+             "GET /ok HTTP/1.1\r\n"
+             "Host: localhost\r\n"
+             "Connection: keep-alive\r\n"
+             "\r\n"
+             "GET /ok HTTP/1.1\r\n"
+             "Host: localhost\r\n"
+             "Connection: close\r\n"
+             "\r\n");
+
+    std::string combined;
+    while (true) {
+        std::string chunk = recv_once(fd);
+        if (chunk.empty()) {
+            break;
+        }
+        combined += chunk;
+    }
+    close_fd(fd, "verifyLegacyRoutePipelinedRingBufferDrain");
+
+    const size_t first_pos = combined.find("x-request-count: 1");
+    const size_t second_pos = combined.find("x-request-count: 2");
+    require(first_pos != std::string::npos && second_pos != std::string::npos && first_pos < second_pos,
+            "HTTP-R2-003: pipelined Path 3 requests must preserve order across RingBuffer drain");
+    require(g_request_count.load() == 2,
+            "HTTP-R2-003: both pipelined Path 3 requests must be handled");
+
+    g_stage = 26;
+    server.stop();
+}
+
+void verify_legacy_route_path3_oom_closes_cleanly()
+{
+    g_request_count.store(0);
+
+    HttpServerPolicy policy;
+    policy.timeouts.request_header_timeout = 2s;
+    policy.keep_alive.keep_alive_idle_timeout = 5s;
+
+    const uint16_t port = pick_free_port();
+    auto server = make_server(port, policy);
+
+    g_stage = 27;
+    server.start(make_router());
+
+    g_stage = 28;
+    int fd = connect_with_retry(port, 1500ms);
+    g_fail_large_alloc_once.store(true, std::memory_order_release);
+    send_all(fd,
+             "GET /ok HTTP/1.1\r\n"
+             "Host: localhost\r\n"
+             "Connection: keep-alive\r\n"
+             "\r\n");
+
+    const std::string response = recv_once(fd);
+    const bool still_armed = g_fail_large_alloc_once.exchange(false, std::memory_order_acq_rel);
+    close_fd(fd, "verifyLegacyRoutePath3OomClosesCleanly");
+
+    g_stage = 29;
+    const auto stop_start = std::chrono::steady_clock::now();
+    server.stop();
+    const auto stop_elapsed = std::chrono::steady_clock::now() - stop_start;
+
+    require(!still_armed,
+            "HTTP-R2-003: large allocation failure should have triggered in Path 3 RingBuffer construction");
+    require(response.empty(),
+            "HTTP-R2-003: server should close connection cleanly on Path 3 OOM");
+    require(g_request_count.load() == 0,
+            "HTTP-R2-003: handler must not run when Path 3 buffer preparation fails");
+    require(stop_elapsed < 2s,
+            "HTTP-R2-003: server.stop() must return promptly after Path 3 OOM cleanup");
+}
+
 } // namespace
 
 int main()
@@ -677,6 +809,8 @@ int main()
     verify_response_write_timeout_interrupts_large_handler_send();
     verify_static_sendfile_write_timeout_closes_hung_connection();
     verify_unmanaged_route_reattaches_connection_scope_for_keep_alive_stop();
+    verify_legacy_route_pipelined_ring_buffer_drain();
+    verify_legacy_route_path3_oom_closes_cleanly();
 
     ::alarm(0);
     return 0;

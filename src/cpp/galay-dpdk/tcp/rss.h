@@ -47,6 +47,14 @@ select_source_port(const galay::tcp::TcpStack& stack, const Port& port, uint16_t
                    net::Ipv4Address remote, uint16_t remote_port, uint32_t entropy,
                    EphemeralPorts range = {}) noexcept;
 
+class SourcePortPool;
+
+namespace detail {
+bool pool_matches_connect(const SourcePortPool& pool, uint16_t port_id, uint16_t queue,
+                          net::Ipv4Address local_ip, net::Ipv4Address remote_ip,
+                          uint16_t remote_port) noexcept;
+} // namespace detail
+
 /** @brief 面向固定上游（remote_ip, remote_port）的每队列预分桶 O(1) 源端口分配器。
  *  @details 构造时一次性筛选出所有 RSS 命中当前队列的本地临时端口，避免每次 connect 线性扫描 16K 端口。
  */
@@ -64,14 +72,35 @@ public:
     size_t capacity() const noexcept { return m_ports.size(); }
 
 private:
-    SourcePortPool(net::Ipv4Address remote_ip, uint16_t remote_port, std::vector<uint16_t> ports) noexcept
-        : m_remote_ip(remote_ip), m_remote_port(remote_port), m_ports(std::move(ports)) {}
+    friend bool detail::pool_matches_connect(const SourcePortPool& pool, uint16_t port_id, uint16_t queue,
+                                             net::Ipv4Address local_ip, net::Ipv4Address remote_ip,
+                                             uint16_t remote_port) noexcept;
 
+    SourcePortPool(uint16_t port_id, uint16_t queue, net::Ipv4Address local_ip,
+                   net::Ipv4Address remote_ip, uint16_t remote_port, std::vector<uint16_t> ports) noexcept
+        : m_port_id(port_id), m_queue(queue), m_local_ip(local_ip),
+          m_remote_ip(remote_ip), m_remote_port(remote_port), m_ports(std::move(ports)) {}
+
+    uint16_t m_port_id = 0;
+    uint16_t m_queue = 0;
+    net::Ipv4Address m_local_ip{};
     net::Ipv4Address m_remote_ip{};
     uint16_t m_remote_port = 0;
     std::vector<uint16_t> m_ports;
     size_t m_cursor = 0;
 };
+
+namespace detail {
+inline bool pool_matches_connect(const SourcePortPool& pool, uint16_t port_id, uint16_t queue,
+                                 net::Ipv4Address local_ip, net::Ipv4Address remote_ip,
+                                 uint16_t remote_port) noexcept {
+    return pool.m_port_id == port_id &&
+           pool.m_queue == queue &&
+           pool.m_local_ip == local_ip &&
+           pool.m_remote_ip == remote_ip &&
+           pool.m_remote_port == remote_port;
+}
+} // namespace detail
 
 } // namespace galay::dpdk::tcp
 

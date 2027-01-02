@@ -22,8 +22,11 @@ namespace galay::redis
 
     RedisSession::RedisSession(RedisSessionConfig config)
         : m_config(std::move(config))
-        , m_connection(std::make_unique<protocol::Connection>())
     {
+        try {
+            m_connection = std::make_unique<protocol::Connection>();
+        } catch (...) {
+        }
     }
 
     RedisSession::RedisSession(RedisSession&& other) noexcept = default;
@@ -44,23 +47,30 @@ namespace galay::redis
     // redis://[username:password@]host[:port][/db_index][?version=3&client_name=app]
     std::expected<void, RedisError> RedisSession::connect(const std::string& url)
     {
-        auto parsed = detail::parse_redis_url(url, "redis", 6379);
-        if (!parsed) {
-            REDIS_LOG_ERROR("[client]", "[Redis url is invalid: {}]", parsed.error().message());
-            return std::unexpected(parsed.error());
-        }
+        try {
+            auto parsed = detail::parse_redis_url(url, "redis", 6379);
+            if (!parsed) {
+                REDIS_LOG_ERROR("[client]", "[Redis url is invalid: {}]", parsed.error().message());
+                return std::unexpected(parsed.error());
+            }
 
-        const int version = parsed->has_version ? parsed->version : m_config.version;
-        const std::string_view client_name = !parsed->client_name.empty()
-            ? std::string_view(parsed->client_name)
-            : std::string_view(m_config.client_name);
-        return connect(parsed->host,
-                       parsed->port,
-                       parsed->username,
-                       parsed->password,
-                       parsed->db_index,
-                       version,
-                       client_name);
+            const int version = parsed->has_version ? parsed->version : m_config.version;
+            const std::string_view client_name = !parsed->client_name.empty()
+                ? std::string_view(parsed->client_name)
+                : std::string_view(m_config.client_name);
+            return connect(parsed->host,
+                           parsed->port,
+                           parsed->username,
+                           parsed->password,
+                           parsed->db_index,
+                           version,
+                           client_name);
+        } catch (...) {
+            if (m_connection) {
+                m_connection->disconnect();
+            }
+            return std::unexpected(RedisError(RedisErrorType::kInternal));
+        }
     }
 
     std::expected<void, RedisError> RedisSession::connect(const std::string& ip,
@@ -88,6 +98,7 @@ namespace galay::redis
                                                           int version,
                                                           std::string_view client_name)
     {
+        try {
         if (ip.empty()) {
             return std::unexpected(RedisError(RedisErrorType::kHostInvalid, "Redis host is empty"));
         }
@@ -240,15 +251,25 @@ namespace galay::redis
         }
 
         return {};
+        } catch (...) {
+            if (m_connection) {
+                m_connection->disconnect();
+            }
+            return std::unexpected(RedisError(RedisErrorType::kInternal));
+        }
     }
 
     std::expected<void, RedisError> RedisSession::disconnect()
     {
-        if (m_connection) {
-            m_connection->disconnect();
-            return {};
+        try {
+            if (m_connection) {
+                m_connection->disconnect();
+                return {};
+            }
+            return std::unexpected(RedisError(RedisErrorType::kFreeRedisObj, "Redis release connection failed"));
+        } catch (...) {
+            return std::unexpected(RedisError(RedisErrorType::kInternal));
         }
-        return std::unexpected(RedisError(RedisErrorType::kFreeRedisObj, "Redis release connection failed"));
     }
 
     bool RedisSession::is_connected() const noexcept
@@ -272,13 +293,18 @@ namespace galay::redis
         std::string_view cmd,
         std::span<const std::string_view> args)
     {
-        m_send_buffer.clear();
-        const size_t needed = m_encoder.estimate_command_bytes(cmd, args);
-        if (m_send_buffer.capacity() < needed) {
-            m_send_buffer.reserve(needed);
+        try {
+            m_send_buffer.clear();
+            const size_t needed = m_encoder.estimate_command_bytes(cmd, args);
+            if (m_send_buffer.capacity() < needed) {
+                m_send_buffer.reserve(needed);
+            }
+            m_encoder.append_command_fast(m_send_buffer, cmd, args);
+            return execute_prepared_send_buffer();
+        } catch (...) {
+            m_send_buffer.clear();
+            return std::unexpected(RedisError(RedisErrorType::kInternal));
         }
-        m_encoder.append_command_fast(m_send_buffer, cmd, args);
-        return execute_prepared_send_buffer();
     }
 
     std::expected<RedisValue, RedisError> RedisSession::select_db(int32_t db_index)
@@ -293,10 +319,14 @@ namespace galay::redis
 
     std::expected<RedisValue, RedisError> RedisSession::switch_version(int version)
     {
-        if (version != 2 && version != 3) {
-            return std::unexpected(RedisError(RedisErrorType::kVersionInvalid, "Unsupported RESP version"));
+        try {
+            if (version != 2 && version != 3) {
+                return std::unexpected(RedisError(RedisErrorType::kVersionInvalid, "Unsupported RESP version"));
+            }
+            return execute_command_args("HELLO", version);
+        } catch (...) {
+            return std::unexpected(RedisError(RedisErrorType::kInternal));
         }
-        return execute_command_args("HELLO", version);
     }
 
     std::expected<RedisValue, RedisError> RedisSession::exist(const std::string& key)
@@ -420,62 +450,83 @@ namespace galay::redis
 
     std::expected<RedisValue, RedisError> RedisSession::redis_command(const std::string& encoded_cmd)
     {
-        REDIS_LOG_TRACE("[client]", "[redisCommand]");
+        try {
+            REDIS_LOG_TRACE("[client]", "[redisCommand]");
 
-        if (!m_connection || !m_connection->is_connected()) {
-            REDIS_LOG_ERROR("[client]", "[redisCommand failed, not connected]");
-            return std::unexpected(RedisError(RedisErrorType::kConnection, "Not connected"));
+            if (!m_connection || !m_connection->is_connected()) {
+                REDIS_LOG_ERROR("[client]", "[redisCommand failed, not connected]");
+                return std::unexpected(RedisError(RedisErrorType::kConnection, "Not connected"));
+            }
+
+            auto reply_result = m_connection->execute(encoded_cmd);
+            if (!reply_result) {
+                REDIS_LOG_ERROR("[client]", "[redisCommand failed, error is {}]", reply_result.error().message());
+                return std::unexpected(reply_result.error());
+            }
+
+            return RedisValue(std::move(reply_result.value()));
+        } catch (...) {
+            if (m_connection) {
+                m_connection->disconnect();
+            }
+            return std::unexpected(RedisError(RedisErrorType::kInternal));
         }
-
-        auto reply_result = m_connection->execute(encoded_cmd);
-        if (!reply_result) {
-            REDIS_LOG_ERROR("[client]", "[redisCommand failed, error is {}]", reply_result.error().message());
-            return std::unexpected(reply_result.error());
-        }
-
-        return RedisValue(std::move(reply_result.value()));
     }
 
     std::expected<RedisValue, RedisError> RedisSession::receive_reply()
     {
-        if (!m_connection || !m_connection->is_connected()) {
-            return std::unexpected(RedisError(RedisErrorType::kConnection, "Not connected"));
-        }
+        try {
+            if (!m_connection || !m_connection->is_connected()) {
+                return std::unexpected(RedisError(RedisErrorType::kConnection, "Not connected"));
+            }
 
-        auto reply_result = m_connection->receive_reply();
-        if (!reply_result) {
-            return std::unexpected(reply_result.error());
+            auto reply_result = m_connection->receive_reply();
+            if (!reply_result) {
+                return std::unexpected(reply_result.error());
+            }
+            return RedisValue(std::move(reply_result.value()));
+        } catch (...) {
+            if (m_connection) {
+                m_connection->disconnect();
+            }
+            return std::unexpected(RedisError(RedisErrorType::kInternal));
         }
-        return RedisValue(std::move(reply_result.value()));
     }
 
     std::expected<std::vector<RedisValue>, RedisError> RedisSession::pipeline(
         std::string_view encoded_commands,
         size_t expected_replies)
     {
-        if (!m_connection || !m_connection->is_connected()) {
-            return std::unexpected(RedisError(RedisErrorType::kConnection, "Not connected"));
-        }
-        if (expected_replies == 0 && encoded_commands.empty()) {
-            return std::vector<RedisValue>{};
-        }
-        if (!encoded_commands.empty()) {
-            auto send_result = m_connection->send(encoded_commands);
-            if (!send_result) {
-                return std::unexpected(send_result.error());
+        try {
+            if (!m_connection || !m_connection->is_connected()) {
+                return std::unexpected(RedisError(RedisErrorType::kConnection, "Not connected"));
             }
-        }
+            if (expected_replies == 0 && encoded_commands.empty()) {
+                return std::vector<RedisValue>{};
+            }
+            if (!encoded_commands.empty()) {
+                auto send_result = m_connection->send(encoded_commands);
+                if (!send_result) {
+                    return std::unexpected(send_result.error());
+                }
+            }
 
-        std::vector<RedisValue> replies;
-        replies.reserve(expected_replies);
-        for (size_t i = 0; i < expected_replies; ++i) {
-            auto reply = m_connection->receive_reply();
-            if (!reply) {
-                return std::unexpected(reply.error());
+            std::vector<RedisValue> replies;
+            replies.reserve(expected_replies);
+            for (size_t i = 0; i < expected_replies; ++i) {
+                auto reply = m_connection->receive_reply();
+                if (!reply) {
+                    return std::unexpected(reply.error());
+                }
+                replies.emplace_back(std::move(*reply));
             }
-            replies.emplace_back(std::move(*reply));
+            return replies;
+        } catch (...) {
+            if (m_connection) {
+                m_connection->disconnect();
+            }
+            return std::unexpected(RedisError(RedisErrorType::kInternal));
         }
-        return replies;
     }
 
     RedisSession::~RedisSession()

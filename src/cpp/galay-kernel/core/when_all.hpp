@@ -305,15 +305,23 @@ public:
         : TaskCompletionWaiter{&WhenAllRangeAwaitable::on_branch_complete}
         , m_owned_tasks(std::move(tasks))
         , m_tasks(m_owned_tasks)
-        , m_slots(m_tasks.size())
     {
+        try {
+            m_slots.resize(m_tasks.size());
+        } catch (...) {
+            m_slots.clear();
+        }
     }
 
     explicit WhenAllRangeAwaitable(std::span<Task<T>> tasks)
         : TaskCompletionWaiter{&WhenAllRangeAwaitable::on_branch_complete}
         , m_tasks(tasks)
-        , m_slots(m_tasks.size())
     {
+        try {
+            m_slots.resize(m_tasks.size());
+        } catch (...) {
+            m_slots.clear();
+        }
     }
 
     WhenAllRangeAwaitable(WhenAllRangeAwaitable&& other) noexcept
@@ -383,7 +391,7 @@ public:
                  (child_state->m_runtime == nullptr || child_state->m_runtime == current_runtime()));
 
             if constexpr (!std::is_void_v<T>) {
-                if (same_scheduler_thread) {
+                if (same_scheduler_thread && i < m_slots.size()) {
                     child_state->set_caller_result_slot(static_cast<void*>(&m_slots[i]));
                 }
             }
@@ -420,9 +428,17 @@ public:
     std::vector<ElementResult> await_resume()
     {
         std::vector<ElementResult> results;
-        results.reserve(m_tasks.size());
-        for (std::size_t i = 0; i < m_tasks.size(); ++i) {
-            results.push_back(extract_branch_result(m_tasks[i], m_slots[i]));
+        try {
+            results.reserve(m_tasks.size());
+            for (std::size_t i = 0; i < m_tasks.size(); ++i) {
+                if (i < m_slots.size()) {
+                    results.push_back(extract_branch_result(m_tasks[i], m_slots[i]));
+                } else {
+                    results.push_back(TaskAccess::take_result(m_tasks[i]));
+                }
+            }
+        } catch (...) {
+            results.clear();
         }
         return results;
     }
@@ -724,9 +740,13 @@ requires (std::same_as<T, Rest> && ...)
 inline detail::WhenAnyAwaitable<T> when_any(Task<T> first, Task<Rest>... rest)
 {
     std::vector<Task<T>> tasks;
-    tasks.reserve(1 + sizeof...(Rest));
-    tasks.push_back(std::move(first));
-    (tasks.push_back(std::move(rest)), ...);
+    try {
+        tasks.reserve(1 + sizeof...(Rest));
+        tasks.push_back(std::move(first));
+        (tasks.push_back(std::move(rest)), ...);
+    } catch (...) {
+        tasks.clear();
+    }
     return detail::WhenAnyAwaitable<T>(std::move(tasks));
 }
 

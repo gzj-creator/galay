@@ -20,6 +20,8 @@
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
+#include <new>
+#include <utility>
 
 namespace galay::async
 {
@@ -71,26 +73,37 @@ void AioContext::reset_queue() noexcept
 AioCommitAwaitable::AioCommitAwaitable(std::shared_ptr<AioContext> context,
                                        std::shared_ptr<FileDescriptor> file,
                                        std::vector<struct iocb>&& pending_cbs)
-    : m_state(std::make_shared<AioBatchState>())
 {
-    static std::atomic<uint32_t> s_next_batch_gen{1};
-    uint32_t batch_gen = s_next_batch_gen.fetch_add(1, std::memory_order_relaxed);
-    if (batch_gen == 0) {
-        batch_gen = s_next_batch_gen.fetch_add(1, std::memory_order_relaxed);
+    try {
+        m_state = std::make_shared<AioBatchState>();
+        static std::atomic<uint32_t> s_next_batch_gen{1};
+        uint32_t batch_gen = s_next_batch_gen.fetch_add(1, std::memory_order_relaxed);
+        if (batch_gen == 0) {
+            batch_gen = s_next_batch_gen.fetch_add(1, std::memory_order_relaxed);
+        }
+        m_state->m_context = std::move(context);
+        m_state->m_file = std::move(file);
+        m_state->m_batch_gen = batch_gen;
+        m_state->m_pending_cbs = std::move(pending_cbs);
+        m_state->m_pending_count = m_state->m_pending_cbs.size();
+        m_state->m_results.resize(m_state->m_pending_count);
+        m_state->m_pending_ptrs.reserve(m_state->m_pending_count);
+        for (size_t i = 0; i < m_state->m_pending_count; ++i) {
+            auto& cb = m_state->m_pending_cbs[i];
+            cb.data = reinterpret_cast<void*>(
+                (static_cast<uintptr_t>(batch_gen) << 32) | static_cast<uintptr_t>(i));
+            m_state->m_pending_ptrs.push_back(&cb);
+        }
+    } catch (const std::bad_alloc&) {
+        m_state.reset();
+        m_init_errno = ENOMEM;
     }
-    m_state->m_context = std::move(context);
-    m_state->m_file = std::move(file);
-    m_state->m_batch_gen = batch_gen;
-    m_state->m_pending_cbs = std::move(pending_cbs);
-    m_state->m_pending_count = m_state->m_pending_cbs.size();
-    m_state->m_results.resize(m_state->m_pending_count);
-    m_state->m_pending_ptrs.reserve(m_state->m_pending_count);
-    for (size_t i = 0; i < m_state->m_pending_count; ++i) {
-        auto& cb = m_state->m_pending_cbs[i];
-        cb.data = reinterpret_cast<void*>(
-            (static_cast<uintptr_t>(batch_gen) << 32) | static_cast<uintptr_t>(i));
-        m_state->m_pending_ptrs.push_back(&cb);
-    }
+}
+
+AioCommitAwaitable::AioCommitAwaitable(AioCommitAwaitable&& other) noexcept
+    : m_state(std::move(other.m_state))
+    , m_init_errno(std::exchange(other.m_init_errno, 0))
+{
 }
 
 AioCommitAwaitable& AioCommitAwaitable::operator=(AioCommitAwaitable&& other) noexcept
@@ -98,6 +111,7 @@ AioCommitAwaitable& AioCommitAwaitable::operator=(AioCommitAwaitable&& other) no
     if (this != &other) {
         if (m_state) m_state->m_abandoned.store(true, std::memory_order_release);
         m_state = std::move(other.m_state);
+        m_init_errno = std::exchange(other.m_init_errno, 0);
     }
     return *this;
 }
@@ -109,14 +123,42 @@ AioCommitAwaitable::~AioCommitAwaitable() noexcept
 
 std::expected<std::vector<ssize_t>, IOError> AioCommitAwaitable::await_resume()
 {
+    if (m_init_errno != 0) {
+        const uint32_t err = std::exchange(m_init_errno, 0);
+        m_state.reset();
+        return std::unexpected(IOError(kNotReady, err));
+    }
     auto state = std::move(m_state);
     if (!state) return std::vector<ssize_t>{};
     return std::move(state->m_result);
 }
 
 AsyncAio::AsyncAio(int max_events)
-    : m_context(std::make_shared<AioContext>(max_events))
 {
+    try {
+        m_context = std::make_shared<AioContext>(max_events);
+    } catch (const std::bad_alloc&) {
+        m_context.reset();
+    }
+}
+
+AsyncAio::AsyncAio(AsyncAio&& other) noexcept
+    : m_context(std::move(other.m_context))
+    , m_file(std::move(other.m_file))
+    , m_pending_cbs(std::move(other.m_pending_cbs))
+    , m_pending_error(std::exchange(other.m_pending_error, 0))
+{
+}
+
+AsyncAio& AsyncAio::operator=(AsyncAio&& other) noexcept
+{
+    if (this != &other) {
+        m_context = std::move(other.m_context);
+        m_file = std::move(other.m_file);
+        m_pending_cbs = std::move(other.m_pending_cbs);
+        m_pending_error = std::exchange(other.m_pending_error, 0);
+    }
+    return *this;
 }
 
 /**
@@ -132,7 +174,12 @@ std::expected<void, IOError> AsyncAio::open(const std::string& path, AioOpenMode
 {
     if (is_valid()) return std::unexpected(IOError(kAlreadyOpen, 0));
     if (!m_context) return std::unexpected(IOError(kClosed, EBADF));
-    auto file = std::make_shared<FileDescriptor>();
+    std::shared_ptr<FileDescriptor> file;
+    try {
+        file = std::make_shared<FileDescriptor>();
+    } catch (const std::bad_alloc&) {
+        return std::unexpected(IOError(kOpenFailed, ENOMEM));
+    }
     if (auto opened = file->open(path.c_str(), static_cast<int>(mode), permissions); !opened) {
         return std::unexpected(opened.error());
     }
@@ -149,12 +196,19 @@ std::expected<void, IOError> AsyncAio::open(const std::string& path, AioOpenMode
  */
 void AsyncAio::pre_read(char* buffer, size_t length, off_t offset)
 {
+    if (m_pending_error != 0) {
+        return;
+    }
     struct iocb cb;
     std::memset(&cb, 0, sizeof(cb));
     io_prep_pread(&cb, handle().fd, buffer, length, offset);
     if (m_context) io_set_eventfd(&cb, m_context->controller.m_handle.fd);
 
-    m_pending_cbs.push_back(cb);
+    try {
+        m_pending_cbs.push_back(cb);
+    } catch (const std::bad_alloc&) {
+        m_pending_error = ENOMEM;
+    }
 }
 
 /**
@@ -166,12 +220,19 @@ void AsyncAio::pre_read(char* buffer, size_t length, off_t offset)
  */
 void AsyncAio::pre_write(const char* buffer, size_t length, off_t offset)
 {
+    if (m_pending_error != 0) {
+        return;
+    }
     struct iocb cb;
     std::memset(&cb, 0, sizeof(cb));
     io_prep_pwrite(&cb, handle().fd, const_cast<char*>(buffer), length, offset);
     if (m_context) io_set_eventfd(&cb, m_context->controller.m_handle.fd);
 
-    m_pending_cbs.push_back(cb);
+    try {
+        m_pending_cbs.push_back(cb);
+    } catch (const std::bad_alloc&) {
+        m_pending_error = ENOMEM;
+    }
 }
 
 /**
@@ -208,6 +269,11 @@ void AsyncAio::pre_write_batch(const std::vector<std::tuple<const char*, size_t,
  */
 AioCommitAwaitable AsyncAio::commit()
 {
+    if (m_pending_error != 0) {
+        const uint32_t pending_error = std::exchange(m_pending_error, 0);
+        m_pending_cbs.clear();
+        return AioCommitAwaitable(pending_error);
+    }
     std::vector<struct iocb> committed_cbs = std::move(m_pending_cbs);
     m_pending_cbs.clear();
     return AioCommitAwaitable(m_context, m_file, std::move(committed_cbs));
@@ -220,6 +286,7 @@ AioCommitAwaitable AsyncAio::commit()
 void AsyncAio::clear()
 {
     m_pending_cbs.clear();
+    m_pending_error = 0;
 }
 
 /**

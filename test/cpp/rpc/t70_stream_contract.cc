@@ -3,6 +3,8 @@
 
 #include <iostream>
 #include <vector>
+#include <cstdint>
+#include <string>
 
 using namespace galay::rpc;
 
@@ -122,6 +124,42 @@ int main()
     if (auto rc = expect_control_frame_body_rejected(RpcMessageType::STREAM_CANCEL,
                                                      "stream cancel with body was not rejected")) {
         return rc;
+    }
+
+    // RPC-007: StreamMessage::serialize & StreamInitRequest::serialize bounds checks.
+    {
+        char dummy = 'A';
+        StreamMessage too_large;
+        too_large.stream_id(10);
+        too_large.payload_view(RpcPayloadView{&dummy, static_cast<size_t>(RPC_MAX_BODY_SIZE) + 1, nullptr, 0});
+        if (auto rc = expect(too_large.serialize(RpcMessageType::STREAM_DATA).empty(),
+                             "StreamMessage::serialize did not reject body_size > RPC_MAX_BODY_SIZE")) {
+            return rc;
+        }
+
+        const std::string huge_name(static_cast<size_t>(UINT16_MAX) + 1, 's');
+        StreamInitRequest bad_service_init(11, huge_name, "m");
+        if (auto rc = expect(bad_service_init.serialize().empty(),
+                             "StreamInitRequest::serialize did not reject service_name > UINT16_MAX")) {
+            return rc;
+        }
+        StreamInitRequest bad_method_init(12, "s", huge_name);
+        if (auto rc = expect(bad_method_init.serialize().empty(),
+                             "StreamInitRequest::serialize did not reject method_name > UINT16_MAX")) {
+            return rc;
+        }
+
+        StreamInitRequest valid_init(13, "ValidSvc", "ValidMethod");
+        auto encoded = valid_init.serialize();
+        StreamInitRequest decoded;
+        if (auto rc = expect(encoded.size() > RPC_HEADER_SIZE &&
+                                 decoded.deserialize_body(encoded.data() + RPC_HEADER_SIZE,
+                                                          encoded.size() - RPC_HEADER_SIZE) &&
+                                 decoded.service_name() == "ValidSvc" &&
+                                 decoded.method_name() == "ValidMethod",
+                             "StreamInitRequest valid round-trip failed")) {
+            return rc;
+        }
     }
 
     std::cout << "RPC stream contract PASS\n";

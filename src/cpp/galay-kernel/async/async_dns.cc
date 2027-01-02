@@ -337,10 +337,14 @@ bool try_parse_literal_or_localhost(const StrippedHost& parsed,
     return false;
 }
 
-BlockingExecutor& fallback_dns_executor() noexcept
+BlockingExecutor* fallback_dns_executor() noexcept
 {
-    static BlockingExecutor s_executor(0, 2, std::chrono::milliseconds(5000));
-    return s_executor;
+    try {
+        static BlockingExecutor s_executor(0, 2, std::chrono::milliseconds(5000));
+        return &s_executor;
+    } catch (...) {
+        return nullptr;
+    }
 }
 
 } // namespace
@@ -447,15 +451,24 @@ bool submit_dns_resolve_task(std::string_view host,
     }
 
     if (rt != nullptr) {
-        auto submitted = rt->blocking_executor().submit(std::move(job));
-        if (submitted.has_value()) {
-            return true;
+        try {
+            auto submitted = rt->blocking_executor().submit(std::move(job));
+            return submitted.has_value();
+        } catch (...) {
+            return false;
         }
-        return false;
     }
 
-    auto submitted = fallback_dns_executor().submit(std::move(job));
-    return submitted.has_value();
+    BlockingExecutor* fallback = fallback_dns_executor();
+    if (fallback == nullptr) {
+        return false;
+    }
+    try {
+        auto submitted = fallback->submit(std::move(job));
+        return submitted.has_value();
+    } catch (...) {
+        return false;
+    }
 }
 
 void cancel_dns_async_state(const std::shared_ptr<DnsAsyncState>& state) noexcept

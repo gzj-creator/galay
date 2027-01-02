@@ -5,6 +5,7 @@
 #include <array>
 #include <cctype>
 #include <charconv>
+#include <limits>
 #include <string_view>
 #include <type_traits>
 #include <unordered_map>
@@ -81,7 +82,7 @@ namespace galay::redis
                 : m_counter(counter)
             {
                 if (m_counter != nullptr) {
-                    m_counter->fetch_add(1, std::memory_order_acq_rel);
+                    m_counter->fetch_add(1, std::memory_order_seq_cst);
                 }
             }
 
@@ -91,7 +92,7 @@ namespace galay::redis
             ~SingleflightCallerGuard()
             {
                 if (m_counter != nullptr) {
-                    m_counter->fetch_sub(1, std::memory_order_acq_rel);
+                    m_counter->fetch_sub(1, std::memory_order_seq_cst);
                 }
             }
 
@@ -361,6 +362,11 @@ namespace galay::redis
             return std::move(result.value());
         }
 
+        Task<RedisCommandResult> make_topology_error_task(RedisError error)
+        {
+            co_return std::unexpected(std::move(error));
+        }
+
         template <typename RefreshFn>
         Task<RedisCommandResult> run_singleflight_refresh(detail::TopologySingleflight* singleflight,
                                                           RefreshFn refresh_fn)
@@ -371,7 +377,7 @@ namespace galay::redis
 
             SingleflightCallerGuard caller_guard(&singleflight->active_callers);
             const uint64_t observed_epoch =
-                singleflight->completed_epoch.load(std::memory_order_acquire);
+                singleflight->completed_epoch.load(std::memory_order_seq_cst);
 
             auto lock_res = co_await singleflight->mutex.lock();
             if (!lock_res) {
@@ -385,8 +391,8 @@ namespace galay::redis
             }
 
             auto result = unwrap_redis_command_task(co_await refresh_fn());
-            singleflight->completed_epoch.fetch_add(1, std::memory_order_acq_rel);
-            if (singleflight->active_callers.load(std::memory_order_acquire) > 1) {
+            singleflight->completed_epoch.fetch_add(1, std::memory_order_seq_cst);
+            if (singleflight->active_callers.load(std::memory_order_seq_cst) > 1) {
                 singleflight->last_result = clone_command_result(result);
             }
             co_return std::move(result);
@@ -782,6 +788,13 @@ namespace galay::redis
                 }
             }
             for (const auto& route : routes) {
+                if (route.node &&
+                    !route.node->is_replica.load(std::memory_order_acquire) &&
+                    route.slot_start <= route.slot_end) {
+                    return &route;
+                }
+            }
+            for (const auto& route : routes) {
                 if (route.node && !route.node->is_replica.load(std::memory_order_acquire)) {
                     return &route;
                 }
@@ -1008,27 +1021,62 @@ namespace galay::redis
             uint16_t slot_start,
             uint16_t slot_end)
         {
+            typename detail::ClusterTopologyState<ClientT>::SnapshotLease published;
+            uint16_t prev_start = 16383;
+            uint16_t prev_end = 0;
             uint64_t my_epoch = 0;
             for (;;) {
                 const auto cur = state.load_snapshot();
                 if (!cur || node_index >= cur->routes.size() || !cur->routes[node_index].node) {
                     return;
                 }
+                prev_start = cur->routes[node_index].slot_start;
+                prev_end = cur->routes[node_index].slot_end;
                 auto next = std::make_unique<detail::ClusterTopologySnapshot<ClientT>>(*cur);
                 next->routes[node_index].slot_start = slot_start;
                 next->routes[node_index].slot_end = slot_end;
                 my_epoch = std::max(next->slot_publish_epoch,
                                     state.slot_publish_epoch.load(std::memory_order_acquire)) + 1;
                 next->slot_publish_epoch = my_epoch;
+                next->refs.store(2, std::memory_order_relaxed);
                 if (state.snapshot.compare_and_publish(cur.get(), next.get())) {
-                    (void)next.release();
+                    published = typename detail::ClusterTopologyState<ClientT>::SnapshotLease(next.release());
                     break;
                 }
             }
             advance_atomic_max(state.slot_publish_epoch, my_epoch);
             if (node_index <= 32767) {
+                const auto target_owner = static_cast<int16_t>(node_index);
+                const bool has_valid_new_range = slot_start <= slot_end && slot_end <= 16383;
+                if (prev_start <= prev_end && prev_end <= 16383) {
+                    for (uint16_t s = prev_start; s <= prev_end; ++s) {
+                        if (!has_valid_new_range || s < slot_start || s > slot_end) {
+                            const int16_t cur_owner =
+                                detail::ClusterTopologyState<ClientT>::unpack_slot_owner(
+                                    state.slot_owner[s].load(std::memory_order_acquire));
+                            if (cur_owner == target_owner) {
+                                int16_t fallback_owner = -1;
+                                for (size_t idx = 0; idx < published->routes.size() && idx <= 32767; ++idx) {
+                                    const auto& route = published->routes[idx];
+                                    if (!route.node || route.node->is_replica.load(std::memory_order_acquire)) {
+                                        continue;
+                                    }
+                                    if (route.slot_start <= route.slot_end &&
+                                        s >= route.slot_start && s <= route.slot_end) {
+                                        fallback_owner = static_cast<int16_t>(idx);
+                                        break;
+                                    }
+                                }
+                                store_slot_owner_for_epoch(state.slot_owner[s], my_epoch, fallback_owner);
+                            }
+                        }
+                        if (s == 16383) {
+                            break;
+                        }
+                    }
+                }
                 assign_atomic_slot_range(
-                    state.slot_owner, my_epoch, static_cast<int16_t>(node_index), slot_start, slot_end);
+                    state.slot_owner, my_epoch, target_owner, slot_start, slot_end);
             }
             state.slot_cache_ready.store(true, std::memory_order_release);
         }
@@ -1155,16 +1203,18 @@ namespace galay::redis
                 auto next = cur
                     ? std::make_unique<detail::ClusterTopologySnapshot<ClientT>>(*cur)
                     : std::make_unique<detail::ClusterTopologySnapshot<ClientT>>();
-                for (size_t idx = 0; idx < next->routes.size() && idx < seen_master.size(); ++idx) {
+                for (size_t idx = 0; idx < next->routes.size(); ++idx) {
                     auto& route = next->routes[idx];
                     if (!route.node) {
                         continue;
                     }
-                    if (seen_master[idx]) {
+                    if (idx < seen_master.size() && seen_master[idx]) {
                         route.slot_start = min_slot[idx];
                         route.slot_end = max_slot[idx];
                         route.replica_indices = staged_replicas[idx];
-                    } else if (seen_replica[idx]) {
+                    } else {
+                        route.slot_start = 16383;
+                        route.slot_end = 0;
                         route.replica_indices.clear();
                     }
                 }
@@ -1178,14 +1228,14 @@ namespace galay::redis
                 }
             }
             advance_atomic_max(state.slot_publish_epoch, my_epoch);
-            for (size_t idx = 0; idx < published->routes.size() && idx < seen_master.size(); ++idx) {
+            for (size_t idx = 0; idx < published->routes.size(); ++idx) {
                 const auto& route = published->routes[idx];
                 if (!route.node) {
                     continue;
                 }
-                if (seen_master[idx]) {
+                if (idx < seen_master.size() && seen_master[idx]) {
                     route.node->is_replica.store(false, std::memory_order_release);
-                } else if (seen_replica[idx]) {
+                } else if (idx < seen_replica.size() && seen_replica[idx]) {
                     route.node->is_replica.store(true, std::memory_order_release);
                 }
             }
@@ -1953,6 +2003,11 @@ namespace galay::redis
                 }
 
                 if (redirect->type == RedirectInfoT::Type::Moved) {
+                    target_slot = redirect->slot;
+                    clear_failed_replicas();
+                    if ((attempt + 1) >= max_attempts) {
+                        break;
+                    }
                     {
                         const auto redirect_client = redirect_node->client;
                         auto lock_res = co_await redirect_node->io_mutex.lock();
@@ -1987,6 +2042,8 @@ namespace galay::redis
                         asking_wire.append(kAskingWirePrefix);
                         asking_wire.append(encoded_cmd.encoded);
                     }
+                    const size_t min_ask_replies =
+                        1 + std::max<size_t>(1, encoded_cmd.expected_replies);
                     const RedisBorrowedCommand asking_borrowed(
                         asking_wire,
                         1 + encoded_cmd.expected_replies,
@@ -2018,7 +2075,8 @@ namespace galay::redis
                             }
                             co_return std::unexpected(asking_result.error());
                         }
-                        if (!asking_result.value().has_value() || asking_result.value()->size() < 2) {
+                        if (!asking_result.value().has_value() ||
+                            asking_result.value()->size() < min_ask_replies) {
                             co_return std::unexpected(
                                 RedisError(RedisErrorType::kParse, "ASK redirect response invalid"));
                         }
@@ -2030,15 +2088,19 @@ namespace galay::redis
                             RedisError(RedisErrorType::kCommand, ask_values[0].to_error()));
                     }
 
-                    std::vector<RedisValue> final_values;
-                    final_values.push_back(std::move(ask_values[1]));
-                    const auto chained = parse_redirect_reply<RedirectInfoT>(final_values.front());
+                    ask_values.erase(ask_values.begin());
+                    const auto chained = parse_redirect_reply<RedirectInfoT>(ask_values.front());
                     if (chained.has_value()) {
                         if (chained->type == RedirectInfoT::Type::Moved) {
                             if (auto chained_node = cluster_find_or_create_node(
                                     state, chained->host, chained->port, make_client);
                                 chained_node != nullptr) {
                                 cluster_record_moved_slot(state, chained_node, chained->slot);
+                            }
+                            target_slot = chained->slot;
+                            clear_failed_replicas();
+                            if ((attempt + 1) >= max_attempts) {
+                                break;
                             }
                             if (allow_auto_refresh) {
                                 if (auto refresh_result = unwrap_redis_command_task(co_await refresh_slots_fn());
@@ -2049,11 +2111,14 @@ namespace galay::redis
                                 }
                             }
                         } else if (chained->type == RedirectInfoT::Type::Ask) {
+                            if ((attempt + 1) >= max_attempts) {
+                                break;
+                            }
                             pending_ask_redirect = *chained;
                         }
                         continue;
                     }
-                    co_return std::move(final_values);
+                    co_return std::move(ask_values);
                 }
             }
 
@@ -2139,6 +2204,12 @@ namespace galay::redis
     template <typename ClientT>
     auto BasicRedisMasterSlaveClient<ClientT>::ensure_master_node() -> std::shared_ptr<NodeHandle>
     {
+        if (!m_state) {
+            m_state = std::make_unique<State>();
+        }
+        if (!m_sentinel_singleflight) {
+            m_sentinel_singleflight = std::make_unique<detail::TopologySingleflight>();
+        }
         return ms_ensure_master_node(*m_state, [this] { return make_node_client(); });
     }
 
@@ -2152,30 +2223,57 @@ namespace galay::redis
     auto BasicRedisMasterSlaveClient<ClientT>::connect_master(const RedisNodeAddress& master)
         -> ConnectOperationType
     {
-        auto* raw_client = ms_connect_master(*m_state, master, [this] { return make_node_client(); });
-        return connect_to_address(raw_client, master);
+        try {
+            if (!m_state) {
+                return ConnectOperationType(
+                    std::unexpected(RedisError(RedisErrorType::kInternal, "RedisMasterSlaveClient is moved-from")));
+            }
+            auto* raw_client = ms_connect_master(*m_state, master, [this] { return make_node_client(); });
+            return connect_to_address(raw_client, master);
+        } catch (...) {
+            return ConnectOperationType(std::unexpected(RedisError(RedisErrorType::kInternal)));
+        }
     }
 
     template <typename ClientT>
     auto BasicRedisMasterSlaveClient<ClientT>::add_replica(const RedisNodeAddress& replica)
         -> ConnectOperationType
     {
-        auto* raw_client = ms_append_node(*m_state, replica, false, [this] { return make_node_client(); });
-        return connect_to_address(raw_client, replica);
+        try {
+            if (!m_state) {
+                return ConnectOperationType(
+                    std::unexpected(RedisError(RedisErrorType::kInternal, "RedisMasterSlaveClient is moved-from")));
+            }
+            auto* raw_client = ms_append_node(*m_state, replica, false, [this] { return make_node_client(); });
+            return connect_to_address(raw_client, replica);
+        } catch (...) {
+            return ConnectOperationType(std::unexpected(RedisError(RedisErrorType::kInternal)));
+        }
     }
 
     template <typename ClientT>
     auto BasicRedisMasterSlaveClient<ClientT>::add_sentinel(const RedisNodeAddress& sentinel)
         -> ConnectOperationType
     {
-        auto* raw_client = ms_append_node(*m_state, sentinel, true, [this] { return make_node_client(); });
-        return connect_to_address(raw_client, sentinel);
+        try {
+            if (!m_state) {
+                return ConnectOperationType(
+                    std::unexpected(RedisError(RedisErrorType::kInternal, "RedisMasterSlaveClient is moved-from")));
+            }
+            auto* raw_client = ms_append_node(*m_state, sentinel, true, [this] { return make_node_client(); });
+            return connect_to_address(raw_client, sentinel);
+        } catch (...) {
+            return ConnectOperationType(std::unexpected(RedisError(RedisErrorType::kInternal)));
+        }
     }
 
     template <typename ClientT>
     void BasicRedisMasterSlaveClient<ClientT>::set_sentinel_master_name(std::string master_name)
     {
-        if (!master_name.empty()) {
+        try {
+            if (!m_state || master_name.empty()) {
+                return;
+            }
             for (;;) {
                 const auto cur = m_state->load_snapshot();
                 auto next = cur
@@ -2187,18 +2285,26 @@ namespace galay::redis
                     break;
                 }
             }
+        } catch (...) {
         }
     }
 
     template <typename ClientT>
     void BasicRedisMasterSlaveClient<ClientT>::set_auto_retry_attempts(size_t attempts) noexcept
     {
+        if (!m_state) {
+            return;
+        }
         m_state->auto_retry_attempts.store(std::max<size_t>(1, attempts), std::memory_order_relaxed);
     }
 
     template <typename ClientT>
     Task<RedisCommandResult> BasicRedisMasterSlaveClient<ClientT>::refresh_from_sentinel()
     {
+        if (!m_state) {
+            co_return std::unexpected(
+                RedisError(RedisErrorType::kInternal, "RedisMasterSlaveClient is moved-from"));
+        }
         co_return unwrap_redis_command_task(co_await refresh_sentinel_task());
     }
 
@@ -2209,9 +2315,17 @@ namespace galay::redis
         bool prefer_read,
         bool auto_retry)
     {
-        const size_t configured = m_state->auto_retry_attempts.load(std::memory_order_relaxed);
-        const size_t max_attempts = auto_retry ? std::max<size_t>(1, configured) : size_t(1);
-        return run_auto_task(prefer_read, encode_command(cmd, args), max_attempts);
+        try {
+            if (!m_state) {
+                return make_topology_error_task(
+                    RedisError(RedisErrorType::kInternal, "RedisMasterSlaveClient is moved-from"));
+            }
+            const size_t configured = m_state->auto_retry_attempts.load(std::memory_order_relaxed);
+            const size_t max_attempts = auto_retry ? std::max<size_t>(1, configured) : size_t(1);
+            return run_auto_task(prefer_read, encode_command(cmd, args), max_attempts);
+        } catch (...) {
+            return make_topology_error_task(RedisError(RedisErrorType::kInternal));
+        }
     }
 
     template <typename ClientT>
@@ -2221,9 +2335,17 @@ namespace galay::redis
         bool prefer_read,
         bool auto_retry)
     {
-        const size_t configured = m_state->auto_retry_attempts.load(std::memory_order_relaxed);
-        const size_t max_attempts = auto_retry ? std::max<size_t>(1, configured) : size_t(1);
-        return run_auto_task(prefer_read, encode_command_views(cmd, args), max_attempts);
+        try {
+            if (!m_state) {
+                return make_topology_error_task(
+                    RedisError(RedisErrorType::kInternal, "RedisMasterSlaveClient is moved-from"));
+            }
+            const size_t configured = m_state->auto_retry_attempts.load(std::memory_order_relaxed);
+            const size_t max_attempts = auto_retry ? std::max<size_t>(1, configured) : size_t(1);
+            return run_auto_task(prefer_read, encode_command_views(cmd, args), max_attempts);
+        } catch (...) {
+            return make_topology_error_task(RedisError(RedisErrorType::kInternal));
+        }
     }
 
     template <typename ClientT>
@@ -2242,13 +2364,24 @@ namespace galay::redis
         bool prefer_read,
         std::optional<std::chrono::milliseconds> timeout)
     {
-        auto node = prefer_read ? choose_read_node() : ensure_master_node();
-        return batch_on_node(std::move(node), detail::encode_batch_command(commands), timeout);
+        try {
+            if (!m_state) {
+                return make_topology_error_task(
+                    RedisError(RedisErrorType::kInternal, "RedisMasterSlaveClient is moved-from"));
+            }
+            auto node = prefer_read ? choose_read_node() : ensure_master_node();
+            return batch_on_node(std::move(node), detail::encode_batch_command(commands), timeout);
+        } catch (...) {
+            return make_topology_error_task(RedisError(RedisErrorType::kInternal));
+        }
     }
 
     template <typename ClientT>
     auto BasicRedisMasterSlaveClient<ClientT>::choose_read_node() -> std::shared_ptr<NodeHandle>
     {
+        if (!m_state) {
+            return nullptr;
+        }
         const auto master_node = ensure_master_node();
         const auto snap = m_state->load_snapshot();
         static const std::vector<std::shared_ptr<NodeHandle>> kEmpty;
@@ -2268,6 +2401,9 @@ namespace galay::redis
     template <typename ClientT>
     std::optional<std::reference_wrapper<ClientT>> BasicRedisMasterSlaveClient<ClientT>::replica(size_t index)
     {
+        if (!m_state) {
+            return std::nullopt;
+        }
         const auto snap = m_state->load_snapshot();
         if (!snap || index >= snap->replicas.size() ||
             !snap->replicas[index] || !snap->replicas[index]->client) {
@@ -2279,6 +2415,9 @@ namespace galay::redis
     template <typename ClientT>
     size_t BasicRedisMasterSlaveClient<ClientT>::replica_count() const noexcept
     {
+        if (!m_state) {
+            return 0;
+        }
         const auto snap = m_state->load_snapshot();
         return snap ? snap->replicas.size() : 0;
     }
@@ -2318,6 +2457,10 @@ namespace galay::redis
     template <typename ClientT>
     Task<RedisCommandResult> BasicRedisMasterSlaveClient<ClientT>::refresh_sentinel_task()
     {
+        if (!m_state) {
+            return make_topology_error_task(
+                RedisError(RedisErrorType::kInternal, "RedisMasterSlaveClient is moved-from"));
+        }
         return run_singleflight_refresh(m_sentinel_singleflight.get(), [this] {
             return refresh_sentinel_topology(*m_state, [this] { return make_node_client(); });
         });
@@ -2329,6 +2472,10 @@ namespace galay::redis
         RedisEncodedCommand encoded_cmd,
         size_t max_attempts)
     {
+        if (!m_state) {
+            return make_topology_error_task(
+                RedisError(RedisErrorType::kInternal, "RedisMasterSlaveClient is moved-from"));
+        }
         return run_master_slave_command(
             *m_state,
             prefer_read, std::move(encoded_cmd), max_attempts,
@@ -2421,20 +2568,37 @@ namespace galay::redis
     auto BasicRedisClusterClient<ClientT>::add_node(const RedisClusterNodeAddress& node)
         -> ConnectOperationType
     {
-        auto* raw_client = cluster_add_node(*m_state, node, [this] { return make_node_client(); });
-        return connect_to_address(raw_client, node);
+        try {
+            if (!m_state) {
+                return ConnectOperationType(
+                    std::unexpected(RedisError(RedisErrorType::kInternal, "RedisClusterClient is moved-from")));
+            }
+            auto* raw_client = cluster_add_node(*m_state, node, [this] { return make_node_client(); });
+            return connect_to_address(raw_client, node);
+        } catch (...) {
+            return ConnectOperationType(std::unexpected(RedisError(RedisErrorType::kInternal)));
+        }
     }
 
     template <typename ClientT>
     void BasicRedisClusterClient<ClientT>::set_slot_range(
         size_t node_index, uint16_t slot_start, uint16_t slot_end)
     {
-        cluster_set_slot_range(*m_state, node_index, slot_start, slot_end);
+        try {
+            if (!m_state) {
+                return;
+            }
+            cluster_set_slot_range(*m_state, node_index, slot_start, slot_end);
+        } catch (...) {
+        }
     }
 
     template <typename ClientT>
     void BasicRedisClusterClient<ClientT>::set_auto_refresh_interval(std::chrono::milliseconds interval)
     {
+        if (!m_state) {
+            return;
+        }
         if (interval.count() > 0) {
             m_state->auto_refresh_interval_ms.store(interval.count(), std::memory_order_relaxed);
         }
@@ -2443,12 +2607,19 @@ namespace galay::redis
     template <typename ClientT>
     void BasicRedisClusterClient<ClientT>::set_auto_retry_attempts(size_t attempts) noexcept
     {
+        if (!m_state) {
+            return;
+        }
         m_state->max_retry_attempts.store(std::max<size_t>(1, attempts), std::memory_order_relaxed);
     }
 
     template <typename ClientT>
     Task<RedisCommandResult> BasicRedisClusterClient<ClientT>::refresh_slots()
     {
+        if (!m_state) {
+            co_return std::unexpected(
+                RedisError(RedisErrorType::kInternal, "RedisClusterClient is moved-from"));
+        }
         co_return unwrap_redis_command_task(co_await refresh_slots_task());
     }
 
@@ -2459,15 +2630,23 @@ namespace galay::redis
         std::string_view routing_key,
         bool auto_retry)
     {
-        const std::string_view effective_key = !routing_key.empty()
-            ? routing_key
-            : (!args.empty() ? std::string_view(args.front()) : std::string_view{});
-        const uint16_t target_slot = effective_key.empty() ? uint16_t{0} : compute_key_slot(effective_key);
-        const bool readonly_cmd = is_readonly_redis_command(cmd);
-        const size_t configured_attempts = m_state->max_retry_attempts.load(std::memory_order_relaxed);
-        const size_t max_attempts = auto_retry ? std::max<size_t>(1, configured_attempts) : size_t(1);
-        return run_auto_task(
-            encode_command(cmd, args), readonly_cmd, target_slot, auto_retry, max_attempts);
+        try {
+            if (!m_state) {
+                return make_topology_error_task(
+                    RedisError(RedisErrorType::kInternal, "RedisClusterClient is moved-from"));
+            }
+            const std::string_view effective_key = !routing_key.empty()
+                ? routing_key
+                : (!args.empty() ? std::string_view(args.front()) : std::string_view{});
+            const uint16_t target_slot = effective_key.empty() ? uint16_t{0} : compute_key_slot(effective_key);
+            const bool readonly_cmd = is_readonly_redis_command(cmd);
+            const size_t configured_attempts = m_state->max_retry_attempts.load(std::memory_order_relaxed);
+            const size_t max_attempts = auto_retry ? std::max<size_t>(1, configured_attempts) : size_t(1);
+            return run_auto_task(
+                encode_command(cmd, args), readonly_cmd, target_slot, auto_retry, max_attempts);
+        } catch (...) {
+            return make_topology_error_task(RedisError(RedisErrorType::kInternal));
+        }
     }
 
     template <typename ClientT>
@@ -2477,15 +2656,23 @@ namespace galay::redis
         std::string_view routing_key,
         bool auto_retry)
     {
-        const std::string_view effective_key = !routing_key.empty()
-            ? routing_key
-            : (!args.empty() ? args.front() : std::string_view{});
-        const uint16_t target_slot = effective_key.empty() ? uint16_t{0} : compute_key_slot(effective_key);
-        const bool readonly_cmd = is_readonly_redis_command(cmd);
-        const size_t configured_attempts = m_state->max_retry_attempts.load(std::memory_order_relaxed);
-        const size_t max_attempts = auto_retry ? std::max<size_t>(1, configured_attempts) : size_t(1);
-        return run_auto_task(
-            encode_command_views(cmd, args), readonly_cmd, target_slot, auto_retry, max_attempts);
+        try {
+            if (!m_state) {
+                return make_topology_error_task(
+                    RedisError(RedisErrorType::kInternal, "RedisClusterClient is moved-from"));
+            }
+            const std::string_view effective_key = !routing_key.empty()
+                ? routing_key
+                : (!args.empty() ? args.front() : std::string_view{});
+            const uint16_t target_slot = effective_key.empty() ? uint16_t{0} : compute_key_slot(effective_key);
+            const bool readonly_cmd = is_readonly_redis_command(cmd);
+            const size_t configured_attempts = m_state->max_retry_attempts.load(std::memory_order_relaxed);
+            const size_t max_attempts = auto_retry ? std::max<size_t>(1, configured_attempts) : size_t(1);
+            return run_auto_task(
+                encode_command_views(cmd, args), readonly_cmd, target_slot, auto_retry, max_attempts);
+        } catch (...) {
+            return make_topology_error_task(RedisError(RedisErrorType::kInternal));
+        }
     }
 
     template <typename ClientT>
@@ -2504,52 +2691,60 @@ namespace galay::redis
         std::string routing_key,
         std::optional<std::chrono::milliseconds> timeout)
     {
-        const std::string_view key = !routing_key.empty() ? std::string_view(routing_key) :
-            (!commands.empty() && !commands.front().args.empty() ? commands.front().args.front() :
-                std::string_view{});
-        const uint16_t slot = key.empty() ? uint16_t{0} : compute_key_slot(key);
-        const bool readonly_batch = !commands.empty() &&
-            std::ranges::all_of(commands, [](const RedisCommandView& cmd) noexcept {
-                return is_readonly_redis_command(cmd.command);
-            });
+        try {
+            if (!m_state) {
+                return make_topology_error_task(
+                    RedisError(RedisErrorType::kInternal, "RedisClusterClient is moved-from"));
+            }
+            const std::string_view key = !routing_key.empty() ? std::string_view(routing_key) :
+                (!commands.empty() && !commands.front().args.empty() ? commands.front().args.front() :
+                    std::string_view{});
+            const uint16_t slot = key.empty() ? uint16_t{0} : compute_key_slot(key);
+            const bool readonly_batch = !commands.empty() &&
+                std::ranges::all_of(commands, [](const RedisCommandView& cmd) noexcept {
+                    return is_readonly_redis_command(cmd.command);
+                });
 
-        std::shared_ptr<ClusterNode> node;
-        bool require_readonly = false;
-        if (readonly_batch && m_read_policy != RedisReadPolicy::MasterOnly) {
-            if (const auto snap = m_state->load_snapshot(); snap) {
-                if (const auto* route = select_cluster_route_by_slot(*m_state, *snap, slot);
-                    route != nullptr) {
-                    static constexpr size_t kInlineReplicas = 8;
-                    std::array<std::shared_ptr<ClusterNode>, kInlineReplicas> inline_replicas{};
-                    std::vector<std::shared_ptr<ClusterNode>> heap_replicas;
-                    size_t rep_count = 0;
-                    if (route->replica_indices.size() > kInlineReplicas) {
-                        heap_replicas.reserve(route->replica_indices.size());
-                    }
-                    for (const size_t rep_idx : route->replica_indices) {
-                        if (rep_idx < snap->routes.size() &&
-                            snap->routes[rep_idx].node &&
-                            snap->routes[rep_idx].node->client) {
-                            if (route->replica_indices.size() <= kInlineReplicas) {
-                                inline_replicas[rep_count++] = snap->routes[rep_idx].node;
-                            } else {
-                                heap_replicas.push_back(snap->routes[rep_idx].node);
-                                ++rep_count;
+            std::shared_ptr<ClusterNode> node;
+            bool require_readonly = false;
+            if (readonly_batch && m_read_policy != RedisReadPolicy::MasterOnly) {
+                if (const auto snap = m_state->load_snapshot(); snap) {
+                    if (const auto* route = select_cluster_route_by_slot(*m_state, *snap, slot);
+                        route != nullptr) {
+                        static constexpr size_t kInlineReplicas = 8;
+                        std::array<std::shared_ptr<ClusterNode>, kInlineReplicas> inline_replicas{};
+                        std::vector<std::shared_ptr<ClusterNode>> heap_replicas;
+                        size_t rep_count = 0;
+                        if (route->replica_indices.size() > kInlineReplicas) {
+                            heap_replicas.reserve(route->replica_indices.size());
+                        }
+                        for (const size_t rep_idx : route->replica_indices) {
+                            if (rep_idx < snap->routes.size() &&
+                                snap->routes[rep_idx].node &&
+                                snap->routes[rep_idx].node->client) {
+                                if (route->replica_indices.size() <= kInlineReplicas) {
+                                    inline_replicas[rep_count++] = snap->routes[rep_idx].node;
+                                } else {
+                                    heap_replicas.push_back(snap->routes[rep_idx].node);
+                                    ++rep_count;
+                                }
                             }
                         }
+                        const std::span<const std::shared_ptr<ClusterNode>> rep_span =
+                            heap_replicas.empty()
+                                ? std::span<const std::shared_ptr<ClusterNode>>(inline_replicas.data(), rep_count)
+                                : std::span<const std::shared_ptr<ClusterNode>>(heap_replicas);
+                        node = select_read_node(m_read_policy, route->node, rep_span, m_state->read_cursor);
+                        require_readonly = (node != nullptr && node != route->node);
                     }
-                    const std::span<const std::shared_ptr<ClusterNode>> rep_span =
-                        heap_replicas.empty()
-                            ? std::span<const std::shared_ptr<ClusterNode>>(inline_replicas.data(), rep_count)
-                            : std::span<const std::shared_ptr<ClusterNode>>(heap_replicas);
-                    node = select_read_node(m_read_policy, route->node, rep_span, m_state->read_cursor);
-                    require_readonly = (node != nullptr && node != route->node);
                 }
+            } else {
+                node = choose_node_handle_by_slot(slot);
             }
-        } else {
-            node = choose_node_handle_by_slot(slot);
+            return batch_on_node(std::move(node), detail::encode_batch_command(commands), timeout, require_readonly);
+        } catch (...) {
+            return make_topology_error_task(RedisError(RedisErrorType::kInternal));
         }
-        return batch_on_node(std::move(node), detail::encode_batch_command(commands), timeout, require_readonly);
     }
 
     template <typename ClientT>
@@ -2561,6 +2756,9 @@ namespace galay::redis
     template <typename ClientT>
     size_t BasicRedisClusterClient<ClientT>::node_count() const noexcept
     {
+        if (!m_state) {
+            return 0;
+        }
         const auto snap = m_state->load_snapshot();
         return snap ? snap->routes.size() : 0;
     }
@@ -2568,6 +2766,9 @@ namespace galay::redis
     template <typename ClientT>
     std::optional<std::reference_wrapper<ClientT>> BasicRedisClusterClient<ClientT>::node(size_t index)
     {
+        if (!m_state) {
+            return std::nullopt;
+        }
         const auto snap = m_state->load_snapshot();
         if (!snap || index >= snap->routes.size() ||
             !snap->routes[index].node || !snap->routes[index].node->client) {
@@ -2613,6 +2814,9 @@ namespace galay::redis
     auto BasicRedisClusterClient<ClientT>::choose_node_handle_by_slot(uint16_t slot) noexcept
         -> std::shared_ptr<ClusterNode>
     {
+        if (!m_state) {
+            return nullptr;
+        }
         const auto snap = m_state->load_snapshot();
         if (!snap) {
             return nullptr;
@@ -2625,6 +2829,9 @@ namespace galay::redis
     bool BasicRedisClusterClient<ClientT>::apply_cluster_slots(
         const std::vector<RedisValue>& values, std::string* error_message)
     {
+        if (!m_state) {
+            return false;
+        }
         return cluster_apply_slots_reply(*m_state, values, error_message, [this] {
             return make_node_client();
         });
@@ -2633,18 +2840,29 @@ namespace galay::redis
     template <typename ClientT>
     bool BasicRedisClusterClient<ClientT>::should_auto_refresh() const noexcept
     {
+        if (!m_state) {
+            return false;
+        }
         if (!m_state->slot_cache_ready.load(std::memory_order_acquire)) {
             return true;
         }
+        const int64_t interval_ms =
+            m_state->auto_refresh_interval_ms.load(std::memory_order_relaxed);
+        if (interval_ms >= std::numeric_limits<int64_t>::max() / 1'000'000LL) {
+            return false;
+        }
         const int64_t last_ns = m_state->last_refresh_ns.load(std::memory_order_relaxed);
-        const int64_t interval_ns =
-            m_state->auto_refresh_interval_ms.load(std::memory_order_relaxed) * 1'000'000LL;
+        const int64_t interval_ns = interval_ms * 1'000'000LL;
         return (steady_now_ns() - last_ns) >= interval_ns;
     }
 
     template <typename ClientT>
     Task<RedisCommandResult> BasicRedisClusterClient<ClientT>::refresh_slots_task()
     {
+        if (!m_state) {
+            return make_topology_error_task(
+                RedisError(RedisErrorType::kInternal, "RedisClusterClient is moved-from"));
+        }
         return run_singleflight_refresh(m_slots_singleflight.get(), [this] {
             return refresh_cluster_topology(
                 *m_state,
@@ -2662,6 +2880,10 @@ namespace galay::redis
         bool allow_auto_refresh,
         size_t max_attempts)
     {
+        if (!m_state) {
+            return make_topology_error_task(
+                RedisError(RedisErrorType::kInternal, "RedisClusterClient is moved-from"));
+        }
         return run_cluster_command<RedirectInfo>(
             *m_state,
             std::move(encoded_cmd), readonly_cmd, target_slot,

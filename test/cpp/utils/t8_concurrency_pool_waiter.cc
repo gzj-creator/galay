@@ -567,6 +567,27 @@ void test_p1_utils_regressions() {
         second.reset();  // 池已满，仅调用一次 destroyer，不得因异常触发 double-destroy
         assert(destroy_calls.load(std::memory_order_relaxed) == 1);
     }
+
+    // 8. UTILS-R2-003: ObjectPool::shrink() 在 destroyer 抛异常时不逃逸且完整销毁所有已摘除对象
+    {
+        std::atomic<int> destroy_calls{0};
+        {
+            ObjectPool<int> pool(
+                5,
+                5,
+                []() { return new int(7); },
+                [&destroy_calls](int* p) {
+                    destroy_calls.fetch_add(1, std::memory_order_relaxed);
+                    delete p;
+                    throw std::runtime_error("shrink destroyer failure");
+                });
+            assert(pool.size() == 5);
+            pool.shrink(1);
+            assert(pool.size() == 1);
+            assert(destroy_calls.load(std::memory_order_relaxed) == 4);
+        }
+        assert(destroy_calls.load(std::memory_order_relaxed) == 5);
+    }
 }
 
 // ==================== Main ====================

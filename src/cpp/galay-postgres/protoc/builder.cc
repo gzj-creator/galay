@@ -1,63 +1,10 @@
 #include "builder.h"
+#include "../details/wire_frame_utils.h"
 
-#include <cctype>
 #include <utility>
 
 namespace galay::postgres::protocol
 {
-
-namespace
-{
-
-bool ascii_starts_with_ci(std::string_view text, std::string_view prefix) noexcept
-{
-    if (text.size() < prefix.size()) {
-        return false;
-    }
-    for (size_t i = 0; i < prefix.size(); ++i) {
-        const unsigned char lhs = static_cast<unsigned char>(text[i]);
-        const unsigned char rhs = static_cast<unsigned char>(prefix[i]);
-        if (std::tolower(lhs) != std::tolower(rhs)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-bool sql_may_invalidate_prepared_statements(std::string_view sql) noexcept
-{
-    size_t pos = 0;
-    while (pos < sql.size()) {
-        while (pos < sql.size() &&
-               (std::isspace(static_cast<unsigned char>(sql[pos])) != 0 || sql[pos] == ';')) {
-            ++pos;
-        }
-        if (pos >= sql.size()) {
-            break;
-        }
-        const std::string_view tail = sql.substr(pos);
-        if (ascii_starts_with_ci(tail, "DEALLOCATE") ||
-            ascii_starts_with_ci(tail, "DISCARD") ||
-            ascii_starts_with_ci(tail, "PREPARE")) {
-            const size_t kw_len = ascii_starts_with_ci(tail, "DEALLOCATE")
-                ? 10
-                : 7;
-            if (tail.size() == kw_len ||
-                std::isspace(static_cast<unsigned char>(tail[kw_len])) != 0 ||
-                tail[kw_len] == ';') {
-                return true;
-            }
-        }
-        const size_t semi = sql.find(';', pos);
-        if (semi == std::string_view::npos) {
-            break;
-        }
-        pos = semi + 1;
-    }
-    return false;
-}
-
-} // namespace
 
 PostgresEncodedBatch::PostgresEncodedBatch(std::string encoded_data,
                                            size_t ready_count,
@@ -66,6 +13,25 @@ PostgresEncodedBatch::PostgresEncodedBatch(std::string encoded_data,
     , expected_ready(ready_count)
     , invalidates_prepared_cache(invalidates_cache)
 {
+}
+
+PostgresEncodedBatch::PostgresEncodedBatch(PostgresEncodedBatch&& other) noexcept
+    : encoded(std::move(other.encoded))
+    , expected_ready(std::exchange(other.expected_ready, 0))
+    , invalidates_prepared_cache(std::exchange(other.invalidates_prepared_cache, false))
+{
+    other.encoded.clear();
+}
+
+PostgresEncodedBatch& PostgresEncodedBatch::operator=(PostgresEncodedBatch&& other) noexcept
+{
+    if (this != &other) {
+        encoded = std::move(other.encoded);
+        expected_ready = std::exchange(other.expected_ready, 0);
+        invalidates_prepared_cache = std::exchange(other.invalidates_prepared_cache, false);
+        other.encoded.clear();
+    }
+    return *this;
 }
 
 PostgresEncodedBatch PostgresEncodedBatch::clone() const
@@ -141,7 +107,7 @@ PostgresCommandBuilder& PostgresCommandBuilder::append_query(std::string_view sq
         append_invalid(PostgresCommandKind::Query);
         return *this;
     }
-    if (sql_may_invalidate_prepared_statements(sql)) {
+    if (galay::postgres::details::wire::sql_may_invalidate_prepared_statements(sql)) {
         m_invalidates_prepared_cache = true;
     }
     return commit_appended_slice(offset, PostgresCommandKind::Query);

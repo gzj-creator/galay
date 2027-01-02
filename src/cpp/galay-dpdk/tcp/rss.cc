@@ -116,32 +116,39 @@ SourcePortPool::create(const Port& port, uint16_t queue, net::Ipv4Address local_
     if (queue >= port.queue_count() || !range.first || range.first > range.last || !remote_port) {
         return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
     }
-    const size_t total = static_cast<size_t>(range.last) - range.first + 1;
-    std::vector<uint16_t> ports;
-    ports.reserve(std::max<size_t>(1, total / port.queue_count()));
-    const auto mode = port.rss_mode();
-    for (uint32_t p = range.first; p <= range.last; ++p) {
-        const auto candidate = static_cast<uint16_t>(p);
-        if (port.queue_count() == 1) {
-            ports.push_back(candidate);
-            continue;
+    try {
+        const size_t total = static_cast<size_t>(range.last) - range.first + 1;
+        std::vector<uint16_t> ports;
+        ports.reserve(std::max<size_t>(1, total / port.queue_count()));
+        const auto mode = port.rss_mode();
+        for (uint32_t p = range.first; p <= range.last; ++p) {
+            const auto candidate = static_cast<uint16_t>(p);
+            if (port.queue_count() == 1) {
+                ports.push_back(candidate);
+                continue;
+            }
+            const auto target = rss_queue(galay::tcp::TcpFlow{local_ip, remote_ip, candidate, remote_port},
+                                          port.rss_key(), port.rss_reta(), mode);
+            if (!target) {
+                return std::unexpected(target.error());
+            }
+            if (*target == queue) {
+                ports.push_back(candidate);
+            }
         }
-        const auto target = rss_queue(galay::tcp::TcpFlow{local_ip, remote_ip, candidate, remote_port},
-                                      port.rss_key(), port.rss_reta(), mode);
-        if (!target) {
-            return std::unexpected(target.error());
+        if (ports.empty()) {
+            return std::unexpected(DpdkError{DpdkErrorCode::kSourcePortUnavailable, EADDRNOTAVAIL});
         }
-        if (*target == queue) {
-            ports.push_back(candidate);
-        }
+        return SourcePortPool{port.id(), queue, local_ip, remote_ip, remote_port, std::move(ports)};
+    } catch (...) {
+        return std::unexpected(DpdkError{DpdkErrorCode::kResourceAllocFailed, ENOMEM});
     }
-    if (ports.empty()) {
-        return std::unexpected(DpdkError{DpdkErrorCode::kSourcePortUnavailable, EADDRNOTAVAIL});
-    }
-    return SourcePortPool{remote_ip, remote_port, std::move(ports)};
 }
 
 std::expected<uint16_t, DpdkError> SourcePortPool::acquire(const galay::tcp::TcpStack& stack) noexcept {
+    if (stack.config().address != m_local_ip) {
+        return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
+    }
     const size_t n = m_ports.size();
     std::optional<uint16_t> reusable_tw;
     for (size_t probed = 0; probed < n; ++probed) {

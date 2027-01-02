@@ -168,6 +168,30 @@ int main()
         return fail("probe success should restore healthy snapshot");
     }
 
+    state.mark_failure(
+        0,
+        EtcdError(EtcdErrorType::kConnection, "down again"),
+        true,
+        std::chrono::system_clock::time_point(std::chrono::seconds(30)));
+    const auto probe_immediate_after_recovery_failure = state.collect_due_probes(
+        std::chrono::system_clock::time_point(std::chrono::seconds(30)));
+    if (!probe_immediate_after_recovery_failure.empty()) {
+        return fail("probe should be throttled immediately after post-recovery failure");
+    }
+
+    const auto probe_before_post_recovery_interval = state.collect_due_probes(
+        std::chrono::system_clock::time_point(std::chrono::seconds(34)));
+    if (!probe_before_post_recovery_interval.empty()) {
+        return fail("probe should wait full health interval after post-recovery failure");
+    }
+
+    const auto probe_after_post_recovery_interval = state.collect_due_probes(
+        std::chrono::system_clock::time_point(std::chrono::seconds(35)));
+    if (probe_after_post_recovery_interval.size() != 1 ||
+        probe_after_post_recovery_interval.front() != 0) {
+        return fail("probe should fire once health interval elapses after post-recovery failure");
+    }
+
     EtcdProductionConfig first_healthy = production;
     first_healthy.endpoint_policy = EtcdEndpointPolicy::FirstHealthy;
     EtcdClusterState first_healthy_state(first_healthy);

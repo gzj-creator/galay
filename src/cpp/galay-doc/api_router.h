@@ -38,36 +38,65 @@ kernel::Task<http::HttpResponseResult> execute_route(std::shared_ptr<RouteState<
     std::string body;
     bool json_body = false;
     std::optional<ApiError> failure;
-    auto input = state->decode(request);
+    auto input = [&]() -> ApiResult<Input> {
+        try {
+            return state->decode(request);
+        } catch (const std::exception& e) {
+            return std::unexpected(ApiError{ApiErrorCode::kServerError, e.what(), 500});
+        } catch (...) {
+            return std::unexpected(ApiError{ApiErrorCode::kServerError,
+                "unknown exception while decoding request", 500});
+        }
+    }();
     if (!input) {
         failure = std::move(input.error());
     } else {
         ApiContext context{request};
-        auto task_result = co_await std::invoke(state->handler, context, std::move(*input));
-        if (!task_result) {
-            failure = ApiError{ApiErrorCode::kTaskError, std::string(task_result.error().message()), 500};
-            HTTP_LOG_ERROR("[api] [handler-task-fail]", "operation={} error={}", state->operation_id, failure->message);
-        } else if (!*task_result) {
-            failure = std::move(task_result->error());
-            const bool declared = std::find(state->error_statuses.begin(), state->error_statuses.end(),
-                failure->status) != state->error_statuses.end();
-            if (failure->status != 500 && !declared) {
-                HTTP_LOG_WARN("[api] [undeclared-business-status]", "operation={} status={}",
-                              state->operation_id, failure->status);
-                failure->status = 500;
-            }
-        } else if constexpr (!std::same_as<Output, NoContent>) {
-            if (auto checked = validate_contract(**task_result); !checked) {
-                failure = ApiError{ApiErrorCode::kEncodingError, std::move(checked.error().message), 500};
-                HTTP_LOG_ERROR("[api] [contract-fail]", "operation={} error={}", state->operation_id, failure->message);
-            } else {
-                auto encoded = json::serialize(**task_result);
-                if (!encoded) {
-                    failure = ApiError{ApiErrorCode::kEncodingError, std::move(encoded.error()), 500};
+        std::optional<kernel::Task<ApiResult<Output>>> handler_task;
+        try {
+            handler_task.emplace(std::invoke(state->handler, context, std::move(*input)));
+        } catch (const std::exception& e) {
+            failure = ApiError{ApiErrorCode::kTaskError, e.what(), 500};
+            HTTP_LOG_ERROR("[api] [handler-invoke-fail]", "operation={} error={}", state->operation_id, failure->message);
+        } catch (...) {
+            failure = ApiError{ApiErrorCode::kTaskError, "handler invocation threw an unknown exception", 500};
+            HTTP_LOG_ERROR("[api] [handler-invoke-fail]", "operation={} error={}", state->operation_id, failure->message);
+        }
+        if (handler_task) {
+            auto task_result = co_await std::move(*handler_task);
+            if (!task_result) {
+                failure = ApiError{ApiErrorCode::kTaskError, std::string(task_result.error().message()), 500};
+                HTTP_LOG_ERROR("[api] [handler-task-fail]", "operation={} error={}", state->operation_id, failure->message);
+            } else if (!*task_result) {
+                failure = std::move(task_result->error());
+                const bool declared = std::find(state->error_statuses.begin(), state->error_statuses.end(),
+                    failure->status) != state->error_statuses.end();
+                if (failure->status != 500 && !declared) {
+                    HTTP_LOG_WARN("[api] [undeclared-business-status]", "operation={} status={}",
+                                  state->operation_id, failure->status);
+                    failure->status = 500;
+                }
+            } else if constexpr (!std::same_as<Output, NoContent>) {
+                try {
+                    if (auto checked = validate_contract(**task_result); !checked) {
+                        failure = ApiError{ApiErrorCode::kEncodingError, std::move(checked.error().message), 500};
+                        HTTP_LOG_ERROR("[api] [contract-fail]", "operation={} error={}", state->operation_id, failure->message);
+                    } else {
+                        auto encoded = json::serialize(**task_result);
+                        if (!encoded) {
+                            failure = ApiError{ApiErrorCode::kEncodingError, std::move(encoded.error()), 500};
+                            HTTP_LOG_ERROR("[api] [encode-fail]", "operation={} error={}", state->operation_id, failure->message);
+                        } else {
+                            body = std::move(*encoded);
+                            json_body = true;
+                        }
+                    }
+                } catch (const std::exception& e) {
+                    failure = ApiError{ApiErrorCode::kEncodingError, e.what(), 500};
                     HTTP_LOG_ERROR("[api] [encode-fail]", "operation={} error={}", state->operation_id, failure->message);
-                } else {
-                    body = std::move(*encoded);
-                    json_body = true;
+                } catch (...) {
+                    failure = ApiError{ApiErrorCode::kEncodingError, "unknown exception while encoding output", 500};
+                    HTTP_LOG_ERROR("[api] [encode-fail]", "operation={} error={}", state->operation_id, failure->message);
                 }
             }
         }

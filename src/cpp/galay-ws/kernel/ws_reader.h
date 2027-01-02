@@ -455,8 +455,16 @@ public:
             return galay::kernel::MachineAction<result_type>::complete(std::move(*m_result));
         }
 
-        if (m_state.parse_from_buffer()) {
-            m_result = m_state.take_result();
+        try {
+            if (m_state.parse_from_buffer()) {
+                m_result = m_state.take_result();
+                return galay::kernel::MachineAction<result_type>::complete(std::move(*m_result));
+            }
+        } catch (const std::exception& e) {
+            m_result = std::unexpected(WsError(kWsUnknownError, e.what()));
+            return galay::kernel::MachineAction<result_type>::complete(std::move(*m_result));
+        } catch (...) {
+            m_result = std::unexpected(WsError(kWsUnknownError, "Unexpected exception in WebSocket reader"));
             return galay::kernel::MachineAction<result_type>::complete(std::move(*m_result));
         }
 
@@ -2238,8 +2246,26 @@ public:
 
     WsSslGatedReadAwaitable(const WsSslGatedReadAwaitable&) = delete;
     WsSslGatedReadAwaitable& operator=(const WsSslGatedReadAwaitable&) = delete;
-    WsSslGatedReadAwaitable(WsSslGatedReadAwaitable&&) noexcept = default;
-    WsSslGatedReadAwaitable& operator=(WsSslGatedReadAwaitable&&) noexcept = default;
+    WsSslGatedReadAwaitable(WsSslGatedReadAwaitable&& other) noexcept
+        : m_inner(std::move(other.m_inner))
+        , m_gate(std::move(other.m_gate))
+        , m_deferred_waker(std::move(other.m_deferred_waker))
+        , m_raw_handle(std::exchange(other.m_raw_handle, {}))
+        , m_deferred_suspend_fn(std::exchange(other.m_deferred_suspend_fn, nullptr))
+        , m_state(std::exchange(other.m_state, GateState::kDetached)) {}
+
+    WsSslGatedReadAwaitable& operator=(WsSslGatedReadAwaitable&& other) noexcept {
+        if (this != &other) {
+            detach_from_gate();
+            m_inner = std::move(other.m_inner);
+            m_gate = std::move(other.m_gate);
+            m_deferred_waker = std::move(other.m_deferred_waker);
+            m_raw_handle = std::exchange(other.m_raw_handle, {});
+            m_deferred_suspend_fn = std::exchange(other.m_deferred_suspend_fn, nullptr);
+            m_state = std::exchange(other.m_state, GateState::kDetached);
+        }
+        return *this;
+    }
 
     ~WsSslGatedReadAwaitable() noexcept {
         if (m_state == GateState::kRegistered && !m_inner.m_completed) {

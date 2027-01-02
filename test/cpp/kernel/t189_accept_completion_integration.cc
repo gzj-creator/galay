@@ -701,14 +701,16 @@ bool run_generation_exhaustion_and_wheel() {
     Trace last;
     // Exercise the real wheel with a positive delay; bounded synchronous driver
     // progress is a watchdog, never a scheduling assumption in the coroutine.
-    auto timed = [](IOController* controller, Trace* trace) -> Task<void> {
-        auto operation = AcceptAwaitable(controller, nullptr).timeout(1ms);
-        trace->awaitable = &operation;
-        trace->result.emplace(co_await operation);
-        trace->awaitable = nullptr;
-        ++trace->resumes;
+    struct TimedAcceptHelper {
+        static Task<void> run(IOController* controller, Trace* trace) {
+            auto operation = AcceptAwaitable(controller, nullptr).timeout(1ms);
+            trace->awaitable = &operation;
+            trace->result.emplace(co_await operation);
+            trace->awaitable = nullptr;
+            ++trace->resumes;
+        }
     };
-    if (!schedule_task(scheduler, timed(&controller, &last)) || scheduler.dispatch() != 1 ||
+    if (!schedule_task(scheduler, TimedAcceptHelper::run(&controller, &last)) || scheduler.dispatch() != 1 ||
         !scheduler.flush() || !last.awaitable ||
         last.awaitable->m_operation->state().key().generation != UINT32_MAX || scheduler.timers() != 1) { return false; }
     const auto deadline = std::chrono::steady_clock::now() + 2s;

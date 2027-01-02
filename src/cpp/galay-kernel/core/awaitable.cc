@@ -107,6 +107,16 @@ std::expected<void, IOError> remove_timed_out_io_registration(
 namespace
 {
 
+inline void try_push_waker(std::vector<Waker>& wakers, Waker&& waker) noexcept
+{
+    Waker local = std::move(waker);
+    try {
+        wakers.push_back(std::move(local));
+    } catch (...) {
+        local.wake_up();
+    }
+}
+
 template <typename AwaitableT>
 void abort_leaf_awaitable(IOController* controller,
                           AwaitableT* target,
@@ -121,7 +131,7 @@ void abort_leaf_awaitable(IOController* controller,
     controller->remove_awaitable(event);
     // 最后一个 socket 持有者可能在协程恢复前释放控制器。
     target->m_controller = nullptr;
-    wakers.push_back(std::move(target->m_waker));
+    try_push_waker(wakers, std::move(target->m_waker));
 }
 
 } // namespace
@@ -171,12 +181,12 @@ void fail_parked_controller_awaitables(IOController* controller,
     if (seq_read != nullptr) {
         seq_read->on_controller_closed(IOError(kClosed, 0));
         seq_read->on_completed();
-        wakers.push_back(std::move(seq_read->m_waker));
+        try_push_waker(wakers, std::move(seq_read->m_waker));
     }
     if (seq_write != nullptr && seq_write != seq_read) {
         seq_write->on_controller_closed(IOError(kClosed, 0));
         seq_write->on_completed();
-        wakers.push_back(std::move(seq_write->m_waker));
+        try_push_waker(wakers, std::move(seq_write->m_waker));
     }
 }
 
@@ -224,6 +234,14 @@ bool AcceptAwaitable::suspend(Waker&& waker) {
         m_controller->m_owner_scheduler.store(m_scheduler, std::memory_order_release);
     }
     ensure_timer();
+    if (m_duration && !m_timer) {
+        m_operation.emplace(OperationKey{}, std::move(waker));
+        if (select_error(CompletionReason::kBackendError, IOError(kOutOfMemory, ENOMEM))) {
+            const auto resume = detach(); // 同步继续，消费但不排队恢复权。
+            if (!resume) { return false; }
+        }
+        return false;
+    }
     return static_cast<IOSchedulerBackend*>(m_scheduler)->submit_accept(*this, std::move(waker));
 }
 

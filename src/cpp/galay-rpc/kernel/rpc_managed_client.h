@@ -15,6 +15,7 @@
 #include "rpc_client.h"
 #include "rpc_connection_pool.h"
 #include "rpc_policy.h"
+#include "../details/rpc_spin_guard.h"
 #include "../protoc/rpc_error.h"
 #include "../../galay-kernel/core/runtime.h"
 
@@ -398,25 +399,7 @@ public:
     }
 
 private:
-    static void spin_pause() noexcept {
-#if defined(__x86_64__) || defined(__i386__)
-        __builtin_ia32_pause();
-#elif defined(__aarch64__)
-        __asm__ __volatile__("yield" ::: "memory");
-#endif
-    }
-
-    struct StateSpinGuard {
-        std::atomic_flag& flag;
-        explicit StateSpinGuard(std::atomic_flag& f) noexcept : flag(f) {
-            while (flag.test_and_set(std::memory_order_acquire)) {
-                spin_pause();
-            }
-        }
-        ~StateSpinGuard() { flag.clear(std::memory_order_release); }
-        StateSpinGuard(const StateSpinGuard&) = delete;
-        StateSpinGuard& operator=(const StateSpinGuard&) = delete;
-    };
+    using StateSpinGuard = detail::SpinGuard;
 
     static constexpr size_t kClientShardCount = 64;
     static constexpr size_t kServiceCacheShardCount = 64;
@@ -517,22 +500,44 @@ private:
         if (!guarded.has_value()) {
             co_return RpcManagedCallResult(std::unexpected(guarded.error()));
         }
-        auto permit = *guarded;
+        struct PermitGuard {
+            RpcGovernanceController* governance = nullptr;
+            RpcGovernanceController::Permit permit{};
+            bool committed = false;
+
+            void commit(bool success) {
+                if (committed || governance == nullptr) {
+                    return;
+                }
+                committed = true;
+                if (success) {
+                    governance->on_success(permit);
+                } else {
+                    governance->on_failure(permit);
+                }
+                governance->release(permit);
+            }
+
+            ~PermitGuard() {
+                if (!committed && governance != nullptr) {
+                    governance->on_failure(permit);
+                    governance->release(permit);
+                }
+            }
+        } permit_guard{&m_governance, *guarded, false};
 
         RpcManagedCallResult result = std::unexpected(
             RpcError(RpcErrorCode::kUnavailable, "RPC call not attempted"));
         if (RpcRetryController::max_attempts(m_config.retry, options) <= 1) {
             auto deadline = options.effective_deadline(RpcClock::now());
             if (deadline.has_value() && *deadline <= RpcClock::now()) {
-                m_governance.on_failure(permit);
-                m_governance.release(permit);
+                permit_guard.commit(false);
                 co_return RpcManagedCallResult(std::unexpected(
                     RpcError(RpcErrorCode::kDeadlineExceeded, "RPC retry deadline exceeded")));
             }
             auto once_task_result = co_await call_once_preencoded(frame, true, options);
             if (!once_task_result.has_value()) {
-                m_governance.on_failure(permit);
-                m_governance.release(permit);
+                permit_guard.commit(false);
                 co_return RpcManagedCallResult(std::unexpected(
                     RpcError(RpcErrorCode::kInternalError, once_task_result.error().message())));
             }
@@ -547,20 +552,14 @@ private:
                 retry_options,
                 operation);
             if (!retry_task_result.has_value()) {
-                m_governance.on_failure(permit);
-                m_governance.release(permit);
+                permit_guard.commit(false);
                 co_return RpcManagedCallResult(std::unexpected(
                     RpcError(RpcErrorCode::kInternalError, retry_task_result.error().message())));
             }
             result = std::move(retry_task_result.value());
         }
 
-        if (result.has_value()) {
-            m_governance.on_success(permit);
-        } else {
-            m_governance.on_failure(permit);
-        }
-        m_governance.release(permit);
+        permit_guard.commit(result.has_value());
         co_return std::move(result);
     }
 
@@ -665,8 +664,94 @@ private:
         if (!acquired_task->has_value()) {
             co_return RpcManagedCallResult(std::unexpected(std::move(acquired_task->error())));
         }
-        auto lease = std::move(acquired_task->value());
-        uint64_t lease_id = lease.id();
+        struct LeaseGuard {
+            RpcConnectionPool* pool = nullptr;
+            std::optional<RpcPooledConnection> lease;
+
+            void reset(RpcPooledConnection next_lease) noexcept {
+                lease.emplace(std::move(next_lease));
+            }
+
+            uint64_t id() const noexcept {
+                return lease.has_value() ? lease->id() : 0;
+            }
+
+            std::expected<void, RpcError> release_explicit(bool mark_broken) {
+                if (!lease.has_value() || pool == nullptr) {
+                    return {};
+                }
+                auto owned = std::move(*lease);
+                lease.reset();
+                if (mark_broken) {
+                    owned.mark_broken();
+                }
+                return pool->release(std::move(owned));
+            }
+
+            ~LeaseGuard() {
+                if (lease.has_value() && pool != nullptr) {
+                    auto owned = std::move(*lease);
+                    lease.reset();
+                    owned.mark_broken();
+                    auto res = pool->release(std::move(owned));
+                    if (!res.has_value()) {
+                        RPC_LOG_WARN("[managed-client] [lease-guard-release-failed]",
+                                     "msg={}",
+                                     res.error().message());
+                    }
+                }
+            }
+        } lease_guard{&m_pool, std::move(acquired_task->value())};
+
+        struct ConnectingGuard {
+            RpcManagedClientImpl* self = nullptr;
+            uint64_t lease_id = 0;
+            std::shared_ptr<ClientEntry> entry;
+            bool active = false;
+
+            void arm(uint64_t id, std::shared_ptr<ClientEntry> target) noexcept {
+                lease_id = id;
+                entry = std::move(target);
+                active = true;
+            }
+
+            void disarm() noexcept {
+                active = false;
+                entry.reset();
+            }
+
+            ~ConnectingGuard() {
+                if (!active || self == nullptr || !entry) {
+                    return;
+                }
+                std::vector<std::shared_ptr<AsyncWaiter<void>>> done_waiters;
+                std::vector<std::shared_ptr<ConnectWaiter>> connect_waiters;
+                {
+                    auto& shard = self->client_shard(lease_id);
+                    StateSpinGuard shard_lock(shard.lock);
+                    if (!entry->connecting) {
+                        return;
+                    }
+                    entry->connecting = false;
+                    entry->closing = true;
+                    if (auto cur = shard.clients.find(lease_id);
+                        cur != shard.clients.end() && cur->second.get() == entry.get()) {
+                        shard.clients.erase(cur);
+                    }
+                    done_waiters = std::move(entry->connect_done_waiters);
+                    entry->connect_done_waiters.clear();
+                    connect_waiters = std::move(entry->connect_waiters);
+                    entry->connect_waiters.clear();
+                }
+                notify_connect_done_waiters(done_waiters);
+                notify_connect_waiters(
+                    connect_waiters,
+                    std::unexpected(RpcError(RpcErrorCode::kCancelled,
+                                             "RPC managed client connect cancelled")));
+            }
+        } connecting_guard{this, 0, nullptr, false};
+
+        uint64_t lease_id = lease_guard.id();
 
         auto* owner_sched = galay::kernel::detail::current_scheduler();
         if (owner_sched == nullptr) {
@@ -695,6 +780,7 @@ private:
                         entry->owner_scheduler = owner_sched;
                         entry->connecting = true;
                         shard.clients[lease_id] = entry;
+                        connecting_guard.arm(lease_id, entry);
                         need_connect = true;
                         break;
                     }
@@ -722,9 +808,8 @@ private:
             }
 
             if (pool_closed) {
-                lease.mark_broken();
                 RpcError primary_error(RpcErrorCode::kConnectionClosed, "RPC managed client closed");
-                auto release_result = m_pool.release(std::move(lease));
+                auto release_result = lease_guard.release_explicit(true);
                 if (!release_result.has_value()) {
                     primary_error = combine_cleanup_error(primary_error, release_result.error());
                 }
@@ -734,11 +819,10 @@ private:
             if (waiter) {
                 auto wait_res = co_await waiter->wait();
                 if (!wait_res.has_value() || !wait_res->has_value()) {
-                    lease.mark_broken();
                     RpcError primary_error = !wait_res.has_value()
                         ? RpcError(RpcErrorCode::kInternalError, wait_res.error().message())
                         : wait_res->error();
-                    auto release_result = m_pool.release(std::move(lease));
+                    auto release_result = lease_guard.release_explicit(true);
                     if (!release_result.has_value()) {
                         primary_error = combine_cleanup_error(primary_error, release_result.error());
                     }
@@ -755,8 +839,7 @@ private:
                 }
             }
 
-            lease.mark_broken();
-            auto release_result = m_pool.release(std::move(lease));
+            auto release_result = lease_guard.release_explicit(true);
             if (!release_result.has_value()) {
                 co_return RpcManagedCallResult(std::unexpected(std::move(release_result.error())));
             }
@@ -772,8 +855,8 @@ private:
             if (!reacquired->has_value()) {
                 co_return RpcManagedCallResult(std::unexpected(std::move(reacquired->error())));
             }
-            lease = std::move(reacquired->value());
-            lease_id = lease.id();
+            lease_guard.reset(std::move(reacquired->value()));
+            lease_id = lease_guard.id();
         }
 
         if (need_connect) {
@@ -788,6 +871,7 @@ private:
                 auto& shard = client_shard(lease_id);
                 StateSpinGuard shard_lock(shard.lock);
                 entry->connecting = false;
+                connecting_guard.disarm();
                 done_waiters = std::move(entry->connect_done_waiters);
                 entry->connect_done_waiters.clear();
                 connect_waiters = std::move(entry->connect_waiters);
@@ -817,8 +901,7 @@ private:
                         RPC_LOG_WARN("[managed-client] [connect-abort-close-failed]", "lease_id={}", lease_id);
                     }
                 }
-                lease.mark_broken();
-                auto release_result = m_pool.release(std::move(lease));
+                auto release_result = lease_guard.release_explicit(true);
                 if (!release_result.has_value()) {
                     closed_error = combine_cleanup_error(closed_error, release_result.error());
                 }
@@ -830,9 +913,8 @@ private:
                     ? RpcError(RpcErrorCode::kInternalError, connect_result.error().message())
                     : RpcError::from(connect_result->error(), RpcErrorCode::kUnavailable);
                 notify_connect_waiters(connect_waiters, std::unexpected(primary_error));
-                lease.mark_broken();
                 mark_endpoint_unavailable(endpoint);
-                auto release_result = m_pool.release(std::move(lease));
+                auto release_result = lease_guard.release_explicit(true);
                 if (!release_result.has_value()) {
                     primary_error = combine_cleanup_error(primary_error, release_result.error());
                 }
@@ -881,8 +963,7 @@ private:
                 }
             }
 
-            lease.mark_broken();
-            auto release_result = m_pool.release(std::move(lease));
+            auto release_result = lease_guard.release_explicit(true);
             if (call_result && *call_result && **call_result) {
                 // A complete reply commits the call. Retire the connection without
                 // retrying an operation the peer has already completed.
@@ -912,7 +993,7 @@ private:
 
         mark_endpoint_available(endpoint);
 
-        auto release_result = m_pool.release(std::move(lease));
+        auto release_result = lease_guard.release_explicit(false);
         if (!release_result.has_value()) {
             if (!call_result->has_value()) {
                 co_return RpcManagedCallResult(std::unexpected(

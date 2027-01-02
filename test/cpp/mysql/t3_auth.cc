@@ -162,6 +162,30 @@ void test_caching_sha2_full_auth_rejects_bad_key()
     std::cout << "  PASSED" << std::endl;
 }
 
+void test_caching_sha2_full_auth_rejects_embedded_nul()
+{
+    std::cout << "Testing caching_sha2_password full auth embedded NUL rejection..." << std::endl;
+
+    const std::string public_key_pem =
+        "-----BEGIN PUBLIC KEY-----\n"
+        "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAwPEGdRCRpZDptJqhD1Zk\n"
+        "U6Zz5XhBqL3DGi18XgpjmgJBKsY5Zli75fD9snqkb738i/DLBN1+6UGBeYxdOpT8\n"
+        "RE4/8kbTAAilMjp20/B1LI8rMf2g/R4wfVncBw+DaU7LNBtOv39I133DnyyjWX2l\n"
+        "BykLLTzHCNrQwPHgx7x73Qo65x9GVkk1QVfAdMH2LTohc4KRHyprsJ5UFzPi2R0j\n"
+        "+U8mDTovuptlslCTQg721EOE2iDjfvPRe9qo6t+hb/OtAKa1Hzks7CmXo+8GbNji\n"
+        "kVWUbSH3+ubRm0Y4ABMRYrTcMip2KlXWW0Qlgiuiiug5r7M94W0fSFoUh1qDv+x9\n"
+        "0QIDAQAB\n"
+        "-----END PUBLIC KEY-----\n";
+
+    std::string bad_pw("abc\0def", 7);
+    const std::string salt = "12345678901234567890";
+    auto res = AuthPlugin::caching_sha2_full_auth(bad_pw, salt, public_key_pem);
+    assert(!res.has_value());
+    assert(res.error().find("NUL") != std::string::npos);
+
+    std::cout << "  PASSED" << std::endl;
+}
+
 int main()
 {
     std::cout << "=== T2: MySQL Auth Tests ===" << std::endl;
@@ -174,6 +198,7 @@ int main()
     test_auth_response_for_plugin();
     test_caching_sha2_full_auth();
     test_caching_sha2_full_auth_rejects_bad_key();
+    test_caching_sha2_full_auth_rejects_embedded_nul();
 
     std::cout << "\nAll auth tests PASSED!" << std::endl;
     return 0;

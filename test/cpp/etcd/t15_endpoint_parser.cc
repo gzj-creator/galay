@@ -88,6 +88,14 @@ int main()
         rc != 0) {
         return rc;
     }
+    if (const int rc = expect_parsed("http://[::1]:2379", "::1", 2379, false, true);
+        rc != 0) {
+        return rc;
+    }
+    if (const int rc = expect_parsed("https://[2001:db8::1]:2379", "2001:db8::1", 2379, true, true);
+        rc != 0) {
+        return rc;
+    }
     if (const int rc = expect_rejected("127.0.0.1:2379", "invalid endpoint:"); rc != 0) {
         return rc;
     }
@@ -101,6 +109,47 @@ int main()
         return rc;
     }
     if (const int rc = expect_rejected("http://:2379", "invalid endpoint:"); rc != 0) {
+        return rc;
+    }
+    if (const int rc = expect_rejected("http://127.0.0.1\r\nX-Injected: 1", "invalid endpoint:"); rc != 0) {
+        return rc;
+    }
+    if (const int rc = expect_rejected("http://127.0.0.1\r\n:2379", "invalid endpoint:"); rc != 0) {
+        return rc;
+    }
+    if (const int rc = expect_rejected("http://[::1\r\n]:2379", "invalid endpoint:"); rc != 0) {
+        return rc;
+    }
+    if (const int rc = expect_rejected("http://etcd.local\r:2379", "invalid endpoint:"); rc != 0) {
+        return rc;
+    }
+    if (const int rc = expect_rejected("http://etcd.local\n:2379", "invalid endpoint:"); rc != 0) {
+        return rc;
+    }
+    if (const int rc = expect_rejected("http://127.0.0.1 :2379", "invalid endpoint:"); rc != 0) {
+        return rc;
+    }
+    if (const int rc = expect_rejected("http://[::1 ]:2379", "invalid endpoint:"); rc != 0) {
+        return rc;
+    }
+    if (const int rc = expect_rejected("http://127.0.0.1\t:2379", "invalid endpoint:"); rc != 0) {
+        return rc;
+    }
+    if (const int rc = expect_rejected("http://[::1\t]:2379", "invalid endpoint:"); rc != 0) {
+        return rc;
+    }
+    if (const int rc = expect_rejected(std::string("http://127.0.0.1\0evil:2379", 26), "invalid endpoint:");
+        rc != 0) {
+        return rc;
+    }
+    if (const int rc = expect_rejected(std::string("http://[::1\0]:2379", 18), "invalid endpoint:");
+        rc != 0) {
+        return rc;
+    }
+    if (const int rc = expect_rejected("http://127.0.0.1\x7f:2379", "invalid endpoint:"); rc != 0) {
+        return rc;
+    }
+    if (const int rc = expect_rejected("http://[::1\x7f]:2379", "invalid endpoint:"); rc != 0) {
         return rc;
     }
 

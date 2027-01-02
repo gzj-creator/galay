@@ -34,6 +34,7 @@ class MysqlConnectAwaitable
     : public galay::kernel::TimeoutMethods<MysqlConnectAwaitable>
 {
 public:
+    friend class galay::mysql::AsyncMysqlClient;
     using Result = AsyncMysqlClient::ConnectResult;
 
     MysqlConnectAwaitable(AsyncMysqlClient& client, MysqlConfig config);
@@ -87,10 +88,19 @@ private:
         Done
     };
 
+    struct PresetErrorTag {};
+
+    static MysqlConnectAwaitable make_error(MysqlError error) noexcept;
+    MysqlConnectAwaitable(PresetErrorTag, MysqlError error) noexcept;
+
     struct SharedState {
         explicit SharedState(AsyncMysqlClient& client, MysqlConfig config);
+        SharedState(PresetErrorTag, MysqlError error) noexcept;
+
+        bool prepare_for_connect_on_owner(galay::kernel::IOController*& controller_out) noexcept;
 
         AsyncMysqlClient* client = nullptr;
+        uint64_t expected_generation = 0;
         MysqlConfig config;
         galay::kernel::Host host;
         protocol::HandshakeV10 handshake;
@@ -106,6 +116,7 @@ private:
         AuthStage auth_stage = AuthStage::InitialResponse;
         bool host_resolved = false;
         bool connected = false;
+        bool socket_prepared = false;
     };
 
     struct Machine {
@@ -115,6 +126,13 @@ private:
 
         explicit Machine(SharedState state);
         [[nodiscard]] bool is_invalid() const noexcept { return m_state.phase == Phase::Invalid; }
+        [[nodiscard]] bool has_preset_result() const noexcept { return m_state.result.has_value(); }
+        bool prepare_for_connect_on_owner(galay::kernel::IOController*& controller_out) noexcept
+        {
+            return m_state.prepare_for_connect_on_owner(controller_out);
+        }
+        void fail_not_on_io_scheduler() noexcept;
+        void fail_internal_error() noexcept;
         void on_await_context(const galay::kernel::AwaitContext& ctx) noexcept
         {
             m_has_io_scheduler =
@@ -163,6 +181,67 @@ private:
     bool m_timed_out = false;
 };
 
+namespace detail
+{
+
+template <typename InnerAwaitableT>
+inline bool command_await_ready(InnerAwaitableT& inner)
+{
+    if (inner.machine().has_preset_result()) {
+        return true;
+    }
+    auto* sched = galay::kernel::detail::current_scheduler();
+    auto* ts = galay::kernel::detail::current_task_state();
+    if (sched != nullptr &&
+        sched->type() == galay::kernel::kIOScheduler &&
+        ts != nullptr &&
+        ts->m_scheduler == sched) {
+        if (!inner.machine().bind_controller_on_io_scheduler(inner.m_controller)) {
+            return true;
+        }
+        return inner.await_ready();
+    }
+    return false;
+}
+
+template <typename InnerAwaitableT, typename Promise>
+inline bool command_await_suspend(InnerAwaitableT& inner,
+                                  galay::kernel::detail::ConfiguredTimeoutBinder& cfg_timeout,
+                                  std::coroutine_handle<Promise> handle)
+{
+    try {
+        if (inner.machine().has_preset_result()) {
+            inner.cancel_bound_timeout_timer();
+            return false;
+        }
+        galay::kernel::Waker waker(handle);
+        auto* sched = waker.get_scheduler();
+        if (sched == nullptr || sched->type() != galay::kernel::kIOScheduler) {
+            inner.machine().fail_not_on_io_scheduler();
+            inner.m_controller = nullptr;
+            inner.cancel_bound_timeout_timer();
+            return false;
+        }
+        if (inner.m_controller == nullptr &&
+            !inner.machine().bind_controller_on_io_scheduler(inner.m_controller)) {
+            inner.cancel_bound_timeout_timer();
+            return false;
+        }
+        if (inner.m_controller == nullptr) {
+            inner.cancel_bound_timeout_timer();
+            return false;
+        }
+        return cfg_timeout.suspend_with_optional_timeout(inner, handle);
+    } catch (...) {
+        inner.machine().fail_internal_error();
+        inner.m_controller = nullptr;
+        inner.cancel_bound_timeout_timer();
+        return false;
+    }
+}
+
+} // namespace detail
+
 // ============= MysqlQueryAwaitable ========================
 
 class MysqlQueryAwaitable
@@ -172,6 +251,7 @@ class MysqlQueryAwaitable
 public:
     static constexpr bool kSupportsPostSuspendTimeoutBind = true;
     friend class galay::kernel::ForwardingAwaitable<MysqlQueryAwaitable>;
+    friend class galay::mysql::AsyncMysqlClient;
     using Result = std::expected<std::optional<MysqlResultSet>, MysqlError>;
 
     MysqlQueryAwaitable(AsyncMysqlClient& client,
@@ -200,10 +280,15 @@ public:
         return galay::kernel::WithTimeout<MysqlQueryAwaitable>{std::move(*this), t};
     }
 
+    bool await_ready()
+    {
+        return detail::command_await_ready(m_inner);
+    }
+
     template <typename Promise>
     bool await_suspend(std::coroutine_handle<Promise> handle)
     {
-        return m_cfg_timeout.suspend_with_optional_timeout(m_inner, handle);
+        return detail::command_await_suspend(m_inner, m_cfg_timeout, handle);
     }
 
     Result await_resume()
@@ -229,7 +314,10 @@ public:
 
 private:
     struct EncodedCommandTag {};
+    struct PresetErrorTag {};
 
+    static MysqlQueryAwaitable make_error(MysqlError error) noexcept;
+    MysqlQueryAwaitable(PresetErrorTag, MysqlError error) noexcept;
     MysqlQueryAwaitable(AsyncMysqlClient& client,
                         EncodedCommandTag,
                         std::string encoded_cmd,
@@ -253,8 +341,17 @@ private:
                     EncodedCommandTag,
                     std::string encoded_cmd_in,
                     bool expect_response_in);
+        SharedState(PresetErrorTag, MysqlError error) noexcept;
+        SharedState(SharedState&& other) noexcept;
+        SharedState& operator=(SharedState&& other) noexcept;
+        SharedState(const SharedState&) = delete;
+        SharedState& operator=(const SharedState&) = delete;
+        ~SharedState() noexcept;
+
+        void poison_if_unfinished() noexcept;
 
         AsyncMysqlClient* client = nullptr;
+        uint64_t expected_generation = 0;
         std::string encoded_cmd;
         MysqlResultSet result_set;
         MysqlResultSet drain_result;
@@ -278,6 +375,10 @@ private:
 
         explicit Machine(SharedState state);
         [[nodiscard]] bool is_invalid() const noexcept { return m_state.phase == Phase::Invalid; }
+        [[nodiscard]] bool has_preset_result() const noexcept { return m_state.result.has_value(); }
+        bool bind_controller_on_io_scheduler(galay::kernel::IOController*& controller_out) noexcept;
+        void fail_not_on_io_scheduler() noexcept;
+        void fail_internal_error() noexcept;
         void on_await_context(const galay::kernel::AwaitContext& ctx) noexcept
         {
             m_has_io_scheduler =
@@ -315,6 +416,7 @@ class MysqlPrepareAwaitable
 public:
     static constexpr bool kSupportsPostSuspendTimeoutBind = true;
     friend class galay::kernel::ForwardingAwaitable<MysqlPrepareAwaitable>;
+    friend class galay::mysql::AsyncMysqlClient;
 
     struct PrepareResult {
         PrepareResult() = default;
@@ -378,10 +480,15 @@ public:
         return galay::kernel::WithTimeout<MysqlPrepareAwaitable>{std::move(*this), t};
     }
 
+    bool await_ready()
+    {
+        return detail::command_await_ready(m_inner);
+    }
+
     template <typename Promise>
     bool await_suspend(std::coroutine_handle<Promise> handle)
     {
-        return m_cfg_timeout.suspend_with_optional_timeout(m_inner, handle);
+        return detail::command_await_suspend(m_inner, m_cfg_timeout, handle);
     }
 
     Result await_resume()
@@ -406,6 +513,11 @@ public:
     }
 
 private:
+    struct PresetErrorTag {};
+
+    static MysqlPrepareAwaitable make_error(MysqlError error) noexcept;
+    MysqlPrepareAwaitable(PresetErrorTag, MysqlError error) noexcept;
+
     enum class Phase {
         Invalid,
         SendCommand,
@@ -419,8 +531,17 @@ private:
 
     struct SharedState {
         SharedState(AsyncMysqlClient& client, std::string_view sql);
+        SharedState(PresetErrorTag, MysqlError error) noexcept;
+        SharedState(SharedState&& other) noexcept;
+        SharedState& operator=(SharedState&& other) noexcept;
+        SharedState(const SharedState&) = delete;
+        SharedState& operator=(const SharedState&) = delete;
+        ~SharedState() noexcept;
+
+        void poison_if_unfinished() noexcept;
 
         AsyncMysqlClient* client = nullptr;
+        uint64_t expected_generation = 0;
         std::string encoded_cmd;
         PrepareResult prepare_result;
         std::array<struct iovec, 2> read_iovecs{};
@@ -440,6 +561,10 @@ private:
 
         explicit Machine(SharedState state);
         [[nodiscard]] bool is_invalid() const noexcept { return m_state.phase == Phase::Invalid; }
+        [[nodiscard]] bool has_preset_result() const noexcept { return m_state.result.has_value(); }
+        bool bind_controller_on_io_scheduler(galay::kernel::IOController*& controller_out) noexcept;
+        void fail_not_on_io_scheduler() noexcept;
+        void fail_internal_error() noexcept;
         void on_await_context(const galay::kernel::AwaitContext& ctx) noexcept
         {
             m_has_io_scheduler =
@@ -477,6 +602,7 @@ class MysqlStmtExecuteAwaitable
 public:
     static constexpr bool kSupportsPostSuspendTimeoutBind = true;
     friend class galay::kernel::ForwardingAwaitable<MysqlStmtExecuteAwaitable>;
+    friend class galay::mysql::AsyncMysqlClient;
     using Result = std::expected<std::optional<MysqlResultSet>, MysqlError>;
 
     MysqlStmtExecuteAwaitable(AsyncMysqlClient& client, std::string encoded_cmd);
@@ -499,10 +625,15 @@ public:
         return galay::kernel::WithTimeout<MysqlStmtExecuteAwaitable>{std::move(*this), t};
     }
 
+    bool await_ready()
+    {
+        return detail::command_await_ready(m_inner);
+    }
+
     template <typename Promise>
     bool await_suspend(std::coroutine_handle<Promise> handle)
     {
-        return m_cfg_timeout.suspend_with_optional_timeout(m_inner, handle);
+        return detail::command_await_suspend(m_inner, m_cfg_timeout, handle);
     }
 
     Result await_resume()
@@ -527,6 +658,11 @@ public:
     }
 
 private:
+    struct PresetErrorTag {};
+
+    static MysqlStmtExecuteAwaitable make_error(MysqlError error) noexcept;
+    MysqlStmtExecuteAwaitable(PresetErrorTag, MysqlError error) noexcept;
+
     enum class Phase {
         Invalid,
         SendCommand,
@@ -539,8 +675,17 @@ private:
 
     struct SharedState {
         SharedState(AsyncMysqlClient& client, std::string encoded_cmd);
+        SharedState(PresetErrorTag, MysqlError error) noexcept;
+        SharedState(SharedState&& other) noexcept;
+        SharedState& operator=(SharedState&& other) noexcept;
+        SharedState(const SharedState&) = delete;
+        SharedState& operator=(const SharedState&) = delete;
+        ~SharedState() noexcept;
+
+        void poison_if_unfinished() noexcept;
 
         AsyncMysqlClient* client = nullptr;
+        uint64_t expected_generation = 0;
         std::string encoded_cmd;
         MysqlResultSet result_set;
         MysqlResultSet drain_result;
@@ -562,6 +707,10 @@ private:
 
         explicit Machine(SharedState state);
         [[nodiscard]] bool is_invalid() const noexcept { return m_state.phase == Phase::Invalid; }
+        [[nodiscard]] bool has_preset_result() const noexcept { return m_state.result.has_value(); }
+        bool bind_controller_on_io_scheduler(galay::kernel::IOController*& controller_out) noexcept;
+        void fail_not_on_io_scheduler() noexcept;
+        void fail_internal_error() noexcept;
         void on_await_context(const galay::kernel::AwaitContext& ctx) noexcept
         {
             m_has_io_scheduler =
@@ -599,7 +748,7 @@ class MysqlPipelineAwaitable
 public:
     static constexpr bool kSupportsPostSuspendTimeoutBind = true;
     friend class galay::kernel::ForwardingAwaitable<MysqlPipelineAwaitable>;
-    friend class AsyncMysqlClient;
+    friend class galay::mysql::AsyncMysqlClient;
     using Result = std::expected<std::optional<std::vector<MysqlResultSet>>, MysqlError>;
 
     MysqlPipelineAwaitable(AsyncMysqlClient& client,
@@ -625,10 +774,15 @@ public:
         return galay::kernel::WithTimeout<MysqlPipelineAwaitable>{std::move(*this), t};
     }
 
+    bool await_ready()
+    {
+        return detail::command_await_ready(m_inner);
+    }
+
     template <typename Promise>
     bool await_suspend(std::coroutine_handle<Promise> handle)
     {
-        return m_cfg_timeout.suspend_with_optional_timeout(m_inner, handle);
+        return detail::command_await_suspend(m_inner, m_cfg_timeout, handle);
     }
 
     Result await_resume()
@@ -653,6 +807,11 @@ public:
     }
 
 private:
+    struct PresetErrorTag {};
+
+    static MysqlPipelineAwaitable make_error(MysqlError error) noexcept;
+    MysqlPipelineAwaitable(PresetErrorTag, MysqlError error) noexcept;
+
     enum class Phase {
         Invalid,
         SendCommands,
@@ -663,24 +822,25 @@ private:
         Done
     };
 
-    struct EncodedSlice {
-        size_t offset = 0;
-        size_t length = 0;
-    };
-
     struct SharedState {
         SharedState(AsyncMysqlClient& client,
                     std::span<const protocol::MysqlCommandView> commands);
         SharedState(AsyncMysqlClient& client,
                     protocol::MysqlEncodedBatch batch);
+        SharedState(PresetErrorTag, MysqlError error) noexcept;
+        SharedState(SharedState&& other) noexcept;
+        SharedState& operator=(SharedState&& other) noexcept;
+        SharedState(const SharedState&) = delete;
+        SharedState& operator=(const SharedState&) = delete;
+        ~SharedState() noexcept;
+
+        void poison_if_unfinished() noexcept;
 
         AsyncMysqlClient* client = nullptr;
+        uint64_t expected_generation = 0;
         size_t expected_results = 0;
-        std::string encoded_buffer;
-        std::vector<EncodedSlice> encoded_slices;
-        std::vector<struct iovec> write_iovecs;
-        size_t write_iov_cursor = 0;
-        size_t next_command_index = 0;
+        std::string encoded_cmd;
+        size_t sent = 0;
         std::vector<MysqlResultSet> results;
         MysqlResultSet current_result;
         MysqlResultSet drain_result;
@@ -703,6 +863,10 @@ private:
 
         explicit Machine(SharedState state);
         [[nodiscard]] bool is_invalid() const noexcept { return m_state.phase == Phase::Invalid; }
+        [[nodiscard]] bool has_preset_result() const noexcept { return m_state.result.has_value(); }
+        bool bind_controller_on_io_scheduler(galay::kernel::IOController*& controller_out) noexcept;
+        void fail_not_on_io_scheduler() noexcept;
+        void fail_internal_error() noexcept;
         void on_await_context(const galay::kernel::AwaitContext& ctx) noexcept
         {
             m_has_io_scheduler =
@@ -715,9 +879,6 @@ private:
 
     private:
         bool prepare_read_window();
-        size_t pending_write_iov_count();
-        bool advance_after_write(size_t sent_bytes);
-        void refill_write_iov_window();
         void reset_current_result();
         void finalize_current_result();
         std::expected<bool, MysqlError> try_parse_from_ring_buffer();
@@ -739,103 +900,158 @@ private:
 template<typename Promise>
 bool MysqlConnectAwaitable::await_suspend(std::coroutine_handle<Promise> handle)
 {
-    if (m_timed_out) {
-        m_bound_timeout_timer.reset();
-        return false;
-    }
-    if (m_inner.has_value()) {
-        m_bound_timeout_timer.reset();
-        return m_cfg_timeout.suspend_with_optional_timeout(*m_inner, handle);
-    }
-    if (!m_pending_state.has_value()) {
-        m_bound_timeout_timer.reset();
-        return false;
-    }
-    if (m_pending_state->result.has_value()) {
-        m_bound_timeout_timer.reset();
-        return false;
-    }
-    if (m_pending_state->client->m_close_generation != m_slow_close_generation) {
-        m_bound_timeout_timer.reset();
-        m_pending_state->result = std::unexpected(
-            MysqlError(MysqlErrorType::kConnectionClosed, "MySQL connection closed before DNS connect"));
-        m_pending_state->phase = Phase::Invalid;
-        return false;
-    }
+    try {
+        if (m_timed_out) {
+            m_bound_timeout_timer.reset();
+            return false;
+        }
+        if (m_inner.has_value()) {
+            m_bound_timeout_timer.reset();
+            if (m_inner->machine().has_preset_result()) {
+                m_inner->cancel_bound_timeout_timer();
+                return false;
+            }
+            galay::kernel::Waker waker(handle);
+            auto* sched = waker.get_scheduler();
+            if (sched == nullptr || sched->type() != galay::kernel::kIOScheduler) {
+                m_inner->machine().fail_not_on_io_scheduler();
+                m_inner->m_controller = nullptr;
+                m_inner->cancel_bound_timeout_timer();
+                return false;
+            }
+            if (m_inner->m_controller == nullptr &&
+                !m_inner->machine().prepare_for_connect_on_owner(m_inner->m_controller)) {
+                m_inner->cancel_bound_timeout_timer();
+                return false;
+            }
+            if (m_inner->m_controller == nullptr) {
+                m_inner->cancel_bound_timeout_timer();
+                return false;
+            }
+            return m_cfg_timeout.suspend_with_optional_timeout(*m_inner, handle);
+        }
+        if (!m_pending_state.has_value()) {
+            m_bound_timeout_timer.reset();
+            return false;
+        }
+        if (m_pending_state->result.has_value()) {
+            m_bound_timeout_timer.reset();
+            return false;
+        }
+        AsyncMysqlClient* client_ptr = m_pending_state->client;
+        if (client_ptr == nullptr ||
+            client_ptr->m_close_generation.load(std::memory_order_acquire) != m_slow_close_generation) {
+            m_bound_timeout_timer.reset();
+            m_pending_state->client = nullptr;
+            m_pending_state->result = std::unexpected(
+                MysqlError(MysqlErrorType::kConnectionClosed, "MySQL connection closed before DNS connect"));
+            m_pending_state->phase = Phase::Invalid;
+            return false;
+        }
 
-    galay::kernel::Waker waker(handle);
-    auto* sched = waker.get_scheduler();
-    if (sched == nullptr || sched->type() != galay::kernel::kIOScheduler) {
+        galay::kernel::Waker waker(handle);
+        auto* sched = waker.get_scheduler();
+        if (sched == nullptr || sched->type() != galay::kernel::kIOScheduler) {
+            m_bound_timeout_timer.reset();
+            m_pending_state->client = nullptr;
+            m_pending_state->result = std::unexpected(
+                MysqlError(MysqlErrorType::kInternal,
+                           IOError(galay::kernel::kNotRunningOnIOScheduler, 0).message()));
+            m_pending_state->phase = Phase::Invalid;
+            return false;
+        }
+
+        if (client_ptr->has_in_flight_io() ||
+            client_ptr->m_dns_owner.load(std::memory_order_acquire) != nullptr) {
+            m_bound_timeout_timer.reset();
+            m_pending_state->client = nullptr;
+            m_pending_state->result = std::unexpected(
+                MysqlError(MysqlErrorType::kInternal,
+                           IOError(galay::kernel::kNotReady, 0).message()));
+            m_pending_state->phase = Phase::Invalid;
+            return false;
+        }
+
+        // Advance generation and clean prior session state before launching slow DNS
+        m_slow_close_generation =
+            client_ptr->m_close_generation.fetch_add(1, std::memory_order_acq_rel) + 1;
+        const size_t eff_max_pkt = m_pending_state->config.max_packet_size > 0
+            ? m_pending_state->config.max_packet_size
+            : (client_ptr->async_config().max_packet_size > 0
+                   ? client_ptr->async_config().max_packet_size
+                   : protocol::MYSQL_DEFAULT_MAX_PACKET_SIZE);
+        client_ptr->set_effective_max_packet_size(eff_max_pkt);
+        client_ptr->clear_tls();
+        client_ptr->ring_buffer().clear();
+        client_ptr->reset_inbound_frame_state();
+        client_ptr->set_closed(true);
+        client_ptr->ensure_socket_for_ip_type(IPType::IPV4, true);
+
+        auto bridge = std::make_shared<SlowDnsBridge>();
+        bridge->timeout_timer = std::move(m_bound_timeout_timer);
+        if (bridge->timeout_timer == nullptr) {
+            bridge->waker.set_waker(std::move(waker));
+        }
+        m_slow_bridge = bridge;
+
+        const auto timeout_ms = m_explicit_timeout.has_value()
+            ? *m_explicit_timeout
+            : (m_cfg_timeout.enabled() ? m_cfg_timeout.default_timeout : std::chrono::milliseconds(-1));
+        m_slow_target_client = client_ptr;
+        auto* io_sched = static_cast<IOScheduler*>(sched);
+        IOScheduler* client_sched =
+            client_ptr->scheduler() != nullptr ? client_ptr->scheduler() : io_sched;
+        AsyncMysqlConfig client_async_cfg = client_ptr->async_config();
+        MysqlConfig cfg_copy = std::move(m_pending_state->config);
+        m_pending_state.reset();
+
+        auto make_dns_err = [](const IOError& io_err) {
+            const MysqlErrorType err_type =
+                IOError::contains(io_err.code(), galay::kernel::kTimeout)
+                    ? MysqlErrorType::kTimeout
+                    : MysqlErrorType::kConnection;
+            return MysqlError(err_type, "MySQL DNS resolve failed: " + io_err.message());
+        };
+        auto make_fast_connect = [](AsyncMysqlClient& tmp,
+                                    MysqlConfig cfg,
+                                    const galay::kernel::Host& resolved_host) {
+            return MysqlConnectAwaitable(
+                tmp, std::move(cfg), resolved_host, PreResolvedTag{});
+        };
+
+        client_ptr->m_dns_bridge = bridge;
+        client_ptr->m_dns_owner.store(io_sched, std::memory_order_release);
+        if (!galay::kernel::schedule_task(
+                io_sched,
+                galay::kernel::detail::run_slow_dns_connect<AsyncMysqlClient, Result>(
+                    bridge,
+                    client_sched,
+                    std::move(client_async_cfg),
+                    std::move(cfg_copy),
+                    timeout_ms,
+                    make_dns_err,
+                    make_fast_connect))) {
+            cancel_slow_bridge();
+            m_pending_state.emplace(
+                PresetErrorTag{},
+                MysqlError(MysqlErrorType::kInternal, "Failed to schedule async DNS connect task"));
+            return false;
+        }
+        return bridge->arm_suspend();
+    } catch (...) {
         m_bound_timeout_timer.reset();
-        m_pending_state->result = std::unexpected(
-            MysqlError(MysqlErrorType::kInternal,
-                       IOError(galay::kernel::kNotRunningOnIOScheduler, 0).message()));
-        m_pending_state->phase = Phase::Invalid;
-        return false;
-    }
-
-    if (m_pending_state->client->has_in_flight_io()) {
-        m_bound_timeout_timer.reset();
-        m_pending_state->result = std::unexpected(
-            MysqlError(MysqlErrorType::kInternal,
-                       IOError(galay::kernel::kNotReady, 0).message()));
-        m_pending_state->phase = Phase::Invalid;
-        return false;
-    }
-
-    auto bridge = std::make_shared<SlowDnsBridge>();
-    bridge->timeout_timer = std::move(m_bound_timeout_timer);
-    if (bridge->timeout_timer == nullptr) {
-        bridge->waker.set_waker(std::move(waker));
-    }
-    m_slow_bridge = bridge;
-
-    const auto timeout_ms = m_explicit_timeout.has_value()
-        ? *m_explicit_timeout
-        : (m_cfg_timeout.enabled() ? m_cfg_timeout.default_timeout : std::chrono::milliseconds(-1));
-    AsyncMysqlClient* client_ptr = m_pending_state->client;
-    m_slow_target_client = client_ptr;
-    auto* io_sched = static_cast<IOScheduler*>(sched);
-    IOScheduler* client_sched =
-        client_ptr->scheduler() != nullptr ? client_ptr->scheduler() : io_sched;
-    AsyncMysqlConfig client_async_cfg = client_ptr->async_config();
-    MysqlConfig cfg_copy = std::move(m_pending_state->config);
-    m_pending_state.reset();
-
-    auto make_dns_err = [](const IOError& io_err) {
-        const MysqlErrorType err_type =
-            IOError::contains(io_err.code(), galay::kernel::kTimeout)
-                ? MysqlErrorType::kTimeout
-                : MysqlErrorType::kConnection;
-        return MysqlError(err_type, "MySQL DNS resolve failed: " + io_err.message());
-    };
-    auto make_fast_connect = [](AsyncMysqlClient& tmp,
-                                MysqlConfig cfg,
-                                const galay::kernel::Host& resolved_host) {
-        return MysqlConnectAwaitable(
-            tmp, std::move(cfg), resolved_host, PreResolvedTag{});
-    };
-
-    client_ptr->m_dns_bridge = bridge;
-    client_ptr->m_dns_owner.store(io_sched, std::memory_order_release);
-    if (!galay::kernel::schedule_task(
-            io_sched,
-            galay::kernel::detail::run_slow_dns_connect<AsyncMysqlClient, Result>(
-                bridge,
-                client_sched,
-                std::move(client_async_cfg),
-                std::move(cfg_copy),
-                timeout_ms,
-                make_dns_err,
-                make_fast_connect))) {
-        m_pending_state.emplace(*client_ptr, MysqlConfig{});
         cancel_slow_bridge();
-        m_pending_state->result = std::unexpected(
-            MysqlError(MysqlErrorType::kInternal, "Failed to schedule async DNS connect task"));
-        m_pending_state->phase = Phase::Invalid;
+        if (m_inner.has_value()) {
+            m_inner->machine().fail_internal_error();
+            m_inner->m_controller = nullptr;
+            m_inner->cancel_bound_timeout_timer();
+        } else {
+            m_pending_state.emplace(
+                PresetErrorTag{},
+                MysqlError(MysqlErrorType::kInternal, "internal error"));
+        }
         return false;
     }
-    return bridge->arm_suspend();
 }
 
 } // namespace galay::mysql::details

@@ -179,13 +179,18 @@ std::expected<void, DpdkError> run_app_resources(const AppConfig& config, std::s
     if (!resources) {
         return std::unexpected(DpdkError{DpdkErrorCode::kResourceAllocFailed, ENOMEM});
     }
-    auto result = resources->start(config);
-    if (result) {
-        std::atomic<bool> stopping{false};
-        std::stop_callback stop_callback{stop, [&stopping]() noexcept {
-            stopping.store(true, std::memory_order_relaxed);
-        }};
-        result = run(app_run, *resources->port, *resources->queue, stopping);
+    std::expected<void, DpdkError> result{};
+    try {
+        result = resources->start(config);
+        if (result) {
+            std::atomic<bool> stopping{false};
+            std::stop_callback stop_callback{stop, [&stopping]() noexcept {
+                stopping.store(true, std::memory_order_relaxed);
+            }};
+            result = run(app_run, *resources->port, *resources->queue, stopping);
+        }
+    } catch (...) {
+        result = std::unexpected(DpdkError{DpdkErrorCode::kResourceAllocFailed, ENOMEM});
     }
     if (!resources->close(result)) {
         // EAL 清理会使未归还的 mbuf 以及仍活跃的 PMD 指针失效，保留资源直到进程退出。

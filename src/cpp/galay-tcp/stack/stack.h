@@ -150,6 +150,7 @@ public:
                 continue;
             }
             connection->in_rx_dirty_list = false;
+            connection->rx_dirty_index = detail::kInvalidSlot;
             if (connection->ack_progressed_in_burst) {
                 connection->ack_progressed_in_burst = false;
                 on_reachable(connection->flow.remote_address);
@@ -249,7 +250,9 @@ private:
     static constexpr uint32_t kMaxRto = 60000;
     static constexpr size_t kSmallPacketCopyThreshold = 256;
 
-    static bool is_unicast(net::Ipv4Address address) noexcept { return address[0] != 0 && address[0] < 224; }
+    static bool is_unicast(net::Ipv4Address address) noexcept {
+        return address[0] != 0 && address[0] != 127 && address[0] < 224;
+    }
     static bool can_send(TcpState state) noexcept {
         return state == TcpState::kEstablished || state == TcpState::kCloseWait;
     }
@@ -264,6 +267,8 @@ private:
     public:
         static constexpr size_t kMaxCapacity = 2048;
 
+        StatelessTxRing() : m_buffer(kMaxCapacity) {}
+
         bool empty() const noexcept { return m_count == 0; }
         size_t size() const noexcept { return m_count; }
 
@@ -272,36 +277,23 @@ private:
 
         void pop_front() noexcept {
             m_buffer[m_head] = TcpSegment{};
-            m_head = (m_head + 1u) & (m_buffer.size() - 1u);
+            m_head = (m_head + 1u) & (kMaxCapacity - 1u);
             --m_count;
             if (m_count == 0) {
                 m_head = 0;
             }
         }
 
-        void emplace_back(TcpSegment segment) {
+        void emplace_back(TcpSegment segment) noexcept {
             if (m_count == kMaxCapacity) {
                 return;
             }
-            if (m_count == m_buffer.size()) {
-                grow();
-            }
-            const size_t tail = (m_head + m_count) & (m_buffer.size() - 1u);
+            const size_t tail = (m_head + m_count) & (kMaxCapacity - 1u);
             m_buffer[tail] = std::move(segment);
             ++m_count;
         }
 
     private:
-        void grow() {
-            const size_t new_cap = m_buffer.empty() ? 64u : std::min<size_t>(m_buffer.size() * 2u, kMaxCapacity);
-            std::vector<TcpSegment> next(new_cap);
-            for (size_t i = 0; i < m_count; ++i) {
-                next[i] = std::move(m_buffer[(m_head + i) & (m_buffer.size() - 1u)]);
-            }
-            m_buffer = std::move(next);
-            m_head = 0;
-        }
-
         std::vector<TcpSegment> m_buffer;
         size_t m_head = 0;
         size_t m_count = 0;
@@ -338,11 +330,11 @@ private:
 
     void enqueue_tx_ready(Control& connection) noexcept;
     uint32_t pop_tx_ready() noexcept;
-    void mark_rx_dirty(Control& connection);
+    void mark_rx_dirty(Control& connection) noexcept;
 
     void schedule_ack(Control& connection) noexcept;
-    void queue_stateless_reset(const TcpSegment& input);
-    void queue_syn_cookie_reply(const TcpSegment& syn);
+    void queue_stateless_reset(const TcpSegment& input) noexcept;
+    void queue_syn_cookie_reply(const TcpSegment& syn) noexcept;
     bool try_accept_syn_cookie(const TcpSegment& ack);
     bool allow_challenge_ack() noexcept;
 

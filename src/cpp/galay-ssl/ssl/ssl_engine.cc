@@ -2,6 +2,7 @@
 #include "../common/ssl_log.h"
 #include <algorithm>
 #include <arpa/inet.h>
+#include <cstring>
 #include <limits>
 #include <openssl/x509v3.h>
 
@@ -49,6 +50,7 @@ SslEngine::SslEngine(SslEngine&& other) noexcept
     , m_deferred_read_error(std::move(other.m_deferred_read_error))
     , m_input_eof(other.m_input_eof)
     , m_write_corrupted(other.m_write_corrupted)
+    , m_read_corrupted(other.m_read_corrupted)
 {
     other.m_ssl = nullptr;
     other.m_handshakeState = SslHandshakeState::NotStarted;
@@ -57,6 +59,7 @@ SslEngine::SslEngine(SslEngine&& other) noexcept
     other.m_deferred_read_error.reset();
     other.m_input_eof = false;
     other.m_write_corrupted = false;
+    other.m_read_corrupted = false;
 }
 
 SslEngine& SslEngine::operator=(SslEngine&& other) noexcept
@@ -72,6 +75,7 @@ SslEngine& SslEngine::operator=(SslEngine&& other) noexcept
         m_deferred_read_error = std::move(other.m_deferred_read_error);
         m_input_eof = other.m_input_eof;
         m_write_corrupted = other.m_write_corrupted;
+        m_read_corrupted = other.m_read_corrupted;
         other.m_ssl = nullptr;
         other.m_handshakeState = SslHandshakeState::NotStarted;
         other.m_rbio = nullptr;
@@ -79,6 +83,7 @@ SslEngine& SslEngine::operator=(SslEngine&& other) noexcept
         other.m_deferred_read_error.reset();
         other.m_input_eof = false;
         other.m_write_corrupted = false;
+        other.m_read_corrupted = false;
     }
     return *this;
 }
@@ -246,7 +251,7 @@ bool SslEngine::has_received_close_notify() const noexcept
 
 namespace {
 
-std::string strip_ipv6_brackets(const std::string& host)
+std::string_view strip_ipv6_brackets(std::string_view host) noexcept
 {
     if (host.size() >= 2 && host.front() == '[' && host.back() == ']') {
         return host.substr(1, host.size() - 2);
@@ -254,15 +259,18 @@ std::string strip_ipv6_brackets(const std::string& host)
     return host;
 }
 
-bool is_ip_literal(const std::string& host, std::string& normalized_ip)
+bool is_ip_literal(std::string_view host, char (&normalized_ip)[64]) noexcept
 {
-    normalized_ip = strip_ipv6_brackets(host);
-    if (normalized_ip.empty()) {
+    const std::string_view stripped = strip_ipv6_brackets(host);
+    if (stripped.empty() || stripped.size() >= sizeof(normalized_ip) ||
+        stripped.find('\0') != std::string_view::npos) {
         return false;
     }
+    std::memcpy(normalized_ip, stripped.data(), stripped.size());
+    normalized_ip[stripped.size()] = '\0';
     unsigned char buf[16]{};
-    return ::inet_pton(AF_INET, normalized_ip.c_str(), buf) == 1 ||
-           ::inet_pton(AF_INET6, normalized_ip.c_str(), buf) == 1;
+    return ::inet_pton(AF_INET, normalized_ip, buf) == 1 ||
+           ::inet_pton(AF_INET6, normalized_ip, buf) == 1;
 }
 
 } // namespace
@@ -272,7 +280,10 @@ std::expected<void, SslError> SslEngine::set_sni_hostname(const std::string& hos
     if (!m_ssl) {
         return std::unexpected(SslError(SslErrorCode::kSslCreateFailed));
     }
-    std::string normalized_ip;
+    if (hostname.find('\0') != std::string::npos) {
+        return std::unexpected(SslError(SslErrorCode::kSNISetFailed));
+    }
+    char normalized_ip[64]{};
     if (hostname.empty() || is_ip_literal(hostname, normalized_ip)) {
         // RFC 6066 §3 forbids literal IPv4/IPv6 addresses in TLS SNI HostName.
         return {};
@@ -289,17 +300,17 @@ std::expected<void, SslError> SslEngine::set_hostname(const std::string& hostnam
     if (!m_ssl) {
         return std::unexpected(SslError(SslErrorCode::kSslCreateFailed));
     }
-    if (hostname.empty()) {
+    if (hostname.empty() || hostname.find('\0') != std::string::npos) {
         return std::unexpected(SslError(SslErrorCode::kSNISetFailed));
     }
 
     clear_open_ssl_error_queue_if_needed();
-    std::string normalized_ip;
+    char normalized_ip[64]{};
     if (is_ip_literal(hostname, normalized_ip)) {
         X509_VERIFY_PARAM* param = SSL_get0_param(m_ssl);
         if (!param || SSL_set1_host(m_ssl, nullptr) != 1 ||
             SSL_set_tlsext_host_name(m_ssl, nullptr) != 1 ||
-            X509_VERIFY_PARAM_set1_ip_asc(param, normalized_ip.c_str()) != 1) {
+            X509_VERIFY_PARAM_set1_ip_asc(param, normalized_ip) != 1) {
             return std::unexpected(SslError::from_open_ssl(SslErrorCode::kSNISetFailed));
         }
         return {};
@@ -341,6 +352,10 @@ SslIOResult SslEngine::do_handshake()
     if (!m_ssl) {
         return SslIOResult::Error;
     }
+    if (m_write_corrupted || m_read_corrupted) {
+        m_handshakeState = SslHandshakeState::Failed;
+        return SslIOResult::Error;
+    }
 
     m_handshakeState = SslHandshakeState::InProgress;
 
@@ -367,11 +382,11 @@ SslIOResult SslEngine::do_handshake()
 
 SslIOResult SslEngine::read(char* buffer, size_t length, size_t& bytesRead)
 {
-    if (!m_ssl) {
+    bytesRead = 0;
+    if (!m_ssl || m_read_corrupted) {
         return SslIOResult::Error;
     }
 
-    bytesRead = 0;
     const int clamped_len = static_cast<int>(
         std::min(length, static_cast<size_t>(std::numeric_limits<int>::max())));
     clear_open_ssl_error_queue_if_needed();

@@ -1,8 +1,10 @@
 #include "http2_hpack.h"
 #include <algorithm>
 #include <bit>
+#include <charconv>
 #include <cstring>
 #include <limits>
+#include <utility>
 
 namespace galay::http2
 {
@@ -4883,6 +4885,45 @@ HpackDynamicTable::HpackDynamicTable(size_t max_size)
 {
 }
 
+HpackDynamicTable::HpackDynamicTable(HpackDynamicTable&& other) noexcept
+    : m_ring(std::move(other.m_ring))
+    , m_tail_seq(std::exchange(other.m_tail_seq, 0))
+    , m_next_seq(std::exchange(other.m_next_seq, 0))
+    , m_count(std::exchange(other.m_count, 0))
+    , m_max_size(std::exchange(other.m_max_size, kDefaultHeaderTableSize))
+    , m_current_size(std::exchange(other.m_current_size, 0))
+    , m_pair_buckets(std::move(other.m_pair_buckets))
+    , m_name_buckets(std::move(other.m_name_buckets))
+    , m_pair_occupied(std::exchange(other.m_pair_occupied, 0))
+    , m_name_occupied(std::exchange(other.m_name_occupied, 0))
+    , m_index_ready(std::exchange(other.m_index_ready, false))
+{
+    other.m_ring.clear();
+    other.m_pair_buckets.clear();
+    other.m_name_buckets.clear();
+}
+
+HpackDynamicTable& HpackDynamicTable::operator=(HpackDynamicTable&& other) noexcept
+{
+    if (this != &other) {
+        m_ring = std::move(other.m_ring);
+        m_tail_seq = std::exchange(other.m_tail_seq, 0);
+        m_next_seq = std::exchange(other.m_next_seq, 0);
+        m_count = std::exchange(other.m_count, 0);
+        m_max_size = std::exchange(other.m_max_size, kDefaultHeaderTableSize);
+        m_current_size = std::exchange(other.m_current_size, 0);
+        m_pair_buckets = std::move(other.m_pair_buckets);
+        m_name_buckets = std::move(other.m_name_buckets);
+        m_pair_occupied = std::exchange(other.m_pair_occupied, 0);
+        m_name_occupied = std::exchange(other.m_name_occupied, 0);
+        m_index_ready = std::exchange(other.m_index_ready, false);
+        other.m_ring.clear();
+        other.m_pair_buckets.clear();
+        other.m_name_buckets.clear();
+    }
+    return *this;
+}
+
 void HpackDynamicTable::upsert_pair_bucket(
     uint64_t seq, const Http2HeaderField& field, uint64_t pair_hash) const
 {
@@ -5173,58 +5214,65 @@ size_t HpackHuffman::encoded_length(std::string_view input)
 
 std::expected<std::string, Http2ErrorCode> HpackHuffman::decode(const uint8_t* data, size_t length)
 {
-    if (length == 0) {
-        return std::string{};
-    }
-
-    static constexpr size_t kChunkInputBytes = 127;
-    char stack_buf[256];
-    uint8_t state = 0;
-    uint8_t fail_acc = 0;
-    auto decode_chunk = [&](const uint8_t* chunk_data, size_t chunk_len) noexcept -> size_t {
-        char* out = stack_buf;
-        for (size_t i = 0; i < chunk_len; ++i) {
-            const uint8_t byte = chunk_data[i];
-            const auto hi = kHuffmanDecodeTable[state][byte >> 4];
-            *out = static_cast<char>(hi.symbol);
-            out += (hi.flags & HUFFMAN_EMIT);
-
-            const auto lo = kHuffmanDecodeTable[hi.state][byte & 0x0F];
-            *out = static_cast<char>(lo.symbol);
-            out += (lo.flags & HUFFMAN_EMIT);
-
-            fail_acc |= static_cast<uint8_t>(hi.flags | lo.flags);
-            state = lo.state;
+    try {
+        if (length == 0) {
+            return std::string{};
         }
-        return static_cast<size_t>(out - stack_buf);
-    };
-
-    if (length <= kChunkInputBytes) {
-        const size_t decoded_len = decode_chunk(data, length);
-        if (((fail_acc & HUFFMAN_FAIL) != 0) || !kHuffmanDecodeAccepting[state]) [[unlikely]] {
+        if (data == nullptr) {
             return std::unexpected(Http2ErrorCode::kCompressionError);
         }
-        return std::string(stack_buf, decoded_len);
-    }
 
-    std::string output;
-    output.reserve(length + (length >> 1) + 8);
-    size_t offset = 0;
-    while (offset < length) {
-        const size_t chunk = std::min<size_t>(kChunkInputBytes, length - offset);
-        const size_t decoded_len = decode_chunk(data + offset, chunk);
-        if ((fail_acc & HUFFMAN_FAIL) != 0) [[unlikely]] {
+        static constexpr size_t kChunkInputBytes = 127;
+        char stack_buf[256];
+        uint8_t state = 0;
+        uint8_t fail_acc = 0;
+        auto decode_chunk = [&](const uint8_t* chunk_data, size_t chunk_len) noexcept -> size_t {
+            char* out = stack_buf;
+            for (size_t i = 0; i < chunk_len; ++i) {
+                const uint8_t byte = chunk_data[i];
+                const auto hi = kHuffmanDecodeTable[state][byte >> 4];
+                *out = static_cast<char>(hi.symbol);
+                out += (hi.flags & HUFFMAN_EMIT);
+
+                const auto lo = kHuffmanDecodeTable[hi.state][byte & 0x0F];
+                *out = static_cast<char>(lo.symbol);
+                out += (lo.flags & HUFFMAN_EMIT);
+
+                fail_acc |= static_cast<uint8_t>(hi.flags | lo.flags);
+                state = lo.state;
+            }
+            return static_cast<size_t>(out - stack_buf);
+        };
+
+        if (length <= kChunkInputBytes) {
+            const size_t decoded_len = decode_chunk(data, length);
+            if (((fail_acc & HUFFMAN_FAIL) != 0) || !kHuffmanDecodeAccepting[state]) [[unlikely]] {
+                return std::unexpected(Http2ErrorCode::kCompressionError);
+            }
+            return std::string(stack_buf, decoded_len);
+        }
+
+        std::string output;
+        output.reserve(length + (length >> 1) + 8);
+        size_t offset = 0;
+        while (offset < length) {
+            const size_t chunk = std::min<size_t>(kChunkInputBytes, length - offset);
+            const size_t decoded_len = decode_chunk(data + offset, chunk);
+            if ((fail_acc & HUFFMAN_FAIL) != 0) [[unlikely]] {
+                return std::unexpected(Http2ErrorCode::kCompressionError);
+            }
+            output.append(stack_buf, decoded_len);
+            offset += chunk;
+        }
+
+        if (!kHuffmanDecodeAccepting[state]) [[unlikely]] {
             return std::unexpected(Http2ErrorCode::kCompressionError);
         }
-        output.append(stack_buf, decoded_len);
-        offset += chunk;
-    }
 
-    if (!kHuffmanDecodeAccepting[state]) [[unlikely]] {
-        return std::unexpected(Http2ErrorCode::kCompressionError);
+        return output;
+    } catch (...) {
+        return std::unexpected(Http2ErrorCode::kInternalError);
     }
-
-    return output;
 }
 
 
@@ -5233,6 +5281,27 @@ std::expected<std::string, Http2ErrorCode> HpackHuffman::decode(const uint8_t* d
 HpackEncoder::HpackEncoder(size_t max_table_size)
     : m_dynamic_table(max_table_size)
 {
+}
+
+HpackEncoder::HpackEncoder(HpackEncoder&& other) noexcept
+    : m_dynamic_table(std::move(other.m_dynamic_table))
+    , m_pending_table_size(std::exchange(other.m_pending_table_size, 0))
+    , m_min_pending_table_size(std::exchange(other.m_min_pending_table_size, SIZE_MAX))
+    , m_use_huffman(std::exchange(other.m_use_huffman, true))
+    , m_table_size_update_pending(std::exchange(other.m_table_size_update_pending, false))
+{
+}
+
+HpackEncoder& HpackEncoder::operator=(HpackEncoder&& other) noexcept
+{
+    if (this != &other) {
+        m_dynamic_table = std::move(other.m_dynamic_table);
+        m_pending_table_size = std::exchange(other.m_pending_table_size, 0);
+        m_min_pending_table_size = std::exchange(other.m_min_pending_table_size, SIZE_MAX);
+        m_use_huffman = std::exchange(other.m_use_huffman, true);
+        m_table_size_update_pending = std::exchange(other.m_table_size_update_pending, false);
+    }
+    return *this;
 }
 
 void HpackEncoder::encode_integer(uint32_t value, uint8_t prefix_bits, uint8_t prefix, std::string& output)
@@ -5402,6 +5471,25 @@ HpackDecoder::HpackDecoder(size_t max_table_size)
     : m_dynamic_table(max_table_size)
     , m_max_table_size(max_table_size)
 {
+}
+
+HpackDecoder::HpackDecoder(HpackDecoder&& other) noexcept
+    : m_dynamic_table(std::move(other.m_dynamic_table))
+    , m_max_table_size(std::exchange(other.m_max_table_size, kDefaultHeaderTableSize))
+    , m_max_header_list_size(std::exchange(other.m_max_header_list_size, static_cast<size_t>(-1)))
+    , m_last_header_list_size_exceeded(std::exchange(other.m_last_header_list_size_exceeded, false))
+{
+}
+
+HpackDecoder& HpackDecoder::operator=(HpackDecoder&& other) noexcept
+{
+    if (this != &other) {
+        m_dynamic_table = std::move(other.m_dynamic_table);
+        m_max_table_size = std::exchange(other.m_max_table_size, kDefaultHeaderTableSize);
+        m_max_header_list_size = std::exchange(other.m_max_header_list_size, static_cast<size_t>(-1));
+        m_last_header_list_size_exceeded = std::exchange(other.m_last_header_list_size_exceeded, false);
+    }
+    return *this;
 }
 
 std::expected<uint32_t, Http2ErrorCode> HpackDecoder::decode_integer(const uint8_t*& data, const uint8_t* end, uint8_t prefix_bits)
@@ -5611,101 +5699,181 @@ std::expected<void, Http2ErrorCode> HpackDecoder::decode_fields_impl(
 
 std::expected<std::vector<Http2HeaderField>, Http2ErrorCode> HpackDecoder::decode(const uint8_t* data, size_t length)
 {
-    std::vector<Http2HeaderField> headers;
-    // 压缩后的 HPACK 块单字段可低至 1~3 字节，按常见头部数量预留避免中途扩容。
-    if (data != nullptr || length == 0) {
-        headers.reserve(std::min<size_t>(length / 3 + 8, 64));
+    try {
+        std::vector<Http2HeaderField> headers;
+        // 压缩后的 HPACK 块单字段可低至 1~3 字节，按常见头部数量预留避免中途扩容。
+        if (data != nullptr || length == 0) {
+            headers.reserve(std::min<size_t>(length / 3 + 8, 64));
+        }
+        auto status = decode_fields_impl(data, length, [&](auto&& field) {
+            headers.push_back(std::forward<decltype(field)>(field));
+        });
+        if (!status) {
+            return std::unexpected(status.error());
+        }
+        return headers;
+    } catch (...) {
+        return std::unexpected(Http2ErrorCode::kInternalError);
     }
-    auto status = decode_fields_impl(data, length, [&](auto&& field) {
-        headers.push_back(std::forward<decltype(field)>(field));
-    });
-    if (!status) {
-        return std::unexpected(status.error());
-    }
-    return headers;
 }
 
 std::expected<HpackDecoder::RequestTarget, Http2ErrorCode>
 HpackDecoder::decode_request_target(const uint8_t* data, size_t length)
 {
-    RequestTarget target;
-    bool seen_regular = false;
-    bool seen_method = false;
-    bool seen_scheme = false;
-    bool seen_authority = false;
-    bool seen_path = false;
-    bool header_invalid = false;
+    try {
+        auto equals_ignore_case_ascii = [](std::string_view lhs, std::string_view rhs) noexcept {
+            if (lhs.size() != rhs.size()) {
+                return false;
+            }
+            for (size_t i = 0; i < lhs.size(); ++i) {
+                unsigned char a = static_cast<unsigned char>(lhs[i]);
+                unsigned char b = static_cast<unsigned char>(rhs[i]);
+                if (a >= 'A' && a <= 'Z') {
+                    a = static_cast<unsigned char>(a - 'A' + 'a');
+                }
+                if (b >= 'A' && b <= 'Z') {
+                    b = static_cast<unsigned char>(b - 'A' + 'a');
+                }
+                if (a != b) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        auto parse_strict_content_length = [](std::string_view value) noexcept -> std::optional<size_t> {
+            if (value.empty()) {
+                return std::nullopt;
+            }
+            for (const char ch : value) {
+                if (ch < '0' || ch > '9') {
+                    return std::nullopt;
+                }
+            }
+            size_t parsed = 0;
+            const char* begin = value.data();
+            const char* end = begin + value.size();
+            const auto [ptr, ec] = std::from_chars(begin, end, parsed);
+            if (ec != std::errc{} || ptr != end) {
+                return std::nullopt;
+            }
+            return parsed;
+        };
 
-    auto status = decode_fields_impl(data, length, [&](auto&& field) {
-        if (header_invalid) {
-            return;
-        }
-        const std::string_view name = field.name;
-        const std::string_view value = field.value;
-        if (!name.empty() && name.front() == ':') {
-            if (seen_regular || !is_valid_http2_header_value(value)) {
+        RequestTarget target;
+        bool seen_regular = false;
+        bool seen_method = false;
+        bool seen_scheme = false;
+        bool seen_authority = false;
+        bool seen_path = false;
+        bool seen_protocol = false;
+        bool seen_host = false;
+        std::string authority_value;
+        std::string host_value;
+        std::optional<size_t> expected_content_length;
+        bool header_invalid = false;
+
+        auto status = decode_fields_impl(data, length, [&](auto&& field) {
+            if (header_invalid) {
+                return;
+            }
+            const std::string_view name = field.name;
+            const std::string_view value = field.value;
+            if (!name.empty() && name.front() == ':') {
+                if (seen_regular || !is_valid_http2_header_value(value)) {
+                    header_invalid = true;
+                    return;
+                }
+                if (name == ":method") {
+                    if (seen_method || value.empty()) {
+                        header_invalid = true;
+                        return;
+                    }
+                    seen_method = true;
+                    target.method = std::forward<decltype(field)>(field).value;
+                } else if (name == ":path") {
+                    if (seen_path || value.empty()) {
+                        header_invalid = true;
+                        return;
+                    }
+                    seen_path = true;
+                    target.path = std::forward<decltype(field)>(field).value;
+                } else if (name == ":scheme") {
+                    if (seen_scheme || value.empty()) {
+                        header_invalid = true;
+                        return;
+                    }
+                    seen_scheme = true;
+                } else if (name == ":authority") {
+                    if (seen_authority) {
+                        header_invalid = true;
+                        return;
+                    }
+                    seen_authority = true;
+                    authority_value = std::forward<decltype(field)>(field).value;
+                } else if (name == ":protocol") {
+                    if (seen_protocol || value.empty()) {
+                        header_invalid = true;
+                        return;
+                    }
+                    seen_protocol = true;
+                } else {
+                    header_invalid = true;
+                }
+                return;
+            }
+
+            seen_regular = true;
+            if (!is_valid_http2_regular_request_header(name, value)) {
                 header_invalid = true;
                 return;
             }
-            if (name == ":method") {
-                if (seen_method || value.empty()) {
+            if (name == "content-length") {
+                const auto parsed_cl = parse_strict_content_length(value);
+                if (!parsed_cl.has_value() ||
+                    (expected_content_length.has_value() && *expected_content_length != *parsed_cl)) {
                     header_invalid = true;
                     return;
                 }
-                seen_method = true;
-                target.method = std::forward<decltype(field)>(field).value;
-            } else if (name == ":path") {
-                if (seen_path || value.empty()) {
+                expected_content_length = *parsed_cl;
+            } else if (name == "host") {
+                if (seen_host) {
                     header_invalid = true;
                     return;
                 }
-                seen_path = true;
-                target.path = std::forward<decltype(field)>(field).value;
-            } else if (name == ":scheme") {
-                if (seen_scheme || value.empty()) {
-                    header_invalid = true;
-                    return;
-                }
-                seen_scheme = true;
-            } else if (name == ":authority") {
-                if (seen_authority) {
-                    header_invalid = true;
-                    return;
-                }
-                seen_authority = true;
-            } else {
-                header_invalid = true;
+                seen_host = true;
+                host_value = std::forward<decltype(field)>(field).value;
+            } else if (name == "if-none-match") {
+                target.if_none_match = std::forward<decltype(field)>(field).value;
+            } else if (name == "range") {
+                target.range = std::forward<decltype(field)>(field).value;
+            } else if (name == "if-range") {
+                target.if_range = std::forward<decltype(field)>(field).value;
             }
-            return;
+        });
+        if (!status) {
+            return std::unexpected(status.error());
         }
-
-        seen_regular = true;
-        if (!is_valid_http2_regular_request_header(name, value)) {
-            header_invalid = true;
-            return;
-        }
-        if (name == "if-none-match") {
-            target.if_none_match = std::forward<decltype(field)>(field).value;
-        } else if (name == "range") {
-            target.range = std::forward<decltype(field)>(field).value;
-        } else if (name == "if-range") {
-            target.if_range = std::forward<decltype(field)>(field).value;
-        }
-    });
-    if (!status) {
-        return std::unexpected(status.error());
-    }
-    if (header_invalid || !seen_method) {
-        return std::unexpected(Http2ErrorCode::kProtocolError);
-    }
-    if (target.method == "CONNECT") {
-        if (!seen_authority || seen_scheme || seen_path) {
+        if (header_invalid || !seen_method) {
             return std::unexpected(Http2ErrorCode::kProtocolError);
         }
-    } else if (!seen_scheme || !seen_path) {
-        return std::unexpected(Http2ErrorCode::kProtocolError);
+        if (seen_authority && seen_host &&
+            !equals_ignore_case_ascii(authority_value, host_value)) {
+            return std::unexpected(Http2ErrorCode::kProtocolError);
+        }
+        const bool is_connect = (target.method == "CONNECT");
+        if (is_connect && !seen_protocol) {
+            if (!seen_authority || seen_scheme || seen_path) {
+                return std::unexpected(Http2ErrorCode::kProtocolError);
+            }
+        } else if (seen_protocol && !is_connect) {
+            return std::unexpected(Http2ErrorCode::kProtocolError);
+        } else if (!seen_scheme || !seen_path) {
+            return std::unexpected(Http2ErrorCode::kProtocolError);
+        }
+        return target;
+    } catch (...) {
+        return std::unexpected(Http2ErrorCode::kInternalError);
     }
-    return target;
 }
 
 std::expected<bool, Http2ErrorCode> HpackDecoder::try_decode_indexed_request_target(
@@ -5713,91 +5881,95 @@ std::expected<bool, Http2ErrorCode> HpackDecoder::try_decode_indexed_request_tar
     size_t length,
     RequestTargetView& out) const
 {
-    if (data == nullptr) {
-        if (length != 0) {
-            return std::unexpected(Http2ErrorCode::kCompressionError);
-        }
-        out = {};
-        return false;
-    }
-
-    const uint8_t* p = data;
-    const uint8_t* end = data + length;
-    size_t header_list_size = 0;
-    RequestTargetView view{};
-    bool seen_regular = false;
-    bool seen_scheme = false;
-    bool seen_authority = false;
-
-    while (p < end) {
-        if ((*p & 0x80) == 0) {
+    try {
+        if (data == nullptr) {
+            if (length != 0) {
+                return std::unexpected(Http2ErrorCode::kCompressionError);
+            }
+            out = {};
             return false;
         }
-        auto index_result = decode_integer(p, end, 7);
-        if (!index_result) {
-            return std::unexpected(index_result.error());
-        }
-        const Http2HeaderField* field = get_field(*index_result);
-        if (!field) {
-            return std::unexpected(Http2ErrorCode::kCompressionError);
-        }
-        const size_t field_size = field->size();
-        if (field_size > m_max_header_list_size ||
-            header_list_size > m_max_header_list_size - field_size) {
-            return std::unexpected(Http2ErrorCode::kCompressionError);
-        }
-        header_list_size += field_size;
 
-        const std::string_view name = field->name;
-        if (!name.empty() && name.front() == ':') {
-            if (seen_regular || !is_valid_http2_header_value(field->value)) {
+        const uint8_t* p = data;
+        const uint8_t* end = data + length;
+        size_t header_list_size = 0;
+        RequestTargetView view{};
+        bool seen_regular = false;
+        bool seen_scheme = false;
+        bool seen_authority = false;
+
+        while (p < end) {
+            if ((*p & 0x80) == 0) {
                 return false;
             }
-            if (name == ":method") {
-                if (!view.method.empty() || field->value.empty()) {
+            auto index_result = decode_integer(p, end, 7);
+            if (!index_result) {
+                return std::unexpected(index_result.error());
+            }
+            const Http2HeaderField* field = get_field(*index_result);
+            if (!field) {
+                return std::unexpected(Http2ErrorCode::kCompressionError);
+            }
+            const size_t field_size = field->size();
+            if (field_size > m_max_header_list_size ||
+                header_list_size > m_max_header_list_size - field_size) {
+                return std::unexpected(Http2ErrorCode::kCompressionError);
+            }
+            header_list_size += field_size;
+
+            const std::string_view name = field->name;
+            if (!name.empty() && name.front() == ':') {
+                if (seen_regular || !is_valid_http2_header_value(field->value)) {
                     return false;
                 }
-                view.method = field->value;
-            } else if (name == ":path") {
-                if (!view.path.empty() || field->value.empty()) {
+                if (name == ":method") {
+                    if (!view.method.empty() || field->value.empty()) {
+                        return false;
+                    }
+                    view.method = field->value;
+                } else if (name == ":path") {
+                    if (!view.path.empty() || field->value.empty()) {
+                        return false;
+                    }
+                    view.path = field->value;
+                } else if (name == ":scheme") {
+                    if (seen_scheme || field->value.empty()) {
+                        return false;
+                    }
+                    seen_scheme = true;
+                } else if (name == ":authority") {
+                    if (seen_authority) {
+                        return false;
+                    }
+                    seen_authority = true;
+                } else {
                     return false;
                 }
-                view.path = field->value;
-            } else if (name == ":scheme") {
-                if (seen_scheme || field->value.empty()) {
-                    return false;
-                }
-                seen_scheme = true;
-            } else if (name == ":authority") {
-                if (seen_authority) {
-                    return false;
-                }
-                seen_authority = true;
             } else {
-                return false;
-            }
-        } else {
-            seen_regular = true;
-            if (!is_valid_http2_regular_request_header(name, field->value) ||
-                name == "host" || name == "content-length") {
-                return false;
-            }
-            if (name == "if-none-match") {
-                view.if_none_match = field->value;
-            } else if (name == "range") {
-                view.range = field->value;
-            } else if (name == "if-range") {
-                view.if_range = field->value;
+                seen_regular = true;
+                if (!is_valid_http2_regular_request_header(name, field->value) ||
+                    name == "host" || name == "content-length") {
+                    return false;
+                }
+                if (name == "if-none-match") {
+                    view.if_none_match = field->value;
+                } else if (name == "range") {
+                    view.range = field->value;
+                } else if (name == "if-range") {
+                    view.if_range = field->value;
+                }
             }
         }
-    }
 
-    if (view.method.empty() || view.path.empty() || !seen_scheme) {
-        return false;
-    }
+        if (view.method.empty() || view.path.empty() || !seen_scheme) {
+            return false;
+        }
 
-    out = view;
-    return true;
+        out = view;
+        return true;
+    } catch (...) {
+        return std::unexpected(Http2ErrorCode::kInternalError);
+    }
 }
 
 } // namespace galay::http2

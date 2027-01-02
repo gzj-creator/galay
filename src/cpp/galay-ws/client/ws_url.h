@@ -14,6 +14,7 @@
 #include "../../galay-utils/encoding/base64.hpp"
 #include "../utils/ws_helper.h"
 #include <algorithm>
+#include <arpa/inet.h>
 #include <cctype>
 #include <charconv>
 #include <optional>
@@ -45,7 +46,7 @@ struct WsUrl {
             return std::nullopt;
         }
         for (unsigned char ch : url) {
-            if (ch <= 0x20 || ch == 0x7F) {
+            if (ch <= 0x20 || ch >= 0x7F) {
                 return std::nullopt;
             }
         }
@@ -69,7 +70,7 @@ struct WsUrl {
         const std::string authority = path_begin == std::string::npos
             ? url.substr(authority_begin)
             : url.substr(authority_begin, path_begin - authority_begin);
-        if (authority.empty()) {
+        if (authority.empty() || authority.find('@') != std::string::npos) {
             return std::nullopt;
         }
 
@@ -80,10 +81,9 @@ struct WsUrl {
                 return std::nullopt;
             }
             result.host = authority.substr(1, close_bracket - 1);
-            for (unsigned char ch : result.host) {
-                if (!std::isxdigit(ch) && ch != ':' && ch != '.') {
-                    return std::nullopt;
-                }
+            in6_addr ipv6_addr{};
+            if (::inet_pton(AF_INET6, result.host.c_str(), &ipv6_addr) != 1) {
+                return std::nullopt;
             }
             if (close_bracket + 1 < authority.size()) {
                 if (authority[close_bracket + 1] != ':') {
@@ -95,6 +95,10 @@ struct WsUrl {
                 }
             }
         } else {
+            if (authority.find('[') != std::string::npos ||
+                authority.find(']') != std::string::npos) {
+                return std::nullopt;
+            }
             const size_t colon = authority.find(':');
             if (colon == std::string::npos) {
                 result.host = authority;

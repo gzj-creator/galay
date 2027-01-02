@@ -26,8 +26,8 @@ public:
 
     H2cUpgradeAwaitable(const H2cUpgradeAwaitable&) = delete;
     H2cUpgradeAwaitable& operator=(const H2cUpgradeAwaitable&) = delete;
-    H2cUpgradeAwaitable(H2cUpgradeAwaitable&&) noexcept = default;
-    H2cUpgradeAwaitable& operator=(H2cUpgradeAwaitable&&) noexcept = default;
+    H2cUpgradeAwaitable(H2cUpgradeAwaitable&& other) noexcept;
+    H2cUpgradeAwaitable& operator=(H2cUpgradeAwaitable&& other) noexcept;
 
     H2cUpgradeAwaitable(H2cClient& client, const std::string& path);
     ~H2cUpgradeAwaitable();
@@ -85,6 +85,7 @@ private:
     bool m_ready = false;
     bool m_inner_armed = false;
     bool m_inner_completed = false;
+    bool m_can_discard_transport = false;
 };
 
 } // namespace galay::http2

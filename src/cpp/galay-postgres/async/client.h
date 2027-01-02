@@ -151,6 +151,10 @@ public:
     galay::kernel::Task<PostgresVoidResult> close();
     [[nodiscard]] bool has_in_flight_io() noexcept;
     [[nodiscard]] bool is_closed() const noexcept;
+    [[nodiscard]] bool is_slow_connect_in_flight() const noexcept
+    {
+        return m_slow_connect_in_flight.load(std::memory_order_acquire);
+    }
     [[nodiscard]] bool is_tls_active() const noexcept;
     [[nodiscard]] bool is_tls_peer_closed() const noexcept;
     [[nodiscard]] bool has_pending_large_frame() const noexcept
@@ -194,8 +198,19 @@ public:
         m_is_closed.store(closed, std::memory_order_release);
         if (closed) {
             m_prepared_fields.clear();
+            m_server_parameters.clear();
+            m_backend_key_data.reset();
+            m_transaction_status = 'I';
+            m_ring_buffer.clear();
             m_large_frame_buf.clear();
             m_large_frame_expected = 0;
+            if (m_large_frame_buf.capacity() > 1024 * 1024) {
+                std::string().swap(m_large_frame_buf);
+            }
+            m_parse_scratch.clear();
+            if (m_parse_scratch.capacity() > 1024 * 1024) {
+                std::string().swap(m_parse_scratch);
+            }
             deactivate_tls_without_free();
         }
     }
@@ -228,6 +243,8 @@ private:
         }
     };
 
+    struct OwnerCloseWaiterGuard;
+
     void ensure_socket_for_ip_type(galay::kernel::IPType ip_type, bool force_recreate);
     [[nodiscard]] galay::kernel::IOScheduler* resolve_owner_scheduler() noexcept;
     galay::kernel::Task<PostgresVoidResult> close_socket_handle();
@@ -235,7 +252,7 @@ private:
     galay::kernel::Task<PostgresVoidResult> close_off_owner(galay::kernel::IOScheduler* owner);
     static galay::kernel::Task<void> run_close_on_owner(
         AsyncPostgresClient* self,
-        std::shared_ptr<galay::kernel::AsyncWaiter<PostgresVoidResult>> waiter);
+        OwnerCloseWaiterGuard guard);
 
     friend class details::PostgresConnectAwaitable;
     friend class details::PostgresQueryAwaitable;
@@ -271,6 +288,7 @@ private:
     char m_transaction_status = 'I';
     bool m_socket_used = false;
     std::atomic<bool> m_is_closed{true};
+    std::atomic<bool> m_slow_connect_in_flight{false};
 };
 
 } // namespace galay::postgres
@@ -416,7 +434,25 @@ auto with_transaction(AsyncPostgresClient& client, Fn fn)
         co_return std::unexpected(std::move(began->error()));
     }
 
-    auto body_res = co_await fn(client);
+    using BodyTaskT = std::remove_cvref_t<std::invoke_result_t<Fn&, AsyncPostgresClient&>>;
+    std::optional<BodyTaskT> body_task;
+    bool callback_threw = false;
+    try {
+        body_task.emplace(fn(client));
+    } catch (...) {
+        callback_threw = true;
+    }
+    if (callback_threw) {
+        auto rb = co_await guard.rollback();
+        if (!rb || !rb->has_value()) {
+            client.set_closed(true);
+        }
+        co_return std::unexpected(
+            PostgresError(PostgresErrorType::kTransaction,
+                          "transaction callback threw an exception"));
+    }
+
+    auto body_res = co_await std::move(*body_task);
     if (!body_res) {
         auto rb = co_await guard.rollback();
         if (!rb || !rb->has_value()) {

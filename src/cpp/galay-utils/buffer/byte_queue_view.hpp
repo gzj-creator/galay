@@ -15,6 +15,7 @@
 #include <cstring>
 #include <span>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace galay::utils {
@@ -44,13 +45,21 @@ public:
     /**
      * @brief 移动构造队列，转移底层存储和读偏移
      */
-    ByteQueueView(ByteQueueView&&) noexcept = default;
+    ByteQueueView(ByteQueueView&& other) noexcept
+        : m_storage(std::move(other.m_storage))
+        , m_readOffset(std::exchange(other.m_readOffset, 0)) {}
 
     /**
      * @brief 移动赋值队列，转移底层存储和读偏移
      * @return 当前队列
      */
-    ByteQueueView& operator=(ByteQueueView&&) noexcept = default;
+    ByteQueueView& operator=(ByteQueueView&& other) noexcept {
+        if (this != &other) {
+            m_storage = std::move(other.m_storage);
+            m_readOffset = std::exchange(other.m_readOffset, 0);
+        }
+        return *this;
+    }
 
     /**
      * @brief 显式深拷贝当前可读队列状态

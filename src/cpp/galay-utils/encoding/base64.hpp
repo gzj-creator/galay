@@ -89,6 +89,9 @@ namespace galay::utils
                                          size_t len,
                                          bool url = false)
         {
+            if (bytes == nullptr || len == 0) {
+                return;
+            }
             const char* alphabet = base64_chars[url ? 1 : 0];
             size_t i = 0;
             while (i + 3 <= len) {

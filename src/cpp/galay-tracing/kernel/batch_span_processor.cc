@@ -207,15 +207,24 @@ BatchSpanProcessor::BatchSpanProcessor(std::unique_ptr<SpanExporter> exporter, B
 }
 
 BatchSpanProcessor::~BatchSpanProcessor() noexcept {
-    if (!shutdown(std::chrono::milliseconds(500))) {
-        TRACING_LOG_DEBUG("[batch_processor]", "destructor shutdown timed out");
+    try {
+        if (!shutdown(std::chrono::milliseconds(500))) {
+            TRACING_LOG_DEBUG("[batch_processor]", "destructor shutdown timed out");
+        }
+    } catch (...) {
     }
     if (m_worker.joinable()) {
-        m_worker.join();
+        try {
+            m_worker.join();
+        } catch (...) {
+        }
     }
     if (m_exporter && !m_control->exporterShutdown.exchange(true, std::memory_order_acq_rel)) {
         // Destructor is noexcept; still guarantee exporter resources are shut down once worker has joined.
-        (void)m_exporter->shutdown(std::chrono::milliseconds(500));
+        try {
+            (void)m_exporter->shutdown(std::chrono::milliseconds(500));
+        } catch (...) {
+        }
     }
 }
 
@@ -258,39 +267,47 @@ bool BatchSpanProcessor::force_flush(std::chrono::milliseconds timeout) {
         return false;
     }
 
-    m_control->activeFlushCallers.fetch_add(1, std::memory_order_acq_rel);
-    if (m_control->shutdownRequested.load(std::memory_order_acquire) ||
-        m_control->workerStopped.load(std::memory_order_acquire)) {
-        if (m_control->activeFlushCallers.fetch_sub(1, std::memory_order_acq_rel) == 1 &&
-            m_control->shutdownRequested.load(std::memory_order_acquire)) {
-            m_control->force_notify();
-        }
-        return m_queue->empty();
-    }
+    try {
+        std::shared_ptr<WorkerControl::FlushRequest> request;
+        {
+            m_control->activeFlushCallers.fetch_add(1, std::memory_order_acq_rel);
+            struct ActiveFlushCallerGuard {
+                WorkerControl* control;
+                ~ActiveFlushCallerGuard() noexcept {
+                    if (control->activeFlushCallers.fetch_sub(1, std::memory_order_acq_rel) == 1 &&
+                        control->shutdownRequested.load(std::memory_order_acquire)) {
+                        try {
+                            control->force_notify();
+                        } catch (...) {
+                        }
+                    }
+                }
+            } activeGuard{m_control.get()};
 
-    auto request = std::make_shared<WorkerControl::FlushRequest>(timeout);
-    if (!m_control->flushRequests.enqueue(request)) {
-        if (m_control->activeFlushCallers.fetch_sub(1, std::memory_order_acq_rel) == 1 &&
-            m_control->shutdownRequested.load(std::memory_order_acquire)) {
-            m_control->force_notify();
+            if (m_control->shutdownRequested.load(std::memory_order_acquire) ||
+                m_control->workerStopped.load(std::memory_order_acquire)) {
+                return m_queue->empty();
+            }
+
+            request = std::make_shared<WorkerControl::FlushRequest>(timeout);
+            if (!m_control->flushRequests.enqueue(request)) {
+                TRACING_LOG_WARN("[batch_processor]", "forceFlush request enqueue failed timeout_ms={}", timeout.count());
+                return false;
+            }
         }
-        TRACING_LOG_WARN("[batch_processor]", "forceFlush request enqueue failed timeout_ms={}", timeout.count());
+
+        m_control->force_notify();
+        const bool completed = request->deadline == WorkerControl::Clock::time_point::max()
+            ? (request->done.acquire(), true)
+            : request->done.try_acquire_until(request->deadline);
+        const bool ok = completed && request->ok.load(std::memory_order_acquire);
+        if (!ok) {
+            TRACING_LOG_WARN("[batch_processor]", "forceFlush finished with failure timeout_ms={}", timeout.count());
+        }
+        return ok;
+    } catch (...) {
         return false;
     }
-
-    if (m_control->activeFlushCallers.fetch_sub(1, std::memory_order_acq_rel) == 1 &&
-        m_control->shutdownRequested.load(std::memory_order_acquire)) {
-        m_control->force_notify();
-    }
-    m_control->force_notify();
-    const bool completed = request->deadline == WorkerControl::Clock::time_point::max()
-        ? (request->done.acquire(), true)
-        : request->done.try_acquire_until(request->deadline);
-    const bool ok = completed && request->ok.load(std::memory_order_acquire);
-    if (!ok) {
-        TRACING_LOG_WARN("[batch_processor]", "forceFlush finished with failure timeout_ms={}", timeout.count());
-    }
-    return ok;
 }
 
 bool BatchSpanProcessor::shutdown(std::chrono::milliseconds timeout) {
@@ -319,7 +336,11 @@ bool BatchSpanProcessor::shutdown(std::chrono::milliseconds timeout) {
     if (workerStopped &&
         !m_control->joinClaimed.exchange(true, std::memory_order_acq_rel) &&
         m_worker.joinable()) {
-        m_worker.join();
+        try {
+            m_worker.join();
+        } catch (...) {
+            ok = false;
+        }
     }
 
     ok = m_control->shutdownDrainOk.load(std::memory_order_acquire) && ok;
@@ -331,7 +352,14 @@ bool BatchSpanProcessor::shutdown(std::chrono::milliseconds timeout) {
             : (now >= deadline
                    ? std::chrono::milliseconds::zero()
                    : std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now));
-        ok = m_exporter->shutdown(remaining) && ok;
+        bool exporterOk = false;
+        try {
+            exporterOk = m_exporter->shutdown(remaining);
+        } catch (...) {
+            TRACING_LOG_WARN("[batch_processor]", "exporter shutdown threw an exception");
+            exporterOk = false;
+        }
+        ok = exporterOk && ok;
     }
 
     if (!ok) {
@@ -347,119 +375,155 @@ std::size_t BatchSpanProcessor::dropped_span_count() const noexcept {
 }
 
 void BatchSpanProcessor::worker_loop() {
-    std::vector<Span> batch(m_config.max_batch_size);
-
-    auto clear_batch_slots = [&batch](std::size_t count) noexcept {
-        for (std::size_t i = 0; i < count; ++i) {
-            batch[i] = Span{};
-        }
-    };
-
-    auto drain_ready_batches = [this, &batch, &clear_batch_slots](bool drainPartial) {
-        bool ok = true;
-        while (!m_control->shutdownRequested.load(std::memory_order_acquire) &&
-               (m_queue->queued_count() >= m_config.max_batch_size ||
-                (drainPartial && !m_queue->empty()))) {
-            const auto count = drain_queue(batch, m_config.max_batch_size);
-            if (count == 0) {
-                break;
+    struct WorkerStopGuard {
+        WorkerControl* control;
+        ~WorkerStopGuard() noexcept {
+            try {
+                std::lock_guard lock(control->stoppedMutex);
+                control->workerStopped.store(true, std::memory_order_release);
+            } catch (...) {
+                control->workerStopped.store(true, std::memory_order_release);
             }
-            ok = export_batch(std::span<const Span>(batch.data(), count)) && ok;
-            clear_batch_slots(count);
+            control->stoppedCv.notify_all();
         }
-        return ok;
-    };
+    } stopGuard{m_control.get()};
 
-    auto remaining_timeout = [](std::chrono::steady_clock::time_point deadline) {
-        if (deadline == WorkerControl::Clock::time_point::max()) {
-            return std::chrono::milliseconds::max();
-        }
-        const auto now = std::chrono::steady_clock::now();
-        if (now >= deadline) {
-            return std::chrono::milliseconds::zero();
-        }
-        return std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
-    };
+    try {
+        std::vector<Span> batch(m_config.max_batch_size);
 
-    auto drain_until_idle = [this, &batch, &clear_batch_slots](std::chrono::steady_clock::time_point deadline) {
-        bool ok = true;
-        while (std::chrono::steady_clock::now() < std::min(deadline, m_control->shutdown_deadline())) {
-            const auto count = drain_queue(batch, m_config.max_batch_size);
-            if (count != 0) {
+        auto clear_batch_slots = [&batch](std::size_t count) noexcept {
+            for (std::size_t i = 0; i < count; ++i) {
+                batch[i] = Span{};
+            }
+        };
+
+        auto drain_ready_batches = [this, &batch, &clear_batch_slots](bool drainPartial) {
+            bool ok = true;
+            while (!m_control->shutdownRequested.load(std::memory_order_acquire) &&
+                   (m_queue->queued_count() >= m_config.max_batch_size ||
+                    (drainPartial && !m_queue->empty()))) {
+                const auto count = drain_queue(batch, m_config.max_batch_size);
+                if (count == 0) {
+                    break;
+                }
                 ok = export_batch(std::span<const Span>(batch.data(), count)) && ok;
                 clear_batch_slots(count);
-            } else if (m_queue->empty()) {
-                return ok;
-            } else if (m_control->wait_for(std::chrono::milliseconds(1))) {
+            }
+            return ok;
+        };
+
+        auto remaining_timeout = [](std::chrono::steady_clock::time_point deadline) {
+            if (deadline == WorkerControl::Clock::time_point::max()) {
+                return std::chrono::milliseconds::max();
+            }
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) {
+                return std::chrono::milliseconds::zero();
+            }
+            return std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
+        };
+
+        auto drain_until_idle = [this, &batch, &clear_batch_slots](std::chrono::steady_clock::time_point deadline) {
+            bool ok = true;
+            while (std::chrono::steady_clock::now() < std::min(deadline, m_control->shutdown_deadline())) {
+                const auto count = drain_queue(batch, m_config.max_batch_size);
+                if (count != 0) {
+                    ok = export_batch(std::span<const Span>(batch.data(), count)) && ok;
+                    clear_batch_slots(count);
+                } else if (m_queue->empty()) {
+                    return ok;
+                } else if (m_control->wait_for(std::chrono::milliseconds(1))) {
+                    continue;
+                }
+            }
+            return false;
+        };
+
+        bool shutdownDrainOk = true;
+        auto complete_flush_request = [this, &drain_until_idle, &remaining_timeout](
+                                        const std::shared_ptr<WorkerControl::FlushRequest>& request) {
+            bool ok = drain_until_idle(request->deadline);
+            const auto deadline = std::min(request->deadline, m_control->shutdown_deadline());
+            if (std::chrono::steady_clock::now() >= deadline) {
+                ok = false;
+            } else if (m_exporter) {
+                bool flushOk = false;
+                try {
+                    flushOk = m_exporter->force_flush(remaining_timeout(deadline));
+                } catch (...) {
+                    TRACING_LOG_WARN("[batch_processor]", "exporter force_flush threw an exception");
+                    flushOk = false;
+                }
+                ok = flushOk && ok;
+            }
+            request->ok.store(ok, std::memory_order_release);
+            request->done.release();
+            return ok;
+        };
+
+        auto complete_flush_requests = [this, &complete_flush_request, &shutdownDrainOk] {
+            bool completedAny = false;
+            std::shared_ptr<WorkerControl::FlushRequest> request;
+            while (m_control->flushRequests.try_dequeue(request)) {
+                const bool reqOk = complete_flush_request(request);
+                if (!reqOk && m_control->shutdownRequested.load(std::memory_order_acquire)) {
+                    shutdownDrainOk = false;
+                }
+                completedAny = true;
+            }
+            return completedAny;
+        };
+
+        while (true) {
+            const bool intervalElapsed = !m_control->wait_for(m_config.flush_interval);
+            const bool flushed = complete_flush_requests();
+            const bool shutdownRequested = m_control->shutdownRequested.load(std::memory_order_acquire);
+
+            if (shutdownRequested) {
+                shutdownDrainOk = drain_until_idle(m_control->shutdown_deadline()) && shutdownDrainOk;
+                complete_flush_requests();
+                const auto shutdownDeadline = m_control->shutdown_deadline();
+                const bool deadlineExpired = std::chrono::steady_clock::now() >= shutdownDeadline;
+                if (m_control->activeFlushCallers.load(std::memory_order_acquire) == 0 &&
+                    (m_queue->empty() || deadlineExpired) &&
+                    !complete_flush_requests()) {
+                    if (m_exporter && !deadlineExpired) {
+                        bool flushOk = false;
+                        try {
+                            flushOk = m_exporter->force_flush(remaining_timeout(shutdownDeadline));
+                        } catch (...) {
+                            TRACING_LOG_WARN("[batch_processor]", "exporter force_flush during shutdown threw an exception");
+                            flushOk = false;
+                        }
+                        shutdownDrainOk = flushOk && shutdownDrainOk;
+                    }
+                    m_control->shutdownDrainOk.store(shutdownDrainOk && m_queue->empty(), std::memory_order_release);
+                    break;
+                }
                 continue;
             }
-        }
-        return false;
-    };
+            if (flushed) {
+                continue;
+            }
 
-    auto complete_flush_request = [this, &drain_until_idle, &remaining_timeout](
-                                    const std::shared_ptr<WorkerControl::FlushRequest>& request) {
-        bool ok = drain_until_idle(request->deadline);
-        const auto deadline = std::min(request->deadline, m_control->shutdown_deadline());
-        if (std::chrono::steady_clock::now() >= deadline) {
-            ok = false;
-        } else if (m_exporter) {
-            ok = m_exporter->force_flush(remaining_timeout(deadline)) && ok;
-        }
-        request->ok.store(ok, std::memory_order_release);
-        request->done.release();
-    };
+            const bool drainPartial = intervalElapsed || m_config.schedule_mode == BatchSpanScheduleMode::kOnEnd;
+            if (!drainPartial && m_queue->queued_count() < m_config.max_batch_size) {
+                continue;
+            }
 
-    auto complete_flush_requests = [this, &complete_flush_request] {
-        bool completedAny = false;
+            if (!drain_ready_batches(drainPartial)) {
+                TRACING_LOG_DEBUG("[batch_processor]", "batch export reported failure during worker drain");
+            }
+        }
+    } catch (...) {
+        m_control->shutdownDrainOk.store(false, std::memory_order_release);
+        TRACING_LOG_WARN("[batch_processor]", "worker loop terminated due to unexpected exception");
         std::shared_ptr<WorkerControl::FlushRequest> request;
         while (m_control->flushRequests.try_dequeue(request)) {
-            complete_flush_request(request);
-            completedAny = true;
-        }
-        return completedAny;
-    };
-
-    while (true) {
-        const bool intervalElapsed = !m_control->wait_for(m_config.flush_interval);
-        const bool flushed = complete_flush_requests();
-        const bool shutdownRequested = m_control->shutdownRequested.load(std::memory_order_acquire);
-
-        if (shutdownRequested) {
-            bool shutdownOk = drain_until_idle(m_control->shutdown_deadline());
-            complete_flush_requests();
-            const auto shutdownDeadline = m_control->shutdown_deadline();
-            const bool deadlineExpired = std::chrono::steady_clock::now() >= shutdownDeadline;
-            if (m_control->activeFlushCallers.load(std::memory_order_acquire) == 0 &&
-                (m_queue->empty() || deadlineExpired) &&
-                !complete_flush_requests()) {
-                if (m_exporter && !deadlineExpired) {
-                    shutdownOk = m_exporter->force_flush(remaining_timeout(shutdownDeadline)) && shutdownOk;
-                }
-                m_control->shutdownDrainOk.store(shutdownOk && m_queue->empty(), std::memory_order_release);
-                break;
-            }
-            continue;
-        }
-        if (flushed) {
-            continue;
-        }
-
-        const bool drainPartial = intervalElapsed || m_config.schedule_mode == BatchSpanScheduleMode::kOnEnd;
-        if (!drainPartial && m_queue->queued_count() < m_config.max_batch_size) {
-            continue;
-        }
-
-        if (!drain_ready_batches(drainPartial)) {
-            TRACING_LOG_DEBUG("[batch_processor]", "batch export reported failure during worker drain");
+            request->ok.store(false, std::memory_order_release);
+            request->done.release();
         }
     }
-
-    {
-        std::lock_guard lock(m_control->stoppedMutex);
-        m_control->workerStopped.store(true, std::memory_order_release);
-    }
-    m_control->stoppedCv.notify_all();
 }
 
 std::size_t BatchSpanProcessor::drain_queue(std::vector<Span>& batch, std::size_t maxCount) {
@@ -471,7 +535,13 @@ bool BatchSpanProcessor::export_batch(std::span<const Span> spans) {
         return true;
     }
 
-    const bool success = m_exporter->export_spans(spans) == ExportResult::kSuccess;
+    bool success = false;
+    try {
+        success = m_exporter->export_spans(spans) == ExportResult::kSuccess;
+    } catch (...) {
+        TRACING_LOG_WARN("[batch_processor]", "export batch threw an exception span_count={}", spans.size());
+        return false;
+    }
     if (!success) {
         TRACING_LOG_WARN("[batch_processor]", "export batch failed span_count={}", spans.size());
     } else if (TRACING_LOG_ENABLED(::galay::kernel::LogLevel::kDebug)) {

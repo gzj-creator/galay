@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <iostream>
 #include <memory>
 #include <netinet/in.h>
@@ -109,6 +110,8 @@ int observe_sync_connect_socket_tcp_no_delay(bool tcp_no_delay)
     MysqlClient client;
     auto connect_result = client.connect_socket("127.0.0.1", listener.port(), 5000, tcp_no_delay);
     require(connect_result.has_value(), "MysqlClient connectSocket should connect to loopback listener");
+    const int fd_flags = ::fcntl(client.m_socket_fd, F_GETFD, 0);
+    require(fd_flags >= 0 && (fd_flags & FD_CLOEXEC) != 0, "MysqlClient socket must have FD_CLOEXEC");
     const int observed = read_tcp_no_delay(client.m_socket_fd);
     client.close();
     return observed;
@@ -121,6 +124,10 @@ int observe_async_connect_setup_tcp_no_delay(bool tcp_no_delay)
     config.tcp_no_delay = tcp_no_delay;
     MysqlConnectAwaitable::SharedState state(client, config);
     require(!state.result.has_value(), "MysqlConnectAwaitable setup should remain ready to connect");
+    require(!state.socket_prepared, "MysqlConnectAwaitable SharedState ctor must not mutate socket before co_await");
+    galay::kernel::IOController* ctrl = nullptr;
+    require(state.prepare_for_connect_on_owner(ctrl) && ctrl != nullptr,
+            "MysqlConnectAwaitable prepare_for_connect_on_owner should configure socket");
     return read_tcp_no_delay(client.socket().handle().fd);
 }
 

@@ -71,8 +71,8 @@ public:
     PostgresEncodedBatch(std::string encoded_data,
                          size_t ready_count,
                          bool invalidates_cache = false) noexcept;
-    PostgresEncodedBatch(PostgresEncodedBatch&&) noexcept = default;
-    PostgresEncodedBatch& operator=(PostgresEncodedBatch&&) noexcept = default;
+    PostgresEncodedBatch(PostgresEncodedBatch&& other) noexcept;
+    PostgresEncodedBatch& operator=(PostgresEncodedBatch&& other) noexcept;
 
     [[nodiscard]] PostgresEncodedBatch clone() const;
 

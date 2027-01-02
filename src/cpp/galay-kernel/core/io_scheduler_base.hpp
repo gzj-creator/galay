@@ -17,6 +17,7 @@
 #include "timer_scheduler.h"
 #include "../common/timer_manager.hpp"
 #include <future>
+#include <mutex>
 #include <type_traits>
 #include <utility>
 
@@ -187,6 +188,7 @@ protected:
 
     std::expected<void, IOError> start_impl()
     {
+        std::lock_guard<std::mutex> lock(m_lifecycle_mutex);
         // 仅第一次启动前允许直接预装时间轮。与预装互斥，停止排空时保持关闭。
         auto state = TimerAdmission::kInitial;
         if (!m_timer_admission.compare_exchange_strong(state, TimerAdmission::kStarted,
@@ -239,6 +241,7 @@ protected:
 
     void stop_impl()
     {
+        std::lock_guard<std::mutex> lock(m_lifecycle_mutex);
         m_worker.close_resume_admission();
         if (!m_running.exchange(false, std::memory_order_acq_rel)) { return; }
         m_wake_coordinator.force_wake([this]() { notify(); });
@@ -342,6 +345,7 @@ protected:
     std::atomic<TimerAdmission> m_timer_admission{TimerAdmission::kInitial};
 
 private:
+    std::mutex m_lifecycle_mutex;
     enum class SchedulePolicy {
         kNormal,
         kResume,
@@ -353,11 +357,9 @@ private:
     {
         if (detail::current_scheduler() == this) {
             if (policy == SchedulePolicy::kDeferred) {
-                m_worker.schedule_local_deferred(std::forward<Work>(work));
-            } else {
-                m_worker.schedule_local(std::forward<Work>(work));
+                return m_worker.schedule_local_deferred(std::forward<Work>(work));
             }
-            return true;
+            return m_worker.schedule_local(std::forward<Work>(work));
         }
         if constexpr (std::is_same_v<std::remove_cvref_t<Work>, TaskRef>) {
             if (policy == SchedulePolicy::kResume) {

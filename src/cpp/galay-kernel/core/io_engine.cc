@@ -862,21 +862,37 @@ void IoEngine::stop_accepts() {
         auto* controller = static_cast<IOController*>(ud);
         if (controller && (static_cast<uint32_t>(controller->m_type) & ACCEPT)) {
             if (auto* aw = controller->get_awaitable<AcceptAwaitable>(); aw != nullptr) {
-                pending_accepts.push_back(aw);
+                try {
+                    pending_accepts.push_back(aw);
+                } catch (...) {
+                    detail::store_backend_error(m_last_error_code, kOutOfMemory, ENOMEM);
+                }
             }
         }
     });
 
 #ifdef USE_EPOLL
     std::vector<ResumeCapability> resumes;
-    resumes.reserve(pending_accepts.size());
+    try {
+        resumes.reserve(pending_accepts.size());
+    } catch (...) {
+        detail::store_backend_error(m_last_error_code, kOutOfMemory, ENOMEM);
+    }
     for (auto* pending : pending_accepts) {
         if (!pending->select_error(CompletionReason::kRuntimeStopped, IOError(kClosed, 0))) {
             detail::store_backend_error(m_last_error_code, kNotReady, EINVAL);
             continue;
         }
-        if (auto resume = detach_accept(*pending)) resumes.push_back(std::move(*resume));
-        else detail::store_backend_error(m_last_error_code, kNotReady, EINVAL);
+        if (auto resume = detach_accept(*pending)) {
+            try {
+                resumes.push_back(std::move(*resume));
+            } catch (...) {
+                detail::store_backend_error(m_last_error_code, kOutOfMemory, ENOMEM);
+                std::move(*resume).resume();
+            }
+        } else {
+            detail::store_backend_error(m_last_error_code, kNotReady, EINVAL);
+        }
     }
     for (auto& r : resumes) std::move(r).resume();
 #else
@@ -886,7 +902,13 @@ void IoEngine::stop_accepts() {
         pending->cancel_bound_timeout_timer();
         if (pending->m_controller != nullptr) pending->m_controller->remove_awaitable(ACCEPT);
         pending->m_controller = nullptr;
-        wakers.push_back(std::move(pending->m_waker));
+        Waker w = std::move(pending->m_waker);
+        try {
+            wakers.push_back(std::move(w));
+        } catch (...) {
+            detail::store_backend_error(m_last_error_code, kOutOfMemory, ENOMEM);
+            w.wake_up();
+        }
     }
     for (auto& w : wakers) w.wake_up();
 #endif
@@ -895,7 +917,13 @@ void IoEngine::stop_accepts() {
 void IoEngine::stop_non_accepts() {
     std::vector<IOController*> controllers;
     m_poller.for_each_active_user_data([&](void* ud) noexcept {
-        if (ud != nullptr) controllers.push_back(static_cast<IOController*>(ud));
+        if (ud != nullptr) {
+            try {
+                controllers.push_back(static_cast<IOController*>(ud));
+            } catch (...) {
+                detail::store_backend_error(m_last_error_code, kOutOfMemory, ENOMEM);
+            }
+        }
     });
 
     std::vector<Waker> wakers;
@@ -904,7 +932,13 @@ void IoEngine::stop_non_accepts() {
         if ((controller->m_type & AIO) != 0) {
             auto* batch = static_cast<async::AioBatchState*>(controller->m_awaitable[IOController::READ]);
             batch->m_result = std::unexpected(IOError(kClosed, 0));
-            wakers.push_back(detach_aio(controller));
+            Waker w = detach_aio(controller);
+            try {
+                wakers.push_back(std::move(w));
+            } catch (...) {
+                detail::store_backend_error(m_last_error_code, kOutOfMemory, ENOMEM);
+                w.wake_up();
+            }
             continue;
         }
 #endif
@@ -1650,9 +1684,7 @@ int IoEngine::remove(IOController* controller, IOController::Index slot) {
     return 0;
 }
 
-int IoEngine::close_controller_detached(IOController* controller,
-                                        std::vector<ResumeCapability>& accept_resumes,
-                                        std::vector<Waker>& non_accept_wakers) {
+int IoEngine::add_close(IOController* controller) {
     if (controller == nullptr || controller->m_handle == GHandle::invalid()) return 0;
     const int fd = controller->m_handle.fd;
 
@@ -1662,16 +1694,18 @@ int IoEngine::close_controller_detached(IOController* controller,
         return poller_err_to_neg_errno(err);
     }
 
+    std::optional<ResumeCapability> accept_resume;
     if ((static_cast<uint32_t>(controller->m_type) & ACCEPT) != 0) {
         if (auto* aw = controller->get_awaitable<AcceptAwaitable>();
             aw && aw->select_error(m_accept_stopping
                 ? CompletionReason::kRuntimeStopped : CompletionReason::kResourceClosed,
                 IOError(kClosed, 0))) {
-            if (auto resume = detach_accept(*aw)) accept_resumes.push_back(std::move(*resume));
+            if (auto resume = detach_accept(*aw)) accept_resume = std::move(*resume);
             else detail::store_backend_error(m_last_error_code, kNotReady, EINVAL);
         }
     }
 
+    std::vector<Waker> non_accept_wakers;
     detail::fail_parked_controller_awaitables(controller, non_accept_wakers);
 
     controller->m_type = IOEventType::INVALID;
@@ -1683,16 +1717,10 @@ int IoEngine::close_controller_detached(IOController* controller,
     detail::clear_sequence_interest_mask(controller);
     controller->invalidate_sqe_requests();
     controller->m_handle = GHandle::invalid();
-    return 0;
-}
 
-int IoEngine::add_close(IOController* controller) {
-    std::vector<ResumeCapability> accept_resumes;
-    std::vector<Waker> non_accept_wakers;
-    const int rc = close_controller_detached(controller, accept_resumes, non_accept_wakers);
-    for (auto& r : accept_resumes) std::move(r).resume();
+    if (accept_resume) std::move(*accept_resume).resume();
     for (auto& w : non_accept_wakers) w.wake_up();
-    return rc;
+    return 0;
 }
 
 void IoEngine::stop_accepts() {
@@ -1701,17 +1729,33 @@ void IoEngine::stop_accepts() {
     m_poller.for_each_active_user_data([&](void* ud) noexcept {
         auto* c = static_cast<IOController*>(ud);
         if (c && ((static_cast<uint32_t>(c->m_type) & ACCEPT) || c->m_accept_multishot_armed)) {
-            listeners.push_back(c);
+            try {
+                listeners.push_back(c);
+            } catch (...) {
+                detail::store_backend_error(m_last_error_code, kOutOfMemory, ENOMEM);
+            }
         }
     });
     std::vector<ResumeCapability> resumes;
-    resumes.reserve(listeners.size());
+    try {
+        resumes.reserve(listeners.size());
+    } catch (...) {
+        detail::store_backend_error(m_last_error_code, kOutOfMemory, ENOMEM);
+    }
     for (auto* c : listeners) {
         if ((static_cast<uint32_t>(c->m_type) & ACCEPT) != 0) {
             if (auto* aw = c->get_awaitable<AcceptAwaitable>();
                 aw && aw->select_error(CompletionReason::kRuntimeStopped, IOError(kClosed, 0))) {
-                if (auto resume = detach_accept(*aw)) resumes.push_back(std::move(*resume));
-                else detail::store_backend_error(m_last_error_code, kNotReady, EINVAL);
+                if (auto resume = detach_accept(*aw)) {
+                    try {
+                        resumes.push_back(std::move(*resume));
+                    } catch (...) {
+                        detail::store_backend_error(m_last_error_code, kOutOfMemory, ENOMEM);
+                        std::move(*resume).resume();
+                    }
+                } else {
+                    detail::store_backend_error(m_last_error_code, kNotReady, EINVAL);
+                }
             }
         }
         if (c->m_accept_multishot_token.valid()) {
@@ -1728,7 +1772,13 @@ void IoEngine::stop_accepts() {
 void IoEngine::stop_non_accepts() {
     std::vector<IOController*> controllers;
     m_poller.for_each_active_user_data([&](void* ud) noexcept {
-        if (ud != nullptr) controllers.push_back(static_cast<IOController*>(ud));
+        if (ud != nullptr) {
+            try {
+                controllers.push_back(static_cast<IOController*>(ud));
+            } catch (...) {
+                detail::store_backend_error(m_last_error_code, kOutOfMemory, ENOMEM);
+            }
+        }
     });
     std::vector<Waker> wakers;
     for (auto* c : controllers) {

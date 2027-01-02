@@ -18,6 +18,7 @@
 #include <charconv>
 #include <cctype>
 #include <cmath>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -421,6 +422,12 @@ struct ParsedOtlpEndpoint {
 };
 
 [[nodiscard]] std::optional<ParsedOtlpEndpoint> parse_otlp_endpoint(std::string_view url) {
+    for (const unsigned char ch : url) {
+        if (ch <= 0x20U || ch == 0x7fU) {
+            return std::nullopt;
+        }
+    }
+
     const auto scheme_end = url.find("://");
     if (scheme_end == std::string_view::npos || scheme_end == 0) {
         return std::nullopt;
@@ -433,13 +440,26 @@ struct ParsedOtlpEndpoint {
     }
 
     const std::size_t authority_begin = scheme_end + 3;
-    const std::size_t path_begin = url.find('/', authority_begin);
-    const std::string_view authority = path_begin == std::string_view::npos
+    const std::size_t suffix_begin = url.find_first_of("/?#", authority_begin);
+    const std::string_view authority = suffix_begin == std::string_view::npos
         ? url.substr(authority_begin)
-        : url.substr(authority_begin, path_begin - authority_begin);
+        : url.substr(authority_begin, suffix_begin - authority_begin);
     if (authority.empty()) {
         return std::nullopt;
     }
+
+    auto parse_port = [](std::string_view port_text) noexcept -> std::optional<std::uint16_t> {
+        if (port_text.empty()) {
+            return std::nullopt;
+        }
+        int port_val = 0;
+        auto [ptr, ec] = std::from_chars(port_text.data(), port_text.data() + port_text.size(), port_val);
+        if (ec != std::errc{} || ptr != port_text.data() + port_text.size() ||
+            port_val <= 0 || port_val > 65535) {
+            return std::nullopt;
+        }
+        return static_cast<std::uint16_t>(port_val);
+    };
 
     ParsedOtlpEndpoint out;
     out.is_secure = is_https;
@@ -457,35 +477,26 @@ struct ParsedOtlpEndpoint {
             if (authority[close_bracket + 1] != ':') {
                 return std::nullopt;
             }
-            const std::string_view port_text = authority.substr(close_bracket + 2);
-            if (port_text.empty()) {
+            const auto port = parse_port(authority.substr(close_bracket + 2));
+            if (!port.has_value()) {
                 return std::nullopt;
             }
-            int port_val = 0;
-            auto [ptr, ec] = std::from_chars(port_text.data(), port_text.data() + port_text.size(), port_val);
-            if (ec != std::errc{} || ptr != port_text.data() + port_text.size() ||
-                port_val <= 0 || port_val > 65535) {
-                return std::nullopt;
-            }
-            out.port = static_cast<std::uint16_t>(port_val);
+            out.port = *port;
         }
     } else {
-        const auto colon = authority.rfind(':');
-        if (colon != std::string_view::npos && authority.find(':') == colon) {
-            const std::string_view host_part = authority.substr(0, colon);
-            const std::string_view port_text = authority.substr(colon + 1);
-            if (host_part.empty() || port_text.empty()) {
+        const auto first_colon = authority.find(':');
+        if (first_colon != std::string_view::npos) {
+            if (authority.rfind(':') != first_colon) {
                 return std::nullopt;
             }
-            int port_val = 0;
-            auto [ptr, ec] = std::from_chars(port_text.data(), port_text.data() + port_text.size(), port_val);
-            if (ec != std::errc{} || ptr != port_text.data() + port_text.size() ||
-                port_val <= 0 || port_val > 65535) {
+            const std::string_view host_part = authority.substr(0, first_colon);
+            const auto port = parse_port(authority.substr(first_colon + 1));
+            if (host_part.empty() || !port.has_value()) {
                 return std::nullopt;
             }
             out.host.assign(host_part);
             host_for_header = host_part;
-            out.port = static_cast<std::uint16_t>(port_val);
+            out.port = *port;
         } else {
             out.host.assign(authority);
             host_for_header = authority;
@@ -496,9 +507,23 @@ struct ParsedOtlpEndpoint {
         return std::nullopt;
     }
 
-    out.path = path_begin == std::string_view::npos
-        ? std::string("/")
-        : std::string(url.substr(path_begin));
+    if (suffix_begin == std::string_view::npos) {
+        out.path = "/";
+    } else {
+        std::string_view suffix = url.substr(suffix_begin);
+        if (const auto frag = suffix.find('#'); frag != std::string_view::npos) {
+            suffix = suffix.substr(0, frag);
+        }
+        if (suffix.empty()) {
+            out.path = "/";
+        } else if (suffix.front() == '?') {
+            out.path.reserve(suffix.size() + 1);
+            out.path.push_back('/');
+            out.path.append(suffix);
+        } else {
+            out.path.assign(suffix);
+        }
+    }
 
     const bool default_port = (!out.is_secure && out.port == 80) || (out.is_secure && out.port == 443);
     out.host_header = default_port
@@ -516,7 +541,7 @@ public:
         m_config.io_scheduler_count = std::max<std::size_t>(m_config.io_scheduler_count, 1);
     }
 
-    ~GalayHttpTransportState() {
+    ~GalayHttpTransportState() noexcept {
         force_shutdown();
     }
 
@@ -542,54 +567,74 @@ public:
     }
 
     OtlpHttpResponse send(OtlpHttpRequest request) {
-        if (m_config.reject_on_runtime_thread && galay::kernel::RuntimeHandle::try_current().has_value()) {
-            return OtlpHttpResponse{
-                .status_code = 0,
-                .error = "synchronous OTLP export is not allowed on a galay scheduler thread",
-            };
-        }
-        if (m_stopped.load(std::memory_order_acquire)) {
-            return OtlpHttpResponse{.status_code = 0, .error = "OTLP HTTP transport is shut down"};
-        }
+        try {
+            if (m_config.reject_on_runtime_thread && galay::kernel::RuntimeHandle::try_current().has_value()) {
+                return OtlpHttpResponse{
+                    .status_code = 0,
+                    .error = "synchronous OTLP export is not allowed on a galay scheduler thread",
+                };
+            }
+            if (m_stopped.load(std::memory_order_acquire)) {
+                return OtlpHttpResponse{.status_code = 0, .error = "OTLP HTTP transport is shut down"};
+            }
 
-        const auto deadline = compute_request_deadline(request.timeout);
-        std::unique_lock<std::timed_mutex> lock(m_mutex, std::defer_lock);
-        if (request.timeout <= std::chrono::milliseconds::zero()) {
-            if (!lock.try_lock()) {
+            const auto deadline = compute_request_deadline(request.timeout);
+            std::unique_lock<std::timed_mutex> lock(m_mutex, std::defer_lock);
+            if (request.timeout <= std::chrono::milliseconds::zero()) {
+                if (!lock.try_lock()) {
+                    return OtlpHttpResponse{.status_code = 0, .error = timeout_error_message()};
+                }
+            } else if (!lock.try_lock_for(request.timeout)) {
                 return OtlpHttpResponse{.status_code = 0, .error = timeout_error_message()};
             }
-        } else if (!lock.try_lock_for(request.timeout)) {
-            return OtlpHttpResponse{.status_code = 0, .error = timeout_error_message()};
-        }
 
-        if (m_stopped.load(std::memory_order_acquire)) {
-            return OtlpHttpResponse{.status_code = 0, .error = "OTLP HTTP transport is shut down"};
-        }
-        const auto remaining = remaining_timeout_budget(deadline);
-        if (!remaining.has_value()) {
-            return OtlpHttpResponse{.status_code = 0, .error = timeout_error_message()};
-        }
-        request.timeout = *remaining;
+            if (m_stopped.load(std::memory_order_acquire)) {
+                return OtlpHttpResponse{.status_code = 0, .error = "OTLP HTTP transport is shut down"};
+            }
+            const auto remaining = remaining_timeout_budget(deadline);
+            if (!remaining.has_value()) {
+                return OtlpHttpResponse{.status_code = 0, .error = timeout_error_message()};
+            }
+            request.timeout = *remaining;
 
-        if (!ensure_runtime()) {
-            return OtlpHttpResponse{.status_code = 0, .error = "failed to start OTLP HTTP transport runtime"};
+            if (!ensure_runtime()) {
+                return OtlpHttpResponse{.status_code = 0, .error = "failed to start OTLP HTTP transport runtime"};
+            }
+            auto join = spawn_pinned_io(send_on_runtime(std::move(request)));
+            if (!join) {
+                return OtlpHttpResponse{.status_code = 0, .error = "failed to spawn OTLP HTTP transport task"};
+            }
+            auto result = join->join();
+            if (!result) {
+                return OtlpHttpResponse{.status_code = 0, .error = "failed to join OTLP HTTP transport task"};
+            }
+            return std::move(result.value());
+        } catch (const std::exception& ex) {
+            try {
+                return OtlpHttpResponse{.status_code = 0, .error = ex.what()};
+            } catch (...) {
+                return OtlpHttpResponse{.status_code = 0};
+            }
+        } catch (...) {
+            try {
+                return OtlpHttpResponse{
+                    .status_code = 0,
+                    .error = "unexpected OTLP HTTP transport exception",
+                };
+            } catch (...) {
+                return OtlpHttpResponse{.status_code = 0};
+            }
         }
-        auto join = spawn_pinned_io(send_on_runtime(std::move(request)));
-        if (!join) {
-            return OtlpHttpResponse{.status_code = 0, .error = "failed to spawn OTLP HTTP transport task"};
-        }
-        auto result = join->join();
-        if (!result) {
-            return OtlpHttpResponse{.status_code = 0, .error = "failed to join OTLP HTTP transport task"};
-        }
-        return std::move(result.value());
     }
 
 private:
-    void force_shutdown() {
-        m_stopped.store(true, std::memory_order_release);
-        std::lock_guard<std::timed_mutex> lock(m_mutex);
-        teardown_locked();
+    void force_shutdown() noexcept {
+        try {
+            m_stopped.store(true, std::memory_order_release);
+            std::lock_guard<std::timed_mutex> lock(m_mutex);
+            teardown_locked();
+        } catch (...) {
+        }
     }
 
     void teardown_locked() {
@@ -1115,14 +1160,21 @@ ExportResult OtlpHttpExporter::export_spans(std::span<const Span> spans) {
                       spans.size(),
                       m_config.endpoint);
 
-    OtlpHttpResponse response = m_transport(OtlpHttpRequest{
-        .method = "POST",
-        .endpoint = m_config.endpoint,
-        .timeout = m_config.timeout,
-        .headers = m_headers,
-        .body = build_otlp_json_body(
-            spans, m_json_prefix, m_runtime_state->body_capacity_hint),
-    });
+    OtlpHttpResponse response;
+    try {
+        response = m_transport(OtlpHttpRequest{
+            .method = "POST",
+            .endpoint = m_config.endpoint,
+            .timeout = m_config.timeout,
+            .headers = m_headers,
+            .body = build_otlp_json_body(
+                spans, m_json_prefix, m_runtime_state->body_capacity_hint),
+        });
+    } catch (...) {
+        TRACING_LOG_WARN("[otlp_http_exporter]", "export threw an exception endpoint={}",
+                         m_config.endpoint);
+        return ExportResult::kFailure;
+    }
 
     if (response.status_code >= 200 && response.status_code < 300) {
         TRACING_LOG_DEBUG("[otlp_http_exporter]", "export succeeded status={} body_size={}",
@@ -1147,8 +1199,17 @@ bool OtlpHttpExporter::shutdown(std::chrono::milliseconds timeout) {
         return true;
     }
     m_runtime_state->shutting_down.store(true, std::memory_order_release);
-    if (m_shutdown_hook && !m_shutdown_hook(timeout)) {
-        return false;
+    if (m_shutdown_hook) {
+        bool hook_ok = false;
+        try {
+            hook_ok = m_shutdown_hook(timeout);
+        } catch (...) {
+            TRACING_LOG_WARN("[otlp_http_exporter]", "shutdown hook threw an exception");
+            return false;
+        }
+        if (!hook_ok) {
+            return false;
+        }
     }
     m_runtime_state->shutdown_completed.store(true, std::memory_order_release);
     return true;

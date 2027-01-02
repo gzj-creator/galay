@@ -9,6 +9,8 @@
 #include <cerrno>
 #include <chrono>
 #include <vector>
+#include <rte_dev.h>
+#include <rte_ethdev.h>
 
 namespace net = galay::net;
 namespace arp = galay::arp;
@@ -231,7 +233,61 @@ int main() {
     dpdk::PollLoop client_loop{client_router, bundle->local_ctx};
     dpdk::PollLoop server_loop{server_router, bundle->peer_ctx};
 
+    // DPDK-R1-07: SourcePortPool::acquire & TcpEndpoint::connect_with_pool parameter consistency checks.
+    {
+        const auto check_invalid_pool_connect = [](const std::expected<tcp::ConnectionId, dpdk::tcp::TcpConnectError>& res) {
+            if (res) {
+                return false;
+            }
+            const auto* err = std::get_if<dpdk::DpdkError>(&res.error());
+            return err != nullptr && err->code() == dpdk::DpdkErrorCode::kParamInvalid &&
+                   err->rte_errno_value() == EINVAL;
+        };
+
+        // 1) SourcePortPool::acquire rejects stack with mismatched local_ip and does NOT advance cursor.
+        const auto wrong_stack_port = port_pool->acquire(*server_stack);
+        CHECK(!wrong_stack_port && wrong_stack_port.error().code() == dpdk::DpdkErrorCode::kParamInvalid &&
+              wrong_stack_port.error().rte_errno_value() == EINVAL);
+
+        // 2) connect_with_pool rejects mismatched remote IP or remote_port without advancing cursor.
+        CHECK(check_invalid_pool_connect(
+            client_ep->connect_with_pool(net::Ipv4Address{198, 51, 100, 77}, fixture::kServerPort, *port_pool)));
+        CHECK(check_invalid_pool_connect(
+            client_ep->connect_with_pool(fixture::kServerIp, fixture::kServerPort + 1, *port_pool)));
+
+        // 3) connect_with_pool rejects pool created for a different local_ip or different port_id.
+        auto wrong_local_pool = dpdk::tcp::SourcePortPool::create(
+            bundle->local_port, 0, net::Ipv4Address{192, 0, 2, 123},
+            fixture::kServerIp, fixture::kServerPort, {50000, 50015});
+        auto wrong_port_pool = dpdk::tcp::SourcePortPool::create(
+            bundle->peer_port, 0, fixture::kClientIp,
+            fixture::kServerIp, fixture::kServerPort, {50000, 50015});
+        CHECK(wrong_local_pool && wrong_port_pool);
+        CHECK(check_invalid_pool_connect(
+            client_ep->connect_with_pool(fixture::kServerIp, fixture::kServerPort, *wrong_local_pool)));
+        CHECK(check_invalid_pool_connect(
+            client_ep->connect_with_pool(fixture::kServerIp, fixture::kServerPort, *wrong_port_pool)));
+
+        // 4) connect_with_pool rejects endpoint constructed with non-null m_port whose id() != m_context.port_id().
+        auto mismatched_port_stack = tcp::TcpStack::create(fixture::tcp_config(fixture::kClientIp));
+        CHECK(mismatched_port_stack);
+        EchoApp dummy_app;
+        auto mismatched_port_ep = dpdk::tcp::TcpEndpoint<EchoApp>::create(
+            bundle->local_ctx, *mismatched_port_stack, local_mac, dummy_app, real_hz, 0, &bundle->peer_port);
+        CHECK(mismatched_port_ep);
+        CHECK(check_invalid_pool_connect(
+            mismatched_port_ep->connect_with_pool(fixture::kServerIp, fixture::kServerPort, *port_pool)));
+
+        // 5) queue_id mismatch check (queue 0 pool vs queue 1) rejected by pool_matches_connect.
+        CHECK(dpdk::tcp::detail::pool_matches_connect(
+            *port_pool, bundle->local_ctx.port_id(), 0, fixture::kClientIp, fixture::kServerIp, fixture::kServerPort));
+        CHECK(!dpdk::tcp::detail::pool_matches_connect(
+            *port_pool, bundle->local_ctx.port_id(), 1, fixture::kClientIp, fixture::kServerIp, fixture::kServerPort));
+        CHECK(client_stack->connection_count() == 0);
+    }
+
     const auto cid = client_ep->connect_with_pool(fixture::kServerIp, fixture::kServerPort, *port_pool);
+    CHECK(cid && client_stack->connection_flow(*cid)->local_port == 50000);
     CHECK(cid);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     while ((!client_app.id || !server_app.id) && std::chrono::steady_clock::now() < deadline) {

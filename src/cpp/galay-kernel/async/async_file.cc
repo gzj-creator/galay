@@ -17,6 +17,7 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <cerrno>
+#include <new>
 #include <utility>
 
 namespace galay::async
@@ -28,8 +29,12 @@ using namespace galay::kernel;
  * @brief 默认构造函数；以无效句柄初始化 IO 控制器
  */
 AsyncFile::AsyncFile()
-    : m_controller(std::make_unique<IOController>(GHandle::invalid()))
 {
+    try {
+        m_controller = std::make_unique<IOController>(GHandle::invalid());
+    } catch (const std::bad_alloc&) {
+        m_controller.reset();
+    }
 }
 
 /**
@@ -90,7 +95,11 @@ std::expected<void, IOError> AsyncFile::open(const std::string& path, FileOpenMo
         return std::unexpected(IOError(kAlreadyOpen, 0));
     }
     if (!m_controller) {
-        m_controller = std::make_unique<IOController>(GHandle::invalid());
+        try {
+            m_controller = std::make_unique<IOController>(GHandle::invalid());
+        } catch (const std::bad_alloc&) {
+            return std::unexpected(IOError(kOpenFailed, ENOMEM));
+        }
     }
     int flags = static_cast<int>(mode);
     int fd = ::open(path.c_str(), flags, permissions);
@@ -104,7 +113,14 @@ std::expected<void, IOError> AsyncFile::open(const std::string& path, FileOpenMo
 void AsyncFile::adopt(int fd) noexcept
 {
     if (!m_controller) {
-        m_controller = std::make_unique<IOController>(GHandle::invalid());
+        auto* ctrl = new (std::nothrow) IOController(GHandle::invalid());
+        if (ctrl == nullptr) {
+            if (fd >= 0) {
+                (void)galay_close(fd);
+            }
+            return;
+        }
+        m_controller.reset(ctrl);
     }
     release_owned_handle();
     m_controller->m_handle.fd = fd;

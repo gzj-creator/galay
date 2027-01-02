@@ -6,6 +6,7 @@
 #include <chrono>
 #include <future>
 #include <iostream>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -150,6 +151,48 @@ void check_lock_free_retired_snapshot_reclamation_under_load()
     }
 }
 
+struct CapturedLocation {
+    bool file_non_null{false};
+    std::string file;
+    bool func_non_null{false};
+    std::string func;
+};
+
+struct LocationCaptureSink final : LogSink {
+    void write(const LogRecord& record) override {
+        CapturedLocation loc;
+        loc.file_non_null = (record.source.file != nullptr);
+        if (loc.file_non_null) {
+            loc.file.assign(record.source.file);
+        }
+        loc.func_non_null = (record.source.function != nullptr);
+        if (loc.func_non_null) {
+            loc.func.assign(record.source.function);
+        }
+        captured.push_back(std::move(loc));
+    }
+
+    std::vector<CapturedLocation> captured;
+};
+
+void check_source_location_distinguishes_empty_string_from_null()
+{
+    auto capture = std::make_shared<LocationCaptureSink>();
+    AsyncLogSink sink(capture);
+    sink.write(LogRecord(LogLevel::kInfo, "default-loc", SourceLocation{}));
+    sink.write(LogRecord(LogLevel::kInfo, "null-loc", SourceLocation{nullptr, 0, nullptr}));
+    sink.flush();
+    sink.shutdown();
+
+    assert(capture->captured.size() == 2);
+    assert(capture->captured[0].file_non_null);
+    assert(capture->captured[0].file.empty());
+    assert(capture->captured[0].func_non_null);
+    assert(capture->captured[0].func.empty());
+    assert(!capture->captured[1].file_non_null);
+    assert(!capture->captured[1].func_non_null);
+}
+
 } // namespace
 
 int main()
@@ -158,5 +201,6 @@ int main()
     check_in_flight_flush();
     check_snapshot_retirement();
     check_lock_free_retired_snapshot_reclamation_under_load();
+    check_source_location_distinguishes_empty_string_from_null();
     for (int i = 0; i < 32; ++i) check_shutdown();
 }

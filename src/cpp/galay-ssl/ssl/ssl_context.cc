@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cstring>
 #include <ctime>
+#include <exception>
+#include <limits>
 #include <mutex>
 
 namespace galay::ssl
@@ -445,23 +447,32 @@ std::expected<void, SslError> SslContext::set_alpn_protocols(const std::vector<s
         return std::unexpected(SslError(SslErrorCode::kContextCreateFailed));
     }
 
-    // 构建 ALPN 协议字符串（长度前缀格式）
-    std::vector<unsigned char> alpn;
-    for (const auto& proto : protocols) {
-        if (proto.empty() || proto.size() > 255) continue;
-        alpn.push_back(static_cast<unsigned char>(proto.size()));
-        alpn.insert(alpn.end(), proto.begin(), proto.end());
-    }
-    if (alpn.empty()) {
+    try {
+        // 构建 ALPN 协议字符串（长度前缀格式）
+        std::vector<unsigned char> alpn;
+        constexpr size_t kMaxAlpnLen = static_cast<size_t>(std::numeric_limits<unsigned int>::max());
+        for (const auto& proto : protocols) {
+            if (proto.empty() || proto.size() > 255) continue;
+            const size_t entry_len = 1 + proto.size();
+            if (entry_len > kMaxAlpnLen - alpn.size()) {
+                return std::unexpected(SslError(SslErrorCode::kBufferTooLarge));
+            }
+            alpn.push_back(static_cast<unsigned char>(proto.size()));
+            alpn.insert(alpn.end(), proto.begin(), proto.end());
+        }
+        if (alpn.empty()) {
+            return std::unexpected(SslError(SslErrorCode::kALPNSetFailed));
+        }
+
+        ERR_clear_error();
+        if (SSL_CTX_set_alpn_protos(m_ctx, alpn.data(), static_cast<unsigned int>(alpn.size())) != 0) {
+            return std::unexpected(SslError::from_open_ssl(SslErrorCode::kALPNSetFailed));
+        }
+
+        return {};
+    } catch (...) {
         return std::unexpected(SslError(SslErrorCode::kALPNSetFailed));
     }
-
-    ERR_clear_error();
-    if (SSL_CTX_set_alpn_protos(m_ctx, alpn.data(), static_cast<unsigned int>(alpn.size())) != 0) {
-        return std::unexpected(SslError::from_open_ssl(SslErrorCode::kALPNSetFailed));
-    }
-
-    return {};
 }
 
 std::expected<void, SslError> SslContext::set_alpn_select_protocols(const std::vector<std::string>& protocols)
@@ -470,23 +481,27 @@ std::expected<void, SslError> SslContext::set_alpn_select_protocols(const std::v
         return std::unexpected(SslError(SslErrorCode::kContextCreateFailed));
     }
 
-    std::vector<std::string> filtered;
-    for (const auto& proto : protocols) {
-        if (!proto.empty() && proto.size() <= 255) {
-            filtered.push_back(proto);
+    try {
+        std::vector<std::string> filtered;
+        for (const auto& proto : protocols) {
+            if (!proto.empty() && proto.size() <= 255) {
+                filtered.push_back(proto);
+            }
         }
-    }
-    if (filtered.empty()) {
-        return std::unexpected(SslError(SslErrorCode::kALPNSetFailed));
-    }
+        if (filtered.empty()) {
+            return std::unexpected(SslError(SslErrorCode::kALPNSetFailed));
+        }
 
-    auto* state = get_or_create_callback_state(m_ctx);
-    if (state == nullptr) {
+        auto* state = get_or_create_callback_state(m_ctx);
+        if (state == nullptr) {
+            return std::unexpected(SslError(SslErrorCode::kALPNSetFailed));
+        }
+        state->alpn_select_protocols = std::move(filtered);
+        SSL_CTX_set_alpn_select_cb(m_ctx, &SslContext::select_alpn_callback, state);
+        return {};
+    } catch (...) {
         return std::unexpected(SslError(SslErrorCode::kALPNSetFailed));
     }
-    state->alpn_select_protocols = std::move(filtered);
-    SSL_CTX_set_alpn_select_cb(m_ctx, &SslContext::select_alpn_callback, state);
-    return {};
 }
 
 int SslContext::select_alpn_callback(SSL*,

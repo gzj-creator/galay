@@ -1513,6 +1513,128 @@ galay::kernel::Task<bool> check_session_writer_reuse(int fd)
               sends_on_member_writer == 1;
 }
 
+galay::kernel::Task<void> suspend_direct_tcp_send(WsWriter* writer, std::string payload)
+{
+    (void)co_await writer->send_binary(std::move(payload));
+}
+
+galay::kernel::Task<void> suspend_direct_timed_tcp_send(WsWriter* writer, std::string payload)
+{
+    (void)co_await writer->send_binary(std::move(payload))
+        .timeout(std::chrono::milliseconds(5000));
+}
+
+// Note: execute_send returns Task<std::expected<bool, WsError>> directly so we can destroy its frame mid-flight.
+
+bool start_and_suspend_task_inline(galay::kernel::Task<void>& task)
+{
+    auto* state = galay::kernel::detail::TaskAccess::task_ref(task).state();
+    if (state == nullptr || !state->m_handle) {
+        return false;
+    }
+    state->m_scheduler = galay::kernel::detail::current_scheduler();
+    state->m_handle.resume();
+    return state->m_handle != nullptr;
+}
+
+void destroy_suspended_task_inline(galay::kernel::Task<void>& task)
+{
+    auto* state = galay::kernel::detail::TaskAccess::task_ref(task).state();
+    if (state != nullptr && state->m_handle) {
+        auto h = state->m_handle;
+        state->m_handle = nullptr;
+        h.destroy();
+    }
+}
+
+galay::kernel::Task<bool> check_cancelled_tcp_send_deregistration(int fd)
+{
+    AsyncTcpSocket sock(::GHandle{.fd = fd});
+    if (!sock.option().handle_non_block()) {
+        (void)co_await sock.close();
+        co_return false;
+    }
+
+    std::string filler(1024, 'F');
+    for (int i = 0; i < 4096; ++i) {
+        const ssize_t n = ::send(fd, filler.data(), filler.size(), MSG_DONTWAIT);
+        if (n <= 0) {
+            break;
+        }
+    }
+
+    WsWriter writer(WsWriterSetting::by_server(), sock);
+    auto* ctrl = sock.controller();
+    auto write_slot_active = [ctrl]() noexcept {
+        return ctrl->m_sequence_owner[galay::kernel::IOController::WRITE] != nullptr ||
+               ctrl->m_awaitable[galay::kernel::IOController::WRITE] != nullptr;
+    };
+    bool ok = true;
+
+    // 1. DirectState mid-flight cancel
+    {
+        auto task = suspend_direct_tcp_send(&writer, std::string(65536, 'A'));
+        if (!start_and_suspend_task_inline(task) || !write_slot_active()) {
+            std::cerr << "[T7] DirectState did not suspend on WRITE\n";
+            ok = false;
+        }
+        destroy_suspended_task_inline(task);
+    }
+    if (write_slot_active()) {
+        std::cerr << "[T7] DirectState cancel left WRITE slot set\n";
+        ok = false;
+    }
+
+    // 2. DirectTimedState mid-flight cancel
+    if (ok) {
+        WsWriter writer2(WsWriterSetting::by_server(), sock);
+        auto task = suspend_direct_timed_tcp_send(&writer2, std::string(65536, 'B'));
+        if (!start_and_suspend_task_inline(task) || !write_slot_active()) {
+            std::cerr << "[T7] DirectTimedState did not suspend on WRITE\n";
+            ok = false;
+        }
+        destroy_suspended_task_inline(task);
+    }
+    if (write_slot_active()) {
+        std::cerr << "[T7] DirectTimedState cancel left WRITE slot set\n";
+        ok = false;
+    }
+
+    // 3. execute_send (contended Task) mid-flight cancel
+    if (ok) {
+        auto shared_mutex = std::make_shared<galay::kernel::AsyncMutex>();
+        WsWriter writer3(WsWriterSetting::by_server(), sock, shared_mutex);
+        auto exec_task = writer3.execute_send(
+            WsWriter::ClaimedSlotLease{},
+            WsWriter::DeferredSendPayload(WsFrame(WsOpcode::Binary, std::string(65536, 'C'), true)),
+            std::nullopt);
+        auto* state = galay::kernel::detail::TaskAccess::task_ref(exec_task).state();
+        if (state == nullptr || !state->m_handle) {
+            std::cerr << "[T7] execute_send invalid state\n";
+            ok = false;
+        } else {
+            state->m_scheduler = galay::kernel::detail::current_scheduler();
+            state->m_handle.resume();
+            if (state->m_handle == nullptr || !write_slot_active()) {
+                std::cerr << "[T7] execute_send did not park on WRITE\n";
+                ok = false;
+            }
+            if (state->m_handle) {
+                auto h = state->m_handle;
+                state->m_handle = nullptr;
+                h.destroy();
+            }
+        }
+    }
+    if (write_slot_active()) {
+        std::cerr << "[T7] execute_send cancel left WRITE slot set\n";
+        ok = false;
+    }
+
+    auto closed = co_await sock.close();
+    co_return ok && closed.has_value();
+}
+
 } // namespace
 
 int main()
@@ -1524,15 +1646,23 @@ int main()
         check(url.has_value(), "invalid WSS test URL");
         WssSession session(socket, *url, WsWriterSetting::by_client(), 256);
         auto upgrader = session.upgrade();
-        galay::websocket::detail::WsSessionSslUpgradeState<
-            galay::ssl::SslSocket, galay::utils::RingBufferBackendStrategy::Vector> state(&upgrader);
-        char* window = nullptr;
-        size_t capacity = 0;
-        check(state.prepare_recv_window(window, capacity) && capacity > 16, "initial TLS window");
-        std::memcpy(window, "HTTP/1.1 101 ", 13);
-        state.on_bytes_received(13);
-        size_t remaining = 0;
-        check(state.prepare_recv_window(window, remaining) && remaining == capacity - 13,
+        galay::websocket::detail::WsSessionSslUpgradeMachine<
+            galay::ssl::SslSocket, galay::utils::RingBufferBackendStrategy::Vector> machine(&upgrader);
+        auto send_act = machine.advance();
+        check(send_act.signal == galay::ssl::SslMachineSignal::kSend && send_act.write_length > 0,
+              "initial TLS upgrade send");
+        machine.on_send(send_act.write_length);
+        auto recv1 = machine.advance();
+        check(recv1.signal == galay::ssl::SslMachineSignal::kRecv && recv1.read_length > 16,
+              "initial TLS window");
+        std::memcpy(recv1.read_buffer, "HTTP/1.1 101 ", 13);
+        machine.on_recv(13);
+        auto recv2 = machine.advance();
+        const auto writable_iovs = galay::kernel::borrow_write_iovecs(session.m_ring_buffer);
+        check(recv2.signal == galay::ssl::SslMachineSignal::kRecv &&
+                  !writable_iovs.empty() &&
+                  recv2.read_buffer == static_cast<char*>(writable_iovs[0].iov_base) &&
+                  recv2.read_length == writable_iovs[0].iov_len,
               "a second TLS read must fit the writable part of the ring");
     }
 #endif
@@ -1739,6 +1869,63 @@ int main()
         srv_peer.join();
         ::close(sfds[1]);
         check(reused_writer_ok, "WsSession::read_message_with_heartbeat must reuse member m_writer");
+    }
+
+    // WS-BUG-08: WsFrameBuilder::build_move() resets internal frame & fill_ws_random_bytes non-constant
+    {
+        WsFrameBuilder builder;
+        builder.binary("payload-to-move", false);
+        WsFrame moved = builder.build_move();
+        check(moved.header.opcode == WsOpcode::Binary && !moved.header.fin &&
+                  moved.payload == "payload-to-move" &&
+                  moved.header.payload_length == moved.payload.size(),
+              "build_move() returned frame mismatch");
+
+        WsFrame reset_frame = builder.build();
+        check(reset_frame.payload.empty() &&
+                  reset_frame.header.payload_length == 0 &&
+                  reset_frame.header.fin &&
+                  reset_frame.header.opcode == WsOpcode::Text &&
+                  !reset_frame.header.mask,
+              "WsFrameBuilder::build_move() must reset internal frame to clean default state");
+
+        std::array<uint8_t, 32> r1{};
+        std::array<uint8_t, 32> r2{};
+        fill_ws_random_bytes(r1.data(), r1.size());
+        fill_ws_random_bytes(r2.data(), r2.size());
+        bool all_a5 = true;
+        for (uint8_t b : r1) {
+            if (b != 0xA5) {
+                all_a5 = false;
+                break;
+            }
+        }
+        check(!all_a5 && r1 != r2, "fill_ws_random_bytes must produce non-constant, non-repeating bytes");
+    }
+
+    // WS-BUG-03: Mid-flight TCP send cancellation deregisters Poller/io_uring write slot
+    {
+        int cfds[2]{-1, -1};
+        check(::socketpair(AF_UNIX, SOCK_STREAM, 0, cfds) == 0, "cancel socketpair failed");
+        int buf_sz = 4096;
+        (void)::setsockopt(cfds[0], SOL_SOCKET, SO_SNDBUF, &buf_sz, sizeof(buf_sz));
+        (void)::setsockopt(cfds[1], SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof(buf_sz));
+
+        galay::kernel::Runtime crt = galay::kernel::RuntimeBuilder()
+            .io_scheduler_count(1)
+            .parallel_scheduler_count(0)
+            .build();
+        check(crt.start().has_value(), "cancel runtime start failed");
+
+        bool cancel_ok = false;
+        auto cjoin = crt.spawn_io(check_cancelled_tcp_send_deregistration(cfds[0]));
+        if (cjoin) {
+            auto j = cjoin->join();
+            cancel_ok = j.has_value() && *j;
+        }
+        crt.stop();
+        ::close(cfds[1]);
+        check(cancel_ok, "WS-BUG-03: mid-flight TCP send cancellation failed to clear write registration");
     }
 
     std::cout << "T7-WsProtocolBoundaries PASS\n";

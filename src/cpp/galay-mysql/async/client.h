@@ -306,7 +306,7 @@ public:
     {
         m_large_frame_buf.clear();
         if (m_large_frame_buf.capacity() > (1ULL << 20)) {
-            m_large_frame_buf.shrink_to_fit();
+            std::string{}.swap(m_large_frame_buf);
         }
         m_phys_remaining = 0;
         m_large_seq_id = 0;
@@ -327,6 +327,14 @@ public:
     }
 
     [[nodiscard]] IOScheduler* scheduler() const noexcept { return m_scheduler; }
+    [[nodiscard]] uint64_t close_generation() const noexcept
+    {
+        return m_close_generation.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] bool has_dns_in_flight() const noexcept
+    {
+        return m_dns_owner.load(std::memory_order_acquire) != nullptr;
+    }
     void ensure_socket_for_ip_type(IPType ip_type, bool force_recreate);
 
 private:
@@ -443,14 +451,20 @@ public:
         if (m_client == nullptr) {
             co_return std::unexpected(MysqlError(MysqlErrorType::kTransaction, "transaction client is null"));
         }
-        if (m_active) {
+        if (m_active || m_client->in_transaction()) {
             co_return std::unexpected(MysqlError(MysqlErrorType::kTransaction, "transaction already active"));
         }
+        m_active = true;
         auto res = co_await m_client->begin_transaction();
         if (!res) {
+            m_active = m_client->in_transaction();
             co_return std::unexpected(std::move(res.error()));
         }
         if (!res->has_value()) {
+            m_active = m_client->in_transaction();
+            if (!m_active) {
+                m_client->set_closed(true);
+            }
             co_return std::unexpected(MysqlError(MysqlErrorType::kTransaction, "BEGIN did not complete"));
         }
         m_active = true;

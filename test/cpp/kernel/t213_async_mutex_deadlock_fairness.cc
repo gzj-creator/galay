@@ -23,6 +23,47 @@ namespace
 thread_local bool g_count_allocs = false;
 std::atomic<size_t> g_alloc_count{0};
 
+Task<void> fifo_waiter_coro(AsyncMutex* mutex, std::vector<int>* acquire_order, int id)
+{
+    auto locked = co_await mutex->lock();
+    if (locked) {
+        acquire_order->push_back(id);
+        mutex->unlock();
+    }
+}
+
+Task<void> contender_coro(AsyncMutex* m, int iterations)
+{
+    for (int i = 0; i < iterations; ++i) {
+        auto lk = co_await m->lock();
+        if (lk) {
+            co_yield true;
+            m->unlock();
+        }
+    }
+}
+
+Task<bool> timed_waiter_coro(AsyncMutex* mutex)
+{
+    auto res = co_await mutex->lock().timeout(10ms);
+    if (res.has_value()) {
+        mutex->unlock();
+        co_return false;
+    }
+    co_return IOError::contains(res.error().code(), kTimeout);
+}
+
+Task<void> stress_worker_coro(AsyncMutex* m, uint64_t* counter)
+{
+    for (int iter = 0; iter < 500; ++iter) {
+        auto lk = co_await m->lock();
+        if (lk) {
+            *counter += 1;
+            m->unlock();
+        }
+    }
+}
+
 Task<bool> verify_fifo_and_zero_alloc(Runtime* runtime)
 {
     AsyncMutex mutex;
@@ -35,17 +76,9 @@ Task<bool> verify_fifo_and_zero_alloc(Runtime* runtime)
         co_return false;
     }
 
-    auto make_waiter = [&](int id) -> Task<void> {
-        auto locked = co_await mutex.lock();
-        if (locked) {
-            acquire_order.push_back(id);
-            mutex.unlock();
-        }
-    };
-
     std::vector<JoinHandle<void>> handles;
     for (int i = 0; i < 4; ++i) {
-        auto h = runtime->spawn_io(make_waiter(i));
+        auto h = runtime->spawn_io(fifo_waiter_coro(&mutex, &acquire_order, i));
         if (!h) {
             mutex.unlock();
             co_return false;
@@ -67,26 +100,15 @@ Task<bool> verify_fifo_and_zero_alloc(Runtime* runtime)
         co_return false;
     }
 
-    // Verify 0 heap allocations on contended lock/unlock after coroutine frame warmup.
-    auto contender = [](AsyncMutex* m, int iterations) -> Task<void> {
-        for (int i = 0; i < iterations; ++i) {
-            auto lk = co_await m->lock();
-            if (lk) {
-                co_yield true;
-                m->unlock();
-            }
-        }
-    };
-
     // Warmup
-    auto [w1, w2] = co_await when_all(contender(&mutex, 8), contender(&mutex, 8));
+    auto [w1, w2] = co_await when_all(contender_coro(&mutex, 8), contender_coro(&mutex, 8));
     if (!w1 || !w2) {
         co_return false;
     }
 
     g_alloc_count.store(0, std::memory_order_relaxed);
     g_count_allocs = true;
-    auto [r1, r2] = co_await when_all(contender(&mutex, 128), contender(&mutex, 128));
+    auto [r1, r2] = co_await when_all(contender_coro(&mutex, 128), contender_coro(&mutex, 128));
     g_count_allocs = false;
 
     if (!r1 || !r2) {
@@ -112,16 +134,7 @@ Task<bool> verify_parallel_stress_and_timeout(Runtime* runtime)
         co_return false;
     }
 
-    auto timed_waiter = [&mutex]() -> Task<bool> {
-        auto res = co_await mutex.lock().timeout(10ms);
-        if (res.has_value()) {
-            mutex.unlock();
-            co_return false;
-        }
-        co_return IOError::contains(res.error().code(), kTimeout);
-    };
-
-    auto th = runtime->spawn_io(timed_waiter());
+    auto th = runtime->spawn_io(timed_waiter_coro(&mutex));
     if (!th) {
         mutex.unlock();
         co_return false;
@@ -137,16 +150,7 @@ Task<bool> verify_parallel_stress_and_timeout(Runtime* runtime)
     std::vector<JoinHandle<void>> workers;
     workers.reserve(16);
     for (int w = 0; w < 16; ++w) {
-        auto worker = [](AsyncMutex* m, uint64_t* counter) -> Task<void> {
-            for (int iter = 0; iter < 500; ++iter) {
-                auto lk = co_await m->lock();
-                if (lk) {
-                    *counter += 1;
-                    m->unlock();
-                }
-            }
-        }(&mutex, &guarded_counter);
-        auto h = runtime->spawn_cpu(std::move(worker));
+        auto h = runtime->spawn_cpu(stress_worker_coro(&mutex, &guarded_counter));
         if (!h) {
             co_return false;
         }

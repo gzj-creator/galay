@@ -153,6 +153,22 @@ public:
         if (!m_raw || !tail.m_raw) {
             return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
         }
+        size_t head_steps = 0;
+        for (const rte_mbuf* seg = m_raw; seg != nullptr; seg = seg->next) {
+            if (++head_steps > RTE_MBUF_MAX_NB_SEGS || rte_mbuf_refcnt_read(seg) != 1) {
+                return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
+            }
+            size_t tail_steps = 0;
+            for (const rte_mbuf* tseg = tail.m_raw; tseg != nullptr; tseg = tseg->next) {
+                if (++tail_steps > RTE_MBUF_MAX_NB_SEGS || seg == tseg) {
+                    return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
+                }
+            }
+        }
+        if (static_cast<uint32_t>(m_raw->nb_segs) + static_cast<uint32_t>(tail.m_raw->nb_segs) > RTE_MBUF_MAX_NB_SEGS ||
+            std::numeric_limits<uint32_t>::max() - m_raw->pkt_len < tail.m_raw->pkt_len) {
+            return std::unexpected(DpdkError{DpdkErrorCode::kMbufBounds, EOVERFLOW});
+        }
         if (detail::chain_mbuf(m_raw, tail.m_raw) != 0) {
             return std::unexpected(DpdkError{DpdkErrorCode::kMbufBounds, EOVERFLOW});
         }

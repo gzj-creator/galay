@@ -261,6 +261,11 @@ bool run_fairness_scenario() {
     return true;
 }
 
+Task<bool> rejected_yield_coro() {
+    const bool scheduled = co_yield true;
+    co_return !scheduled;
+}
+
 bool run_rejected_yield_scenario() {
     IOSchedulerType scheduler;
     if (!scheduler.start()) {
@@ -268,10 +273,7 @@ bool run_rejected_yield_scenario() {
     }
     scheduler.stop();
 
-    auto task = []() -> Task<bool> {
-        const bool scheduled = co_yield true;
-        co_return !scheduled;
-    }();
+    auto task = rejected_yield_coro();
     auto task_ref = detail::TaskAccess::task_ref(task);
     if (!scheduler.schedule_immediately(task_ref) || !task.done()) {
         std::cerr << "[T27] rejected deferred submission left the task suspended\n";

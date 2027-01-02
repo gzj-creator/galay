@@ -1,4 +1,5 @@
 #include "test_common.hpp"
+#include <galay/cpp/galay-utils/buffer/result_arena.hpp>
 
 #include <concepts>
 #include <filesystem>
@@ -347,6 +348,36 @@ void test_bytes_container() {
 
 // ==================== BackTrace Tests ====================
 
+void test_result_arena_append_bytes() {
+    std::cout << "=== Testing ResultArena::append_bytes ===" << std::endl;
+
+    ResultArena arena;
+    arena.append_bytes(nullptr, 0);
+    assert(arena.cells.size() == 1);
+    assert(!arena.cells[0].is_null);
+    assert(arena.cells[0].length == 0);
+    assert(arena.cell_view(arena.cells[0]).empty());
+
+    arena.append_bytes(nullptr, 5);
+    assert(arena.cells.size() == 2);
+    assert(arena.cells[1].is_null);
+    assert(arena.cells[1].length == 0);
+    assert(arena.cell_view(arena.cells[1]).empty());
+
+    arena.append_bytes("hello", 5);
+    assert(arena.cells.size() == 3);
+    assert(!arena.cells[2].is_null);
+    assert(arena.cells[2].length == 5);
+    assert(arena.cell_view(arena.cells[2]) == "hello");
+
+    arena.append_bytes("world", 5);
+    assert(arena.cells.size() == 4);
+    assert(!arena.cells[3].is_null);
+    assert(arena.cell_view(arena.cells[3]) == "world");
+
+    std::cout << "ResultArena::append_bytes tests passed!" << std::endl;
+}
+
 int main() {
     std::cout << "\n=== buffer_test ===" << std::endl;
     try {
@@ -355,6 +386,7 @@ int main() {
         test_bytes_container();
         test_byte_queue_view();
         test_ring_buffer();
+        test_result_arena_append_bytes();
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "Test failed with exception: " << e.what() << std::endl;

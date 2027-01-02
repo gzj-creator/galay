@@ -664,10 +664,14 @@ struct AcceptAwaitable : public AwaitableBase {
      */
     void ensure_timer() {
         if (m_duration && !m_timer) {
-            m_timer = std::allocate_shared<AcceptTimeoutTimer>(
-                detail::TimeoutTimerPoolAllocator<AcceptTimeoutTimer>(
-                    detail::current_thread_timer_tag()),
-                *m_duration);
+            try {
+                m_timer = std::allocate_shared<AcceptTimeoutTimer>(
+                    detail::TimeoutTimerPoolAllocator<AcceptTimeoutTimer>(
+                        detail::current_thread_timer_tag()),
+                    *m_duration);
+            } catch (...) {
+                m_timer.reset();
+            }
         }
     }
 
@@ -1132,7 +1136,7 @@ struct CloseAwaitable: public AwaitableBase, public TimeoutSupport<CloseAwaitabl
         }
         Scheduler* scheduler = handle.promise().task_ref_view().belong_scheduler();
         if (scheduler == nullptr || scheduler->type() != kIOScheduler) {
-            m_result = std::unexpected(IOError(kNotRunningOnIOScheduler, errno));
+            m_result = std::unexpected(IOError(kNotRunningOnIOScheduler, 0));
             // close 在 await_suspend() 中同步提交；在 awaiter 可能销毁前
             // 消费非拥有的超时绑定。
             cancel_bound_timeout_timer();

@@ -20,8 +20,10 @@
 #include "../common/error.h"
 #include "watch_defs.hpp"
 #include <sys/inotify.h>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <expected>
 #include <string>
@@ -35,7 +37,7 @@ inline FileWatchResult make_inotify_watch_result(const struct inotify_event& eve
     FileWatchResult result{};
     result.isDir = (event.mask & IN_ISDIR) != 0;
     if (event.len > 0) {
-        result.name = std::string(event.name);
+        result.name.assign(event.name, ::strnlen(event.name, event.len));
     }
     uint32_t mask = 0;
     if (event.mask & IN_ACCESS)        mask |= static_cast<uint32_t>(FileWatchEvent::Access);
@@ -68,20 +70,23 @@ inline size_t append_inotify_events(
 {
     size_t offset = 0;
     size_t count = 0;
-    while (offset + sizeof(struct inotify_event) <= len) {
-        const auto* event =
-            reinterpret_cast<const struct inotify_event*>(buf + offset);
-        if (event->len > len - offset - sizeof(struct inotify_event)) {
-            break;
-        }
-        FileWatchResult mapped = make_inotify_watch_result(*event);
-        if (is_deliverable_inotify_event(*event, mapped)) {
-            if (ready_events != nullptr) {
-                ready_events->push_back(std::move(mapped));
+    try {
+        while (offset + sizeof(struct inotify_event) <= len) {
+            const auto* event =
+                reinterpret_cast<const struct inotify_event*>(buf + offset);
+            if (event->len > len - offset - sizeof(struct inotify_event)) {
+                break;
             }
-            ++count;
+            FileWatchResult mapped = make_inotify_watch_result(*event);
+            if (is_deliverable_inotify_event(*event, mapped)) {
+                if (ready_events != nullptr) {
+                    ready_events->push_back(std::move(mapped));
+                }
+                ++count;
+            }
+            offset += sizeof(struct inotify_event) + event->len;
         }
-        offset += sizeof(struct inotify_event) + event->len;
+    } catch (...) {
     }
     return count;
 }
@@ -103,22 +108,26 @@ inline std::expected<FileWatchResult, IOError> parse_inotify_events(
     size_t offset = 0;
     bool has_first = false;
     FileWatchResult first{};
-    while (offset + sizeof(struct inotify_event) <= length) {
-        const auto* event =
-            reinterpret_cast<const struct inotify_event*>(buffer + offset);
-        if (event->len > length - offset - sizeof(struct inotify_event)) {
-            break;
-        }
-        FileWatchResult mapped = make_inotify_watch_result(*event);
-        if (is_deliverable_inotify_event(*event, mapped)) {
-            if (!has_first) {
-                first = std::move(mapped);
-                has_first = true;
-            } else if (ready_events != nullptr) {
-                ready_events->push_back(std::move(mapped));
+    try {
+        while (offset + sizeof(struct inotify_event) <= length) {
+            const auto* event =
+                reinterpret_cast<const struct inotify_event*>(buffer + offset);
+            if (event->len > length - offset - sizeof(struct inotify_event)) {
+                break;
             }
+            FileWatchResult mapped = make_inotify_watch_result(*event);
+            if (is_deliverable_inotify_event(*event, mapped)) {
+                if (!has_first) {
+                    first = std::move(mapped);
+                    has_first = true;
+                } else if (ready_events != nullptr) {
+                    ready_events->push_back(std::move(mapped));
+                }
+            }
+            offset += sizeof(struct inotify_event) + event->len;
         }
-        offset += sizeof(struct inotify_event) + event->len;
+    } catch (...) {
+        return std::unexpected(IOError(kOutOfMemory, ENOMEM));
     }
 
     if (!has_first) {

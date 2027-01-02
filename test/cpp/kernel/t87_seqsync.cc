@@ -214,25 +214,28 @@ bool verify_sequence_rearm_failure_populates_error() {
 
     auto* sched = rt.get_next_io_scheduler();
     std::atomic<bool> woke{false};
-    auto coro = [&](int fd, int peer_fd) -> Task<bool> {
-        IOController controller(GHandle{.fd = fd});
-        RearmFailSequence seq(&controller, &woke);
-        // Send 1 byte after a short delay so co_await seq suspends first on all backends
-        // (including io_uring's optimistic immediate-recv fast path).
-        auto writer = [peer_fd]() -> Task<void> {
+    struct SequenceRearmHelper {
+        static Task<void> send_one_byte(int peer_fd) {
             co_await sleep(std::chrono::milliseconds(5));
             const char ch = 'x';
             const ssize_t wr = ::send(peer_fd, &ch, 1, 0);
             (void)wr;
-        };
-        if (!schedule_task(sched, writer())) {
-            co_return false;
         }
-        co_await seq;
-        co_return seq.m_error.has_value() && IOError::contains(seq.m_error->code(), kNotReady);
+
+        static Task<bool> run(IOScheduler* sched, std::atomic<bool>* woke, int fd, int peer_fd) {
+            IOController controller(GHandle{.fd = fd});
+            RearmFailSequence seq(&controller, woke);
+            // Send 1 byte after a short delay so co_await seq suspends first on all backends
+            // (including io_uring's optimistic immediate-recv fast path).
+            if (!schedule_task(sched, send_one_byte(peer_fd))) {
+                co_return false;
+            }
+            co_await seq;
+            co_return seq.m_error.has_value() && IOError::contains(seq.m_error->code(), kNotReady);
+        }
     };
 
-    auto res = rt.block_on_io(coro(fds[0], fds[1]));
+    auto res = rt.block_on_io(SequenceRearmHelper::run(sched, &woke, fds[0], fds[1]));
     rt.stop();
     (void)::close(fds[0]);
     (void)::close(fds[1]);
@@ -261,15 +264,17 @@ bool verify_kqueue_flush_error_does_not_stall() {
     }
 
     const auto start = std::chrono::steady_clock::now();
-    auto coro = [bad_fd]() -> Task<bool> {
-        IOController controller(GHandle{.fd = bad_fd});
-        char buf[8]{};
-        RecvAwaitable recv_aw(&controller, buf, sizeof(buf));
-        auto r = co_await recv_aw;
-        co_return !r.has_value();
+    struct KqueueBadFdHelper {
+        static Task<bool> run(int fd) {
+            IOController controller(GHandle{.fd = fd});
+            char buf[8]{};
+            RecvAwaitable recv_aw(&controller, buf, sizeof(buf));
+            auto r = co_await recv_aw;
+            co_return !r.has_value();
+        }
     };
 
-    auto res = rt.block_on_io(coro());
+    auto res = rt.block_on_io(KqueueBadFdHelper::run(bad_fd));
     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - start);
     rt.stop();

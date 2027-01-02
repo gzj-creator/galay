@@ -92,6 +92,13 @@ private:
     StateMachineAwaitable<WriteOneMachine> m_inner;
 };
 
+Task<void> wrapper_pending_reader(AsyncTcpSocket* s,
+                                  std::array<char, 64>* buf,
+                                  std::expected<size_t, IOError>* res)
+{
+    *res = co_await s->recv(buf->data(), buf->size()).timeout(2000ms);
+}
+
 Task<bool> run_wrapper_timeout_test(Runtime* runtime)
 {
     int fds[2]{-1, -1};
@@ -116,11 +123,7 @@ Task<bool> run_wrapper_timeout_test(Runtime* runtime)
     // 挂起读操作，验证写包装 awaitable 超时不会误伤读槽位。
     std::array<char, 64> read_buf{};
     std::expected<size_t, IOError> read_res = std::unexpected(IOError(kNotReady, 0));
-    auto reader = runtime->spawn_io([](AsyncTcpSocket* s,
-                                       std::array<char, 64>* buf,
-                                       std::expected<size_t, IOError>* res) -> Task<void> {
-        *res = co_await s->recv(buf->data(), buf->size()).timeout(2000ms);
-    }(&sock, &read_buf, &read_res));
+    auto reader = runtime->spawn_io(wrapper_pending_reader(&sock, &read_buf, &read_res));
     if (!reader) {
         (void)co_await sock.close();
         ::close(peer_fd);

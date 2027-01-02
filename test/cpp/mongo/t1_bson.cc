@@ -236,6 +236,210 @@ bool test_bson_boundaries()
         return fail_case("OP_MSG with duplicate kind-0 body sections must fail");
     }
 
+    // 4) [MONGO-R1-14] BSON Bool must only accept 0x00 and 0x01
+    for (uint8_t valid_byte : {uint8_t{0x00}, uint8_t{0x01}}) {
+        std::string bool_doc;
+        bool_doc.resize(4, '\0');
+        bool_doc.push_back('\x08'); // BsonType::Bool
+        bool_doc.push_back('b');
+        bool_doc.push_back('\0');
+        bool_doc.push_back(static_cast<char>(valid_byte));
+        bool_doc.push_back('\0');
+        write_int32_le_at(bool_doc, 0, static_cast<int32_t>(bool_doc.size()));
+        auto parsed_bool = BsonCodec::decode_document(bool_doc.data(), bool_doc.size());
+        if (!parsed_bool || parsed_bool->get_bool("b", valid_byte == 0) != (valid_byte == 1)) {
+            return fail_case("valid BSON bool byte should decode cleanly");
+        }
+    }
+    for (uint8_t bad_byte : {uint8_t{0x02}, uint8_t{0x7F}, uint8_t{0xFF}}) {
+        std::string bad_bool_doc;
+        bad_bool_doc.resize(4, '\0');
+        bad_bool_doc.push_back('\x08');
+        bad_bool_doc.push_back('b');
+        bad_bool_doc.push_back('\0');
+        bad_bool_doc.push_back(static_cast<char>(bad_byte));
+        bad_bool_doc.push_back('\0');
+        write_int32_le_at(bad_bool_doc, 0, static_cast<int32_t>(bad_bool_doc.size()));
+        if (BsonCodec::decode_document(bad_bool_doc.data(), bad_bool_doc.size()).has_value()) {
+            return fail_case("invalid BSON bool byte must be rejected");
+        }
+    }
+
+    // 5) [MONGO-R1-14] extract_message must not clobber consumed on decode_message failure
+    {
+        auto crc_msg_or_err = MongoProtocol::encode_op_msg(55, ping_cmd, kOpMsgFlagChecksumPresent);
+        if (!crc_msg_or_err) {
+            return fail_case("encode_op_msg(checksum) failed for extract_message test");
+        }
+        std::string bad_crc_msg = *crc_msg_or_err;
+        bad_crc_msg.back() = static_cast<char>(static_cast<unsigned char>(bad_crc_msg.back()) ^ 0xFFu);
+        size_t sentinel = 98765;
+        if (MongoProtocol::extract_message(bad_crc_msg.data(), bad_crc_msg.size(), sentinel).has_value()) {
+            return fail_case("extract_message must reject CRC mismatch");
+        }
+        if (sentinel != 98765) {
+            return fail_case("extract_message must not modify consumed on CRC failure");
+        }
+
+        std::string bad_opcode_msg = *MongoProtocol::encode_op_msg(56, ping_cmd);
+        write_int32_le_at(bad_opcode_msg, 12, 9999);
+        sentinel = 54321;
+        if (MongoProtocol::extract_message(bad_opcode_msg.data(), bad_opcode_msg.size(), sentinel).has_value()) {
+            return fail_case("extract_message must reject invalid opcode");
+        }
+        if (sentinel != 54321) {
+            return fail_case("extract_message must not modify consumed on opcode failure");
+        }
+
+        std::string bad_section_msg = *MongoProtocol::encode_op_msg(57, ping_cmd);
+        bad_section_msg.push_back('\x09');
+        write_int32_le_at(bad_section_msg, 0, static_cast<int32_t>(bad_section_msg.size()));
+        sentinel = 24680;
+        if (MongoProtocol::extract_message(bad_section_msg.data(), bad_section_msg.size(), sentinel).has_value()) {
+            return fail_case("extract_message must reject unknown section kind");
+        }
+        if (sentinel != 24680) {
+            return fail_case("extract_message must not modify consumed on section failure");
+        }
+    }
+
+    // 6) [MONGO-R1-14] OP_MSG Section Kind 1 duplicate/collision checks
+    {
+        auto build_section1 = [](std::string_view identifier, const MongoDocument& doc) {
+            std::string sec;
+            sec.push_back('\x01');
+            const size_t size_pos = sec.size();
+            sec.resize(size_pos + 4, '\0');
+            sec.append(identifier.data(), identifier.size());
+            sec.push_back('\0');
+            auto enc = BsonCodec::encode_document(doc);
+            if (enc) {
+                sec.append(*enc);
+            }
+            write_int32_le_at(sec, size_pos, static_cast<int32_t>(sec.size() - size_pos));
+            return sec;
+        };
+        auto build_op_msg_raw = [](int32_t req_id, const std::string& payload) {
+            std::string frame(20, '\0');
+            frame.append(payload);
+            write_int32_le_at(frame, 0, static_cast<int32_t>(frame.size()));
+            write_int32_le_at(frame, 4, req_id);
+            write_int32_le_at(frame, 8, 0);
+            write_int32_le_at(frame, 12, kMongoOpMsg);
+            write_int32_le_at(frame, 16, 0);
+            return frame;
+        };
+
+        MongoDocument elem_doc;
+        elem_doc.append("x", int32_t(1));
+        const std::string sec1_docs = build_section1("documents", elem_doc);
+
+        MongoDocument base_body;
+        base_body.append("insert", "users");
+        auto base_bson = BsonCodec::encode_document(base_body);
+        if (!base_bson) {
+            return fail_case("encode base_body failed");
+        }
+        std::string sec0_base;
+        sec0_base.push_back('\x00');
+        sec0_base.append(*base_bson);
+
+        // Duplicate Section Kind 1 identifiers
+        const std::string dup_sec1 = build_op_msg_raw(60, sec0_base + sec1_docs + sec1_docs);
+        auto dup_res = MongoProtocol::decode_message(dup_sec1.data(), dup_sec1.size());
+        if (dup_res.has_value() || dup_res.error().type() != MongoErrorType::kProtocol) {
+            return fail_case("OP_MSG with duplicate section(1) identifiers must fail with kProtocol");
+        }
+
+        // Collision with Section Kind 0 array field (Section 1 after Section 0 & before Section 0)
+        MongoDocument body_with_arr;
+        body_with_arr.append("insert", "users");
+        MongoArray existing_arr;
+        existing_arr.append(elem_doc.clone());
+        body_with_arr.append("documents", std::move(existing_arr));
+        auto arr_bson = BsonCodec::encode_document(body_with_arr);
+        if (!arr_bson) {
+            return fail_case("encode body_with_arr failed");
+        }
+        std::string sec0_arr;
+        sec0_arr.push_back('\x00');
+        sec0_arr.append(*arr_bson);
+
+        const std::string collide_arr_after = build_op_msg_raw(61, sec0_arr + sec1_docs);
+        if (MongoProtocol::decode_message(collide_arr_after.data(), collide_arr_after.size()).has_value()) {
+            return fail_case("OP_MSG section(1) colliding with section(0) array (after) must fail");
+        }
+        const std::string collide_arr_before = build_op_msg_raw(62, sec1_docs + sec0_arr);
+        if (MongoProtocol::decode_message(collide_arr_before.data(), collide_arr_before.size()).has_value()) {
+            return fail_case("OP_MSG section(1) colliding with section(0) array (before) must fail");
+        }
+
+        // Collision with Section Kind 0 scalar field
+        MongoDocument body_with_scalar;
+        body_with_scalar.append("insert", "users");
+        body_with_scalar.append("documents", int32_t(42));
+        auto scalar_bson = BsonCodec::encode_document(body_with_scalar);
+        if (!scalar_bson) {
+            return fail_case("encode body_with_scalar failed");
+        }
+        std::string sec0_scalar;
+        sec0_scalar.push_back('\x00');
+        sec0_scalar.append(*scalar_bson);
+
+        const std::string collide_scalar_after = build_op_msg_raw(63, sec0_scalar + sec1_docs);
+        if (MongoProtocol::decode_message(collide_scalar_after.data(), collide_scalar_after.size()).has_value()) {
+            return fail_case("OP_MSG section(1) colliding with section(0) scalar (after) must fail");
+        }
+        const std::string collide_scalar_before = build_op_msg_raw(64, sec1_docs + sec0_scalar);
+        if (MongoProtocol::decode_message(collide_scalar_before.data(), collide_scalar_before.size()).has_value()) {
+            return fail_case("OP_MSG section(1) colliding with section(0) scalar (before) must fail");
+        }
+    }
+
+    // 7) [MONGO-R1-05 / MONGO-R1-17] append_document* / append_op_msg* rollback & String/JavaScript round-trip
+    {
+        std::string prefix = "PREFIX_BYTES";
+        const size_t base_len = prefix.size();
+        if (BsonCodec::append_document(prefix, invalid_key_doc).has_value() ||
+            prefix.size() != base_len || prefix != "PREFIX_BYTES") {
+            return fail_case("BsonCodec::append_document must roll back out on failure");
+        }
+        if (BsonCodec::append_document_with_database(prefix, invalid_key_doc, "admin").has_value() ||
+            prefix.size() != base_len || prefix != "PREFIX_BYTES") {
+            return fail_case("BsonCodec::append_document_with_database must roll back out on failure");
+        }
+        if (MongoProtocol::append_op_msg(prefix, 70, invalid_key_doc).has_value() ||
+            prefix.size() != base_len || prefix != "PREFIX_BYTES") {
+            return fail_case("MongoProtocol::append_op_msg must roll back out on failure");
+        }
+        if (MongoProtocol::append_op_msg_with_database(prefix, 71, invalid_key_doc, "admin").has_value() ||
+            prefix.size() != base_len || prefix != "PREFIX_BYTES") {
+            return fail_case("MongoProtocol::append_op_msg_with_database must roll back out on failure");
+        }
+
+        MongoDocument js_doc;
+        js_doc.append("label", "hello");
+        js_doc.append("code", MongoValue::from_javascript("function() { return 1; }"));
+        MongoArray arr;
+        arr.append("item1");
+        arr.append(MongoValue::from_javascript("return 2;"));
+        js_doc.append("items", std::move(arr));
+        auto js_enc = BsonCodec::encode_document(js_doc);
+        if (!js_enc) {
+            return fail_case("encode String/JavaScript doc failed");
+        }
+        auto js_dec = BsonCodec::decode_document(js_enc->data(), js_enc->size());
+        if (!js_dec ||
+            js_dec->get_string("label") != "hello" ||
+            js_dec->find("code") == nullptr ||
+            !js_dec->find("code")->is_javascript() ||
+            js_dec->find("code")->to_javascript() != "function() { return 1; }" ||
+            js_dec->find("items")->to_array().size() != 2 ||
+            js_dec->find("items")->to_array()[1].to_javascript() != "return 2;") {
+            return fail_case("String/JavaScript/Array round-trip mismatch");
+        }
+    }
+
     std::cout << "  PASSED" << std::endl;
     return true;
 }

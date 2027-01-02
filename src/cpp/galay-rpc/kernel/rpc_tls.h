@@ -22,6 +22,7 @@
 #if defined(GALAY_SSL_FEATURE_ENABLED)
 #include "../common/rpc_log.h"
 #include "../details/rpc_server_core.h"
+#include "../details/rpc_spin_guard.h"
 #include "../protoc/rpc_error.h"
 #include "../protoc/rpc_message.h"
 #include "rpc_call.h"
@@ -110,12 +111,16 @@ inline auto unwrap_task(TaskRes&& res, const char* msg = "TLS task failed")
     return *std::forward<TaskRes>(res);
 }
 
-inline void spin_pause() noexcept {
-#if defined(__x86_64__) || defined(__i386__)
-    __builtin_ia32_pause();
-#elif defined(__aarch64__)
-    __asm__ __volatile__("yield" ::: "memory");
-#endif
+inline constexpr size_t kInitialBodyChunk = 64 * 1024;
+inline constexpr size_t kMaxRetainedBufferCapacity = 64 * 1024;
+
+inline void shrink_buffer_if_oversized(std::vector<char>& buf,
+                                       size_t limit = kMaxRetainedBufferCapacity) noexcept {
+    if (buf.capacity() > limit) {
+        std::vector<char>().swap(buf);
+    } else {
+        buf.clear();
+    }
 }
 
 inline void shutdown_raw_fd(int fd, const char* stage) noexcept {
@@ -248,10 +253,23 @@ read_rpc_frame(Stream& stream,
         const auto code = expected_type.has_value() ? RpcErrorCode::kInvalidResponse : RpcErrorCode::kInvalidRequest;
         co_return std::unexpected(RpcError(code, "Invalid TLS RPC frame header"));
     }
-    body_out.resize(header.m_body_length);
-    if (header.m_body_length > 0) {
-        if (auto br = unwrap_task(co_await read_exact(stream, body_out.data(), body_out.size(), deadline)); !br) {
-            co_return std::unexpected(br.error());
+    const size_t body_len = static_cast<size_t>(header.m_body_length);
+    body_out.clear();
+    if (body_len > 0) {
+        size_t filled = 0;
+        size_t chunk_cap = std::min(body_len, kInitialBodyChunk);
+        while (filled < body_len) {
+            const size_t target_size = std::min(body_len, chunk_cap);
+            body_out.resize(target_size);
+            const size_t to_read = target_size - filled;
+            if (auto br = unwrap_task(co_await read_exact(stream, body_out.data() + filled, to_read, deadline)); !br) {
+                body_out.resize(filled);
+                co_return std::unexpected(br.error());
+            }
+            filled = target_size;
+            if (chunk_cap < body_len) {
+                chunk_cap = (chunk_cap > body_len / 2) ? body_len : (chunk_cap * 2);
+            }
         }
     }
     co_return header;
@@ -398,17 +416,7 @@ private:
         }
     };
 
-    struct RawFdSpinGuard {
-        std::atomic_flag& flag;
-        explicit RawFdSpinGuard(std::atomic_flag& f) noexcept : flag(f) {
-            while (flag.test_and_set(std::memory_order_acquire)) {
-                tls_detail::spin_pause();
-            }
-        }
-        ~RawFdSpinGuard() { flag.clear(std::memory_order_release); }
-        RawFdSpinGuard(const RawFdSpinGuard&) = delete;
-        RawFdSpinGuard& operator=(const RawFdSpinGuard&) = delete;
-    };
+    using RawFdSpinGuard = detail::SpinGuard;
 
     class IoActiveGuard {
     public:

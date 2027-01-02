@@ -254,7 +254,10 @@ public:
             }
         }
         for (T* obj : to_destroy) {
-            m_state->destroyer(obj);
+            try {
+                m_state->destroyer(obj);
+            } catch (...) {
+            }
         }
     }
 
@@ -299,22 +302,26 @@ private:
         }
 
         void release(T* p) noexcept {
-            if constexpr (IsPoolable<T>) {
-                p->reset();
-            }
-            bool should_destroy = false;
-            {
+            bool recycled = false;
+            try {
+                if constexpr (IsPoolable<T>) {
+                    p->reset();
+                }
                 std::lock_guard<std::mutex> lock(mutex);
                 if (!closed) {
                     pool.push_back(p);
-                } else {
-                    should_destroy = true;
+                    recycled = true;
                 }
+            } catch (...) {
+                recycled = false;
             }
-            if (should_destroy) {
-                destroyer(p);
-            } else {
+            if (recycled) {
                 cv.notify_one();
+            } else {
+                try {
+                    destroyer(p);
+                } catch (...) {
+                }
             }
         }
 

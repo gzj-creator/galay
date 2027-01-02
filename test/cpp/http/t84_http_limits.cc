@@ -1,3 +1,4 @@
+#include <galay/cpp/galay-http/kernel/http_session.h>
 #include <galay/cpp/galay-http/kernel/http_writer.h>
 #include <galay/cpp/galay-http/server/http_policy.h>
 #include <galay/cpp/galay-http/server/http_router.h>
@@ -9,6 +10,7 @@
 #include <cerrno>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <netinet/in.h>
 #include <signal.h>
 #include <string>
@@ -157,6 +159,9 @@ std::string recv_until_closed(int fd)
             break;
         }
         if (n < 0) {
+            if (errno == ECONNRESET && !response.empty()) {
+                break;
+            }
             fail("recv failed, errno=" + std::to_string(errno));
         }
         response.append(buffer, static_cast<size_t>(n));
@@ -449,6 +454,178 @@ void verify_route_mode_limit_responses()
     server.stop();
 }
 
+void verify_route_mode_unlimited_and_near_size_max_limits()
+{
+    // HTTP-002 (a): max_body_size == 0 means unlimited (must accept >1 MiB body with 200 OK, not 413)
+    {
+        HttpServerPolicy policy;
+        policy.request_limits.max_header_size = 0;
+        policy.request_limits.max_body_size = 0;
+
+        const uint16_t port = pick_free_port();
+        HttpServer server(HttpServerBuilder<>()
+            .host("127.0.0.1")
+            .port(port)
+            .io_scheduler_count(1)
+            .parallel_scheduler_count(0)
+            .policy(policy)
+            .build_config());
+
+        HttpRouter router;
+        router.add_fast_handler<HttpMethod::POST>("/upload", [](const HttpRequestView& req, HttpResponseWriter& w) {
+            w.write_text(HttpStatusCode::OK_200, std::to_string(req.body().size()));
+        });
+
+        g_stage = 11;
+        server.start(std::move(router));
+
+        constexpr size_t kLargeBodySize = 1536 * 1024; // 1.5 MiB (> 1 MiB)
+        std::string req;
+        req.reserve(kLargeBodySize + 128);
+        req += "POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: ";
+        req += std::to_string(kLargeBodySize);
+        req += "\r\nConnection: close\r\n\r\n";
+        req.append(kLargeBodySize, 'U');
+
+        const std::string resp = send_raw_http(port, req);
+        server.stop();
+
+        assert_contains(resp, "HTTP/1.1 200 OK");
+        assert_contains(resp, std::to_string(kLargeBodySize));
+    }
+
+    // HTTP-002 (b): near-SIZE_MAX limits (including sum within 4096 of SIZE_MAX) must saturate
+    // instead of overflowing max_read_buf_size to 8192.
+    for (const auto [hdr_limit, body_limit] : {
+             std::pair<size_t, size_t>{std::numeric_limits<size_t>::max(), 64 * 1024},
+             std::pair<size_t, size_t>{std::numeric_limits<size_t>::max() - 32 * 1024, 32 * 1024},
+         }) {
+        HttpServerPolicy policy;
+        policy.request_limits.max_header_size = hdr_limit;
+        policy.request_limits.max_body_size = body_limit;
+
+        const uint16_t port = pick_free_port();
+        HttpServer server(HttpServerBuilder<>()
+            .host("127.0.0.1")
+            .port(port)
+            .io_scheduler_count(1)
+            .parallel_scheduler_count(0)
+            .policy(policy)
+            .build_config());
+
+        HttpRouter router;
+        router.add_fast_handler<HttpMethod::POST>("/sat", [](const HttpRequestView& req, HttpResponseWriter& w) {
+            w.write_text(HttpStatusCode::OK_200, std::to_string(req.body().size()));
+        });
+
+        g_stage = 12;
+        server.start(std::move(router));
+
+        constexpr size_t kBodySize = 20 * 1024; // > 16 KiB (exceeds 8192 if overflowed)
+        std::string req;
+        req.reserve(kBodySize + 128);
+        req += "POST /sat HTTP/1.1\r\nHost: localhost\r\nContent-Length: ";
+        req += std::to_string(kBodySize);
+        req += "\r\nConnection: close\r\n\r\n";
+        req.append(kBodySize, 'S');
+
+        const std::string resp = send_raw_http(port, req);
+        server.stop();
+
+        assert_contains(resp, "HTTP/1.1 200 OK");
+        assert_contains(resp, std::to_string(kBodySize));
+    }
+}
+
+void verify_response_header_limits_enforced()
+{
+    // HTTP-005: HttpReaderSetting::max_header_count and max_header_line_size enforced across
+    // HttpResponseReadState, HttpResponseHeaderReadState, and HttpSessionState (fast & slow paths).
+    const std::string too_many_headers =
+        "HTTP/1.1 200 OK\r\n"
+        "X-One: 1\r\n"
+        "X-Two: 2\r\n"
+        "X-Three: 3\r\n"
+        "Content-Length: 0\r\n"
+        "\r\n";
+    const std::string long_line =
+        "HTTP/1.1 200 OK\r\n"
+        "X-Long: 012345678901234567890123456789\r\n"
+        "Content-Length: 0\r\n"
+        "\r\n";
+
+    HttpReaderSetting strict_setting;
+    strict_setting.set_max_header_count(2);
+    strict_setting.set_max_header_line_size(24);
+
+    HttpReaderSetting default_setting; // 0 == default behavior
+
+    // 1. HttpResponseReadState
+    for (const auto& raw : {too_many_headers, long_line}) {
+        galay::utils::RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent> rb(512);
+        require(rb.try_write_batch(raw.data(), raw.size()) == raw.size(), "seed HttpResponseReadState");
+        HttpResponse resp;
+        galay::http::detail::HttpResponseReadState state(rb, strict_setting, resp);
+        require(state.parse_from_ring_buffer(), "HttpResponseReadState should reject oversized headers");
+        auto res = state.take_result();
+        require(!res.has_value(), "HttpResponseReadState expected error");
+        require_code(res.error().code(), kHeaderTooLarge, "HttpResponseReadState limit code mismatch");
+
+        galay::utils::RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent> rb_ok(512);
+        require(rb_ok.try_write_batch(raw.data(), raw.size()) == raw.size(), "seed HttpResponseReadState default");
+        HttpResponse resp_ok;
+        galay::http::detail::HttpResponseReadState ok_state(rb_ok, default_setting, resp_ok);
+        require(ok_state.parse_from_ring_buffer() && ok_state.take_result().has_value(),
+                "HttpResponseReadState with 0 limits should preserve default behavior");
+    }
+
+    // 2. HttpResponseHeaderReadState
+    for (const auto& raw : {too_many_headers, long_line}) {
+        galay::utils::RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent> rb(512);
+        require(rb.try_write_batch(raw.data(), raw.size()) == raw.size(), "seed HttpResponseHeaderReadState");
+        HttpResponseHeader hdr;
+        galay::http::detail::HttpResponseHeaderReadState state(rb, strict_setting, hdr);
+        require(state.parse_from_ring_buffer(), "HttpResponseHeaderReadState should reject oversized headers");
+        auto res = state.take_result();
+        require(!res.has_value(), "HttpResponseHeaderReadState expected error");
+        require_code(res.error().code(), kHeaderTooLarge, "HttpResponseHeaderReadState limit code mismatch");
+    }
+
+    // 3. HttpSessionState fast path (contiguous 1-iovec) and slow path (wrapped 2-iovec)
+    for (const auto& raw : {too_many_headers, long_line}) {
+        // Fast path
+        {
+            AsyncTcpSocket dummy_sock(GHandle{-1});
+            HttpSession session(dummy_sock, 512, strict_setting);
+            require(session.get_ring_buffer().try_write_batch(raw.data(), raw.size()) == raw.size(),
+                    "seed HttpSessionState fast path");
+            galay::http::detail::HttpSessionState<AsyncTcpSocket> state(
+                session, std::string("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+            require(state.parse_from_ring_buffer(), "HttpSessionState fast path should reject oversized headers");
+            auto res = state.take_result();
+            require(!res.has_value(), "HttpSessionState fast path expected error");
+            require_code(res.error().code(), kHeaderTooLarge, "HttpSessionState fast path limit code mismatch");
+        }
+        // Slow path (force ring buffer wrap so read_iovecs.size() == 2)
+        {
+            AsyncTcpSocket dummy_sock(GHandle{-1});
+            HttpSession session(dummy_sock, 128, strict_setting);
+            const std::string pad(110, 'P');
+            require(session.get_ring_buffer().try_write_batch(pad.data(), pad.size()) == pad.size(),
+                    "pad wrapped ring");
+            session.get_ring_buffer().consume(pad.size());
+            require(session.get_ring_buffer().try_write_batch(raw.data(), raw.size()) == raw.size(),
+                    "seed HttpSessionState slow path");
+            galay::http::detail::HttpSessionState<AsyncTcpSocket> state(
+                session, std::string("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+            require(state.parse_from_ring_buffer(), "HttpSessionState slow path should reject oversized headers");
+            auto res = state.take_result();
+            require(!res.has_value(), "HttpSessionState slow path expected error");
+            require_code(res.error().code(), kHeaderTooLarge, "HttpSessionState slow path limit code mismatch");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -460,6 +637,8 @@ int main() {
     verify_policy_surface_compiles();
     verify_request_limits();
     verify_route_mode_limit_responses();
+    verify_route_mode_unlimited_and_near_size_max_limits();
+    verify_response_header_limits_enforced();
 
     ::alarm(0);
     return 0;

@@ -135,8 +135,8 @@ class PostgresResultSet
 {
 public:
     PostgresResultSet() = default;
-    PostgresResultSet(PostgresResultSet&&) noexcept = default;
-    PostgresResultSet& operator=(PostgresResultSet&&) noexcept = default;
+    PostgresResultSet(PostgresResultSet&& other) noexcept;
+    PostgresResultSet& operator=(PostgresResultSet&& other) noexcept;
 
     [[nodiscard]] PostgresResultSet clone() const;
     void add_field(PostgresField field);
