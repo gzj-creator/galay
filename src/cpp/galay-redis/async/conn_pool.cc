@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 
@@ -53,20 +54,14 @@ namespace galay::redis
             }
         }
 
-        template <typename OptionalT, typename... Args>
-        bool emplace_optional(OptionalT& target, Args&&... args)
-        {
-            auto& stored = target.emplace(std::forward<Args>(args)...);
-            return std::addressof(stored) == std::addressof(*target);
-        }
-
         void set_acquire_error(std::optional<RedisError>& target,
                                RedisErrorType type,
-                               std::string message)
+                               std::string_view message) noexcept
         {
-            const bool stored = emplace_optional(target, type, std::move(message));
-            if (!stored) {
-                REDIS_LOG_ERROR("[client]", "Failed to store Redis pool acquire error state");
+            try {
+                target.emplace(type, std::string(message));
+            } catch (...) {
+                target.emplace(type);
             }
         }
 
@@ -242,20 +237,23 @@ namespace galay::redis
     auto detail::RedisPoolState<ClientT, ConfigT>::try_pop_owner_lifo() noexcept
         -> std::shared_ptr<PooledConnectionType>
     {
-        if (!m_owner_lifo_state) {
-            return nullptr;
-        }
-        auto& lifo = m_owner_lifo_state->lifo;
-        while (!lifo.empty()) {
-            auto conn = std::move(lifo.back());
-            lifo.pop_back();
-            m_owner_idle_count.store(lifo.size(), std::memory_order_relaxed);
-            if (conn && !conn->is_closed() && conn->is_healthy() && !conn->is_dirty()) {
-                return conn;
+        try {
+            if (!m_owner_lifo_state) {
+                return nullptr;
             }
-            if (conn) {
-                destroy_connection_slot_internal(conn, false);
+            auto& lifo = m_owner_lifo_state->lifo;
+            while (!lifo.empty()) {
+                auto conn = std::move(lifo.back());
+                lifo.pop_back();
+                m_owner_idle_count.store(lifo.size(), std::memory_order_relaxed);
+                if (conn && !conn->is_closed() && conn->is_healthy() && !conn->is_dirty()) {
+                    return conn;
+                }
+                if (conn) {
+                    destroy_connection_slot_internal(conn, false);
+                }
             }
+        } catch (...) {
         }
         return nullptr;
     }
@@ -272,7 +270,13 @@ namespace galay::redis
             return;
         }
         conn->update_last_used();
-        m_owner_lifo_state->lifo.push_back(std::move(conn));
+        try {
+            m_owner_lifo_state->lifo.push_back(conn);
+            conn.reset();
+        } catch (...) {
+            destroy_connection_slot_internal(conn, false);
+            return;
+        }
         m_owner_idle_count.store(m_owner_lifo_state->lifo.size(), std::memory_order_release);
         if (m_use_asymmetric_barrier) [[likely]] {
             galay::kernel::detail::asymmetric_light_barrier();
@@ -294,12 +298,16 @@ namespace galay::redis
             return;
         }
         if (!m_owner_flush_scheduled.exchange(true, std::memory_order_acq_rel)) {
-            const bool scheduled = galay::kernel::schedule_task(
-                m_scheduler,
-                flush_owner_lifo_task(this->shared_from_this()));
-            if (!scheduled) {
+            try {
+                const bool scheduled = galay::kernel::schedule_task(
+                    m_scheduler,
+                    flush_owner_lifo_task(this->shared_from_this()));
+                if (!scheduled) {
+                    m_owner_flush_scheduled.store(false, std::memory_order_release);
+                    REDIS_LOG_DEBUG("[client]", "Owner scheduler unavailable for LIFO shard flush");
+                }
+            } catch (...) {
                 m_owner_flush_scheduled.store(false, std::memory_order_release);
-                REDIS_LOG_DEBUG("[client]", "Owner scheduler unavailable for LIFO shard flush");
             }
         }
     }
@@ -441,29 +449,40 @@ namespace galay::redis
         if (!is_on_owner_scheduler() || !m_owner_lifo_state) {
             return;
         }
-        auto& lifo = m_owner_lifo_state->lifo;
-        for (;;) {
-            m_owner_flush_scheduled.store(false, std::memory_order_release);
-            while (!lifo.empty()) {
-                auto conn = std::move(lifo.back());
-                lifo.pop_back();
-                m_owner_idle_count.store(lifo.size(), std::memory_order_relaxed);
-                if (!conn) {
-                    continue;
-                }
-                std::shared_ptr<WaiterType> waiter_to_wake;
-                if (complete_one_waiter(conn, waiter_to_wake)) {
-                    wake_pool_waiter(*waiter_to_wake);
-                } else {
-                    const bool returned = return_to_available(std::move(conn));
-                    if (!returned) {
-                        REDIS_LOG_WARN("[client]", "Failed to flush owner LIFO connection to shared shards");
+        try {
+            auto& lifo = m_owner_lifo_state->lifo;
+            for (;;) {
+                m_owner_flush_scheduled.store(false, std::memory_order_release);
+                while (!lifo.empty()) {
+                    auto conn = std::move(lifo.back());
+                    lifo.pop_back();
+                    m_owner_idle_count.store(lifo.size(), std::memory_order_relaxed);
+                    if (!conn) {
+                        continue;
+                    }
+                    if (conn->is_closed() || !conn->is_healthy() || conn->is_dirty()) {
+                        destroy_connection_slot(conn);
+                        continue;
+                    }
+                    std::shared_ptr<WaiterType> waiter_to_wake;
+                    if (complete_one_waiter(conn, waiter_to_wake)) {
+                        wake_pool_waiter(*waiter_to_wake);
+                    } else {
+                        const bool returned = return_to_available(std::move(conn));
+                        if (!returned) {
+                            try {
+                                REDIS_LOG_WARN("[client]", "Failed to flush owner LIFO connection to shared shards");
+                            } catch (...) {
+                            }
+                        }
                     }
                 }
+                if (lifo.empty()) {
+                    break;
+                }
             }
-            if (lifo.empty()) {
-                break;
-            }
+        } catch (...) {
+            m_owner_flush_scheduled.store(false, std::memory_order_release);
         }
     }
 
@@ -531,25 +550,31 @@ namespace galay::redis
         -> std::shared_ptr<PooledConnectionType>
     {
         size_t current = m_live_connections.load(std::memory_order_acquire);
-        while (current < m_config.max_connections) {
+        while (!m_is_shutting_down.load(std::memory_order_acquire) &&
+               current < m_config.max_connections) {
             if (m_live_connections.compare_exchange_weak(current,
                                                          current + 1,
                                                          std::memory_order_acq_rel,
                                                          std::memory_order_acquire)) {
-                AsyncRedisConfig async_cfg;
-                async_cfg.send_timeout = m_config.send_timeout;
-                async_cfg.recv_timeout = m_config.recv_timeout;
-                async_cfg.buffer_size = m_config.buffer_size;
-                async_cfg.tcp_no_delay = m_config.tcp_no_delay;
-                std::shared_ptr<ClientT> client;
-                if constexpr (requires { m_config.tls_config; }) {
-                    client = std::make_shared<ClientT>(m_scheduler, async_cfg, m_config.tls_config);
-                } else {
-                    client = std::make_shared<ClientT>(m_scheduler, async_cfg);
+                try {
+                    AsyncRedisConfig async_cfg;
+                    async_cfg.send_timeout = m_config.send_timeout;
+                    async_cfg.recv_timeout = m_config.recv_timeout;
+                    async_cfg.buffer_size = m_config.buffer_size;
+                    async_cfg.tcp_no_delay = m_config.tcp_no_delay;
+                    std::shared_ptr<ClientT> client;
+                    if constexpr (requires { m_config.tls_config; }) {
+                        client = std::make_shared<ClientT>(m_scheduler, async_cfg, m_config.tls_config);
+                    } else {
+                        client = std::make_shared<ClientT>(m_scheduler, async_cfg);
+                    }
+                    auto conn = std::make_shared<PooledConnectionType>(std::move(client), m_scheduler);
+                    increment_counter(m_total_created, uint64_t{1}, std::memory_order_relaxed);
+                    return conn;
+                } catch (...) {
+                    decrement_counter(m_live_connections);
+                    return nullptr;
                 }
-                auto conn = std::make_shared<PooledConnectionType>(std::move(client), m_scheduler);
-                increment_counter(m_total_created, uint64_t{1}, std::memory_order_relaxed);
-                return conn;
             }
         }
         return nullptr;
@@ -567,11 +592,14 @@ namespace galay::redis
             return;
         }
         if (m_scheduler != nullptr) {
-            const bool scheduled = galay::kernel::schedule_task(
-                m_scheduler,
-                close_client_on_owner_task(client));
-            if (scheduled) {
-                return;
+            try {
+                const bool scheduled = galay::kernel::schedule_task(
+                    m_scheduler,
+                    close_client_on_owner_task(client));
+                if (scheduled) {
+                    return;
+                }
+            } catch (...) {
             }
         }
         client->shutdown_socket();
@@ -611,9 +639,10 @@ namespace galay::redis
             if (!waiter) {
                 continue;
             }
-            const bool stored = emplace_optional(waiter->error, error);
-            if (!stored) {
-                REDIS_LOG_WARN("[client]", "Failed to store error on Redis pool waiter");
+            try {
+                waiter->error.emplace(error);
+            } catch (...) {
+                waiter->error.emplace(error.type());
             }
             if (!detail::try_complete_waiter(waiter->state, detail::PoolWaiterState::Failed)) {
                 waiter->error.reset();
@@ -699,25 +728,33 @@ namespace galay::redis
     template <typename ClientT, typename ConfigT>
     void detail::RedisPoolState<ClientT, ConfigT>::notify_waiter_on_capacity_freed() noexcept
     {
-        if (m_is_shutting_down.load(std::memory_order_acquire) ||
-            m_waiting_requests.load(std::memory_order_acquire) == 0) {
-            return;
-        }
-        if (wake_one_waiter_from_available()) {
-            return;
-        }
-        if (m_scheduler == nullptr) {
-            return;
-        }
-        auto slot = create_connection_slot();
-        if (!slot) {
-            return;
-        }
-        const bool scheduled = galay::kernel::schedule_task(
-            m_scheduler,
-            fulfill_waiter_with_slot(this->shared_from_this(), slot));
-        if (!scheduled) {
-            destroy_connection_slot_internal(slot, false);
+        try {
+            if (m_is_shutting_down.load(std::memory_order_acquire) ||
+                m_waiting_requests.load(std::memory_order_acquire) == 0) {
+                return;
+            }
+            if (wake_one_waiter_from_available()) {
+                return;
+            }
+            if (m_scheduler == nullptr) {
+                return;
+            }
+            auto slot = create_connection_slot();
+            if (!slot) {
+                return;
+            }
+            bool scheduled = false;
+            try {
+                scheduled = galay::kernel::schedule_task(
+                    m_scheduler,
+                    fulfill_waiter_with_slot(this->shared_from_this(), slot));
+            } catch (...) {
+                scheduled = false;
+            }
+            if (!scheduled) {
+                destroy_connection_slot_internal(slot, false);
+            }
+        } catch (...) {
         }
     }
 
@@ -734,19 +771,26 @@ namespace galay::redis
         }
         conn->update_last_used();
         const size_t shard_index = idle_shard_index();
-        auto queued = conn;
-        if (!m_available_shards[shard_index].available.enqueue(std::move(queued))) {
+        bool enqueued = false;
+        try {
+            auto queued = conn;
+            enqueued = m_available_shards[shard_index].available.enqueue(std::move(queued));
+        } catch (...) {
+            enqueued = false;
+        }
+        if (!enqueued) {
             destroy_connection_slot(conn);
             return false;
         }
         increment_counter(m_idle_connections);
         if (m_is_shutting_down.load(std::memory_order_acquire)) {
-            std::vector<std::shared_ptr<PooledConnectionType>> late_drained;
-            const size_t late_count = drain_available_connections(&late_drained);
-            for (auto& late_conn : late_drained) {
-                destroy_connection_slot_internal(late_conn, false);
+            for (auto& shard : m_available_shards) {
+                std::shared_ptr<PooledConnectionType> late_conn;
+                while (shard.available.try_dequeue(late_conn)) {
+                    decrement_counter(m_idle_connections);
+                    destroy_connection_slot_internal(late_conn, false);
+                }
             }
-            (void)late_count; // Explicit drain count accounted per slot in destroy_connection_slot_internal.
         }
         return true;
     }
@@ -758,7 +802,14 @@ namespace galay::redis
         if (!is_on_owner_scheduler()) {
             enable_multi_scheduler_mode();
         }
-        if (!waiter || !m_waiters.enqueue(waiter)) {
+        if (!waiter) {
+            return false;
+        }
+        try {
+            if (!m_waiters.enqueue(waiter)) {
+                return false;
+            }
+        } catch (...) {
             return false;
         }
         if (m_is_shutting_down.load(std::memory_order_acquire) &&
@@ -843,7 +894,13 @@ namespace galay::redis
                     lifo.pop_back();
                     ++count;
                     if (drained != nullptr && conn) {
-                        drained->push_back(std::move(conn));
+                        try {
+                            drained->push_back(std::move(conn));
+                        } catch (...) {
+                            if (conn) {
+                                destroy_connection_slot_internal(conn, false);
+                            }
+                        }
                     }
                 }
             }
@@ -859,7 +916,13 @@ namespace galay::redis
                 decrement_counter(m_idle_connections);
                 ++count;
                 if (drained != nullptr && conn) {
-                    drained->push_back(std::move(conn));
+                    try {
+                        drained->push_back(std::move(conn));
+                    } catch (...) {
+                        if (conn) {
+                            destroy_connection_slot_internal(conn, false);
+                        }
+                    }
                 }
             }
         }
@@ -875,55 +938,68 @@ namespace galay::redis
         }
 
         const bool on_owner = is_on_owner_scheduler();
-        if (m_is_shutting_down.load(std::memory_order_acquire)) {
-            destroy_connection_slot_internal(conn, false);
-            record_active_abandoned(on_owner);
-            return;
-        }
-
-        const bool dirty = conn->is_dirty();
-        if (conn->is_closed() || !conn->is_healthy() || dirty) {
-            if (dirty) {
-                increment_counter(m_validation_failures, uint64_t{1}, std::memory_order_relaxed);
+        try {
+            if (m_is_shutting_down.load(std::memory_order_acquire)) {
+                destroy_connection_slot_internal(conn, false);
+                record_active_abandoned(on_owner);
+                return;
             }
-            REDIS_LOG_WARN("[client]", "Unhealthy or dirty connection released, removing from pool");
-            destroy_connection_slot(conn);
-            record_active_abandoned(on_owner);
-            return;
-        }
 
-        if (m_live_connections.load(std::memory_order_relaxed) > m_config.max_connections) {
-            destroy_connection_slot(conn);
-            record_active_abandoned(on_owner);
-            return;
-        }
+            const bool dirty = conn->is_dirty();
+            if (conn->is_closed() || !conn->is_healthy() || dirty) {
+                if (dirty) {
+                    increment_counter(m_validation_failures, uint64_t{1}, std::memory_order_relaxed);
+                }
+                try {
+                    REDIS_LOG_WARN("[client]", "Unhealthy or dirty connection released, removing from pool");
+                } catch (...) {
+                }
+                destroy_connection_slot(conn);
+                record_active_abandoned(on_owner);
+                return;
+            }
 
-        conn->get()->set_push_handler({});
+            if (m_live_connections.load(std::memory_order_relaxed) > m_config.max_connections) {
+                destroy_connection_slot(conn);
+                record_active_abandoned(on_owner);
+                return;
+            }
 
-        if (on_owner &&
-            !is_multi_scheduler_mode() &&
-            m_waiting_requests.load(std::memory_order_acquire) == 0) {
-            push_owner_lifo(std::move(conn));
-            record_lease_released(true);
-            return;
-        }
+            conn->get()->set_push_handler({});
 
-        std::shared_ptr<WaiterType> waiter_to_wake;
-        const bool completed_waiter = complete_one_waiter(conn, waiter_to_wake);
-        if (!completed_waiter) {
-            if (on_owner && !is_multi_scheduler_mode()) {
+            if (on_owner &&
+                !is_multi_scheduler_mode() &&
+                m_waiting_requests.load(std::memory_order_acquire) == 0) {
                 push_owner_lifo(std::move(conn));
-            } else {
-                const bool returned = return_to_available(std::move(conn));
-                if (!returned) {
-                    REDIS_LOG_WARN("[client]", "Failed to return Redis connection to idle pool");
+                record_lease_released(true);
+                return;
+            }
+
+            std::shared_ptr<WaiterType> waiter_to_wake;
+            const bool completed_waiter = complete_one_waiter(conn, waiter_to_wake);
+            if (!completed_waiter) {
+                if (on_owner && !is_multi_scheduler_mode()) {
+                    push_owner_lifo(std::move(conn));
+                } else {
+                    const bool returned = return_to_available(std::move(conn));
+                    if (!returned) {
+                        try {
+                            REDIS_LOG_WARN("[client]", "Failed to return Redis connection to idle pool");
+                        } catch (...) {
+                        }
+                    }
                 }
             }
-        }
-        record_lease_released(on_owner);
+            record_lease_released(on_owner);
 
-        if (waiter_to_wake) {
-            wake_pool_waiter(*waiter_to_wake);
+            if (waiter_to_wake) {
+                wake_pool_waiter(*waiter_to_wake);
+            }
+        } catch (...) {
+            if (conn) {
+                destroy_connection_slot_internal(conn, false);
+            }
+            record_active_abandoned(on_owner);
         }
     }
 
@@ -941,32 +1017,36 @@ namespace galay::redis
     template <typename ClientT, typename ConfigT>
     void detail::RedisPoolState<ClientT, ConfigT>::trigger_health_check()
     {
-        if (!m_config.enable_health_check) {
-            return;
-        }
-
-        const size_t removed = cleanup_unhealthy_connections();
-        if (removed > 0) {
-            REDIS_LOG_WARN("[client]", "Removed {} unhealthy connections, remaining: {}",
-                           removed, m_live_connections.load(std::memory_order_acquire));
-        }
-
-        size_t current_size = m_live_connections.load(std::memory_order_acquire);
-        while (current_size < m_config.min_connections) {
-            auto result = get_connection_sync();
-            if (!result) {
-                REDIS_LOG_ERROR("[client]", "Failed to create replacement connection: {}",
-                                result.error().message());
-                break;
+        try {
+            if (!m_config.enable_health_check || m_is_shutting_down.load(std::memory_order_acquire)) {
+                return;
             }
 
-            auto conn = std::move(result.value());
-            const bool returned = return_to_available(std::move(conn));
-            if (!returned) {
-                REDIS_LOG_ERROR("[client]", "Failed to enqueue replacement connection");
-                break;
+            const size_t removed = cleanup_unhealthy_connections();
+            if (removed > 0) {
+                REDIS_LOG_WARN("[client]", "Removed {} unhealthy connections, remaining: {}",
+                               removed, m_live_connections.load(std::memory_order_acquire));
             }
-            current_size = m_live_connections.load(std::memory_order_acquire);
+
+            size_t current_size = m_live_connections.load(std::memory_order_acquire);
+            while (!m_is_shutting_down.load(std::memory_order_acquire) &&
+                   current_size < m_config.min_connections) {
+                auto result = get_connection_sync();
+                if (!result) {
+                    REDIS_LOG_ERROR("[client]", "Failed to create replacement connection: {}",
+                                    result.error().message());
+                    break;
+                }
+
+                auto conn = std::move(result.value());
+                const bool returned = return_to_available(std::move(conn));
+                if (!returned) {
+                    REDIS_LOG_ERROR("[client]", "Failed to enqueue replacement connection");
+                    break;
+                }
+                current_size = m_live_connections.load(std::memory_order_acquire);
+            }
+        } catch (...) {
         }
     }
 
@@ -974,97 +1054,126 @@ namespace galay::redis
     void detail::RedisPoolState<ClientT, ConfigT>::trigger_idle_cleanup()
     {
         std::vector<std::shared_ptr<PooledConnectionType>> idle_connections;
-        const size_t drained_count = drain_available_connections(&idle_connections);
-        if (drained_count == 0) {
-            return;
-        }
+        try {
+            const size_t drained_count = drain_available_connections(&idle_connections);
+            if (drained_count == 0) {
+                return;
+            }
 
-        size_t removed = 0;
-        for (auto& conn : idle_connections) {
-            if (conn && conn->get_idle_time() > m_config.idle_timeout &&
-                m_live_connections.load(std::memory_order_acquire) > m_config.min_connections) {
-                destroy_connection_slot(conn);
-                ++removed;
-            } else if (conn) {
-                if (is_on_owner_scheduler() &&
-                    conn->is_healthy() &&
-                    !conn->is_closed() &&
-                    !is_multi_scheduler_mode()) {
-                    push_owner_lifo(std::move(conn));
-                } else {
-                    const bool returned = return_to_available(std::move(conn));
-                    if (!returned) {
-                        REDIS_LOG_WARN("[client]", "Failed to return Redis connection during idle cleanup");
+            size_t removed = 0;
+            for (auto& conn : idle_connections) {
+                if (conn && conn->get_idle_time() > m_config.idle_timeout &&
+                    m_live_connections.load(std::memory_order_acquire) > m_config.min_connections) {
+                    destroy_connection_slot(conn);
+                    conn.reset();
+                    ++removed;
+                } else if (conn) {
+                    if (is_on_owner_scheduler() &&
+                        conn->is_healthy() &&
+                        !conn->is_closed() &&
+                        !is_multi_scheduler_mode()) {
+                        push_owner_lifo(std::move(conn));
+                    } else {
+                        const bool returned = return_to_available(std::move(conn));
+                        if (!returned) {
+                            REDIS_LOG_WARN("[client]", "Failed to return Redis connection during idle cleanup");
+                        }
                     }
                 }
             }
-        }
 
-        if (removed > 0) {
-            REDIS_LOG_INFO("[client]", "Cleaned up {} idle connections, remaining: {}",
-                           removed, m_live_connections.load(std::memory_order_acquire));
+            if (removed > 0) {
+                REDIS_LOG_INFO("[client]", "Cleaned up {} idle connections, remaining: {}",
+                               removed, m_live_connections.load(std::memory_order_acquire));
+            }
+        } catch (...) {
+            for (auto& conn : idle_connections) {
+                if (conn) {
+                    destroy_connection_slot_internal(conn, false);
+                    conn.reset();
+                }
+            }
         }
     }
 
     template <typename ClientT, typename ConfigT>
     void detail::RedisPoolState<ClientT, ConfigT>::warmup()
     {
-        const size_t target_connections = std::min(
-            m_config.max_connections,
-            std::max(m_config.min_connections, m_config.initial_connections));
-        size_t current_size = m_live_connections.load(std::memory_order_acquire);
-        size_t created = 0;
-        while (current_size < target_connections) {
-            auto result = get_connection_sync();
-            if (!result) {
-                REDIS_LOG_ERROR("[client]", "Failed to create warmup connection: {}", result.error().message());
-                break;
+        try {
+            if (m_is_shutting_down.load(std::memory_order_acquire)) {
+                return;
             }
 
-            auto conn = std::move(result.value());
-            const bool returned = return_to_available(std::move(conn));
-            if (!returned) {
-                REDIS_LOG_ERROR("[client]", "Failed to enqueue warmup connection");
-                break;
+            const size_t target_connections = std::min(
+                m_config.max_connections,
+                std::max(m_config.min_connections, m_config.initial_connections));
+            size_t current_size = m_live_connections.load(std::memory_order_acquire);
+            size_t created = 0;
+            while (!m_is_shutting_down.load(std::memory_order_acquire) &&
+                   current_size < target_connections) {
+                auto result = get_connection_sync();
+                if (!result) {
+                    REDIS_LOG_ERROR("[client]", "Failed to create warmup connection: {}", result.error().message());
+                    break;
+                }
+
+                auto conn = std::move(result.value());
+                const bool returned = return_to_available(std::move(conn));
+                if (!returned) {
+                    REDIS_LOG_ERROR("[client]", "Failed to enqueue warmup connection");
+                    break;
+                }
+                current_size = m_live_connections.load(std::memory_order_acquire);
+                ++created;
             }
-            current_size = m_live_connections.load(std::memory_order_acquire);
-            ++created;
+
+            REDIS_LOG_INFO("[client]", "Warmup complete, created {} connections, total: {}", created, current_size);
+        } catch (...) {
         }
-
-        REDIS_LOG_INFO("[client]", "Warmup complete, created {} connections, total: {}", created, current_size);
     }
 
     template <typename ClientT, typename ConfigT>
     size_t detail::RedisPoolState<ClientT, ConfigT>::cleanup_unhealthy_connections()
     {
         std::vector<std::shared_ptr<PooledConnectionType>> idle_connections;
-        const size_t drained_count = drain_available_connections(&idle_connections);
-        if (drained_count == 0) {
-            return 0;
-        }
-
         size_t removed = 0;
-        for (auto& conn : idle_connections) {
-            if (!conn) {
-                continue;
+        try {
+            const size_t drained_count = drain_available_connections(&idle_connections);
+            if (drained_count == 0) {
+                return 0;
             }
-            if (conn->is_unconnected() && !conn->is_closed()) {
-                const bool returned = return_to_available(std::move(conn));
-                if (!returned) {
-                    REDIS_LOG_WARN("[client]", "Failed to requeue warmup slot during health cleanup");
+
+            for (auto& conn : idle_connections) {
+                if (!conn) {
+                    continue;
                 }
-                continue;
+                if (conn->is_unconnected() && !conn->is_closed()) {
+                    const bool returned = return_to_available(std::move(conn));
+                    if (!returned) {
+                        REDIS_LOG_WARN("[client]", "Failed to requeue warmup slot during health cleanup");
+                    }
+                    continue;
+                }
+                if (conn->is_closed() || !conn->is_healthy() || conn->is_dirty()) {
+                    increment_counter(m_health_check_failures, uint64_t{1}, std::memory_order_relaxed);
+                    destroy_connection_slot(conn);
+                    conn.reset();
+                    ++removed;
+                } else if (is_on_owner_scheduler() && !is_multi_scheduler_mode()) {
+                    push_owner_lifo(std::move(conn));
+                } else {
+                    const bool returned = return_to_available(std::move(conn));
+                    if (!returned) {
+                        REDIS_LOG_WARN("[client]", "Failed to return Redis connection during health cleanup");
+                    }
+                }
             }
-            if (conn->is_closed() || !conn->is_healthy() || conn->is_dirty()) {
-                increment_counter(m_health_check_failures, uint64_t{1}, std::memory_order_relaxed);
-                destroy_connection_slot(conn);
-                ++removed;
-            } else if (is_on_owner_scheduler() && !is_multi_scheduler_mode()) {
-                push_owner_lifo(std::move(conn));
-            } else {
-                const bool returned = return_to_available(std::move(conn));
-                if (!returned) {
-                    REDIS_LOG_WARN("[client]", "Failed to return Redis connection during health cleanup");
+        } catch (...) {
+            for (auto& conn : idle_connections) {
+                if (conn) {
+                    destroy_connection_slot_internal(conn, false);
+                    conn.reset();
+                    ++removed;
                 }
             }
         }
@@ -1075,28 +1184,34 @@ namespace galay::redis
     template <typename ClientT, typename ConfigT>
     size_t detail::RedisPoolState<ClientT, ConfigT>::expand_pool(size_t count)
     {
-        if (count == 0) {
-            return 0;
-        }
-
         size_t created = 0;
-        for (size_t i = 0; i < count; ++i) {
-            const size_t current_size = m_live_connections.load(std::memory_order_acquire);
-            if (current_size >= m_config.max_connections) {
-                break;
+        try {
+            if (count == 0 || m_is_shutting_down.load(std::memory_order_acquire)) {
+                return 0;
             }
 
-            auto result = get_connection_sync();
-            if (!result) {
-                break;
-            }
+            for (size_t i = 0; i < count; ++i) {
+                if (m_is_shutting_down.load(std::memory_order_acquire)) {
+                    break;
+                }
+                const size_t current_size = m_live_connections.load(std::memory_order_acquire);
+                if (current_size >= m_config.max_connections) {
+                    break;
+                }
 
-            auto conn = std::move(result.value());
-            const bool returned = return_to_available(std::move(conn));
-            if (!returned) {
-                break;
+                auto result = get_connection_sync();
+                if (!result) {
+                    break;
+                }
+
+                auto conn = std::move(result.value());
+                const bool returned = return_to_available(std::move(conn));
+                if (!returned || m_is_shutting_down.load(std::memory_order_acquire)) {
+                    break;
+                }
+                ++created;
             }
-            ++created;
+        } catch (...) {
         }
 
         return created;
@@ -1105,28 +1220,31 @@ namespace galay::redis
     template <typename ClientT, typename ConfigT>
     size_t detail::RedisPoolState<ClientT, ConfigT>::shrink_pool(size_t target_size)
     {
-        if (target_size < m_config.min_connections) {
-            target_size = m_config.min_connections;
-        }
-
-        if (m_live_connections.load(std::memory_order_acquire) <= target_size) {
-            return 0;
-        }
-
         size_t removed = 0;
-        while (m_live_connections.load(std::memory_order_acquire) > target_size) {
-            std::shared_ptr<PooledConnectionType> conn;
-            if (is_on_owner_scheduler()) {
-                conn = try_pop_owner_lifo();
+        try {
+            if (target_size < m_config.min_connections) {
+                target_size = m_config.min_connections;
             }
-            if (!conn) {
-                conn = try_acquire_available(true);
+
+            if (m_live_connections.load(std::memory_order_acquire) <= target_size) {
+                return 0;
             }
-            if (!conn) {
-                break;
+
+            while (m_live_connections.load(std::memory_order_acquire) > target_size) {
+                std::shared_ptr<PooledConnectionType> conn;
+                if (is_on_owner_scheduler()) {
+                    conn = try_pop_owner_lifo();
+                }
+                if (!conn) {
+                    conn = try_acquire_available(true);
+                }
+                if (!conn) {
+                    break;
+                }
+                destroy_connection_slot(conn);
+                ++removed;
             }
-            destroy_connection_slot(conn);
-            ++removed;
+        } catch (...) {
         }
 
         return removed;
@@ -1139,15 +1257,34 @@ namespace galay::redis
             return;
         }
 
-        std::vector<std::shared_ptr<PooledConnectionType>> idle_connections;
-        std::vector<std::shared_ptr<WaiterType>> waiters_to_wake;
+        size_t drained_count = 0;
+        const bool can_drain_owner_lifo =
+            is_on_owner_scheduler() || m_scheduler == nullptr;
+        if (can_drain_owner_lifo && m_owner_lifo_state) {
+            m_owner_lifo_state->closed = true;
+            auto& lifo = m_owner_lifo_state->lifo;
+            while (!lifo.empty()) {
+                auto conn = std::move(lifo.back());
+                lifo.pop_back();
+                ++drained_count;
+                if (conn) {
+                    schedule_client_close(conn->take_client());
+                }
+            }
+            m_owner_idle_count.store(0, std::memory_order_release);
+        }
 
-        const size_t drained_count = drain_available_connections(&idle_connections);
-        for (auto& conn : idle_connections) {
-            if (conn) {
-                schedule_client_close(conn->take_client());
+        for (auto& shard : m_available_shards) {
+            std::shared_ptr<PooledConnectionType> conn;
+            while (shard.available.try_dequeue(conn)) {
+                decrement_counter(m_idle_connections);
+                ++drained_count;
+                if (conn) {
+                    schedule_client_close(conn->take_client());
+                }
             }
         }
+
         if (drained_count > 0) {
             decrement_counter_by(m_live_connections, drained_count);
             increment_counter(
@@ -1156,10 +1293,8 @@ namespace galay::redis
                 std::memory_order_relaxed);
         }
 
-        if (m_owner_lifo_state) {
-            if (is_on_owner_scheduler() || m_scheduler == nullptr) {
-                m_owner_lifo_state->closed = true;
-            } else {
+        if (m_owner_lifo_state && !can_drain_owner_lifo) {
+            try {
                 const bool scheduled = galay::kernel::schedule_task(
                     m_scheduler,
                     shutdown_owner_lifo_on_owner_task(
@@ -1167,6 +1302,8 @@ namespace galay::redis
                 if (!scheduled) {
                     REDIS_LOG_DEBUG("[client]", "Owner scheduler stopped during pool shutdown; closed LIFO sockets inline");
                 }
+            } catch (...) {
+                drain_owner_lifo_fallback_stopped();
             }
         }
 
@@ -1177,17 +1314,16 @@ namespace galay::redis
             }
             if (detail::try_complete_waiter(waiter->state,
                                             detail::PoolWaiterState::Cancelled)) {
-                waiters_to_wake.push_back(std::move(waiter));
+                wake_pool_waiter(*waiter);
             }
         }
 
-        for (auto& w : waiters_to_wake) {
-            wake_pool_waiter(*w);
-        }
-
         m_is_initialized.store(false, std::memory_order_release);
-        REDIS_LOG_INFO("[client]", "Connection pool shutdown complete, closed {} connections",
-                       drained_count);
+        try {
+            REDIS_LOG_INFO("[client]", "Connection pool shutdown complete, closed {} connections",
+                           drained_count);
+        } catch (...) {
+        }
     }
 
     template <typename ClientT, typename ConfigT>

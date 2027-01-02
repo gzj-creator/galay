@@ -110,7 +110,7 @@ class AsyncAio;
  * @brief AIO 提交结果的可等待对象
  */
 struct AioCommitAwaitable {
-    AioCommitAwaitable(AioCommitAwaitable&& other) noexcept = default;
+    AioCommitAwaitable(AioCommitAwaitable&& other) noexcept;
     AioCommitAwaitable& operator=(AioCommitAwaitable&& other) noexcept;
     ~AioCommitAwaitable() noexcept;
 
@@ -146,11 +146,14 @@ public:
 
 private:
     friend class AsyncAio;
+    explicit AioCommitAwaitable(uint32_t init_errno) noexcept
+        : m_init_errno(init_errno) {}
     AioCommitAwaitable(std::shared_ptr<AioContext> context,
                        std::shared_ptr<galay::kernel::FileDescriptor> file,
                        std::vector<struct iocb>&& pending_cbs);
 
     std::shared_ptr<AioBatchState> m_state;
+    uint32_t m_init_errno = 0;
 };
 
 /**
@@ -197,14 +200,14 @@ public:
      * @brief 移动构造函数；转移所有资源的所有权
      * @param other 被移动的对象；移动后处于无效状态
      */
-    AsyncAio(AsyncAio&& other) noexcept = default;
+    AsyncAio(AsyncAio&& other) noexcept;
 
     /**
      * @brief 移动赋值运算符；先释放当前资源再转移
      * @param other 被移动的对象
      * @return 当前对象的引用
      */
-    AsyncAio& operator=(AsyncAio&& other) noexcept = default;
+    AsyncAio& operator=(AsyncAio&& other) noexcept;
 
     /**
      * @brief 以指定模式打开文件（强制使用 O_DIRECT）
@@ -323,6 +326,7 @@ private:
     std::shared_ptr<AioContext> m_context;
     std::shared_ptr<galay::kernel::FileDescriptor> m_file;
     std::vector<struct iocb> m_pending_cbs;
+    uint32_t m_pending_error = 0;
 };
 
 } // namespace galay::async

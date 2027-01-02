@@ -174,8 +174,8 @@ namespace galay::redis::protocol
         RespParser();
         RespParser(const RespParser& other);
         RespParser& operator=(const RespParser& other);
-        RespParser(RespParser&& other) noexcept = default;
-        RespParser& operator=(RespParser&& other) noexcept = default;
+        RespParser(RespParser&& other) noexcept;
+        RespParser& operator=(RespParser&& other) noexcept;
         ~RespParser();
 
         /**
@@ -282,9 +282,6 @@ namespace galay::redis::protocol
                                      RespType type = RespType::SimpleString);
 
         std::expected<size_t, ParseError>
-            parse_error_fast(const char* data, size_t length, RedisReply* out);
-
-        std::expected<size_t, ParseError>
             parse_integer_fast(const char* data, size_t length, RedisReply* out);
 
         std::expected<size_t, ParseError>
@@ -321,9 +318,6 @@ namespace galay::redis::protocol
                            RedisReply* out,
                            RespType type = RespType::Map,
                            size_t depth = 0);
-
-        std::expected<size_t, ParseError>
-            parse_set_fast(const char* data, size_t length, RedisReply* out, size_t depth = 0);
 
         std::optional<size_t> find_crlf(const char* data, size_t length, size_t offset = 0);
         std::expected<int64_t, ParseError> parse_integer_value(const char* data, size_t length);

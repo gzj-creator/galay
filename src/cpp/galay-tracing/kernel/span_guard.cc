@@ -121,15 +121,11 @@ void SpanGuard::finish_span() noexcept {
     end();
     if (m_span.span_context().sampled()) {
         if (auto* processor = current_span_processor(); processor != nullptr) {
-#if defined(__cpp_exceptions)
             // 用户自定义 SpanProcessor 可能抛出异常；noexcept 析构边界必须兜底避免 std::terminate
             try {
                 processor->on_end(std::move(m_span));
             } catch (...) {
             }
-#else
-            processor->on_end(std::move(m_span));
-#endif
         }
     }
 }

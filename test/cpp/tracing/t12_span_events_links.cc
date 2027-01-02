@@ -194,6 +194,40 @@ void file_exporter_batch_writes_multiple_jsonl_lines() {
     std::filesystem::remove(path);
 }
 
+void file_exporter_reports_stream_state_on_invalid_path_and_after_shutdown() {
+    const auto invalid_path =
+        std::filesystem::temp_directory_path() / "galay-tracing-t12-nonexistent-dir" / "spans.jsonl";
+    {
+        galay::tracing::FileSpanExporter invalid_exporter(invalid_path);
+        assert(invalid_exporter.export_spans({}) == galay::tracing::ExportResult::kFailure);
+        assert(!invalid_exporter.force_flush(std::chrono::milliseconds(0)));
+        assert(!invalid_exporter.shutdown(std::chrono::milliseconds(0)));
+        assert(!invalid_exporter.shutdown(std::chrono::milliseconds(0)));
+        assert(!invalid_exporter.force_flush(std::chrono::milliseconds(0)));
+    }
+
+    const auto valid_path =
+        std::filesystem::temp_directory_path() / "galay-tracing-t12-shutdown-state.jsonl";
+    std::filesystem::remove(valid_path);
+    {
+        galay::tracing::FileSpanExporter exporter(valid_path);
+        galay::tracing::Span span("shutdown-state", make_context());
+        span.end();
+        std::vector<galay::tracing::Span> spans;
+        spans.push_back(std::move(span));
+
+        assert(exporter.export_spans(std::span<const galay::tracing::Span>(spans)) ==
+               galay::tracing::ExportResult::kSuccess);
+        assert(exporter.force_flush(std::chrono::milliseconds(0)));
+        assert(exporter.shutdown(std::chrono::milliseconds(0)));
+        assert(exporter.shutdown(std::chrono::milliseconds(0)));
+        assert(!exporter.force_flush(std::chrono::milliseconds(0)));
+        assert(!exporter.force_flush(std::chrono::milliseconds(10)));
+        assert(exporter.export_spans({}) == galay::tracing::ExportResult::kFailure);
+    }
+    std::filesystem::remove(valid_path);
+}
+
 } // namespace
 
 int main() {
@@ -203,4 +237,5 @@ int main() {
     file_exporter_encodes_events_and_links();
     file_exporter_escapes_jsonl_control_characters();
     file_exporter_batch_writes_multiple_jsonl_lines();
+    file_exporter_reports_stream_state_on_invalid_path_and_after_shutdown();
 }

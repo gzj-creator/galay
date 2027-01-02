@@ -83,6 +83,20 @@ std::expected<std::string, McpError> parse_rpc_result(std::string_view body, con
     return extract_rpc_result(*parsed, expected_id);
 }
 
+McpError map_non_200_http_error(int status_code, std::string_view body, const RequestId& expected_id) {
+    if (!body.empty()) {
+        if (auto parsed = parse_response(body);
+            parsed && parsed->response.hasError &&
+            (parsed->response.hasNullId || parsed->response.id == expected_id)) {
+            auto extracted = extract_rpc_result(*parsed, expected_id);
+            if (!extracted) {
+                return extracted.error();
+            }
+        }
+    }
+    return McpError::connection_error("HTTP error: " + std::to_string(status_code));
+}
+
 std::expected<SubscriptionFilter, McpError> parse_acknowledged_doc(
     const json::Json& doc,
     const RequestId& request_id)
@@ -534,13 +548,10 @@ kernel::Task<void> post_json_rpc_http(
             }
         }
         if (value.header().code() != http::HttpStatusCode::OK_200) {
-            auto rpc_error = parse_rpc_result(value.get_body_str(), expected_id);
-            if (!rpc_error) {
-                result = std::unexpected(rpc_error.error());
-            } else {
-                result = std::unexpected(McpError::connection_error(
-                    "HTTP error: " + std::to_string(static_cast<int>(value.header().code()))));
-            }
+            result = std::unexpected(map_non_200_http_error(
+                static_cast<int>(value.header().code()),
+                value.get_body_str(),
+                expected_id));
             co_return;
         }
         result = parse_rpc_result(value.get_body_str(), expected_id);

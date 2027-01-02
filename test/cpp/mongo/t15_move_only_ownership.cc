@@ -1,8 +1,11 @@
 #include <arpa/inet.h>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <concepts>
 #include <cstring>
+#include <fcntl.h>
+#include <filesystem>
 #include <iostream>
 #include <netinet/in.h>
 #include <poll.h>
@@ -298,6 +301,113 @@ std::pair<int, uint16_t> create_tcp_listener()
     return {fd, ntohs(addr.sin_port)};
 }
 
+galay::kernel::Task<void> run_pool_acquire_release_worker(MongoConnectionPool* p,
+                                                          std::atomic<int>* done_cnt,
+                                                          std::atomic<bool>* failed)
+{
+    for (int iter = 0; iter < 80; ++iter) {
+        auto acq = co_await p->acquire();
+        if (!acq || !*acq || !(*acq)->valid()) {
+            failed->store(true, std::memory_order_release);
+            break;
+        }
+        if (p->idle_count() > 2) {
+            failed->store(true, std::memory_order_release);
+            break;
+        }
+        (*acq)->release();
+    }
+    done_cnt->fetch_add(1, std::memory_order_acq_rel);
+    co_return;
+}
+
+galay::kernel::Task<bool> verify_close_while_lease_held(MongoConnectionPool* pool)
+{
+    auto held = co_await pool->acquire();
+    if (!held || !*held || !(*held)->valid()) {
+        co_return false;
+    }
+    auto c1 = co_await pool->close();
+    if (!c1.has_value()) {
+        co_return false;
+    }
+    (*held)->release();
+    if ((*held)->valid() || pool->idle_count() != 0) {
+        co_return false;
+    }
+    co_return true;
+}
+
+galay::kernel::Task<void> run_inflight_pool_acquire(MongoConnectionPool* p,
+                                                    std::atomic<int>* err_out,
+                                                    std::atomic<bool>* done_out)
+{
+    auto res = co_await p->acquire();
+    if (!res) {
+        err_out->store(-2, std::memory_order_release);
+    } else if (!*res) {
+        err_out->store(static_cast<int>(res->error().type()), std::memory_order_release);
+    } else {
+        err_out->store(-1, std::memory_order_release);
+    }
+    done_out->store(true, std::memory_order_release);
+    co_return;
+}
+
+galay::kernel::Task<bool> close_pool_and_signal(MongoConnectionPool* pool,
+                                                std::atomic<bool>* closed_signal)
+{
+    auto res = co_await pool->close();
+    closed_signal->store(true, std::memory_order_release);
+    co_return res.has_value();
+}
+
+galay::kernel::Task<bool> run_reconnect_and_wire_cap_scenario(
+    galay::kernel::IOScheduler* scheduler,
+    uint16_t port,
+    std::string big_payload)
+{
+    AsyncMongoClient client = AsyncMongoClientBuilder()
+        .scheduler(scheduler)
+        .buffer_size(4096)
+        .build();
+
+    // Conn 1 + incremental large_frame (>4096 ring buffer)
+    auto c1 = co_await client.connect("127.0.0.1", port, "admin");
+    if (!c1 || !*c1 || !**c1) {
+        co_return false;
+    }
+    auto p1 = co_await client.ping("admin");
+    if (!p1 || !*p1 || (*p1)->document().get_string("blob") != big_payload) {
+        co_return false;
+    }
+    auto closed1 = co_await client.close();
+    if (!closed1 && !client.is_closed()) {
+        co_return false;
+    }
+
+    // Conn 2: reconnect after close()
+    auto c2 = co_await client.connect("127.0.0.1", port, "admin");
+    if (!c2 || !*c2 || !**c2) {
+        co_return false;
+    }
+    auto p2 = co_await client.ping("admin");
+    if (!p2 || !*p2) {
+        co_return false;
+    }
+
+    // Conn 3: reconnect while already connected + >48 MiB wire header cap
+    auto c3 = co_await client.connect("127.0.0.1", port, "admin");
+    if (!c3 || !*c3 || !**c3) {
+        co_return false;
+    }
+    auto p3 = co_await client.ping("admin");
+    if (!p3 || p3->has_value() || p3->error().type() != MongoErrorType::kProtocol || !client.is_closed()) {
+        co_return false;
+    }
+    co_return true;
+}
+
 bool test_pool_idle_count_and_close_races()
 {
     auto [listen1, port1] = create_tcp_listener();
@@ -415,25 +525,7 @@ bool test_pool_idle_count_and_close_races()
     std::atomic<int> workers_done{0};
     std::atomic<bool> worker_failed{false};
     for (int w = 0; w < kWorkers; ++w) {
-        auto worker_task = [](MongoConnectionPool* p,
-                              std::atomic<int>* done_cnt,
-                              std::atomic<bool>* failed) -> galay::kernel::Task<void> {
-            for (int iter = 0; iter < 80; ++iter) {
-                auto acq = co_await p->acquire();
-                if (!acq || !*acq || !(*acq)->valid()) {
-                    failed->store(true, std::memory_order_release);
-                    break;
-                }
-                if (p->idle_count() > 2) {
-                    failed->store(true, std::memory_order_release);
-                    break;
-                }
-                (*acq)->release();
-            }
-            done_cnt->fetch_add(1, std::memory_order_acq_rel);
-            co_return;
-        };
-        if (!rt.spawn_io(worker_task(&pool1, &workers_done, &worker_failed))) {
+        if (!rt.spawn_io(run_pool_acquire_release_worker(&pool1, &workers_done, &worker_failed))) {
             worker_failed.store(true, std::memory_order_release);
             workers_done.fetch_add(1, std::memory_order_acq_rel);
         }
@@ -446,22 +538,7 @@ bool test_pool_idle_count_and_close_races()
     sampler.join();
 
     // Verify return_connection() after pool.close() closes the leased client and leaves idle_count == 0
-    auto check_close_fn = [&]() -> galay::kernel::Task<bool> {
-        auto held = co_await pool1.acquire();
-        if (!held || !*held || !(*held)->valid()) {
-            co_return false;
-        }
-        auto c1 = co_await pool1.close();
-        if (!c1.has_value()) {
-            co_return false;
-        }
-        (*held)->release();
-        if ((*held)->valid() || pool1.idle_count() != 0) {
-            co_return false;
-        }
-        co_return true;
-    };
-    auto check_close_race = rt.spawn_io(check_close_fn());
+    auto check_close_race = rt.spawn_io(verify_close_while_lease_held(&pool1));
     bool close_return_ok = false;
     if (check_close_race) {
         auto j = check_close_race->join();
@@ -477,30 +554,11 @@ bool test_pool_idle_count_and_close_races()
 
     std::atomic<int> inflight_err{0};
     std::atomic<bool> inflight_done{false};
-    auto inflight_task = [](MongoConnectionPool* p,
-                            std::atomic<int>* err_out,
-                            std::atomic<bool>* done_out) -> galay::kernel::Task<void> {
-        auto res = co_await p->acquire();
-        if (!res) {
-            err_out->store(-2, std::memory_order_release);
-        } else if (!*res) {
-            err_out->store(static_cast<int>(res->error().type()), std::memory_order_release);
-        } else {
-            err_out->store(-1, std::memory_order_release);
-        }
-        done_out->store(true, std::memory_order_release);
-        co_return;
-    };
-    bool spawned2 = rt.spawn_io(inflight_task(&pool2, &inflight_err, &inflight_done)).has_value();
+    bool spawned2 = rt.spawn_io(run_inflight_pool_acquire(&pool2, &inflight_err, &inflight_done)).has_value();
     for (int i = 0; i < 200 && !pool2_accepted_signal.load(std::memory_order_acquire); ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
-    auto close2_fn = [&]() -> galay::kernel::Task<bool> {
-        auto res = co_await pool2.close();
-        pool2_closed_signal.store(true, std::memory_order_release);
-        co_return res.has_value();
-    };
-    auto close2_join = rt.spawn_io(close2_fn());
+    auto close2_join = rt.spawn_io(close_pool_and_signal(&pool2, &pool2_closed_signal));
     bool close2_ok = false;
     if (close2_join) {
         auto j2 = close2_join->join();
@@ -617,48 +675,7 @@ bool test_client_reconnect_and_wire_cap()
     }
 
     auto* scheduler = rt.get_io_scheduler(0);
-    auto coro_fn = [&]() -> galay::kernel::Task<bool> {
-        AsyncMongoClient client = AsyncMongoClientBuilder()
-            .scheduler(scheduler)
-            .buffer_size(4096)
-            .build();
-
-        // Conn 1 + incremental large_frame (>4096 ring buffer)
-        auto c1 = co_await client.connect("127.0.0.1", port, "admin");
-        if (!c1 || !*c1 || !**c1) {
-            co_return false;
-        }
-        auto p1 = co_await client.ping("admin");
-        if (!p1 || !*p1 || (*p1)->document().get_string("blob") != big_payload) {
-            co_return false;
-        }
-        auto closed1 = co_await client.close();
-        if (!closed1 && !client.is_closed()) {
-            co_return false;
-        }
-
-        // Conn 2: reconnect after close()
-        auto c2 = co_await client.connect("127.0.0.1", port, "admin");
-        if (!c2 || !*c2 || !**c2) {
-            co_return false;
-        }
-        auto p2 = co_await client.ping("admin");
-        if (!p2 || !*p2) {
-            co_return false;
-        }
-
-        // Conn 3: reconnect while already connected + >48 MiB wire header cap
-        auto c3 = co_await client.connect("127.0.0.1", port, "admin");
-        if (!c3 || !*c3 || !**c3) {
-            co_return false;
-        }
-        auto p3 = co_await client.ping("admin");
-        if (!p3 || p3->has_value() || p3->error().type() != MongoErrorType::kProtocol || !client.is_closed()) {
-            co_return false;
-        }
-        co_return true;
-    };
-    auto join = rt.spawn_io(coro_fn());
+    auto join = rt.spawn_io(run_reconnect_and_wire_cap_scenario(scheduler, port, big_payload));
 
     bool ok = false;
     if (join) {
@@ -676,6 +693,176 @@ bool test_client_reconnect_and_wire_cap()
     return true;
 }
 
+size_t count_open_fds()
+{
+    size_t count = 0;
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator("/proc/self/fd", ec)) {
+        (void)entry;
+        ++count;
+    }
+    return count;
+}
+
+galay::kernel::Task<bool> run_failed_reconnect_cleanup_scenario(
+    galay::kernel::IOScheduler* scheduler,
+    uint16_t live_port,
+    uint16_t refused_port)
+{
+    AsyncMongoClient client(scheduler);
+
+    // 1) Connect cleanly, then attempt reconnect with half-empty credentials (fails in state.initialize()).
+    auto c1 = co_await client.connect("127.0.0.1", live_port, "admin");
+    if (!c1 || !*c1 || !**c1) {
+        co_return false;
+    }
+    MongoConfig bad_auth = MongoConfig::create("127.0.0.1", live_port, "admin");
+    bad_auth.username = "only_user";
+    bad_auth.password.clear();
+    auto r1 = co_await client.connect(bad_auth);
+    if (!r1 || r1->has_value() || r1->error().type() != MongoErrorType::kInvalidParam || !client.is_closed()) {
+        co_return false;
+    }
+
+    // 2) Reconnect cleanly, then attempt reconnect to refused port (fails in connect_socket()).
+    auto c2 = co_await client.connect("127.0.0.1", live_port, "admin");
+    if (!c2 || !*c2 || !**c2) {
+        co_return false;
+    }
+    MongoConfig refused_cfg = MongoConfig::create("127.0.0.1", refused_port, "admin");
+    refused_cfg.connect_timeout_ms = 1000;
+    auto r2 = co_await client.connect(refused_cfg);
+    if (!r2 || r2->has_value() || !client.is_closed()) {
+        co_return false;
+    }
+
+    auto closed = co_await client.close();
+    co_return closed.has_value() || client.is_closed();
+}
+
+bool test_unbound_close_and_failed_reconnect_fd_cleanup()
+{
+    // 1) [MONGO-R1-02] Unbound AsyncMongoClient(nullptr) holding real socket fd must close
+    //    immediately on close() and close_detached() BEFORE object destruction.
+    {
+        const int raw_fd1 = ::socket(AF_INET, SOCK_STREAM, 0);
+        const int raw_fd2 = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (raw_fd1 < 0 || raw_fd2 < 0) {
+            if (raw_fd1 >= 0) ::close(raw_fd1);
+            if (raw_fd2 >= 0) ::close(raw_fd2);
+            std::cerr << "socket() failed in unbound close test\n";
+            return false;
+        }
+
+        AsyncMongoClient client1(nullptr);
+        AsyncMongoClient client2(nullptr);
+        client1.socket() = AsyncTcpSocket(GHandle{raw_fd1});
+        client2.socket() = AsyncTcpSocket(GHandle{raw_fd2});
+
+        auto close_aw = client1.close();
+        if (!close_aw.await_ready()) {
+            std::cerr << "unbound client1.close() must complete synchronously\n";
+            return false;
+        }
+        auto close_res = close_aw.await_resume();
+        errno = 0;
+        const int fcntl1 = ::fcntl(raw_fd1, F_GETFD);
+        const int errno1 = errno;
+        if (!close_res.has_value() || fcntl1 != -1 || errno1 != EBADF || !client1.is_closed()) {
+            std::cerr << "unbound client1.close() did not immediately close raw_fd1\n";
+            return false;
+        }
+
+        client2.close_detached();
+        errno = 0;
+        const int fcntl2 = ::fcntl(raw_fd2, F_GETFD);
+        const int errno2 = errno;
+        if (fcntl2 != -1 || errno2 != EBADF || !client2.is_closed()) {
+            std::cerr << "unbound client2.close_detached() did not immediately close raw_fd2\n";
+            return false;
+        }
+    }
+
+    // 2) [MONGO-R1-02] Failed reconnects must close previous socket (peer observes EOF) and leak 0 fds.
+    auto [listen_fd, live_port] = create_tcp_listener();
+    auto [refused_fd, refused_port] = create_tcp_listener();
+    if (listen_fd < 0 || refused_fd < 0) {
+        if (listen_fd >= 0) ::close(listen_fd);
+        if (refused_fd >= 0) ::close(refused_fd);
+        return false;
+    }
+    ::close(refused_fd);
+
+    std::atomic<bool> eof1_observed{false};
+    std::atomic<bool> eof2_observed{false};
+    bool server_ok = true;
+    std::thread server_thread([&] {
+        MongoDocument ok_doc;
+        ok_doc.append("ok", 1.0);
+
+        const int fd1 = ::accept(listen_fd, nullptr, nullptr);
+        if (fd1 >= 0) {
+            if (!read_and_reply_ok(fd1, ok_doc)) {
+                server_ok = false;
+            }
+            pollfd pfd{fd1, POLLIN, 0};
+            if (::poll(&pfd, 1, 2000) > 0) {
+                char buf[16]{};
+                if (::recv(fd1, buf, sizeof(buf), 0) == 0) {
+                    eof1_observed.store(true, std::memory_order_release);
+                }
+            }
+            ::close(fd1);
+        }
+
+        const int fd2 = ::accept(listen_fd, nullptr, nullptr);
+        if (fd2 >= 0) {
+            if (!read_and_reply_ok(fd2, ok_doc)) {
+                server_ok = false;
+            }
+            pollfd pfd{fd2, POLLIN, 0};
+            if (::poll(&pfd, 1, 2000) > 0) {
+                char buf[16]{};
+                if (::recv(fd2, buf, sizeof(buf), 0) == 0) {
+                    eof2_observed.store(true, std::memory_order_release);
+                }
+            }
+            ::close(fd2);
+        }
+    });
+
+    auto rt = galay::kernel::RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
+    if (!rt.start()) {
+        ::close(listen_fd);
+        server_thread.join();
+        return false;
+    }
+    const size_t fds_before = count_open_fds();
+    auto join = rt.spawn_io(
+        run_failed_reconnect_cleanup_scenario(rt.get_io_scheduler(0), live_port, refused_port));
+    bool client_ok = false;
+    if (join) {
+        auto j = join->join();
+        client_ok = j.has_value() && *j;
+    }
+    server_thread.join();
+    const size_t fds_after = count_open_fds();
+    rt.stop();
+    ::close(listen_fd);
+
+    if (!client_ok || !server_ok ||
+        !eof1_observed.load(std::memory_order_acquire) ||
+        !eof2_observed.load(std::memory_order_acquire) ||
+        fds_after > fds_before) {
+        std::cerr << "test_unbound_close_and_failed_reconnect_fd_cleanup failed: client_ok="
+                  << client_ok << " server_ok=" << server_ok
+                  << " eof1=" << eof1_observed.load() << " eof2=" << eof2_observed.load()
+                  << " fds_before=" << fds_before << " fds_after=" << fds_after << "\n";
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -688,6 +875,9 @@ int main()
         return 1;
     }
     if (!test_client_reconnect_and_wire_cap()) {
+        return 1;
+    }
+    if (!test_unbound_close_and_failed_reconnect_fd_cleanup()) {
         return 1;
     }
     std::cout << "All move-only ownership & pool close tests PASSED!" << std::endl;

@@ -102,32 +102,36 @@ std::expected<PollThread, DpdkError> PollThread::bind_on_socket(int socket_id, b
     }
 
     std::vector<unsigned> candidates;
-    if (socket_id >= 0) {
-        auto usable = utils::Numa::usable_cpus_of_node(static_cast<unsigned>(socket_id), physical_only);
-        if (!usable) {
-            const int err = usable.error().value();
-            const auto code = usable.error() == std::errc::invalid_argument
-                                  ? DpdkErrorCode::kParamInvalid
-                                  : DpdkErrorCode::kAffinitySetFailed;
-            return std::unexpected(DpdkError{code, err});
-        }
-        for (const unsigned c : *usable) {
-            if (c < static_cast<unsigned>(CPU_SETSIZE) && CPU_ISSET(static_cast<int>(c), &previous)) {
-                candidates.push_back(c);
+    try {
+        if (socket_id >= 0) {
+            auto usable = utils::Numa::usable_cpus_of_node(static_cast<unsigned>(socket_id), physical_only);
+            if (!usable) {
+                const int err = usable.error().value();
+                const auto code = usable.error() == std::errc::invalid_argument
+                                      ? DpdkErrorCode::kParamInvalid
+                                      : DpdkErrorCode::kAffinitySetFailed;
+                return std::unexpected(DpdkError{code, err});
+            }
+            for (const unsigned c : *usable) {
+                if (c < static_cast<unsigned>(CPU_SETSIZE) && CPU_ISSET(static_cast<int>(c), &previous)) {
+                    candidates.push_back(c);
+                }
+            }
+        } else {
+            for (int c = 0; c < CPU_SETSIZE; ++c) {
+                if (CPU_ISSET(c, &previous)) {
+                    candidates.push_back(static_cast<unsigned>(c));
+                }
+            }
+            if (physical_only && !candidates.empty()) {
+                auto primaries = utils::CPU::filter_physical_primaries(candidates);
+                if (primaries && !primaries->empty()) {
+                    candidates = std::move(*primaries);
+                }
             }
         }
-    } else {
-        for (int c = 0; c < CPU_SETSIZE; ++c) {
-            if (CPU_ISSET(c, &previous)) {
-                candidates.push_back(static_cast<unsigned>(c));
-            }
-        }
-        if (physical_only && !candidates.empty()) {
-            auto primaries = utils::CPU::filter_physical_primaries(candidates);
-            if (primaries && !primaries->empty()) {
-                candidates = std::move(*primaries);
-            }
-        }
+    } catch (...) {
+        return std::unexpected(DpdkError{DpdkErrorCode::kResourceAllocFailed, ENOMEM});
     }
 
     if (candidates.empty()) {

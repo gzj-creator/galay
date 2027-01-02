@@ -685,15 +685,22 @@ ApiResult<Schema> build(SchemaUse use) {
  */
 template<class T>
 ApiResult<Schema> schema_for(SchemaUse use) {
-    auto schema = schema_detail::build<T>(use);
-    if (!schema) return schema;
-    if constexpr (std::is_default_constructible_v<T>) {
-        const T probe{};
-        if (auto checked = schema_detail::contract<T>(std::addressof(probe)); !checked) {
-            return std::unexpected(std::move(checked.error()));
+    try {
+        auto schema = schema_detail::build<T>(use);
+        if (!schema) return schema;
+        if constexpr (std::is_default_constructible_v<T>) {
+            const T probe{};
+            if (auto checked = schema_detail::contract<T>(std::addressof(probe)); !checked) {
+                return std::unexpected(std::move(checked.error()));
+            }
         }
+        return schema;
+    } catch (const std::exception& e) {
+        return std::unexpected(schema_detail::error(ApiErrorCode::kInvalidMetadata, e.what()));
+    } catch (...) {
+        return std::unexpected(schema_detail::error(ApiErrorCode::kInvalidMetadata,
+            "unknown exception while building schema"));
     }
-    return schema;
 }
 
 /**
@@ -703,7 +710,14 @@ ApiResult<Schema> schema_for(SchemaUse use) {
  */
 template<class T>
 ApiResult<void> validate_contract(const T& value) {
-    return schema_detail::contract<T>(std::addressof(value));
+    try {
+        return schema_detail::contract<T>(std::addressof(value));
+    } catch (const std::exception& e) {
+        return std::unexpected(schema_detail::error(ApiErrorCode::kInvalidMetadata, e.what()));
+    } catch (...) {
+        return std::unexpected(schema_detail::error(ApiErrorCode::kInvalidMetadata,
+            "unknown exception while validating contract"));
+    }
 }
 
 /**
@@ -714,15 +728,22 @@ ApiResult<void> validate_contract(const T& value) {
  */
 template<class Descriptor>
 ApiResult<Schema> schema_for_field(const Descriptor& descriptor, SchemaUse use) {
-    if constexpr (requires { descriptor.pointer; descriptor.name; }) {
-        using Pointer = std::remove_cvref_t<decltype(descriptor.pointer)>;
-        if constexpr (std::is_member_object_pointer_v<Pointer>) {
-            using Member = typename schema_detail::MemberPointer<Pointer>::type;
-            return schema_detail::build_field<Member>(descriptor, use);
+    try {
+        if constexpr (requires { descriptor.pointer; descriptor.name; }) {
+            using Pointer = std::remove_cvref_t<decltype(descriptor.pointer)>;
+            if constexpr (std::is_member_object_pointer_v<Pointer>) {
+                using Member = typename schema_detail::MemberPointer<Pointer>::type;
+                return schema_detail::build_field<Member>(descriptor, use);
+            }
         }
+        return std::unexpected(schema_detail::error(ApiErrorCode::kUnsupportedType,
+            "a field schema requires a public serde member-object descriptor"));
+    } catch (const std::exception& e) {
+        return std::unexpected(schema_detail::error(ApiErrorCode::kInvalidMetadata, e.what()));
+    } catch (...) {
+        return std::unexpected(schema_detail::error(ApiErrorCode::kInvalidMetadata,
+            "unknown exception while building field schema"));
     }
-    return std::unexpected(schema_detail::error(ApiErrorCode::kUnsupportedType,
-        "a field schema requires a public serde member-object descriptor"));
 }
 
 } // namespace galay::api

@@ -61,6 +61,15 @@ static_assert(std::is_trivially_copyable_v<IOError>);
 static_assert(std::is_trivially_destructible_v<std::expected<size_t, IOError>>);
 static_assert(std::is_trivially_destructible_v<std::expected<void, IOError>>);
 
+namespace {
+
+galay::kernel::Task<int> return_answer()
+{
+    co_return 42;
+}
+
+}  // namespace
+
 int main()
 {
     const std::expected<void, IOError> zero_code_error(std::unexpect, galay::kernel::kDisconnectError, 0);
@@ -71,9 +80,7 @@ int main()
     assert(galay::utils::Base64Util::base64_encode("galay") == "Z2FsYXk=");
     assert(galay::utils::Base64Util::base64_decode("Z2FsYXk=") == "galay");
     auto runtime = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
-    const auto answer = runtime.block_on_io([]() -> galay::kernel::Task<int> {
-        co_return 42;
-    }());
+    const auto answer = runtime.block_on_io(return_answer());
     assert(answer && *answer == 42);
     assert(runtime.is_running());
     assert(runtime.get_next_io_scheduler() != nullptr);

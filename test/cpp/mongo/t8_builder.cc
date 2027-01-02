@@ -1,7 +1,10 @@
 #include <arpa/inet.h>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <netinet/in.h>
 #include <string>
 #include <sys/socket.h>
@@ -406,6 +409,252 @@ bool test_async_crud_and_cursors_wire_protocol()
     return true;
 }
 
+galay::kernel::Task<bool> run_queued_pipeline_after_destroy(
+    AsyncMongoClient* client,
+    std::atomic<bool>* task_created,
+    std::atomic<bool>* done,
+    std::atomic<bool>* ok)
+{
+    MongoPipelineAwaitable pipe_task = [&]() {
+        std::vector<MongoDocument> temp_cmds;
+        MongoDocument c1;
+        c1.append("queuedCmd", "first_snapshot");
+        MongoDocument c2;
+        c2.append("queuedCmd", "second_snapshot");
+        temp_cmds.push_back(std::move(c1));
+        temp_cmds.push_back(std::move(c2));
+        auto task = client->pipeline("app", temp_cmds);
+        // Mutate and destroy caller storage before co_await (and while op_mutex is held).
+        temp_cmds[0].set("queuedCmd", "corrupted_1");
+        temp_cmds[1].set("queuedCmd", "corrupted_2");
+        temp_cmds.clear();
+        return task;
+    }();
+    task_created->store(true, std::memory_order_release);
+
+    auto res = co_await std::move(pipe_task);
+    const bool passed = res.has_value() && res->has_value() && res->value().size() == 2 &&
+                        res->value()[0].ok() && res->value()[1].ok();
+    ok->store(passed, std::memory_order_release);
+    done->store(true, std::memory_order_release);
+    co_return passed;
+}
+
+galay::kernel::Task<bool> check_pipeline_lifetime_and_reserve_cap(
+    galay::kernel::IOScheduler* scheduler,
+    uint16_t port)
+{
+    auto client = AsyncMongoClientBuilder()
+        .scheduler(scheduler)
+        .pipeline_reserve_per_command(std::numeric_limits<size_t>::max())
+        .build();
+    auto conn = co_await client.connect("127.0.0.1", port, "app");
+    if (!conn || !*conn || !**conn) {
+        co_return false;
+    }
+
+    // 1) Create pipeline task, mutate + clear + destroy builder before co_await.
+    MongoPipelineAwaitable immediate_pipe = [&]() {
+        MongoCommandBuilder builder;
+        MongoDocument d1;
+        d1.append("snap", "alpha");
+        MongoDocument d2;
+        d2.append("snap", "beta");
+        builder.append(std::move(d1));
+        builder.append(std::move(d2));
+        auto task = client.pipeline("app", builder.commands());
+        builder.clear();
+        MongoDocument d3;
+        d3.append("snap", "poison");
+        builder.append(std::move(d3));
+        builder.clear();
+        return task;
+    }();
+
+    auto r1 = co_await std::move(immediate_pipe);
+    if (!r1 || !*r1 || r1->value().size() != 2 ||
+        !r1->value()[0].ok() || !r1->value()[1].ok()) {
+        (void)co_await client.close();
+        co_return false;
+    }
+
+    // 2) Hold op_mutex via an in-flight command while queueing a pipeline whose
+    //    source vector is destroyed before op_mutex is acquired.
+    std::atomic<bool> queued_created{false};
+    std::atomic<bool> queued_done{false};
+    std::atomic<bool> queued_ok{false};
+
+    MongoDocument hold_cmd;
+    hold_cmd.append("holdOp", int32_t(1));
+    auto hold_task = client.command("app", std::move(hold_cmd));
+    galay::kernel::schedule_task(
+        scheduler,
+        run_queued_pipeline_after_destroy(&client, &queued_created, &queued_done, &queued_ok));
+
+    auto hold_res = co_await std::move(hold_task);
+    if (!hold_res || !*hold_res) {
+        (void)co_await client.close();
+        co_return false;
+    }
+
+    // Yield via a follow-up ping serialized behind the queued pipeline.
+    auto tail_ping = co_await client.ping("app");
+    auto closed = co_await client.close();
+    co_return queued_created.load(std::memory_order_acquire) &&
+              queued_done.load(std::memory_order_acquire) &&
+              queued_ok.load(std::memory_order_acquire) &&
+              tail_ping.has_value() && tail_ping->has_value() &&
+              (closed.has_value() || client.is_closed());
+}
+
+bool test_pipeline_lifetime_overflow_and_request_id_wrap()
+{
+    std::cout << "Testing pipeline span lifetime, reserve cap, and request_id wrap..." << std::endl;
+
+    // [MONGO-R1-13 / MONGO-R1-17] Overflow-safe reserve_per_command & INT32_MAX request_id wrap
+    {
+        MongoCommandBuilder builder;
+        builder.append_ping();
+        builder.append_ping();
+        auto encoded = builder.encode_pipeline(
+            "admin",
+            std::numeric_limits<int32_t>::max(),
+            std::numeric_limits<size_t>::max());
+        if (!encoded) {
+            return fail_case("encode_pipeline with max reserve_per_command failed: " +
+                             encoded.error());
+        }
+        size_t c1 = 0;
+        auto m1 = MongoProtocol::extract_message(encoded->data(), encoded->size(), c1);
+        if (!m1 || m1->header.request_id != std::numeric_limits<int32_t>::max()) {
+            return fail_case("first wrapped request_id must be INT32_MAX");
+        }
+        size_t c2 = 0;
+        auto m2 = MongoProtocol::extract_message(
+            encoded->data() + c1, encoded->size() - c1, c2);
+        if (!m2 || m2->header.request_id != 1 || c1 + c2 != encoded->size()) {
+            return fail_case("second wrapped request_id must wrap to 1");
+        }
+    }
+
+    // [MONGO-R1-01 / MONGO-R1-13] Loopback mock server verifying deep-copied pipeline commands
+    int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (listen_fd < 0) {
+        return fail_case("socket failed");
+    }
+    int opt = 1;
+    if (::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) != 0) {
+        ::close(listen_fd);
+        return fail_case("setsockopt failed");
+    }
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = 0;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (::bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
+        ::listen(listen_fd, 1) != 0) {
+        ::close(listen_fd);
+        return fail_case("bind/listen failed");
+    }
+    socklen_t addr_len = sizeof(addr);
+    if (::getsockname(listen_fd, reinterpret_cast<sockaddr*>(&addr), &addr_len) != 0) {
+        ::close(listen_fd);
+        return fail_case("getsockname failed");
+    }
+    const uint16_t port = ntohs(addr.sin_port);
+
+    std::vector<MongoDocument> received_cmds;
+    bool server_ok = true;
+    std::thread server_thread([&] {
+        int conn_fd = ::accept(listen_fd, nullptr, nullptr);
+        if (conn_fd < 0) {
+            server_ok = false;
+            return;
+        }
+        // 1 hello + 2 immediate pipeline + 1 holdOp + 2 queued pipeline + 1 tail ping = 7 frames
+        for (int i = 0; i < 7; ++i) {
+            char len_buf[4]{};
+            if (!recv_exact_bytes(conn_fd, len_buf, 4)) {
+                server_ok = false;
+                break;
+            }
+            int32_t msg_len = 0;
+            std::memcpy(&msg_len, len_buf, 4);
+            if (msg_len < 16 || msg_len > 1024 * 1024) {
+                server_ok = false;
+                break;
+            }
+            std::string frame(static_cast<size_t>(msg_len), '\0');
+            std::memcpy(frame.data(), len_buf, 4);
+            if (!recv_exact_bytes(conn_fd, frame.data() + 4, static_cast<size_t>(msg_len - 4))) {
+                server_ok = false;
+                break;
+            }
+            auto decoded = MongoProtocol::decode_message(frame.data(), frame.size());
+            if (!decoded) {
+                server_ok = false;
+                break;
+            }
+            if (i > 0) {
+                received_cmds.push_back(decoded->body.clone());
+            }
+            if (decoded->body.has("holdOp")) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            }
+
+            MongoDocument reply_doc;
+            reply_doc.append("ok", 1.0);
+            std::string reply_wire;
+            auto enc = MongoProtocol::append_op_msg(reply_wire, 2000 + i, reply_doc);
+            if (!enc || reply_wire.size() < 12) {
+                server_ok = false;
+                break;
+            }
+            const int32_t response_to = decoded->header.request_id;
+            std::memcpy(reply_wire.data() + 8, &response_to, sizeof(response_to));
+            if (!send_all_bytes(conn_fd, reply_wire)) {
+                server_ok = false;
+                break;
+            }
+        }
+        ::close(conn_fd);
+    });
+
+    galay::kernel::Runtime runtime = galay::kernel::RuntimeBuilder()
+        .io_scheduler_count(1)
+        .parallel_scheduler_count(0)
+        .build();
+    if (!runtime.start()) {
+        ::close(listen_fd);
+        server_thread.join();
+        return fail_case("runtime start failed");
+    }
+    auto* scheduler = runtime.get_io_scheduler(0);
+    auto join = runtime.spawn_io(check_pipeline_lifetime_and_reserve_cap(scheduler, port));
+    bool client_ok = false;
+    if (join) {
+        auto joined = join->join();
+        client_ok = joined.has_value() && *joined;
+    }
+    runtime.stop();
+    ::close(listen_fd);
+    server_thread.join();
+
+    if (!client_ok || !server_ok || received_cmds.size() != 6) {
+        return fail_case("pipeline lifetime test roundtrip failed");
+    }
+    if (received_cmds[0].get_string("snap") != "alpha" ||
+        received_cmds[1].get_string("snap") != "beta" ||
+        !received_cmds[2].has("holdOp") ||
+        received_cmds[3].get_string("queuedCmd") != "first_snapshot" ||
+        received_cmds[4].get_string("queuedCmd") != "second_snapshot") {
+        return fail_case("pipeline command snapshots did not survive caller mutation/destruction");
+    }
+
+    std::cout << "  PASSED" << std::endl;
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -418,6 +667,9 @@ int main()
         return 1;
     }
     if (!test_async_crud_and_cursors_wire_protocol()) {
+        return 1;
+    }
+    if (!test_pipeline_lifetime_overflow_and_request_id_wrap()) {
         return 1;
     }
     std::cout << "\nAll protocol builder tests PASSED!" << std::endl;

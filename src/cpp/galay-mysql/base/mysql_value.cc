@@ -5,6 +5,7 @@
 #endif
 
 #include <charconv>
+#include <limits>
 #include <string_view>
 
 namespace galay::mysql
@@ -315,9 +316,23 @@ void MysqlResultSet::add_arena_row(std::span<const std::optional<std::string_vie
 
 void MysqlResultSet::reserve_rows(size_t n)
 {
-    m_rows.reserve(n);
-    if (!m_fields.empty()) {
-        ensure_arena().reserve_cells(n * m_fields.size());
+    if (n == 0 || n > m_rows.max_size()) {
+        return;
+    }
+    try {
+        m_rows.reserve(n);
+        if (!m_fields.empty()) {
+            const size_t field_count = m_fields.size();
+            if (n <= std::numeric_limits<size_t>::max() / field_count) {
+                auto& arena = ensure_arena();
+                const size_t total_cells = n * field_count;
+                if (total_cells <= arena.cells.max_size()) {
+                    arena.reserve_cells(total_cells);
+                }
+            }
+        }
+    } catch (...) {
+        // Capacity hint is best-effort and must not throw or overflow
     }
 }
 

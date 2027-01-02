@@ -29,7 +29,8 @@ prepare_reply(Mbuf& packet, const Ipv4Ingress& ingress, size_t transport_length,
     constexpr size_t header_size = net::Ipv4View::kMinHeaderLength;
     constexpr size_t prefix = ethernet_size + header_size;
     const auto ip_payload = ingress.ip.payload();
-    if (!is_exclusively_writable(packet) || transport_length > ip_payload.size()) {
+    if ((ingress.source_mac[0] & 1) != 0 || ingress.source_mac == net::MacAddress{} ||
+        !is_exclusively_writable(packet) || transport_length > ip_payload.size()) {
         return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
     }
     const auto payload = ip_payload.first(transport_length);
@@ -63,10 +64,16 @@ prepare_reply(Mbuf& packet, const Ipv4Ingress& ingress, size_t transport_length,
 std::expected<void, DpdkError>
 reply_udp(QueueContext& context, Mbuf& packet, const UdpDatagram& datagram) {
     const auto source = datagram.ingress.ip.destination();
-    if (source[0] >= 224 || (datagram.ingress.destination_mac[0] & 1) != 0) {
+    const auto destination = datagram.ingress.ip.source();
+    if (source[0] == 0 || source[0] == 127 || source[0] >= 224 ||
+        destination[0] == 0 || destination[0] == 127 || destination[0] >= 224 ||
+        (datagram.ingress.destination_mac[0] & 1) != 0 || datagram.ingress.destination_mac == net::MacAddress{} ||
+        (datagram.ingress.source_mac[0] & 1) != 0 || datagram.ingress.source_mac == net::MacAddress{}) {
         return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
     }
-    const auto destination = datagram.ingress.ip.source();
+    if (net::Ipv4View::kMinHeaderLength + datagram.udp.length() > static_cast<size_t>(context.mtu())) {
+        return std::unexpected(DpdkError{DpdkErrorCode::kMtuInvalid, EMSGSIZE});
+    }
     const udp::UdpSpec spec{datagram.udp.destination_port(), datagram.udp.source_port()};
     const bool offload_ip = (context.tx_offloads() & RTE_ETH_TX_OFFLOAD_IPV4_CKSUM) != 0;
     const bool offload_udp = (context.tx_offloads() & RTE_ETH_TX_OFFLOAD_UDP_CKSUM) != 0;
@@ -93,7 +100,7 @@ bool valid_udp_destination(net::Ipv4Address source, net::Ipv4Address destination
     if (destination == kLimitedBroadcast) {
         return true;
     }
-    return destination[0] != 0 && destination[0] < 240 && destination != source;
+    return destination[0] != 0 && destination[0] != 127 && destination[0] < 240 && destination != source;
 }
 
 std::expected<void, DpdkError>
@@ -199,47 +206,52 @@ send_udp(QueueContext& context, ArpResolver& arp, uint16_t source_port,
 
 std::expected<void, DpdkError> detail::reply_arp(QueueContext& context, Mbuf& packet, const arp::ArpMessage& request,
                                                net::Ipv4Address address, net::MacAddress mac) {
-    if (!is_exclusively_writable(packet) || !packet.is_contiguous()) {
-        auto fresh = context.allocate_header(0, net::EthernetView::kHeaderLength + arp::ArpMessage::kWireSize);
-        if (!fresh) {
-            fresh = context.allocate(0, net::EthernetView::kHeaderLength + arp::ArpMessage::kWireSize);
-        }
-        if (!fresh) {
-            return std::unexpected(fresh.error());
-        }
-        auto frame = fresh->data();
-        if (!net::write_ethernet(frame, request.sender_mac, mac, net::kEtherTypeArp) ||
-            !arp::write_arp(frame.subspan(net::EthernetView::kHeaderLength),
-                            {arp::ArpOperation::kReply, mac, address, request.sender_mac, request.sender_ip})) {
-            return std::unexpected(DpdkError{DpdkErrorCode::kPacketEncodeFailed, EINVAL});
-        }
-        fresh->set_tx_offload(0, 0, 0);
-        return context.send(std::move(*fresh));
-    }
     constexpr size_t arp_frame_size = net::EthernetView::kHeaderLength + arp::ArpMessage::kWireSize;
-    auto frame = packet.data();
-    if (frame.size() < arp_frame_size) {
-        return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
-    }
-    if (frame.size() > arp_frame_size) {
-        const auto trimmed = packet.trim(frame.size() - arp_frame_size);
-        if (!trimmed) {
-            return std::unexpected(trimmed.error());
+    Mbuf fresh;
+    Mbuf* target = &packet;
+    if (!is_exclusively_writable(packet) || !packet.is_contiguous()) {
+        auto allocated = context.allocate_header(0, arp_frame_size);
+        if (!allocated) {
+            allocated = context.allocate(0, arp_frame_size);
         }
-        frame = packet.data();
+        if (!allocated) {
+            return std::unexpected(allocated.error());
+        }
+        fresh = std::move(*allocated);
+        target = &fresh;
+    } else {
+        const size_t frame_size = packet.data().size();
+        if (frame_size < arp_frame_size) {
+            return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
+        }
+        if (frame_size > arp_frame_size) {
+            const auto trimmed = packet.trim(frame_size - arp_frame_size);
+            if (!trimmed) {
+                return std::unexpected(trimmed.error());
+            }
+        }
     }
+    auto frame = target->data();
     if (!net::write_ethernet(frame, request.sender_mac, mac, net::kEtherTypeArp) ||
         !arp::write_arp(frame.subspan(net::EthernetView::kHeaderLength),
                         {arp::ArpOperation::kReply, mac, address, request.sender_mac, request.sender_ip})) {
         return std::unexpected(DpdkError{DpdkErrorCode::kPacketEncodeFailed, EINVAL});
     }
-    packet.set_tx_offload(0, 0, 0);
-    return context.send(std::move(packet));
+    target->set_tx_offload(0, 0, 0);
+    return context.send(std::move(*target));
 }
 
 std::expected<void, DpdkError> detail::reply_icmp(QueueContext& context, Mbuf& packet, const Ipv4Ingress& ingress,
                                                  const net::IcmpEcho& echo) {
-    auto transport = prepare_reply(packet, ingress, ingress.ip.payload().size(), false);
+    if ((ingress.source_mac[0] & 1) != 0 || ingress.source_mac == net::MacAddress{} ||
+        (ingress.destination_mac[0] & 1) != 0 || ingress.destination_mac == net::MacAddress{}) {
+        return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
+    }
+    const size_t transport_length = ingress.ip.payload().size();
+    if (net::Ipv4View::kMinHeaderLength + transport_length > static_cast<size_t>(context.mtu())) {
+        return std::unexpected(DpdkError{DpdkErrorCode::kMtuInvalid, EMSGSIZE});
+    }
+    auto transport = prepare_reply(packet, ingress, transport_length, false);
     if (!transport) {
         return std::unexpected(transport.error());
     }

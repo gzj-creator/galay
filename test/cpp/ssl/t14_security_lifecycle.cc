@@ -20,6 +20,7 @@
 
 #include <atomic>
 #include <cassert>
+#include <cstring>
 #include <concepts>
 #include <filesystem>
 #include <fstream>
@@ -39,6 +40,15 @@ using OpenSslPtr = std::unique_ptr<T, decltype(Deleter)>;
 void free_bio(BIO* bio)
 {
     BIO_free(bio);
+}
+
+long count_bio_ops(BIO* bio, int, const char*, size_t, int, long,
+                   int result, size_t*)
+{
+    if (auto* hits = reinterpret_cast<size_t*>(BIO_get_callback_arg(bio))) {
+        ++(*hits);
+    }
+    return result;
 }
 
 std::string read_all(const std::filesystem::path& path)
@@ -162,6 +172,22 @@ void rsa_oaep_sha1_variant_uses_sha1_for_oaep_and_mgf1()
     assert(decrypts_with_oaep(key.get(), *encrypted, EVP_sha1(), "galay-rsa-oaep-sha1"));
 }
 
+void rsa_oaep_encrypts_empty_payload_with_null_data_pointer()
+{
+    auto key = generate_rsa_key();
+    const auto public_pem = public_key_pem(key.get());
+    const std::string_view empty_payload{};
+    assert(empty_payload.data() == nullptr && empty_payload.empty());
+
+    const auto encrypted_sha256 = galay::ssl::rsa_oaep_encrypt_with_pem_public_key(empty_payload, public_pem);
+    assert(encrypted_sha256.has_value());
+    assert(decrypts_with_oaep(key.get(), *encrypted_sha256, EVP_sha256(), ""));
+
+    const auto encrypted_sha1 = galay::ssl::rsa_oaep_sha1_encrypt_with_pem_public_key(empty_payload, public_pem);
+    assert(encrypted_sha1.has_value());
+    assert(decrypts_with_oaep(key.get(), *encrypted_sha1, EVP_sha1(), ""));
+}
+
 void rsa_oaep_rejects_empty_and_oversized_pem_public_key()
 {
     const auto empty_sha256 = galay::ssl::rsa_oaep_encrypt_with_pem_public_key("payload", "");
@@ -184,6 +210,22 @@ void rsa_oaep_rejects_empty_and_oversized_pem_public_key()
     if (mapped != MAP_FAILED) {
         assert(::munmap(mapped, oversized_len) == 0);
     }
+
+    // SSL-R1-01: Malformed PEM public key and oversized plaintext payload return error cleanly without leaks.
+    const std::string_view malformed_pem =
+        "-----BEGIN PUBLIC KEY-----\nnot-valid-base64-key\n-----END PUBLIC KEY-----\n";
+    const auto bad_pem_sha256 = galay::ssl::rsa_oaep_encrypt_with_pem_public_key("payload", malformed_pem);
+    assert(!bad_pem_sha256.has_value() && !bad_pem_sha256.error().empty());
+    const auto bad_pem_sha1 = galay::ssl::rsa_oaep_sha1_encrypt_with_pem_public_key("payload", malformed_pem);
+    assert(!bad_pem_sha1.has_value() && !bad_pem_sha1.error().empty());
+
+    auto key = generate_rsa_key();
+    const auto public_pem = public_key_pem(key.get());
+    const std::string oversized_plaintext(512, 'A');
+    const auto too_big_sha256 = galay::ssl::rsa_oaep_encrypt_with_pem_public_key(oversized_plaintext, public_pem);
+    assert(!too_big_sha256.has_value() && !too_big_sha256.error().empty());
+    const auto too_big_sha1 = galay::ssl::rsa_oaep_sha1_encrypt_with_pem_public_key(oversized_plaintext, public_pem);
+    assert(!too_big_sha1.has_value() && !too_big_sha1.error().empty());
 }
 
 template <typename T>
@@ -253,11 +295,30 @@ void ktls_and_session_tickets_controls_work()
     galay::ssl::SslEngine clientEngine(&clientCtx);
     assert(clientEngine.set_hostname("127.0.0.1").has_value());
     assert(SSL_get_servername(clientEngine.native(), TLSEXT_NAMETYPE_host_name) == nullptr);
+    assert(clientEngine.set_hostname("::1").has_value());
+    assert(SSL_get_servername(clientEngine.native(), TLSEXT_NAMETYPE_host_name) == nullptr);
+    assert(clientEngine.set_hostname("[::1]").has_value());
+    assert(SSL_get_servername(clientEngine.native(), TLSEXT_NAMETYPE_host_name) == nullptr);
     assert(clientEngine.set_sni_hostname("127.0.0.1").has_value());
+    assert(SSL_get_servername(clientEngine.native(), TLSEXT_NAMETYPE_host_name) == nullptr);
+    assert(clientEngine.set_sni_hostname("::1").has_value());
+    assert(SSL_get_servername(clientEngine.native(), TLSEXT_NAMETYPE_host_name) == nullptr);
+    assert(clientEngine.set_sni_hostname("[::1]").has_value());
     assert(SSL_get_servername(clientEngine.native(), TLSEXT_NAMETYPE_host_name) == nullptr);
     assert(clientEngine.set_sni_hostname("api.example.com").has_value());
     assert(std::string_view(SSL_get_servername(clientEngine.native(), TLSEXT_NAMETYPE_host_name)) ==
            "api.example.com");
+
+    // SSL-R1-04: Reject embedded NUL bytes in both set_sni_hostname and set_hostname.
+    const std::string nul_domain("api.example.com\0evil.com", 24);
+    const std::string nul_ipv4("127.0.0.1\0extra", 15);
+    const std::string nul_ipv6("[::1\0]", 6);
+    for (const auto& bad_host : {nul_domain, nul_ipv4, nul_ipv6}) {
+        const auto sni_res = clientEngine.set_sni_hostname(bad_host);
+        assert(!sni_res.has_value() && sni_res.error().code() == galay::ssl::SslErrorCode::kSNISetFailed);
+        const auto host_res = clientEngine.set_hostname(bad_host);
+        assert(!host_res.has_value() && host_res.error().code() == galay::ssl::SslErrorCode::kSNISetFailed);
+    }
 }
 
 bool pump_bio_bytes(galay::ssl::SslEngine& from, galay::ssl::SslEngine& to)
@@ -372,6 +433,59 @@ void poll_recv_flushes_pending_wbio_before_read()
     }
 }
 
+void poll_recv_skips_wbio_flush_when_write_corrupted()
+{
+    const auto certs_dir = project_root() / "test/cpp/ssl/certs";
+    galay::ssl::SslContext srv_ctx(galay::ssl::SslMethod::TLS_Server);
+    galay::ssl::SslContext cli_ctx(galay::ssl::SslMethod::TLS_Client);
+    assert(srv_ctx.load_certificate((certs_dir / "server.crt").string()).has_value());
+    assert(srv_ctx.load_private_key((certs_dir / "server.key").string()).has_value());
+    srv_ctx.set_verify_mode(galay::ssl::SslVerifyMode::None);
+    cli_ctx.set_verify_mode(galay::ssl::SslVerifyMode::None);
+
+    galay::ssl::SslSocket cli_sock(&cli_ctx);
+    assert(cli_sock.is_valid());
+    galay::ssl::SslOperationDriver driver(&cli_sock);
+    driver.start_handshake();
+
+    galay::ssl::SslEngine srv(&srv_ctx);
+    assert(srv.init_memory_bio().has_value());
+    srv.set_accept_state();
+    complete_in_memory_handshake(*cli_sock.engine(), srv);
+
+    // Queue residual wbio bytes with empty rbio, then latch write corruption.
+    assert(BIO_write(SSL_get_wbio(cli_sock.engine()->native()), "pending", 7) == 7);
+    assert(cli_sock.engine()->pending_encrypted_output() > 0);
+    cli_sock.engine()->mark_write_corrupted();
+
+    char recv_buf[32]{};
+    driver.start_recv(recv_buf, sizeof(recv_buf));
+    const auto action = driver.poll();
+    assert(!driver.completed());
+    assert(action.kind == galay::ssl::SslOperationDriver::WaitKind::kRead);
+    assert(action.context == &driver.recv_context());
+
+    // Peer sends application data; recv completes normally despite corrupted write stream.
+    size_t written = 0;
+    assert(srv.write("peer-ok", 7, written) == galay::ssl::SslIOResult::Success && written == 7);
+    std::vector<char> cipher(srv.pending_encrypted_output());
+    const auto extracted = srv.extract_encrypted_output(cipher.data(), cipher.size());
+    assert(extracted.has_value() && *extracted > 0 && *extracted <= driver.recv_context().m_length);
+    std::memcpy(driver.recv_context().m_buffer, cipher.data(), *extracted);
+    driver.on_read(*extracted);
+
+    const auto action2 = driver.poll();
+    assert(action2.kind == galay::ssl::SslOperationDriver::WaitKind::kNone);
+    assert(driver.completed());
+    const auto res = driver.take_recv_result();
+    assert(res.has_value() && *res == 7 && std::string_view(recv_buf, 7) == "peer-ok");
+
+    const int raw_fd = cli_sock.handle().fd;
+    if (raw_fd >= 0) {
+        assert(::close(raw_fd) == 0);
+    }
+}
+
 void write_timeout_latches_write_corruption_and_ctx_callbacks_outlive_ssl_context()
 {
     const auto certs_dir = project_root() / "test/cpp/ssl/certs";
@@ -454,6 +568,109 @@ void write_timeout_latches_write_corruption_and_ctx_callbacks_outlive_ssl_contex
     }
 }
 
+galay::kernel::Task<void> large_payload_server_task(galay::ssl::SslSocket accept_sock,
+                                                     galay::ssl::SslContext* ctx_ptr,
+                                                     std::atomic<bool>* ok_out,
+                                                     size_t large_send_bytes,
+                                                     size_t large_echo_bytes)
+{
+    galay::kernel::Host client_host;
+    auto acc = co_await accept_sock.accept(&client_host);
+    if (!acc.has_value()) {
+        auto l_cl = co_await accept_sock.close();
+        assert(l_cl.has_value());
+        co_return;
+    }
+    galay::ssl::SslSocket conn(ctx_ptr, *acc);
+    if (!conn.option().handle_non_block().has_value() || !(co_await conn.handshake()).has_value()) {
+        auto c_cl = co_await conn.close();
+        auto l_cl = co_await accept_sock.close();
+        assert(c_cl.has_value() && l_cl.has_value());
+        co_return;
+    }
+
+    std::vector<char> received(large_send_bytes, '\0');
+    size_t offset = 0;
+    while (offset < received.size()) {
+        auto r = co_await conn.recv(received.data() + offset, received.size() - offset);
+        if (!r.has_value() || *r == 0) {
+            break;
+        }
+        offset += *r;
+    }
+
+    bool pattern_matches = (offset == large_send_bytes);
+    for (size_t i = 0; pattern_matches && i < received.size(); ++i) {
+        if (received[i] != static_cast<char>((i * 131U + 17U) & 0x7fU)) {
+            pattern_matches = false;
+        }
+    }
+
+    bool echo_sent = false;
+    if (pattern_matches) {
+        auto s = co_await conn.send(received.data(), large_echo_bytes);
+        echo_sent = s.has_value() && *s == large_echo_bytes;
+    }
+
+    auto sd = co_await conn.shutdown();
+    auto c_cl = co_await conn.close();
+    auto l_cl = co_await accept_sock.close();
+    if (sd.has_value() && c_cl.has_value() && l_cl.has_value() && echo_sent) {
+        ok_out->store(true, std::memory_order_release);
+    }
+    co_return;
+}
+
+galay::kernel::Task<bool> large_payload_client_task(galay::ssl::SslContext* cli_ctx,
+                                                    uint16_t port,
+                                                    size_t large_send_bytes,
+                                                    size_t large_echo_bytes)
+{
+    galay::ssl::SslSocket client(cli_ctx);
+    if (!client.is_valid() || !client.option().handle_non_block().has_value()) {
+        co_return false;
+    }
+    if (!(co_await client.connect(galay::kernel::Host(galay::kernel::IPType::IPV4, "127.0.0.1", port))).has_value() ||
+        !(co_await client.handshake()).has_value()) {
+        auto cl = co_await client.close();
+        co_return cl.has_value() && false;
+    }
+
+    std::vector<char> payload(large_send_bytes);
+    for (size_t i = 0; i < payload.size(); ++i) {
+        payload[i] = static_cast<char>((i * 131U + 17U) & 0x7fU);
+    }
+
+    // Single >4MB send() must not fail with SslErrorCode::kUnknown at 64 x 64KB chunks.
+    auto sent = co_await client.send(payload.data(), payload.size());
+    if (!sent.has_value() || *sent != payload.size()) {
+        auto cl = co_await client.close();
+        co_return cl.has_value() && false;
+    }
+
+    std::vector<char> echoed(large_echo_bytes, '\0');
+    size_t got = 0;
+    while (got < echoed.size()) {
+        auto r = co_await client.recv(echoed.data() + got, echoed.size() - got);
+        if (!r.has_value() || *r == 0) {
+            auto cl = co_await client.close();
+            co_return cl.has_value() && false;
+        }
+        got += *r;
+    }
+
+    for (size_t i = 0; i < echoed.size(); ++i) {
+        if (echoed[i] != payload[i]) {
+            auto cl = co_await client.close();
+            co_return cl.has_value() && false;
+        }
+    }
+
+    auto sd = co_await client.shutdown();
+    auto cl = co_await client.close();
+    co_return sd.has_value() && cl.has_value();
+}
+
 void large_payload_loopback_succeeds()
 {
     static constexpr size_t kLargeSendBytes = 5 * 1024 * 1024; // > 4MB (80 x 64KB chunks > 64)
@@ -487,102 +704,12 @@ void large_payload_loopback_succeeds()
     assert(port != 0);
 
     std::atomic<bool> server_ok{false};
-    auto server_join = rt.spawn_io([](galay::ssl::SslSocket accept_sock,
-                                      galay::ssl::SslContext* ctx_ptr,
-                                      std::atomic<bool>* ok_out) -> galay::kernel::Task<void> {
-        galay::kernel::Host client_host;
-        auto acc = co_await accept_sock.accept(&client_host);
-        if (!acc.has_value()) {
-            auto l_cl = co_await accept_sock.close();
-            assert(l_cl.has_value());
-            co_return;
-        }
-        galay::ssl::SslSocket conn(ctx_ptr, *acc);
-        if (!conn.option().handle_non_block().has_value() || !(co_await conn.handshake()).has_value()) {
-            auto c_cl = co_await conn.close();
-            auto l_cl = co_await accept_sock.close();
-            assert(c_cl.has_value() && l_cl.has_value());
-            co_return;
-        }
-
-        std::vector<char> received(kLargeSendBytes, '\0');
-        size_t offset = 0;
-        while (offset < received.size()) {
-            auto r = co_await conn.recv(received.data() + offset, received.size() - offset);
-            if (!r.has_value() || *r == 0) {
-                break;
-            }
-            offset += *r;
-        }
-
-        bool pattern_matches = (offset == kLargeSendBytes);
-        for (size_t i = 0; pattern_matches && i < received.size(); ++i) {
-            if (received[i] != static_cast<char>((i * 131U + 17U) & 0x7fU)) {
-                pattern_matches = false;
-            }
-        }
-
-        bool echo_sent = false;
-        if (pattern_matches) {
-            auto s = co_await conn.send(received.data(), kLargeEchoBytes);
-            echo_sent = s.has_value() && *s == kLargeEchoBytes;
-        }
-
-        auto sd = co_await conn.shutdown();
-        auto c_cl = co_await conn.close();
-        auto l_cl = co_await accept_sock.close();
-        if (sd.has_value() && c_cl.has_value() && l_cl.has_value() && echo_sent) {
-            ok_out->store(true, std::memory_order_release);
-        }
-        co_return;
-    }(std::move(listener), &srv_ctx, &server_ok));
+    auto server_join = rt.spawn_io(large_payload_server_task(
+        std::move(listener), &srv_ctx, &server_ok, kLargeSendBytes, kLargeEchoBytes));
     assert(server_join.has_value());
 
-    auto client_ok = rt.block_on_io([&cli_ctx, port]() -> galay::kernel::Task<bool> {
-        galay::ssl::SslSocket client(&cli_ctx);
-        if (!client.is_valid() || !client.option().handle_non_block().has_value()) {
-            co_return false;
-        }
-        if (!(co_await client.connect(galay::kernel::Host(galay::kernel::IPType::IPV4, "127.0.0.1", port))).has_value() ||
-            !(co_await client.handshake()).has_value()) {
-            auto cl = co_await client.close();
-            co_return cl.has_value() && false;
-        }
-
-        std::vector<char> payload(kLargeSendBytes);
-        for (size_t i = 0; i < payload.size(); ++i) {
-            payload[i] = static_cast<char>((i * 131U + 17U) & 0x7fU);
-        }
-
-        // Single >4MB send() must not fail with SslErrorCode::kUnknown at 64 x 64KB chunks.
-        auto sent = co_await client.send(payload.data(), payload.size());
-        if (!sent.has_value() || *sent != payload.size()) {
-            auto cl = co_await client.close();
-            co_return cl.has_value() && false;
-        }
-
-        std::vector<char> echoed(kLargeEchoBytes, '\0');
-        size_t got = 0;
-        while (got < echoed.size()) {
-            auto r = co_await client.recv(echoed.data() + got, echoed.size() - got);
-            if (!r.has_value() || *r == 0) {
-                auto cl = co_await client.close();
-                co_return cl.has_value() && false;
-            }
-            got += *r;
-        }
-
-        for (size_t i = 0; i < echoed.size(); ++i) {
-            if (echoed[i] != payload[i]) {
-                auto cl = co_await client.close();
-                co_return cl.has_value() && false;
-            }
-        }
-
-        auto sd = co_await client.shutdown();
-        auto cl = co_await client.close();
-        co_return sd.has_value() && cl.has_value();
-    }());
+    auto client_ok = rt.block_on_io(large_payload_client_task(
+        &cli_ctx, port, kLargeSendBytes, kLargeEchoBytes));
 
     assert(server_join->join().has_value());
     rt.stop();
@@ -683,13 +810,81 @@ void p1_shutdown_buffered_close_notify_keyupdate_and_threadsafe_err()
             closing.on_write(std::unexpected(galay::kernel::IOError(galay::kernel::kSendFailed, EPIPE)));
         }
         assert(closing.completed());
+        assert(client.engine()->is_write_corrupted());
+        assert(closing.send_context().m_buffer == nullptr && closing.send_context().m_length == 0);
         const auto failed = closing.take_shutdown_result();
         assert(!failed && failed.error().code() == galay::ssl::SslErrorCode::kShutdownFailed);
     }
 
-    // Also verify that if post-handshake control write fails AFTER plaintext was already decrypted,
-    // driver still delivers the decrypted plaintext and marks write corrupted rather than dropping data.
+    // SSL-R1-06: on_read in OperationKind::kNone releases read buffer without polluting send_context.
     {
+        galay::ssl::SslSocket idle_sock(&cli_ctx);
+        assert(idle_sock.is_valid());
+        galay::ssl::SslOperationDriver idle_driver(&idle_sock);
+        char sentinel_recv[8]{};
+        const char sentinel_send[8]{};
+        for (const bool use_error : {false, true}) {
+            idle_driver.recv_context().m_buffer = sentinel_recv;
+            idle_driver.recv_context().m_length = sizeof(sentinel_recv);
+            idle_driver.send_context().m_buffer = sentinel_send;
+            idle_driver.send_context().m_length = sizeof(sentinel_send);
+            if (use_error) {
+                idle_driver.on_read(std::unexpected(galay::kernel::IOError(galay::kernel::kReadFailed, EIO)));
+            } else {
+                idle_driver.on_read(size_t{0});
+            }
+            assert(!idle_driver.completed());
+            assert(idle_driver.recv_context().m_buffer == nullptr && idle_driver.recv_context().m_length == 0);
+            assert(idle_driver.send_context().m_buffer == sentinel_send &&
+                   idle_driver.send_context().m_length == sizeof(sentinel_send));
+        }
+    }
+
+    // SSL-R1-07: on_handshake_write and on_send_write failures latch write corruption and clear send_context.
+    for (const bool zero_write : {false, true}) {
+        galay::ssl::SslSocket hs_client(&cli_ctx);
+        assert(hs_client.is_valid());
+        galay::ssl::SslOperationDriver hs_driver(&hs_client);
+        hs_driver.start_handshake();
+        assert(hs_driver.poll().kind == galay::ssl::SslOperationDriver::WaitKind::kWrite);
+        assert(!hs_client.engine()->is_write_corrupted());
+        if (zero_write) {
+            hs_driver.on_write(size_t{0});
+        } else {
+            hs_driver.on_write(std::unexpected(galay::kernel::IOError(galay::kernel::kSendFailed, EPIPE)));
+        }
+        assert(hs_driver.completed());
+        assert(hs_client.engine()->is_write_corrupted());
+        assert(hs_driver.send_context().m_buffer == nullptr && hs_driver.send_context().m_length == 0);
+        const auto hs_res = hs_driver.take_handshake_result();
+        assert(!hs_res && hs_res.error().code() == galay::ssl::SslErrorCode::kHandshakeFailed);
+
+        galay::ssl::SslSocket send_client(&cli_ctx);
+        assert(send_client.is_valid());
+        galay::ssl::SslOperationDriver send_driver(&send_client);
+        send_driver.start_handshake();
+        galay::ssl::SslEngine send_peer(&srv_ctx);
+        assert(send_peer.init_memory_bio().has_value());
+        send_peer.set_accept_state();
+        complete_in_memory_handshake(*send_client.engine(), send_peer);
+        send_driver.start_send("hello", 5);
+        assert(send_driver.poll().kind == galay::ssl::SslOperationDriver::WaitKind::kWrite);
+        assert(!send_client.engine()->is_write_corrupted());
+        if (zero_write) {
+            send_driver.on_write(size_t{0});
+        } else {
+            send_driver.on_write(std::unexpected(galay::kernel::IOError(galay::kernel::kSendFailed, EPIPE)));
+        }
+        assert(send_driver.completed());
+        assert(send_client.engine()->is_write_corrupted());
+        assert(send_driver.send_context().m_buffer == nullptr && send_driver.send_context().m_length == 0);
+        const auto send_res = send_driver.take_send_result();
+        assert(!send_res && send_res.error().code() == galay::ssl::SslErrorCode::kWriteFailed);
+    }
+
+    // Also verify that if post-handshake control write fails AFTER plaintext was already decrypted,
+    // driver still delivers the decrypted plaintext, clears send_context, and marks write corrupted.
+    for (const bool zero_write : {false, true}) {
         galay::ssl::SslSocket cli_sock2(&cli_ctx);
         galay::ssl::SslOperationDriver driver2(&cli_sock2);
         driver2.start_handshake();
@@ -707,13 +902,140 @@ void p1_shutdown_buffered_close_notify_keyupdate_and_threadsafe_err()
         driver2.start_recv(rbuf2, sizeof(rbuf2));
         auto act2 = driver2.poll();
         assert(act2.kind == galay::ssl::SslOperationDriver::WaitKind::kWrite);
-        driver2.on_write(std::unexpected(galay::kernel::IOError(galay::kernel::kSendFailed, EPIPE)));
+        if (zero_write) {
+            driver2.on_write(size_t{0});
+        } else {
+            driver2.on_write(std::unexpected(galay::kernel::IOError(galay::kernel::kSendFailed, EPIPE)));
+        }
         assert(driver2.completed());
+        assert(driver2.send_context().m_buffer == nullptr && driver2.send_context().m_length == 0);
         auto res2 = driver2.take_recv_result();
         assert(res2.has_value() && *res2 == 4 && std::string_view(rbuf2, 4) == "kept");
         assert(cli_sock2.engine()->is_write_corrupted());
         if (cli_sock2.handle().fd >= 0) {
             assert(::close(cli_sock2.handle().fd) == 0);
+        }
+    }
+
+    // SSL-R2-05: on_recv_write() failure with null socket must not dereference null and must clear send_context.
+    for (const bool zero_write : {false, true}) {
+        galay::ssl::SslOperationDriver null_driver(nullptr);
+        char rbuf_null[8]{};
+        null_driver.start_recv(rbuf_null, sizeof(rbuf_null));
+        const char sentinel_tx[4]{'a', 'b', 'c', 'd'};
+        null_driver.send_context().m_buffer = sentinel_tx;
+        null_driver.send_context().m_length = sizeof(sentinel_tx);
+        if (zero_write) {
+            null_driver.on_write(size_t{0});
+        } else {
+            null_driver.on_write(std::unexpected(galay::kernel::IOError(galay::kernel::kSendFailed, EPIPE)));
+        }
+        assert(null_driver.completed());
+        assert(null_driver.send_context().m_buffer == nullptr && null_driver.send_context().m_length == 0);
+        const auto null_res = null_driver.take_recv_result();
+        assert(!null_res.has_value() && null_res.error().code() == galay::ssl::SslErrorCode::kReadFailed);
+    }
+
+    // SSL-R3-01 (driver level): start_handshake() on write-corrupted or read-corrupted socket
+    // must fail immediately with kHandshakeFailed without invoking SSL_do_handshake() or RECV.
+    {
+        galay::ssl::SslSocket write_corrupt_sock(&cli_ctx);
+        assert(write_corrupt_sock.is_valid());
+        galay::ssl::SslOperationDriver driver_wc(&write_corrupt_sock);
+        driver_wc.start_handshake();
+        assert(driver_wc.poll().kind == galay::ssl::SslOperationDriver::WaitKind::kWrite);
+        driver_wc.on_write(std::unexpected(galay::kernel::IOError(galay::kernel::kSendFailed, EPIPE)));
+        assert(driver_wc.completed());
+        assert(write_corrupt_sock.engine()->is_write_corrupted());
+        const auto first_fail = driver_wc.take_handshake_result();
+        assert(!first_fail && first_fail.error().code() == galay::ssl::SslErrorCode::kHandshakeFailed);
+
+        size_t bio_hits = 0;
+        BIO* rbio = SSL_get_rbio(write_corrupt_sock.engine()->native());
+        BIO* wbio = SSL_get_wbio(write_corrupt_sock.engine()->native());
+        BIO_set_callback_arg(rbio, reinterpret_cast<char*>(&bio_hits));
+        BIO_set_callback_ex(rbio, count_bio_ops);
+        BIO_set_callback_arg(wbio, reinterpret_cast<char*>(&bio_hits));
+        BIO_set_callback_ex(wbio, count_bio_ops);
+
+        driver_wc.start_handshake();
+        assert(driver_wc.completed());
+        const auto retry_act = driver_wc.poll();
+        assert(retry_act.kind == galay::ssl::SslOperationDriver::WaitKind::kNone);
+        const auto retry_res = driver_wc.take_handshake_result();
+        assert(!retry_res && retry_res.error().code() == galay::ssl::SslErrorCode::kHandshakeFailed);
+
+        BIO_set_callback_ex(rbio, nullptr);
+        BIO_set_callback_arg(rbio, nullptr);
+        BIO_set_callback_ex(wbio, nullptr);
+        BIO_set_callback_arg(wbio, nullptr);
+        assert(bio_hits == 0);
+        if (write_corrupt_sock.handle().fd >= 0) {
+            assert(::close(write_corrupt_sock.handle().fd) == 0);
+        }
+    }
+    {
+        galay::ssl::SslSocket read_corrupt_sock(&cli_ctx);
+        assert(read_corrupt_sock.is_valid());
+        galay::ssl::SslOperationDriver driver_rc(&read_corrupt_sock);
+        driver_rc.start_handshake();
+        read_corrupt_sock.engine()->mark_read_corrupted();
+
+        size_t bio_hits = 0;
+        BIO* rbio = SSL_get_rbio(read_corrupt_sock.engine()->native());
+        BIO* wbio = SSL_get_wbio(read_corrupt_sock.engine()->native());
+        BIO_set_callback_arg(rbio, reinterpret_cast<char*>(&bio_hits));
+        BIO_set_callback_ex(rbio, count_bio_ops);
+        BIO_set_callback_arg(wbio, reinterpret_cast<char*>(&bio_hits));
+        BIO_set_callback_ex(wbio, count_bio_ops);
+
+        driver_rc.start_handshake();
+        assert(driver_rc.completed());
+        const auto rc_act = driver_rc.poll();
+        assert(rc_act.kind == galay::ssl::SslOperationDriver::WaitKind::kNone);
+        const auto rc_res = driver_rc.take_handshake_result();
+        assert(!rc_res && rc_res.error().code() == galay::ssl::SslErrorCode::kHandshakeFailed);
+
+        BIO_set_callback_ex(rbio, nullptr);
+        BIO_set_callback_arg(rbio, nullptr);
+        BIO_set_callback_ex(wbio, nullptr);
+        BIO_set_callback_arg(wbio, nullptr);
+        assert(bio_hits == 0);
+        if (read_corrupt_sock.handle().fd >= 0) {
+            assert(::close(read_corrupt_sock.handle().fd) == 0);
+        }
+    }
+
+    // SSL-R3-02: Zero-length start_send() on a write-corrupted initialized socket must fail with kWriteFailed.
+    for (const bool via_timeout : {false, true}) {
+        galay::ssl::SslSocket zero_send_sock(&cli_ctx);
+        assert(zero_send_sock.is_valid());
+        galay::ssl::SslOperationDriver zs_driver(&zero_send_sock);
+        zs_driver.start_handshake();
+        galay::ssl::SslEngine zs_peer(&srv_ctx);
+        assert(zs_peer.init_memory_bio().has_value());
+        zs_peer.set_accept_state();
+        complete_in_memory_handshake(*zero_send_sock.engine(), zs_peer);
+
+        if (via_timeout) {
+            zs_driver.start_send("ping", 4);
+            assert(zs_driver.poll().kind == galay::ssl::SslOperationDriver::WaitKind::kWrite);
+            zs_driver.mark_send_timed_out();
+        } else {
+            zero_send_sock.engine()->mark_write_corrupted();
+        }
+        assert(zero_send_sock.engine()->is_write_corrupted());
+
+        for (const char* zero_buf : {static_cast<const char*>(nullptr), ""}) {
+            zs_driver.start_send(zero_buf, 0);
+            assert(zs_driver.completed());
+            assert(zs_driver.poll().kind == galay::ssl::SslOperationDriver::WaitKind::kNone);
+            const auto zs_res = zs_driver.take_send_result();
+            assert(!zs_res.has_value() && zs_res.error().code() == galay::ssl::SslErrorCode::kWriteFailed);
+        }
+
+        if (zero_send_sock.handle().fd >= 0) {
+            assert(::close(zero_send_sock.handle().fd) == 0);
         }
     }
 
@@ -743,10 +1065,12 @@ int main()
     memory_bio_initialization_is_idempotent();
     rsa_oaep_uses_sha256_for_oaep_and_mgf1();
     rsa_oaep_sha1_variant_uses_sha1_for_oaep_and_mgf1();
+    rsa_oaep_encrypts_empty_payload_with_null_data_pointer();
     rsa_oaep_rejects_empty_and_oversized_pem_public_key();
     ktls_and_session_tickets_controls_work();
     engine_read_write_clamp_oversized_length();
     poll_recv_flushes_pending_wbio_before_read();
+    poll_recv_skips_wbio_flush_when_write_corrupted();
     write_timeout_latches_write_corruption_and_ctx_callbacks_outlive_ssl_context();
     large_payload_loopback_succeeds();
     p1_shutdown_buffered_close_notify_keyupdate_and_threadsafe_err();

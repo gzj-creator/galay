@@ -12,6 +12,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <expected>
 #include <limits>
 #include <string>
@@ -54,66 +55,74 @@ struct SslMemoryBioSession
         std::string_view ca_path, std::string_view cert_path, std::string_view key_path,
         std::string_view host, bool verify_ca, bool verify_identity)
     {
-        if (!ctx.is_valid()) {
-            return std::unexpected(ctx.error().is_success()
-                                       ? SslError(SslErrorCode::kContextCreateFailed)
-                                       : ctx.error());
-        }
-        if (host.empty() && verify_identity) {
-            return std::unexpected(SslError(SslErrorCode::kSNISetFailed));
-        }
-        const bool verify_peer = verify_ca || verify_identity;
-        if (!ca_path.empty()) {
-            if (auto r = ctx.load_ca_certificate(std::string(ca_path)); !r) return r;
-        } else if (verify_peer) {
-            if (auto r = ctx.use_default_ca(); !r) return r;
-        }
-        if (!cert_path.empty()) {
-            if (auto r = ctx.load_certificate(std::string(cert_path)); !r) return r;
-        }
-        if (!key_path.empty()) {
-            if (auto r = ctx.load_private_key(std::string(key_path)); !r) return r;
-        }
-        ctx.set_verify_mode(verify_peer ? SslVerifyMode::Peer : SslVerifyMode::None);
+        try {
+            if (!ctx.is_valid()) {
+                return std::unexpected(ctx.error().is_success()
+                                           ? SslError(SslErrorCode::kContextCreateFailed)
+                                           : ctx.error());
+            }
+            if (host.empty() && verify_identity) {
+                return std::unexpected(SslError(SslErrorCode::kSNISetFailed));
+            }
+            const bool verify_peer = verify_ca || verify_identity;
+            if (!ca_path.empty()) {
+                if (auto r = ctx.load_ca_certificate(std::string(ca_path)); !r) return r;
+            } else if (verify_peer) {
+                if (auto r = ctx.use_default_ca(); !r) return r;
+            }
+            if (!cert_path.empty()) {
+                if (auto r = ctx.load_certificate(std::string(cert_path)); !r) return r;
+            }
+            if (!key_path.empty()) {
+                if (auto r = ctx.load_private_key(std::string(key_path)); !r) return r;
+            }
+            ctx.set_verify_mode(verify_peer ? SslVerifyMode::Peer : SslVerifyMode::None);
 
-        engine = SslEngine(&ctx);
-        if (!engine.is_valid()) return std::unexpected(SslError(SslErrorCode::kSslCreateFailed));
-        if (auto bio = engine.init_memory_bio(); !bio) return bio;
-        engine.set_connect_state();
-        rx_triggered_tx.clear();
-        tx_cipher_scratch.clear();
-        rx_triggered_tx_sent = 0;
-        active = peer_closed = has_pending_plaintext = handshake_want_read = false;
+            engine = SslEngine(&ctx);
+            if (!engine.is_valid()) return std::unexpected(SslError(SslErrorCode::kSslCreateFailed));
+            if (auto bio = engine.init_memory_bio(); !bio) return bio;
+            engine.set_connect_state();
+            rx_triggered_tx.clear();
+            tx_cipher_scratch.clear();
+            rx_triggered_tx_sent = 0;
+            active = peer_closed = has_pending_plaintext = handshake_want_read = false;
 
-        if (host.empty()) return {};
-        const std::string host_str(host);
-        return verify_identity ? engine.set_hostname(host_str) : engine.set_sni_hostname(host_str);
+            if (host.empty()) return {};
+            const std::string host_str(host);
+            return verify_identity ? engine.set_hostname(host_str) : engine.set_sni_hostname(host_str);
+        } catch (...) {
+            return std::unexpected(SslError(SslErrorCode::kSslCreateFailed));
+        }
     }
 
     [[nodiscard]] std::expected<void, SslError> drain_wbio(std::string& out)
     {
-        while (const size_t pending = engine.pending_encrypted_output()) {
-            if (const std::string_view view = engine.peek_encrypted_output();
-                !view.empty() && view.size() <= pending) {
-                out.append(view);
-                engine.consume_encrypted_output(view.size());
-                continue;
+        try {
+            while (const size_t pending = engine.pending_encrypted_output()) {
+                if (const std::string_view view = engine.peek_encrypted_output();
+                    !view.empty() && view.size() <= pending) {
+                    out.append(view);
+                    engine.consume_encrypted_output(view.size());
+                    continue;
+                }
+                const size_t chunk_len =
+                    std::min(pending, static_cast<size_t>(std::numeric_limits<int>::max()));
+                const size_t old_size = out.size();
+                out.resize(old_size + chunk_len);
+                auto extracted = engine.extract_encrypted_output(out.data() + old_size, chunk_len);
+                if (!extracted) {
+                    out.resize(old_size);
+                    return std::unexpected(extracted.error());
+                }
+                out.resize(old_size + *extracted);
+                if (*extracted == 0) {
+                    break;
+                }
             }
-            const size_t chunk_len =
-                std::min(pending, static_cast<size_t>(std::numeric_limits<int>::max()));
-            const size_t old_size = out.size();
-            out.resize(old_size + chunk_len);
-            auto extracted = engine.extract_encrypted_output(out.data() + old_size, chunk_len);
-            if (!extracted) {
-                out.resize(old_size);
-                return std::unexpected(extracted.error());
-            }
-            out.resize(old_size + *extracted);
-            if (*extracted == 0) {
-                break;
-            }
+            return {};
+        } catch (...) {
+            return std::unexpected(SslError(SslErrorCode::kWriteFailed));
         }
-        return {};
     }
 
     [[nodiscard]] bool has_pending_rx_triggered_tx() const noexcept
@@ -151,57 +160,82 @@ struct SslMemoryBioSession
 
     [[nodiscard]] std::expected<void, SslError> encrypt_with_scratch(std::string& payload)
     {
-        auto& cipher = tx_cipher_scratch;
-        cipher.clear();
-        const size_t pending_rx_tx =
-            has_pending_rx_triggered_tx() ? (rx_triggered_tx.size() - rx_triggered_tx_sent) : 0;
-        const size_t needed = payload.size() + ((payload.size() >> 14) + 1) * 64 + pending_rx_tx;
-        if (cipher.capacity() < needed) {
-            cipher.reserve(needed);
-        }
-        if (pending_rx_tx > 0) {
-            cipher.append(rx_triggered_tx.data() + rx_triggered_tx_sent, pending_rx_tx);
-            rx_triggered_tx.clear();
-            rx_triggered_tx_sent = 0;
-        }
-        if (auto drained = drain_wbio(cipher); !drained) {
-            return drained;
-        }
-        for (size_t offset = 0; offset < payload.size();) {
-            size_t written = 0;
-            const auto res = engine.write(
-                payload.data() + offset, payload.size() - offset, written);
-            if ((res == SslIOResult::Success || res == SslIOResult::WantWrite ||
-                 res == SslIOResult::WantRead) &&
-                written > 0) {
-                if (auto drained = drain_wbio(cipher); !drained) {
-                    return drained;
-                }
-                offset += written;
-                continue;
+        try {
+            if (!engine.is_valid() || engine.is_write_corrupted()) {
+                return std::unexpected(SslError(SslErrorCode::kWriteFailed));
             }
-            if (res == SslIOResult::WantWrite) {
-                const size_t before = cipher.size();
-                if (auto drained = drain_wbio(cipher); !drained) {
-                    return drained;
-                }
-                if (cipher.size() > before) {
+            auto& cipher = tx_cipher_scratch;
+            cipher.clear();
+            const size_t pending_rx_tx =
+                has_pending_rx_triggered_tx() ? (rx_triggered_tx.size() - rx_triggered_tx_sent) : 0;
+            const size_t blocks = (payload.size() >> 14) + 1;
+            if (blocks > std::numeric_limits<size_t>::max() / 64) {
+                return std::unexpected(SslError(SslErrorCode::kBufferTooLarge));
+            }
+            const size_t overhead = blocks * 64;
+            if (overhead > std::numeric_limits<size_t>::max() - payload.size()) {
+                return std::unexpected(SslError(SslErrorCode::kBufferTooLarge));
+            }
+            const size_t payload_with_overhead = payload.size() + overhead;
+            if (pending_rx_tx > std::numeric_limits<size_t>::max() - payload_with_overhead) {
+                return std::unexpected(SslError(SslErrorCode::kBufferTooLarge));
+            }
+            const size_t needed = payload_with_overhead + pending_rx_tx;
+            if (needed > cipher.max_size()) {
+                return std::unexpected(SslError(SslErrorCode::kBufferTooLarge));
+            }
+            if (cipher.capacity() < needed) {
+                cipher.reserve(needed);
+            }
+            if (pending_rx_tx > 0) {
+                cipher.append(rx_triggered_tx.data() + rx_triggered_tx_sent, pending_rx_tx);
+                rx_triggered_tx.clear();
+                rx_triggered_tx_sent = 0;
+            }
+            if (auto drained = drain_wbio(cipher); !drained) {
+                return drained;
+            }
+            for (size_t offset = 0; offset < payload.size();) {
+                size_t written = 0;
+                const auto res = engine.write(
+                    payload.data() + offset, payload.size() - offset, written);
+                if ((res == SslIOResult::Success || res == SslIOResult::WantWrite ||
+                     res == SslIOResult::WantRead) &&
+                    written > 0) {
+                    if (auto drained = drain_wbio(cipher); !drained) {
+                        return drained;
+                    }
+                    offset += written;
                     continue;
                 }
+                if (res == SslIOResult::WantWrite) {
+                    const size_t before = cipher.size();
+                    if (auto drained = drain_wbio(cipher); !drained) {
+                        return drained;
+                    }
+                    if (cipher.size() > before) {
+                        continue;
+                    }
+                }
+                const auto err = SslError::from_open_ssl(SslErrorCode::kWriteFailed);
+                (void)drain_wbio(cipher); // 错误已捕获，尽力清理残留 wbio 输出
+                return std::unexpected(err);
             }
-            const auto err = SslError::from_open_ssl(SslErrorCode::kWriteFailed);
-            (void)drain_wbio(cipher); // 错误已捕获，尽力清理残留 wbio 输出
-            return std::unexpected(err);
+            if (auto drained = drain_wbio(cipher); !drained) {
+                return drained;
+            }
+            std::swap(payload, cipher);
+            return {};
+        } catch (...) {
+            return std::unexpected(SslError(SslErrorCode::kWriteFailed));
         }
-        if (auto drained = drain_wbio(cipher); !drained) {
-            return drained;
-        }
-        std::swap(payload, cipher);
-        return {};
     }
 
     [[nodiscard]] std::expected<void, SslError> feed_ciphertext(size_t n)
     {
+        if (n > rx_cipher.size()) {
+            return std::unexpected(SslError(SslErrorCode::kBufferTooLarge));
+        }
         handshake_want_read = false;
         auto fed = engine.feed_encrypted_input(rx_cipher.data(), n);
         if (!fed) return std::unexpected(fed.error());
@@ -272,21 +306,25 @@ struct SslMemoryBioSession
 
     [[nodiscard]] std::expected<SslHandshakeStep, SslError> advance_handshake(std::string& tx_out)
     {
-        if (std::exchange(handshake_want_read, false)) return SslHandshakeStep::kNeedFlushOrRead;
-        const auto hs = engine.do_handshake();
-        if (hs == SslIOResult::Success) {
-            if (auto drained = drain_wbio(tx_out); !drained) return std::unexpected(drained.error());
-            active = true;
-            return SslHandshakeStep::kComplete;
+        try {
+            if (std::exchange(handshake_want_read, false)) return SslHandshakeStep::kNeedFlushOrRead;
+            const auto hs = engine.do_handshake();
+            if (hs == SslIOResult::Success) {
+                if (auto drained = drain_wbio(tx_out); !drained) return std::unexpected(drained.error());
+                active = true;
+                return SslHandshakeStep::kComplete;
+            }
+            if (hs == SslIOResult::WantRead || hs == SslIOResult::WantWrite) {
+                if (auto drained = drain_wbio(tx_out); !drained) return std::unexpected(drained.error());
+                handshake_want_read = (!tx_out.empty() && hs == SslIOResult::WantRead);
+                return SslHandshakeStep::kNeedFlushOrRead;
+            }
+            const auto err = SslError::from_open_ssl(SslErrorCode::kHandshakeFailed);
+            (void)drain_wbio(tx_out);
+            return std::unexpected(err);
+        } catch (...) {
+            return std::unexpected(SslError(SslErrorCode::kHandshakeFailed));
         }
-        if (hs == SslIOResult::WantRead || hs == SslIOResult::WantWrite) {
-            if (auto drained = drain_wbio(tx_out); !drained) return std::unexpected(drained.error());
-            handshake_want_read = (!tx_out.empty() && hs == SslIOResult::WantRead);
-            return SslHandshakeStep::kNeedFlushOrRead;
-        }
-        const auto err = SslError::from_open_ssl(SslErrorCode::kHandshakeFailed);
-        (void)drain_wbio(tx_out);
-        return std::unexpected(err);
     }
 };
 

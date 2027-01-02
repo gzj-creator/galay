@@ -248,13 +248,17 @@ std::shared_ptr<const std::string> encode_h2_static_file_headers(
     int status,
     const std::vector<Http2HeaderField>& headers)
 {
-    std::vector<Http2HeaderField> fields;
-    fields.reserve(headers.size() + 1);
-    fields.push_back({":status", std::to_string(status)});
-    fields.insert(fields.end(), headers.begin(), headers.end());
-    HpackEncoder encoder;
-    auto block = encoder.encode_stateless(fields);
-    return std::make_shared<const std::string>(std::move(block));
+    try {
+        std::vector<Http2HeaderField> fields;
+        fields.reserve(headers.size() + 1);
+        fields.push_back({":status", std::to_string(status)});
+        fields.insert(fields.end(), headers.begin(), headers.end());
+        HpackEncoder encoder;
+        auto block = encoder.encode_stateless(fields);
+        return std::make_shared<const std::string>(std::move(block));
+    } catch (...) {
+        return nullptr;
+    }
 }
 
 H2StaticFileCache::H2StaticFileCache(H2StaticFileConfig config)
@@ -286,92 +290,102 @@ H2StaticFileCache::~H2StaticFileCache()
 
 H2StaticFileLookup H2StaticFileCache::lookup(const H2StaticFileRequest& request)
 {
-    const auto* entry = find_or_load_entry(request.path);
-    if (entry == nullptr) {
-        return make_not_found();
-    }
+    try {
+        const auto* entry = find_or_load_entry(request.path);
+        if (entry == nullptr) {
+            return make_not_found();
+        }
 
-    if (m_config.enable_etag &&
-        !request.if_none_match.empty() &&
-        galay::http::ETagGenerator::match_if_none_match(entry->etag, request.if_none_match)) {
-        return make_lookup(*entry, 304);
-    }
+        if (m_config.enable_etag &&
+            !request.if_none_match.empty() &&
+            galay::http::ETagGenerator::match_if_none_match(entry->etag, request.if_none_match)) {
+            return make_lookup(*entry, 304);
+        }
 
-    if (!request.range.empty()) {
-        const bool range_allowed = request.if_range.empty() ||
-            galay::http::ETagGenerator::match_if_range(
-                entry->etag, request.if_range, entry->last_modified);
-        if (range_allowed) {
-            auto range_result = galay::http::HttpRangeParser::parse(request.range, entry->file_size);
-            if (!range_result.is_valid()) {
-                auto lookup = make_lookup(*entry, 416);
+        if (!request.range.empty()) {
+            const bool range_allowed = request.if_range.empty() ||
+                galay::http::ETagGenerator::match_if_range(
+                    entry->etag, request.if_range, entry->last_modified);
+            if (range_allowed) {
+                auto range_result = galay::http::HttpRangeParser::parse(request.range, entry->file_size);
+                if (!range_result.is_valid()) {
+                    auto lookup = make_lookup(*entry, 416);
+                    lookup.headers.clear();
+                    lookup.headers.push_back({"content-length", "0"});
+                    lookup.headers.push_back({"content-range", "bytes */" + std::to_string(entry->file_size)});
+                    if (m_config.enable_etag && !entry->etag.empty()) {
+                        lookup.headers.push_back({"etag", entry->etag});
+                    }
+                    lookup.body = nullptr;
+                    lookup.body_cached = false;
+                    return lookup;
+                }
+                if (range_result.type != galay::http::RangeType::SINGLE_RANGE) {
+                    return make_lookup(*entry, 200);
+                }
+
+                const auto& range = range_result.ranges.front();
+                auto lookup = make_lookup(*entry, 206);
+                lookup.range_start = range.start;
+                lookup.range_end = range.end;
+                const auto length = range.end - range.start + 1;
                 lookup.headers.clear();
-                lookup.headers.push_back({"content-length", "0"});
-                lookup.headers.push_back({"content-range", "bytes */" + std::to_string(entry->file_size)});
+                lookup.headers.push_back({"content-length", std::to_string(length)});
+                lookup.headers.push_back({"content-type", entry->content_type});
+                lookup.headers.push_back({
+                    "content-range",
+                    galay::http::HttpRangeParser::make_content_range(range, entry->file_size)});
+                lookup.headers.push_back({"accept-ranges", "bytes"});
                 if (m_config.enable_etag && !entry->etag.empty()) {
                     lookup.headers.push_back({"etag", entry->etag});
                 }
-                lookup.body = nullptr;
-                lookup.body_cached = false;
+                auto cached_body = entry->body_cache_slot ? entry->body_cache_slot->load() : nullptr;
+                if (cached_body && range.end < cached_body->size()) {
+                    lookup.body = std::make_shared<const std::string>(
+                        cached_body->substr(static_cast<size_t>(range.start), static_cast<size_t>(length)));
+                    lookup.body_cached = true;
+                } else {
+                    lookup.body = nullptr;
+                    lookup.body_cached = false;
+                }
+                lookup.body_cache_slot = nullptr;
+                lookup.body_cacheable = false;
                 return lookup;
             }
-            if (range_result.type != galay::http::RangeType::SINGLE_RANGE) {
-                return make_lookup(*entry, 200);
-            }
-
-            const auto& range = range_result.ranges.front();
-            auto lookup = make_lookup(*entry, 206);
-            lookup.range_start = range.start;
-            lookup.range_end = range.end;
-            const auto length = range.end - range.start + 1;
-            lookup.headers.clear();
-            lookup.headers.push_back({"content-length", std::to_string(length)});
-            lookup.headers.push_back({"content-type", entry->content_type});
-            lookup.headers.push_back({
-                "content-range",
-                galay::http::HttpRangeParser::make_content_range(range, entry->file_size)});
-            lookup.headers.push_back({"accept-ranges", "bytes"});
-            if (m_config.enable_etag && !entry->etag.empty()) {
-                lookup.headers.push_back({"etag", entry->etag});
-            }
-            auto cached_body = entry->body_cache_slot ? entry->body_cache_slot->load() : nullptr;
-            if (cached_body && range.end < cached_body->size()) {
-                lookup.body = std::make_shared<const std::string>(
-                    cached_body->substr(static_cast<size_t>(range.start), static_cast<size_t>(length)));
-                lookup.body_cached = true;
-            } else {
-                lookup.body = nullptr;
-                lookup.body_cached = false;
-            }
-            lookup.body_cache_slot = nullptr;
-            lookup.body_cacheable = false;
-            return lookup;
         }
+        return make_lookup(*entry, 200);
+    } catch (...) {
+        H2StaticFileLookup fallback;
+        fallback.status = 404;
+        return fallback;
     }
-    return make_lookup(*entry, 200);
 }
 
 std::optional<H2StaticFileFastLookup> H2StaticFileCache::lookup_fast200(
     std::string_view request_path)
 {
-    const auto* entry = find_or_load_entry(request_path);
-    if (entry == nullptr) {
+    try {
+        const auto* entry = find_or_load_entry(request_path);
+        if (entry == nullptr) {
+            return std::nullopt;
+        }
+
+        H2StaticFileFastLookup lookup;
+        auto cached_body = entry->body_cache_slot ? entry->body_cache_slot->load() : nullptr;
+        lookup.content_length = entry->file_size;
+        lookup.body_cached = static_cast<bool>(cached_body);
+        lookup.encoded_headers = entry->encoded_headers;
+        lookup.body_cacheable = entry->body_cacheable;
+        if (cached_body) [[likely]] {
+            lookup.body = std::move(cached_body);
+        } else {
+            lookup.file_path = entry->file_path;
+            lookup.body_cache_slot = entry->body_cache_slot;
+        }
+        return lookup;
+    } catch (...) {
         return std::nullopt;
     }
-
-    H2StaticFileFastLookup lookup;
-    auto cached_body = entry->body_cache_slot ? entry->body_cache_slot->load() : nullptr;
-    lookup.content_length = entry->file_size;
-    lookup.body_cached = static_cast<bool>(cached_body);
-    lookup.encoded_headers = entry->encoded_headers;
-    lookup.body_cacheable = entry->body_cacheable;
-    if (cached_body) [[likely]] {
-        lookup.body = std::move(cached_body);
-    } else {
-        lookup.file_path = entry->file_path;
-        lookup.body_cache_slot = entry->body_cache_slot;
-    }
-    return lookup;
 }
 
 std::shared_ptr<const H2StaticFileCache::Entry> H2StaticFileCache::publish_entry(

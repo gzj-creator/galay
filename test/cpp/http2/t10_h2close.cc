@@ -17,6 +17,69 @@ using namespace galay::http2;
 using namespace galay::async;
 using namespace galay::kernel;
 
+namespace {
+
+Task<void> active_conn_drain_handler(std::shared_ptr<AsyncWaiter<void>> on_start,
+                                     Http2ConnContext& ctx)
+{
+    (void)on_start->notify();
+    while (auto batch = co_await ctx.get_active_streams(16)) {
+        (void)batch;
+    }
+    co_return;
+}
+
+Task<void> run_active_conn_manager(Http2StreamManager* m,
+                                   std::shared_ptr<AsyncWaiter<void>> on_start,
+                                   std::shared_ptr<AsyncWaiter<void>> on_done)
+{
+    co_await m->start([on_start](Http2ConnContext& ctx) {
+        return active_conn_drain_handler(on_start, ctx);
+    });
+    (void)on_done->notify();
+}
+
+Task<bool> run_active_conn_shutdown_scenario()
+{
+    int fds[2]{-1, -1};
+    if (test_socket_pair(fds) != 0) {
+        co_return false;
+    }
+    Http2Conn conn((AsyncTcpSocket(GHandle{fds[0]})));
+    conn.runtime_config().graceful_shutdown_rtt = std::chrono::milliseconds(0);
+    conn.runtime_config().graceful_shutdown_timeout = std::chrono::milliseconds(5000);
+    conn.init_stream_manager();
+    auto* mgr = conn.stream_manager();
+
+    auto started = std::make_shared<AsyncWaiter<void>>();
+    auto finished = std::make_shared<AsyncWaiter<void>>();
+    const bool launched = co_await start_detached_task(
+        run_active_conn_manager(mgr, started, finished));
+    if (!launched) {
+        ::close(fds[1]);
+        (void)co_await conn.close();
+        co_return false;
+    }
+    const auto wait_started = co_await started->wait().timeout(std::chrono::milliseconds(1000));
+    if (!wait_started) {
+        ::close(fds[1]);
+        (void)co_await conn.close();
+        co_await finished->wait();
+        co_return false;
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto shut = co_await mgr->shutdown(Http2ErrorCode::kNoError);
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    const auto wait_finished = co_await finished->wait().timeout(std::chrono::milliseconds(1000));
+    ::close(fds[1]);
+
+    co_return shut.has_value() && wait_finished.has_value() && elapsed_ms < 500;
+}
+
+} // namespace
+
 int main() {
     std::cout << "[T41] Starting HTTP/2 close TCP teardown contract tests\n";
 
@@ -82,54 +145,7 @@ int main() {
         Runtime rt = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
         if (!check(rt.start().has_value(), "Runtime start failed")) return 1;
 
-        auto ok = rt.block_on_io([]() -> Task<bool> {
-            int fds[2]{-1, -1};
-            if (test_socket_pair(fds) != 0) {
-                co_return false;
-            }
-            Http2Conn conn((AsyncTcpSocket(GHandle{fds[0]})));
-            conn.runtime_config().graceful_shutdown_rtt = std::chrono::milliseconds(0);
-            conn.runtime_config().graceful_shutdown_timeout = std::chrono::milliseconds(5000);
-            conn.init_stream_manager();
-            auto* mgr = conn.stream_manager();
-
-            auto started = std::make_shared<AsyncWaiter<void>>();
-            auto finished = std::make_shared<AsyncWaiter<void>>();
-            const bool launched = co_await start_detached_task(
-                [](Http2StreamManager* m,
-                   std::shared_ptr<AsyncWaiter<void>> on_start,
-                   std::shared_ptr<AsyncWaiter<void>> on_done) -> Task<void> {
-                    co_await m->start([on_start](Http2ConnContext& ctx) -> Task<void> {
-                        (void)on_start->notify();
-                        while (auto batch = co_await ctx.get_active_streams(16)) {
-                            (void)batch;
-                        }
-                        co_return;
-                    });
-                    (void)on_done->notify();
-                }(mgr, started, finished));
-            if (!launched) {
-                ::close(fds[1]);
-                (void)co_await conn.close();
-                co_return false;
-            }
-            const auto wait_started = co_await started->wait().timeout(std::chrono::milliseconds(1000));
-            if (!wait_started) {
-                ::close(fds[1]);
-                (void)co_await conn.close();
-                co_await finished->wait();
-                co_return false;
-            }
-
-            const auto t0 = std::chrono::steady_clock::now();
-            const auto shut = co_await mgr->shutdown(Http2ErrorCode::kNoError);
-            const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - t0).count();
-            const auto wait_finished = co_await finished->wait().timeout(std::chrono::milliseconds(1000));
-            ::close(fds[1]);
-
-            co_return shut.has_value() && wait_finished.has_value() && elapsed_ms < 500;
-        }());
+        auto ok = rt.block_on_io(run_active_conn_shutdown_scenario());
         rt.stop();
         if (!check(ok.has_value() && *ok, "active_conn_mode shutdown stalled or failed")) return 1;
 

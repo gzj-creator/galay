@@ -186,6 +186,11 @@ Task<std::expected<void, IOError>> close_tcp_socket(AsyncTcpSocket* socket)
     co_return co_await socket->close();
 }
 
+Task<void> noop_stream_handler(Http2Stream::ptr)
+{
+    co_return;
+}
+
 int observe_h2c_client_tcp_no_delay(bool tcp_no_delay)
 {
     Runtime runtime = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
@@ -215,9 +220,7 @@ int observe_h2c_server_tcp_no_delay(bool tcp_no_delay)
         .io_scheduler_count(1)
         .parallel_scheduler_count(0)
         .tcp_no_delay(tcp_no_delay)
-        .stream_handler([](Http2Stream::ptr) -> Task<void> {
-            co_return;
-        })
+        .stream_handler(noop_stream_handler)
         .build_config());
 
     require(server.add_accept_plugin(std::make_unique<NoDelayProbePlugin<AsyncTcpSocket>>(&state)),
@@ -254,9 +257,7 @@ int observe_h2_server_tcp_no_delay(bool tcp_no_delay)
         .io_scheduler_count(1)
         .parallel_scheduler_count(0)
         .tcp_no_delay(tcp_no_delay)
-        .stream_handler([](Http2Stream::ptr) -> Task<void> {
-            co_return;
-        })
+        .stream_handler(noop_stream_handler)
         .build_config());
 
     require(server.add_accept_plugin(
@@ -292,6 +293,76 @@ Task<void> idle_h2_connection_handler(Http2ConnContext& ctx)
     co_return;
 }
 
+Task<bool> probe_h2_client_nodelay_task(H2Client* client, uint16_t port, int* observed)
+{
+    auto connected = co_await client->connect("127.0.0.1", port);
+    if (!connected || !*connected || !client->m_conn) {
+        co_return false;
+    }
+    if (client->m_conn->stream_manager() == nullptr ||
+        !client->m_conn->stream_manager()->is_running()) {
+        co_return false;
+    }
+    auto* ssl = client->m_conn->socket().engine()->native();
+    char* ip = X509_VERIFY_PARAM_get1_ip_asc(SSL_get0_param(ssl));
+    const bool ip_ok = (ip != nullptr && std::string_view(ip) == "127.0.0.1");
+    OPENSSL_free(ip);
+    if (!ip_ok || SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name) != nullptr) {
+        co_return false;
+    }
+    *observed = read_tcp_no_delay(client->m_conn->socket().handle().fd);
+    auto closed = co_await client->close();
+    co_return closed.has_value() && *closed;
+}
+
+Task<void> idle_alive_stream_handler(Http2Stream::ptr stream)
+{
+    auto done = co_await stream->wait_request_complete();
+    if (!done) {
+        co_return;
+    }
+    const std::string body = "idle-alive";
+    auto sent = co_await stream->reply_headers_and_data(
+        Http2Headers().status(200).content_type("text/plain").content_length(body.size()),
+        body);
+    if (!sent) {
+        co_return;
+    }
+}
+
+Task<bool> run_h2_client_idle_connect_task(uint16_t port)
+{
+    H2Client client(H2ClientBuilder()
+        .verify_peer(false)
+        .build());
+    auto connected = co_await client.connect("127.0.0.1", port);
+    if (!connected || !*connected || !client.m_conn) {
+        co_return false;
+    }
+    if (!client.m_conn->stream_manager() || !client.m_conn->stream_manager()->is_running()) {
+        co_return false;
+    }
+    // Stay idle longer than settings_ack_timeout (150ms) and ping_interval+ping_timeout (180ms)
+    // without opening any stream: active StreamManager must ACK SETTINGS and reply to PINGs.
+    co_await galay::kernel::sleep(std::chrono::milliseconds(260));
+    if (client.m_conn->is_settings_ack_pending() || client.m_conn->is_goaway_received()) {
+        (void)co_await client.close();
+        co_return false;
+    }
+    Http2Request req;
+    req.method = "GET";
+    req.scheme = "https";
+    req.authority = "127.0.0.1";
+    req.path = "/after-idle";
+    auto resp = co_await client.request(std::move(req));
+    auto closed = co_await client.close();
+    if (!closed || !*closed) {
+        co_return false;
+    }
+    co_return resp.has_value() && resp->has_value() &&
+              (*resp)->status == 200 && (*resp)->body == "idle-alive";
+}
+
 int observe_h2_client_tcp_no_delay(bool tcp_no_delay)
 {
     const uint16_t port = pick_free_port();
@@ -325,26 +396,7 @@ int observe_h2_client_tcp_no_delay(bool tcp_no_delay)
         .build());
 
     int observed = -1;
-    auto probe_result = runtime.block_on_io([&client, port, &observed]() -> Task<bool> {
-        auto connected = co_await client.connect("127.0.0.1", port);
-        if (!connected || !*connected || !client.m_conn) {
-            co_return false;
-        }
-        if (client.m_conn->stream_manager() == nullptr ||
-            !client.m_conn->stream_manager()->is_running()) {
-            co_return false;
-        }
-        auto* ssl = client.m_conn->socket().engine()->native();
-        char* ip = X509_VERIFY_PARAM_get1_ip_asc(SSL_get0_param(ssl));
-        const bool ip_ok = (ip != nullptr && std::string_view(ip) == "127.0.0.1");
-        OPENSSL_free(ip);
-        if (!ip_ok || SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name) != nullptr) {
-            co_return false;
-        }
-        observed = read_tcp_no_delay(client.m_conn->socket().handle().fd);
-        auto closed = co_await client.close();
-        co_return closed.has_value() && *closed;
-    }());
+    auto probe_result = runtime.block_on_io(probe_h2_client_nodelay_task(&client, port, &observed));
     require(probe_result.has_value() && *probe_result,
             "H2Client connect/probe/close on owner IO scheduler should succeed");
     runtime.stop();
@@ -366,56 +418,14 @@ void test_h2_client_idle_connect_runs_stream_manager()
         .ping_enabled(true)
         .ping_interval(std::chrono::milliseconds(60))
         .ping_timeout(std::chrono::milliseconds(120))
-        .stream_handler([](Http2Stream::ptr stream) -> Task<void> {
-            auto done = co_await stream->wait_request_complete();
-            if (!done) {
-                co_return;
-            }
-            const std::string body = "idle-alive";
-            auto sent = co_await stream->reply_headers_and_data(
-                Http2Headers().status(200).content_type("text/plain").content_length(body.size()),
-                body);
-            if (!sent) {
-                co_return;
-            }
-        })
+        .stream_handler(idle_alive_stream_handler)
         .build_config());
 
     const auto started = server.start();
     require(started.has_value(), "h2 server should start for idle control-frame test");
 
     Runtime runtime = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
-    auto ok = runtime.block_on_io([port]() -> Task<bool> {
-        H2Client client(H2ClientBuilder()
-            .verify_peer(false)
-            .build());
-        auto connected = co_await client.connect("127.0.0.1", port);
-        if (!connected || !*connected || !client.m_conn) {
-            co_return false;
-        }
-        if (!client.m_conn->stream_manager() || !client.m_conn->stream_manager()->is_running()) {
-            co_return false;
-        }
-        // Stay idle longer than settings_ack_timeout (150ms) and ping_interval+ping_timeout (180ms)
-        // without opening any stream: active StreamManager must ACK SETTINGS and reply to PINGs.
-        co_await galay::kernel::sleep(std::chrono::milliseconds(260));
-        if (client.m_conn->is_settings_ack_pending() || client.m_conn->is_goaway_received()) {
-            (void)co_await client.close();
-            co_return false;
-        }
-        Http2Request req;
-        req.method = "GET";
-        req.scheme = "https";
-        req.authority = "127.0.0.1";
-        req.path = "/after-idle";
-        auto resp = co_await client.request(std::move(req));
-        auto closed = co_await client.close();
-        if (!closed || !*closed) {
-            co_return false;
-        }
-        co_return resp.has_value() && resp->has_value() &&
-                  (*resp)->status == 200 && (*resp)->body == "idle-alive";
-    }());
+    auto ok = runtime.block_on_io(run_h2_client_idle_connect_task(port));
     runtime.stop();
     server.stop();
     require(ok.has_value() && *ok,

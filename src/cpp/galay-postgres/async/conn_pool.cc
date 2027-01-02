@@ -39,7 +39,10 @@ void PostgresPoolLease::release() noexcept
     auto state = std::move(m_pool_state);
     auto* client = std::exchange(m_client, nullptr);
     if (state != nullptr && client != nullptr) {
-        state->release(client);
+        try {
+            state->release(client);
+        } catch (...) {
+        }
     }
 }
 
@@ -65,7 +68,10 @@ PostgresConnectionPool::~PostgresConnectionPool()
 void PostgresConnectionPool::release(AsyncPostgresClient* client)
 {
     if (m_state != nullptr) {
-        m_state->release(client);
+        try {
+            m_state->release(client);
+        } catch (...) {
+        }
     }
 }
 

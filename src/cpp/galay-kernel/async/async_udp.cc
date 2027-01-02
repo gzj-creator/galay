@@ -17,6 +17,7 @@
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
+#include <new>
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -33,11 +34,17 @@ using namespace galay::kernel;
  * @note 兼容旧调用；创建失败时内部句柄保持 invalid，错误原因通过 create() 返回。
  */
 AsyncUdpSocket::AsyncUdpSocket(IPType type)
-    : m_controller(std::make_shared<IOController>([](IPType socket_type) {
-        auto opened = open_handle(socket_type);
-        return opened ? *opened : GHandle::invalid();
-    }(type)))
 {
+    auto opened = open_handle(type);
+    const GHandle handle = opened ? *opened : GHandle::invalid();
+    try {
+        m_controller = std::make_shared<IOController>(handle);
+    } catch (const std::bad_alloc&) {
+        if (handle != GHandle::invalid()) {
+            (void)galay_close(handle.fd);
+        }
+        m_controller.reset();
+    }
 }
 
 /**
@@ -51,7 +58,12 @@ std::expected<AsyncUdpSocket, IOError> AsyncUdpSocket::create(IPType type)
     if (!handle) {
         return std::unexpected(handle.error());
     }
-    return AsyncUdpSocket(*handle);
+    try {
+        return AsyncUdpSocket(*handle);
+    } catch (const std::bad_alloc&) {
+        (void)galay_close(handle->fd);
+        return std::unexpected(IOError(kOpenFailed, ENOMEM));
+    }
 }
 
 /**

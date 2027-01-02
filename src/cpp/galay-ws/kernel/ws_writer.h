@@ -224,8 +224,17 @@ public:
     void on_shutdown(std::expected<void, galay::ssl::SslError>) {}
 
     void on_send(std::expected<size_t, galay::ssl::SslError> result) {
+        if (m_result.has_value()) {
+            return;
+        }
         if (!result) {
-            if (m_writer->sent_bytes() > 0 && m_writer->get_remaining_bytes() > 0) {
+            bool should_poison = (m_writer->sent_bytes() > 0 && m_writer->get_remaining_bytes() > 0);
+            if (m_writer->socket() != nullptr && m_writer->socket()->engine() != nullptr &&
+                m_writer->socket()->engine()->pending_encrypted_output() > 0) {
+                m_writer->socket()->engine()->mark_write_corrupted();
+                should_poison = true;
+            }
+            if (should_poison) {
                 m_writer->mark_write_poisoned();
             }
             m_writer->reset_pending_state();
@@ -234,7 +243,13 @@ public:
         }
 
         if (result.value() == 0) {
-            if (m_writer->sent_bytes() > 0 && m_writer->get_remaining_bytes() > 0) {
+            bool should_poison = (m_writer->sent_bytes() > 0 && m_writer->get_remaining_bytes() > 0);
+            if (m_writer->socket() != nullptr && m_writer->socket()->engine() != nullptr &&
+                m_writer->socket()->engine()->pending_encrypted_output() > 0) {
+                m_writer->socket()->engine()->mark_write_corrupted();
+                should_poison = true;
+            }
+            if (should_poison) {
                 m_writer->mark_write_poisoned();
             }
             m_writer->reset_pending_state();
@@ -394,7 +409,17 @@ public:
 
         void release() noexcept {
             if (m_pending_prepared && m_writer != nullptr) {
-                if (m_writer->sent_bytes() > 0 && m_writer->get_remaining_bytes() > 0) {
+                bool should_poison = (m_writer->sent_bytes() > 0 && m_writer->get_remaining_bytes() > 0);
+#ifdef GALAY_SSL_FEATURE_ENABLED
+                if constexpr (is_ws_writer_ssl_socket_v<SocketType>) {
+                    if (m_writer->socket() != nullptr && m_writer->socket()->engine() != nullptr &&
+                        m_writer->socket()->engine()->pending_encrypted_output() > 0) {
+                        m_writer->socket()->engine()->mark_write_corrupted();
+                        should_poison = true;
+                    }
+                }
+#endif
+                if (should_poison) {
                     m_writer->mark_write_poisoned();
                 }
                 m_writer->reset_pending_state();
@@ -1156,6 +1181,14 @@ private:
             deadline = std::chrono::steady_clock::now() + *timeout_ms;
         }
 
+        if constexpr (is_ws_writer_ssl_socket_v<SocketType>) {
+            if (m_ssl_io_gate != nullptr && !m_ssl_io_gate->claim_or_match_current_io_scheduler()) {
+                lease.release();
+                co_return std::unexpected(WsError(
+                    kWsSendError, "WebSocket SSL write must run on the connection's owner IO scheduler"));
+            }
+        }
+
         bool waited_for_lock = false;
         if (!lease.owns_slot()) {
             waited_for_lock = true;
@@ -1197,24 +1230,34 @@ private:
                     } reset_guard{m_ssl_io_gate.get()};
 
                     std::expected<void, galay::kernel::IOError> wait_res{};
+                    constexpr auto kGateRetrySlice = std::chrono::milliseconds(5);
                     if (timeout_ms.has_value() && deadline.has_value()) {
                         const auto now = std::chrono::steady_clock::now();
                         if (now >= *deadline) {
                             lease.release();
                             co_return std::unexpected(WsError(kWsTimeout, "Send timeout"));
                         }
-                        const auto wait_budget = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
                             *deadline - now + std::chrono::nanoseconds(999'999));
+                        const auto wait_budget = std::min(remaining, kGateRetrySlice);
                         wait_res = co_await gate_waiter.wait().timeout(wait_budget);
                     } else {
-                        wait_res = co_await gate_waiter.wait();
+                        wait_res = co_await gate_waiter.wait().timeout(kGateRetrySlice);
                     }
                     if (!wait_res) {
                         const bool timed_out =
                             galay::kernel::IOError::contains(wait_res.error().code(), galay::kernel::kTimeout);
+                        if (timed_out) {
+                            if (deadline.has_value() && std::chrono::steady_clock::now() >= *deadline) {
+                                lease.release();
+                                co_return std::unexpected(WsError(kWsTimeout, "Send timeout"));
+                            }
+                            waited_for_lock = true;
+                            continue;
+                        }
                         lease.release();
                         co_return std::unexpected(WsError(
-                            timed_out ? kWsTimeout : kWsSendError,
+                            kWsSendError,
                             wait_res.error().message()));
                     }
                     waited_for_lock = true;
@@ -1611,6 +1654,8 @@ public:
     size_t get_iovecs_count() const {
         return m_writev_cursor.count();
     }
+
+    SocketType* socket() const noexcept { return m_socket; }
 
     bool is_write_poisoned() const noexcept {
         return m_write_poisoned != nullptr &&

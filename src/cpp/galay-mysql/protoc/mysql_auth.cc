@@ -88,6 +88,9 @@ std::expected<std::string, std::string> AuthPlugin::caching_sha2_full_auth(const
                                                                         const std::string& salt,
                                                                         std::string_view pem_public_key)
 {
+    if (password.find('\0') != std::string::npos) {
+        return std::unexpected("Password contains embedded NUL");
+    }
 #ifndef GALAY_SSL_FEATURE_ENABLED
     (void)password;
     (void)salt;

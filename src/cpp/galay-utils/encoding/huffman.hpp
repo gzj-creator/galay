@@ -81,8 +81,23 @@ public:
     static constexpr uint8_t kMaxCodeBits = 64;
 
     HuffmanTable() = default;
-    HuffmanTable(HuffmanTable&&) noexcept = default;
-    HuffmanTable& operator=(HuffmanTable&&) noexcept = default;
+    HuffmanTable(HuffmanTable&& other) noexcept
+        : m_encodeTable(std::move(other.m_encodeTable))
+        , m_decodeTable(std::move(other.m_decodeTable))
+        , m_fastDecodeTable(std::move(other.m_fastDecodeTable))
+        , m_minCodeLen(std::exchange(other.m_minCodeLen, kMaxCodeBits))
+        , m_maxCodeLen(std::exchange(other.m_maxCodeLen, 0)) {}
+
+    HuffmanTable& operator=(HuffmanTable&& other) noexcept {
+        if (this != &other) {
+            m_encodeTable = std::move(other.m_encodeTable);
+            m_decodeTable = std::move(other.m_decodeTable);
+            m_fastDecodeTable = std::move(other.m_fastDecodeTable);
+            m_minCodeLen = std::exchange(other.m_minCodeLen, kMaxCodeBits);
+            m_maxCodeLen = std::exchange(other.m_maxCodeLen, 0);
+        }
+        return *this;
+    }
 
     /**
      * @brief 显式深拷贝编码表
@@ -400,7 +415,8 @@ public:
      */
     [[nodiscard]] std::expected<std::vector<T>, HuffmanError>
     decode_bits(std::span<const uint8_t> data, size_t valid_bits, size_t max_symbols = 0) const {
-        if (valid_bits > data.size() * 8) {
+        const size_t full_bytes = valid_bits / 8;
+        if (full_bytes > data.size() || (full_bytes == data.size() && (valid_bits & 7U) != 0)) {
             return std::unexpected(HuffmanError::kTruncatedInput);
         }
 

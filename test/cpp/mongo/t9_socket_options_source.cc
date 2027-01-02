@@ -108,7 +108,7 @@ int main()
         return 1;
     }
 
-    // R6-01: Connection::connect() must capture errno before ::close(m_socket_fd)
+    // R6-01 / MONGO-R2-05: Connection::connect() must capture errno before close_socket_fd(m_socket_fd)
     // in both fcntl(F_GETFL) and fcntl(F_SETFL) error branches.
     for (const std::string anchor : {
              std::string("::fcntl(m_socket_fd, F_GETFL, 0)"),
@@ -118,7 +118,7 @@ int main()
             std::cerr << "R6-01: missing expected fcntl call: " << anchor << "\n";
             return 1;
         }
-        const auto close_pos = connection.find("::close(m_socket_fd)", anchor_pos);
+        const auto close_pos = connection.find("close_socket_fd(m_socket_fd)", anchor_pos);
         const auto return_pos = connection.find("return std::unexpected(", anchor_pos);
         const auto branch_end = connection.find('}', return_pos);
         if (close_pos == std::string::npos || return_pos == std::string::npos ||
@@ -129,9 +129,23 @@ int main()
         const std::string before_close = connection.substr(anchor_pos, close_pos - anchor_pos);
         const std::string after_close = connection.substr(close_pos, branch_end - close_pos);
         if (!contains(before_close, "= errno;") || contains(after_close, "std::strerror(errno)")) {
-            std::cerr << "R6-01: must capture errno before ::close(m_socket_fd) for: " << anchor << "\n";
+            std::cerr << "R6-01: must capture errno before close_socket_fd(m_socket_fd) for: "
+                      << anchor << "\n";
             return 1;
         }
+    }
+
+    // MONGO-R2-03: non-blocking ::connect() must treat EINTR like EINPROGRESS.
+    if (!contains(connection, "errno != EINPROGRESS && errno != EINTR")) {
+        std::cerr << "MONGO-R2-03: Connection::connect() must check errno != EINPROGRESS && errno != EINTR\n";
+        return 1;
+    }
+
+    // MONGO-R2-04: large-frame chunk comparisons must not underflow unsigned size_t.
+    if (contains(async_client, "frame_size - kLargeFrameInitialChunkBytes") ||
+        contains(connection, "expected_len - kLargeRecvChunkBytes")) {
+        std::cerr << "MONGO-R2-04: unsigned underflow expression found in large-frame receive path\n";
+        return 1;
     }
 
     std::cout << "T9-SocketOptionsSource PASS\n";

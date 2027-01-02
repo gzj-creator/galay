@@ -119,6 +119,7 @@ struct ParsedRedisUrl
     std::string_view expected_scheme = {},
     int32_t default_port = 0) noexcept
 {
+    try {
     if (url.empty()) {
         return std::unexpected(RedisError(RedisErrorType::kUrlInvalid, "Empty redis url"));
     }
@@ -131,6 +132,9 @@ struct ParsedRedisUrl
     const size_t scheme_sep = url.find("://");
     if (scheme_sep == std::string_view::npos || scheme_sep == 0) {
         return std::unexpected(RedisError(RedisErrorType::kUrlInvalid, "Missing scheme in redis url"));
+    }
+    if (scheme_sep > 6) {
+        return std::unexpected(RedisError(RedisErrorType::kUrlInvalid, "Unsupported redis url scheme"));
     }
 
     std::string scheme;
@@ -349,6 +353,9 @@ struct ParsedRedisUrl
     }
 
     return parsed;
+    } catch (...) {
+        return std::unexpected(RedisError(RedisErrorType::kInternal));
+    }
 }
 
 } // namespace galay::redis::detail

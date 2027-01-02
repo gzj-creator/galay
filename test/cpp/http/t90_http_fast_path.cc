@@ -9,6 +9,7 @@
 #include <galay/cpp/galay-http/protoc/http_request.h>
 #include <galay/cpp/galay-http/server/http_etag.h>
 #include <galay/cpp/galay-http/server/http_router.h>
+#include <galay/cpp/galay-http/server/http_server.h>
 
 #include <cassert>
 #include <cstdlib>
@@ -849,6 +850,103 @@ bool test_r2_fast_slow_ows_and_status_code_parity()
     return true;
 }
 
+bool test_http_007_noexcept_and_http_008_populate_has_host()
+{
+    using namespace galay::http;
+
+    // HTTP-007: compile-time noexcept checks & behavioral tests
+    static_assert(noexcept(std::declval<const HeadersView&>().find(std::string_view{})),
+                  "HeadersView::find must be noexcept");
+    static_assert(noexcept(std::declval<const QueryView&>().get(std::string_view{})),
+                  "QueryView::get must be noexcept");
+    static_assert(noexcept(std::declval<server_detail::ConnectionBuffers&>().reset_for_pool()),
+                  "ConnectionBuffers::reset_for_pool must be noexcept");
+    static_assert(std::is_nothrow_destructible_v<server_detail::PooledConnectionBuffers>,
+                  "PooledConnectionBuffers destructor must be noexcept");
+
+    {
+        QueryView qv;
+        qv.reset("a=1&b=hello%20world&a=2");
+        if (!require(qv.get("a") == "2" && qv.get("b") == "hello world",
+                     "HTTP-007 QueryView::ensure_parsed behavioral check failed")) {
+            return false;
+        }
+    }
+
+    {
+        HeadersView hv;
+        hv.add("X-Multi", "v1");
+        hv.add("X-Multi", "v2");
+        const auto found = hv.find("x-multi");
+        if (!require(found.has_value() && *found == "v1, v2",
+                     "HTTP-007 HeadersView::find duplicate uncommon folding failed")) {
+            return false;
+        }
+    }
+
+    {
+        server_detail::PooledConnectionBuffers pooled;
+        auto& bufs = pooled.get();
+        bufs.read_buf.resize(32768);
+        bufs.write_buf.assign(32768, 'W');
+        bufs.reset_for_pool();
+        if (!require(bufs.read_buf.size() == server_detail::ConnectionBuffers::kInitialReadCapacity &&
+                         bufs.write_buf.empty(),
+                     "HTTP-007 ConnectionBuffers::reset_for_pool failed")) {
+            return false;
+        }
+    }
+
+    // HTTP-008: HttpRequest::populate_from_view must preserve has_host_header()
+    {
+        const std::string_view with_host =
+            "GET /hello HTTP/1.1\r\nHost: example.com\r\nX-Test: 1\r\n\r\n";
+        HttpRequestLimits limits;
+        HttpRequestView view;
+        std::string uri_scratch;
+        std::string chunk_scratch;
+        bool hdr_ok = false;
+        auto [err, consumed] = parse_http1_request_fast(
+            with_host.data(), with_host.size(), limits, view, uri_scratch, chunk_scratch, hdr_ok);
+        if (!require(err == kNoError && consumed == with_host.size(),
+                     "HTTP-008 parse request with Host failed")) {
+            return false;
+        }
+        HttpRequest materialized;
+        RouteParamsView params;
+        materialized.populate_from_view(view, params);
+        if (!require(materialized.header().has_host_header(),
+                     "HTTP-008 populate_from_view must set has_host_header() == true when Host is present")) {
+            return false;
+        }
+    }
+
+    {
+        const std::string_view without_host =
+            "GET /hello HTTP/1.0\r\nX-Test: 1\r\n\r\n";
+        HttpRequestLimits limits;
+        HttpRequestView view;
+        std::string uri_scratch;
+        std::string chunk_scratch;
+        bool hdr_ok = false;
+        auto [err, consumed] = parse_http1_request_fast(
+            without_host.data(), without_host.size(), limits, view, uri_scratch, chunk_scratch, hdr_ok);
+        if (!require(err == kNoError && consumed == without_host.size(),
+                     "HTTP-008 parse HTTP/1.0 request without Host failed")) {
+            return false;
+        }
+        HttpRequest materialized;
+        RouteParamsView params;
+        materialized.populate_from_view(view, params);
+        if (!require(!materialized.header().has_host_header(),
+                     "HTTP-008 populate_from_view must set has_host_header() == false when Host is absent")) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 } // namespace
 
 void* operator new(std::size_t size) { return tracked_alloc(size); }
@@ -889,7 +987,8 @@ int main()
     if (!test_zero_allocation_hot_path() ||
         !test_security_and_chunked_and_populate() ||
         !test_response_fast_parser() ||
-        !test_r2_fast_slow_ows_and_status_code_parity()) {
+        !test_r2_fast_slow_ows_and_status_code_parity() ||
+        !test_http_007_noexcept_and_http_008_populate_has_host()) {
         return 1;
     }
     std::cout << "T90-HttpFastPath PASS\n";

@@ -21,6 +21,11 @@
 
 #include <openssl/rand.h>
 
+#if defined(__unix__) || defined(__APPLE__)
+#include <pthread.h>
+#include <unistd.h>
+#endif
+
 namespace galay::tracing::detail {
 
 namespace {
@@ -45,10 +50,48 @@ bool fill_with_csprng(std::byte* data, std::size_t size) noexcept {
     return RAND_priv_bytes(reinterpret_cast<unsigned char*>(data), static_cast<int>(size)) == 1;
 }
 
+#if defined(__unix__) || defined(__APPLE__)
+std::atomic<std::uint64_t> g_fork_generation{1};
+std::atomic<bool> g_atfork_registered{false};
+
+void on_fork_child() noexcept {
+    g_fork_generation.fetch_add(1, std::memory_order_relaxed);
+}
+
+void ensure_atfork_registered() noexcept {
+    static const bool registered = []() noexcept {
+        const bool ok = (::pthread_atfork(nullptr, nullptr, &on_fork_child) == 0);
+        g_atfork_registered.store(ok, std::memory_order_release);
+        return ok;
+    }();
+    (void)registered;
+}
+
+[[nodiscard]] std::uint64_t current_fork_generation() noexcept {
+    if (g_atfork_registered.load(std::memory_order_acquire)) [[likely]] {
+        return g_fork_generation.load(std::memory_order_relaxed);
+    }
+    return static_cast<std::uint64_t>(::getpid());
+}
+#else
+void ensure_atfork_registered() noexcept {}
+
+[[nodiscard]] std::uint64_t current_fork_generation() noexcept {
+    return 0;
+}
+#endif
+
 struct ThreadLocalRng {
     std::array<std::uint64_t, 4> state{};
+    std::uint64_t fork_generation{0};
 
     ThreadLocalRng() noexcept {
+        ensure_atfork_registered();
+        reseed(current_fork_generation());
+    }
+
+    void reseed(std::uint64_t generation) noexcept {
+        fork_generation = generation;
         if (!fill_with_csprng(reinterpret_cast<std::byte*>(state.data()), sizeof(state))) {
             for (auto& word : state) {
                 word = fallback_word();
@@ -65,6 +108,10 @@ struct ThreadLocalRng {
     }
 
     std::uint64_t next() noexcept {
+        const std::uint64_t generation = current_fork_generation();
+        if (generation != fork_generation) [[unlikely]] {
+            reseed(generation);
+        }
         const std::uint64_t result = rotl(state[1] * 5ULL, 7) * 9ULL;
         const std::uint64_t t = state[1] << 17U;
         state[2] ^= state[0];

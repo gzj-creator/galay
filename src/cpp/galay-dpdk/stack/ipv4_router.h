@@ -220,6 +220,7 @@ private:
             handle_arp(context, packet, *ethernet);
             return false;
         }
+        const auto source_mac = ethernet->source();
         const auto destination_mac = ethernet->destination();
         const bool local_mac = destination_mac == m_mac;
         bool matching_mac = local_mac;
@@ -228,7 +229,7 @@ private:
                            (m_udp && destination_mac[0] == 0x01 && destination_mac[1] == 0x00 &&
                             destination_mac[2] == 0x5e && (destination_mac[3] & 0x80) == 0);
         }
-        if (!matching_mac) {
+        if (!matching_mac || (source_mac[0] & 1) != 0 || source_mac == net::MacAddress{}) {
             ++m_stats.filtered;
             return false;
         }
@@ -255,7 +256,7 @@ private:
             }
         }
         const auto source = ip->source();
-        if (!accepted || ip->ttl() == 0 || source[0] == 0 || source[0] >= 224) {
+        if (!accepted || ip->ttl() == 0 || source[0] == 0 || source[0] == 127 || source[0] >= 224) {
             ++m_stats.filtered;
             return false;
         }
@@ -263,7 +264,7 @@ private:
             ++m_stats.fragments;
             return false;
         }
-        const Ipv4Ingress ingress{ethernet->source(), destination_mac, *ip};
+        const Ipv4Ingress ingress{source_mac, destination_mac, *ip};
         if (ip->protocol() == net::kIpProtocolIcmp) {
             const auto echo = net::parse_icmp_echo(ip->payload());
             if (!echo) {

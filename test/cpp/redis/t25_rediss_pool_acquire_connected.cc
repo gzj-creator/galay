@@ -2,6 +2,7 @@
 #include <galay/cpp/galay-redis/async/client.h>
 #include <galay/cpp/galay-kernel/core/runtime.h>
 
+#include <array>
 #include <atomic>
 #include <charconv>
 #include <chrono>
@@ -222,8 +223,95 @@ Task<bool> run_live_acquire_connected_case(IOScheduler* scheduler, TestState* st
     co_return true;
 }
 
+Task<bool> run_rediss_three_state_and_warmup_case(IOScheduler* scheduler, TestState* state)
+{
+    // REDIS-R1-02: Verify 3-state atomic state machine on RedissClient
+    {
+        RedissClient client(scheduler);
+        if (client.is_closed() || client.is_connected()) {
+            fail(state, "fresh RedissClient must start in kIdle (!is_closed && !is_connected)");
+            co_return false;
+        }
+        client.set_closed(false);
+        if (client.is_closed() || client.is_connected()) {
+            fail(state, "RedissClient::set_closed(false) without socket must stay !is_connected");
+            co_return false;
+        }
+
+        RedisCommandBuilder builder;
+        auto cmd_res = co_await client.command(builder.ping());
+        if (cmd_res || cmd_res.error().type() != RedisErrorType::kConnectionClosed) {
+            fail(state, "unconnected RedissClient::command must return kConnectionClosed");
+            co_return false;
+        }
+        auto recv_res = co_await client.receive(1);
+        if (recv_res || recv_res.error().type() != RedisErrorType::kConnectionClosed) {
+            fail(state, "unconnected RedissClient::receive must return kConnectionClosed");
+            co_return false;
+        }
+        const std::array<RedisCommandView, 1> batch_cmds{
+            RedisCommandView{"PING", {}, "*1\r\n$4\r\nPING\r\n"}
+        };
+        auto batch_res = co_await client.batch(batch_cmds);
+        if (batch_res || batch_res.error().type() != RedisErrorType::kConnectionClosed) {
+            fail(state, "unconnected RedissClient::batch must return kConnectionClosed");
+            co_return false;
+        }
+
+        client.shutdown_socket();
+        if (!client.is_closed() || client.is_connected()) {
+            fail(state, "RedissClient::shutdown_socket must transition to kClosed");
+            co_return false;
+        }
+    }
+
+    // Boot error (invalid ca_path) early-fail must mark client closed
+    {
+        RedissClientConfig bad_tls;
+        bad_tls.verify_peer = true;
+        bad_tls.ca_path = "/nonexistent/galay-redis-ca.pem";
+        RedissClient bad_client(scheduler, AsyncRedisConfig::no_timeout(), bad_tls);
+        auto conn_res = co_await bad_client.connect("127.0.0.1", 6380);
+        if (conn_res || !bad_client.is_closed() || bad_client.is_connected()) {
+            fail(state, "RedissClient boot_error connect must fail and set_closed(true)");
+            co_return false;
+        }
+    }
+
+    // RedissConnectionPool warmup / expand / cleanup_unhealthy / trigger_health_check
+    {
+        RedissConnectionPoolConfig cfg = RedissConnectionPoolConfig::create("127.0.0.1", 6380, 2, 4);
+        cfg.initial_connections = 2;
+        cfg.enable_health_check = true;
+        cfg.tls_config.verify_peer = false;
+
+        RedissConnectionPool pool(scheduler, cfg);
+        pool.warmup();
+        const size_t expanded = pool.expand_pool(1);
+        const size_t removed = pool.cleanup_unhealthy_connections();
+        pool.trigger_health_check();
+
+        const auto stats = pool.get_stats();
+        pool.shutdown();
+
+        if (expanded != 1 || removed != 0 ||
+            stats.total_connections != 3 ||
+            stats.available_connections != 3 ||
+            stats.health_check_failures != 0) {
+            fail(state, "RedissConnectionPool warmup/expand/health-check destroyed valid idle slots");
+            co_return false;
+        }
+    }
+
+    co_return true;
+}
+
 Task<void> run_rediss_pool_acquire_connected(IOScheduler* scheduler, TestState* state)
 {
+    if (!co_await run_rediss_three_state_and_warmup_case(scheduler, state)) {
+        state->done.store(true, std::memory_order_release);
+        co_return;
+    }
     if (!co_await run_closed_port_leak_case(scheduler, state)) {
         state->done.store(true, std::memory_order_release);
         co_return;

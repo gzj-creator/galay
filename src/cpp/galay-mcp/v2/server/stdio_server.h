@@ -64,7 +64,6 @@ private:
     std::string dispatch(const ParsedRequest& request);
     std::string result_or_error(const RequestId& id,
                                 const std::expected<std::string, McpError>& payload) const;
-    std::expected<std::string, McpError> normalize_prompt_result(std::string_view resultJson) const;
     std::string error(const std::optional<RequestId>& id, const McpError& errorValue) const;
     std::string error(const std::optional<RequestId>& id, int code, std::string_view message,
                      std::optional<std::string_view> data = std::nullopt) const;

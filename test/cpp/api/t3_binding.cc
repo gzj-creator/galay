@@ -6,6 +6,7 @@
 #include <iostream>
 #include <limits>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -134,6 +135,119 @@ inline auto reflect_fields(const Unstable& input) {
         reflect::field_options<int>{.minimum = descriptor_change == 3 ? 5 : 0}),
         reflect::make_field("count", &Unstable::count,
             reflect::field_options<std::optional<int>>{.maximum = input.value == 8 ? 0 : 5})};
+}
+
+struct RawDisengagedOptionalDto {
+    std::optional<std::string> opt_obj;
+    std::optional<std::string> opt_arr;
+    std::optional<std::string> opt_non_null;
+    std::optional<std::vector<std::string>> opt_vec_obj;
+    std::optional<std::vector<std::string>> opt_vec_non_null;
+};
+constexpr auto reflect_fields(std::type_identity<RawDisengagedOptionalDto>) {
+    return std::make_tuple(
+        json::make_field("opt_obj", &RawDisengagedOptionalDto::opt_obj,
+            json::FieldPolicy{.raw = true, .object_only = true, .reject_null = true}),
+        json::make_field("opt_arr", &RawDisengagedOptionalDto::opt_arr,
+            json::FieldPolicy{.raw = true, .array_only = true, .reject_null = true}),
+        json::make_field("opt_non_null", &RawDisengagedOptionalDto::opt_non_null,
+            json::FieldPolicy{.raw = true, .reject_null = true}),
+        json::make_field("opt_vec_obj", &RawDisengagedOptionalDto::opt_vec_obj,
+            json::FieldPolicy{.raw = true, .object_only = true, .reject_null = true}),
+        json::make_field("opt_vec_non_null", &RawDisengagedOptionalDto::opt_vec_non_null,
+            json::FieldPolicy{.raw = true, .reject_null = true}));
+}
+
+struct RawStringObjDefault {
+    static inline std::string initial = "not-json";
+    std::string payload = initial;
+};
+constexpr auto reflect_fields(std::type_identity<RawStringObjDefault>) {
+    return std::make_tuple(json::make_field("payload", &RawStringObjDefault::payload,
+        json::FieldPolicy{.raw = true, .optional = true, .object_only = true}));
+}
+
+struct RawValueArrDefault {
+    static inline std::string initial = "{}";
+    json::RawValue payload{initial};
+};
+constexpr auto reflect_fields(std::type_identity<RawValueArrDefault>) {
+    return std::make_tuple(json::make_field("payload", &RawValueArrDefault::payload,
+        json::FieldPolicy{.raw = true, .optional = true, .array_only = true}));
+}
+
+struct RawOptRejectNullDefault {
+    static inline std::optional<std::string> initial = std::string("null");
+    std::optional<std::string> payload = initial;
+};
+constexpr auto reflect_fields(std::type_identity<RawOptRejectNullDefault>) {
+    return std::make_tuple(json::make_field("payload", &RawOptRejectNullDefault::payload,
+        json::FieldPolicy{.raw = true, .reject_null = true}));
+}
+
+struct RawEmptyObjectOk {
+    std::string payload;
+    json::RawValue raw_val{""};
+};
+constexpr auto reflect_fields(std::type_identity<RawEmptyObjectOk>) {
+    return std::make_tuple(
+        json::make_field("payload", &RawEmptyObjectOk::payload,
+            json::FieldPolicy{.raw = true, .optional = true, .object_only = true, .empty_object = true}),
+        json::make_field("raw_val", &RawEmptyObjectOk::raw_val,
+            json::FieldPolicy{.raw = true, .optional = true, .object_only = true, .empty_object = true}));
+}
+
+struct RawEmptyObjectArrConflict {
+    std::string payload;
+};
+constexpr auto reflect_fields(std::type_identity<RawEmptyObjectArrConflict>) {
+    return std::make_tuple(json::make_field("payload", &RawEmptyObjectArrConflict::payload,
+        json::FieldPolicy{.raw = true, .optional = true, .array_only = true, .empty_object = true}));
+}
+
+struct RawVectorDefaults {
+    static inline std::vector<std::string> initial_strs = {"{}", "not-json"};
+    static inline std::vector<json::RawValue> initial_raws = {json::RawValue{"{}"}};
+    std::vector<std::string> strs = initial_strs;
+    std::vector<json::RawValue> raws = initial_raws;
+};
+constexpr auto reflect_fields(std::type_identity<RawVectorDefaults>) {
+    return std::make_tuple(
+        json::make_field("strs", &RawVectorDefaults::strs,
+            json::FieldPolicy{.raw = true, .optional = true, .object_only = true}),
+        json::make_field("raws", &RawVectorDefaults::raws,
+            json::FieldPolicy{.raw = true, .optional = true, .object_only = true}));
+}
+
+struct ThrowingInputDto {
+    static inline bool throw_on_construct = false;
+    int value = 1;
+    ThrowingInputDto() {
+        if (throw_on_construct) {
+            throw std::runtime_error("input ctor failed");
+        }
+    }
+};
+constexpr auto reflect_fields(std::type_identity<ThrowingInputDto>) {
+    return std::make_tuple(reflect::make_field("value", &ThrowingInputDto::value));
+}
+inline auto reflect_fields(const ThrowingInputDto&) {
+    return std::make_tuple(reflect::make_field("value", &ThrowingInputDto::value));
+}
+
+inline bool g_throw_add_fields = false;
+struct ThrowingAddDto {
+    int value = 1;
+};
+constexpr auto reflect_fields(std::type_identity<ThrowingAddDto>) {
+    if consteval {
+        return std::make_tuple(reflect::make_field("value", &ThrowingAddDto::value));
+    } else {
+        if (g_throw_add_fields) {
+            throw std::runtime_error("add static_fields failed");
+        }
+        return std::make_tuple(reflect::make_field("value", &ThrowingAddDto::value));
+    }
 }
 
 } // namespace fixture
@@ -484,6 +598,107 @@ void test_header_and_cookie_binding() {
              "invalid cookie token rejected");
 }
 
+void test_raw_wire_policy_defaults() {
+    auto absent = request({}, {});
+
+    // (a) Disengaged std::optional raw fields are valid omitted defaults regardless of object_only/array_only/reject_null
+    const auto disengaged_plan = InputBinding<fixture::RawDisengagedOptionalDto>{}.prepare(HttpMethod::POST, "/raw-opt");
+    require(disengaged_plan && !disengaged_plan->body_required, "prepare disengaged optional raw DTO");
+    const auto disengaged = disengaged_plan->decode(absent);
+    require(disengaged && !disengaged->opt_obj && !disengaged->opt_arr && !disengaged->opt_non_null &&
+            !disengaged->opt_vec_obj && !disengaged->opt_vec_non_null,
+            "DOC-008 disengaged optional raw fields decode cleanly when omitted");
+
+    // (b) Invalid JSON or policy-violating defaults fail on omission and succeed when explicitly provided
+    const auto obj_plan = InputBinding<fixture::RawStringObjDefault>{}.prepare(HttpMethod::POST, "/raw-obj");
+    require(obj_plan.has_value(), "prepare raw string object_only DTO");
+    fixture::RawStringObjDefault::initial = "not-json";
+    rejected(obj_plan->decode(absent), ApiErrorCode::kBadRequest, "DOC-008 invalid raw JSON default rejected");
+    fixture::RawStringObjDefault::initial = "[1,2]";
+    rejected(obj_plan->decode(absent), ApiErrorCode::kBadRequest, "DOC-008 array default violating object_only rejected");
+    auto explicit_obj = request(R"({"payload":{"ok":true}})");
+    const auto provided_obj = obj_plan->decode(explicit_obj);
+    require(provided_obj && provided_obj->payload == R"({"ok":true})",
+            "DOC-008 explicit valid object body overrides invalid raw default");
+    fixture::RawStringObjDefault::initial = R"({"default":1})";
+    const auto valid_obj = obj_plan->decode(absent);
+    require(valid_obj && valid_obj->payload == R"({"default":1})", "DOC-008 valid raw object default accepted");
+
+    const auto arr_plan = InputBinding<fixture::RawValueArrDefault>{}.prepare(HttpMethod::POST, "/raw-arr");
+    require(arr_plan.has_value(), "prepare RawValue array_only DTO");
+    fixture::RawValueArrDefault::initial = "{}";
+    rejected(arr_plan->decode(absent), ApiErrorCode::kBadRequest, "DOC-008 object default violating array_only rejected");
+    fixture::RawValueArrDefault::initial = "{unclosed";
+    rejected(arr_plan->decode(absent), ApiErrorCode::kBadRequest, "DOC-008 malformed RawValue default rejected");
+    auto explicit_arr = request(R"({"payload":[1,2]})");
+    const auto provided_arr = arr_plan->decode(explicit_arr);
+    require(provided_arr && provided_arr->payload.text == "[1,2]",
+            "DOC-008 explicit valid array body overrides invalid RawValue default");
+    fixture::RawValueArrDefault::initial = "[7]";
+    require(arr_plan->decode(absent).has_value(), "DOC-008 valid RawValue array default accepted");
+
+    const auto rn_plan = InputBinding<fixture::RawOptRejectNullDefault>{}.prepare(HttpMethod::POST, "/raw-rn");
+    require(rn_plan.has_value(), "prepare engaged optional raw reject_null DTO");
+    fixture::RawOptRejectNullDefault::initial = std::string("null");
+    rejected(rn_plan->decode(absent), ApiErrorCode::kBadRequest, "DOC-008 engaged optional 'null' violating reject_null rejected");
+    fixture::RawOptRejectNullDefault::initial = std::string("bad");
+    rejected(rn_plan->decode(absent), ApiErrorCode::kBadRequest, "DOC-008 engaged optional invalid JSON rejected");
+    auto explicit_rn = request(R"({"payload":42})");
+    const auto provided_rn = rn_plan->decode(explicit_rn);
+    require(provided_rn && provided_rn->payload == "42", "DOC-008 explicit non-null raw value overrides invalid default");
+    fixture::RawOptRejectNullDefault::initial = std::nullopt;
+    require(rn_plan->decode(absent).has_value(), "DOC-008 disengaged optional with reject_null accepted");
+
+    // (c) empty_object semantics on empty string / RawValue
+    const auto empty_ok_plan = InputBinding<fixture::RawEmptyObjectOk>{}.prepare(HttpMethod::POST, "/raw-empty-ok");
+    require(empty_ok_plan.has_value() && empty_ok_plan->decode(absent).has_value(),
+            "DOC-008 empty string with empty_object + object_only validates as {}");
+    const auto empty_arr_plan = InputBinding<fixture::RawEmptyObjectArrConflict>{}.prepare(HttpMethod::POST, "/raw-empty-arr");
+    require(empty_arr_plan.has_value(), "prepare empty_object + array_only DTO");
+    rejected(empty_arr_plan->decode(absent), ApiErrorCode::kBadRequest,
+             "DOC-008 empty string with empty_object + array_only fails array check");
+
+    // (d) std::vector<std::string> and std::vector<json::RawValue> element raw / object_only validation
+    const auto vec_plan = InputBinding<fixture::RawVectorDefaults>{}.prepare(HttpMethod::POST, "/raw-vec");
+    require(vec_plan.has_value(), "prepare raw vector defaults DTO");
+    fixture::RawVectorDefaults::initial_strs = {"{}", "not-json"};
+    fixture::RawVectorDefaults::initial_raws = {json::RawValue{"{}"}};
+    rejected(vec_plan->decode(absent), ApiErrorCode::kBadRequest, "DOC-008 raw vector with malformed element rejected");
+    fixture::RawVectorDefaults::initial_strs = {"{}", "123"};
+    rejected(vec_plan->decode(absent), ApiErrorCode::kBadRequest, "DOC-008 raw vector string element violating object_only rejected");
+    fixture::RawVectorDefaults::initial_strs = {"{}"};
+    fixture::RawVectorDefaults::initial_raws = {json::RawValue{"123"}};
+    rejected(vec_plan->decode(absent), ApiErrorCode::kBadRequest, "DOC-008 raw vector RawValue element violating object_only rejected");
+    fixture::RawVectorDefaults::initial_strs = {"{}", R"({"a":1})"};
+    fixture::RawVectorDefaults::initial_raws = {json::RawValue{R"({"b":2})"}};
+    require(vec_plan->decode(absent).has_value(), "DOC-008 raw vector with all valid object elements accepted");
+}
+
+void test_exception_boundaries() {
+    fixture::g_throw_add_fields = true;
+    auto add_binding = InputBinding<fixture::ThrowingAddDto>{};
+    add_binding.query<&fixture::ThrowingAddDto::value>("v");
+    fixture::g_throw_add_fields = false;
+    const auto add_res = add_binding.prepare(HttpMethod::GET, "/throw-add");
+    rejected(add_res, ApiErrorCode::kInvalidBinding, "DOC-004 InputBinding::add catches exception and stores error_");
+    require(add_res.error().status == 500, "DOC-004 add exception status is 500");
+
+    fixture::ThrowingInputDto::throw_on_construct = true;
+    const auto prep_err = InputBinding<fixture::ThrowingInputDto>{}.prepare(HttpMethod::POST, "/throw");
+    fixture::ThrowingInputDto::throw_on_construct = false;
+    rejected(prep_err, ApiErrorCode::kInvalidBinding, "DOC-004 InputBinding::prepare catches probe ctor exception");
+    require(prep_err.error().status == 500, "DOC-004 prepare exception status is 500");
+
+    const auto plan = InputBinding<fixture::ThrowingInputDto>{}.prepare(HttpMethod::POST, "/throw");
+    require(plan.has_value(), "prepare ThrowingInputDto when ctor succeeds");
+    auto req = request(R"({"value":5})");
+    fixture::ThrowingInputDto::throw_on_construct = true;
+    const auto decode_err = plan->decode(req);
+    fixture::ThrowingInputDto::throw_on_construct = false;
+    rejected(decode_err, ApiErrorCode::kServerError, "DOC-004 BindingPlan::decode catches runtime ctor exception");
+    require(decode_err.error().status == 500, "DOC-004 decode exception status is 500");
+}
+
 } // namespace
 
 int main() {
@@ -494,5 +709,7 @@ int main() {
     test_descriptor_stability();
     test_character_integer_codec();
     test_header_and_cookie_binding();
+    test_raw_wire_policy_defaults();
+    test_exception_boundaries();
     std::cout << "P2 binding behavior PASS\n";
 }

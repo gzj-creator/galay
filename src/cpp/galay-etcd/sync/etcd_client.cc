@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <fcntl.h>
 #include <functional>
 #include <limits>
@@ -655,73 +656,97 @@ EtcdVoidResult EtcdClient::authenticate_sync(bool count_as_refresh)
 
 EtcdBoolResult EtcdClient::connect()
 {
-    reset_last_operation();
+    try {
+        reset_last_operation();
 
-    if (m_connected && m_socket_fd >= 0) {
-        return true;
-    }
-
-    ETCD_LOG_INFO("[sync] [connect]", "connecting endpoint={} host={} port={}",
-                  m_config.endpoint,
-                  m_endpoint_host,
-                  m_endpoint_port);
-
-    auto tcp_connected = connect_tcp_socket();
-    if (!tcp_connected.has_value()) {
-        ETCD_LOG_ERROR("[sync] [connect]", "connect failed endpoint={} error={}",
-                       m_config.endpoint,
-                       m_last_error.message());
-        return tcp_connected;
-    }
-
-    if (m_config.credentials.has_password_credentials() &&
-        m_config.credentials.effective_static_token().empty()) {
-        auto auth_res = authenticate_sync(false);
-        if (!auth_res.has_value()) {
-            close_socket_quietly();
-            return std::unexpected(auth_res.error());
+        if (m_connected && m_socket_fd >= 0) {
+            return true;
         }
-    } else if (!m_config.credentials.effective_static_token().empty()) {
-        m_auth_token = std::string(m_config.credentials.effective_static_token());
-    }
 
-    ETCD_LOG_INFO("[sync] [connect]", "connected endpoint={} host={} port={}",
-                  m_config.endpoint,
-                  m_endpoint_host,
-                  m_endpoint_port);
-    return true;
+        ETCD_LOG_INFO("[sync] [connect]", "connecting endpoint={} host={} port={}",
+                      m_config.endpoint,
+                      m_endpoint_host,
+                      m_endpoint_port);
+
+        auto tcp_connected = connect_tcp_socket();
+        if (!tcp_connected.has_value()) {
+            ETCD_LOG_ERROR("[sync] [connect]", "connect failed endpoint={} error={}",
+                           m_config.endpoint,
+                           m_last_error.message());
+            return tcp_connected;
+        }
+
+        if (m_config.credentials.has_password_credentials() &&
+            m_config.credentials.effective_static_token().empty()) {
+            auto auth_res = authenticate_sync(false);
+            if (!auth_res.has_value()) {
+                close_socket_quietly();
+                return std::unexpected(auth_res.error());
+            }
+        } else if (!m_config.credentials.effective_static_token().empty()) {
+            m_auth_token = std::string(m_config.credentials.effective_static_token());
+        }
+
+        ETCD_LOG_INFO("[sync] [connect]", "connected endpoint={} host={} port={}",
+                      m_config.endpoint,
+                      m_endpoint_host,
+                      m_endpoint_port);
+        return true;
+    } catch (const std::exception& ex) {
+        close_socket_quietly();
+        EtcdError err = make_internal_exception_error("sync connect exception", ex);
+        set_error(err);
+        return std::unexpected(std::move(err));
+    } catch (...) {
+        close_socket_quietly();
+        EtcdError err(EtcdErrorType::kInternal);
+        set_error(err);
+        return std::unexpected(std::move(err));
+    }
 }
 
 EtcdBoolResult EtcdClient::close()
 {
-    reset_last_operation();
+    try {
+        reset_last_operation();
 
-    if (m_socket_fd < 0) {
-        m_connected = false;
-        m_socket_timeout_cached = false;
-        m_applied_socket_timeout.reset();
-        return true;
-    }
+        if (m_socket_fd < 0) {
+            m_connected = false;
+            m_socket_timeout_cached = false;
+            m_applied_socket_timeout.reset();
+            return true;
+        }
 
-    if (::close(m_socket_fd) != 0) {
-        const EtcdError error = make_errno_error(EtcdErrorType::kConnection, "close failed", errno);
-        set_error(error);
-        ETCD_LOG_ERROR("[sync] [close]", "close failed endpoint={} error={}",
-                       m_config.endpoint,
-                       error.message());
+        if (::close(m_socket_fd) != 0) {
+            const EtcdError error = make_errno_error(EtcdErrorType::kConnection, "close failed", errno);
+            set_error(error);
+            ETCD_LOG_ERROR("[sync] [close]", "close failed endpoint={} error={}",
+                           m_config.endpoint,
+                           error.message());
+            m_socket_fd = -1;
+            m_connected = false;
+            m_socket_timeout_cached = false;
+            m_applied_socket_timeout.reset();
+            return std::unexpected(error);
+        }
+
         m_socket_fd = -1;
         m_connected = false;
         m_socket_timeout_cached = false;
         m_applied_socket_timeout.reset();
-        return std::unexpected(error);
+        ETCD_LOG_INFO("[sync] [close]", "closed endpoint={}", m_config.endpoint);
+        return true;
+    } catch (const std::exception& ex) {
+        close_socket_quietly();
+        EtcdError err = make_internal_exception_error("sync close exception", ex);
+        set_error(err);
+        return std::unexpected(std::move(err));
+    } catch (...) {
+        close_socket_quietly();
+        EtcdError err(EtcdErrorType::kInternal);
+        set_error(err);
+        return std::unexpected(std::move(err));
     }
-
-    m_socket_fd = -1;
-    m_connected = false;
-    m_socket_timeout_cached = false;
-    m_applied_socket_timeout.reset();
-    ETCD_LOG_INFO("[sync] [close]", "closed endpoint={}", m_config.endpoint);
-    return true;
 }
 
 template <typename BuildFn>
@@ -818,6 +843,7 @@ std::expected<std::string, EtcdError> EtcdClient::execute_serialized_request(
         }
 
         if (!retried_auth &&
+            (response_result->status_code < 200 || response_result->status_code >= 300) &&
             m_config.credentials.has_password_credentials() &&
             m_config.credentials.effective_static_token().empty() &&
             is_unauthenticated_response(response_result->status_code, response_result->body)) {
@@ -857,238 +883,324 @@ EtcdBoolResult EtcdClient::put(const std::string& key,
                                const std::string& value,
                                std::optional<int64_t> lease_id)
 {
-    reset_last_operation();
-    if (key.empty()) {
-        EtcdError err(EtcdErrorType::kInvalidParam, "key must not be empty");
-        set_error(err);
-        return std::unexpected(err);
-    }
-    if (lease_id.has_value() && *lease_id <= 0) {
-        EtcdError err(EtcdErrorType::kInvalidParam, "lease id must be positive");
-        set_error(err);
-        return std::unexpected(err);
-    }
+    try {
+        reset_last_operation();
+        if (key.empty()) {
+            EtcdError err(EtcdErrorType::kInvalidParam, "key must not be empty");
+            set_error(err);
+            return std::unexpected(err);
+        }
+        if (lease_id.has_value() && *lease_id <= 0) {
+            EtcdError err(EtcdErrorType::kInvalidParam, "lease id must be positive");
+            set_error(err);
+            return std::unexpected(err);
+        }
 
-    auto response_body = execute_serialized_request(
-        "/kv/put",
-        std::nullopt,
-        [this, &key, &value, lease_id](std::string& out, std::string_view auth_token) {
-            return serialize_put_http_request(
-                out, m_api_prefix, m_host_header, m_network_config.keepalive,
-                auth_token, key, value, lease_id);
-        });
-    if (!response_body.has_value()) {
-        return std::unexpected(response_body.error());
-    }
+        auto response_body = execute_serialized_request(
+            "/kv/put",
+            std::nullopt,
+            [this, &key, &value, lease_id](std::string& out, std::string_view auth_token) {
+                return serialize_put_http_request(
+                    out, m_api_prefix, m_host_header, m_network_config.keepalive,
+                    auth_token, key, value, lease_id);
+            });
+        if (!response_body.has_value()) {
+            return std::unexpected(response_body.error());
+        }
 
-    auto put_result = parse_put_response(response_body.value());
-    if (!put_result.has_value()) {
+        auto put_result = parse_put_response(response_body.value());
+        if (!put_result.has_value()) {
+            ++m_stats.request_failures;
+            set_error(put_result.error());
+            return std::unexpected(put_result.error());
+        }
+
+        return true;
+    } catch (const std::exception& ex) {
         ++m_stats.request_failures;
-        set_error(put_result.error());
-        return std::unexpected(put_result.error());
+        EtcdError err = make_internal_exception_error("sync put exception", ex);
+        set_error(err);
+        return std::unexpected(std::move(err));
+    } catch (...) {
+        ++m_stats.request_failures;
+        EtcdError err(EtcdErrorType::kInternal);
+        set_error(err);
+        return std::unexpected(std::move(err));
     }
-
-    return true;
 }
 
 EtcdGetResult EtcdClient::get(const std::string& key,
                               bool prefix,
                               std::optional<int64_t> limit)
 {
-    reset_last_operation();
-    if (key.empty()) {
-        EtcdError err(EtcdErrorType::kInvalidParam, "key must not be empty");
-        set_error(err);
-        return std::unexpected(err);
-    }
-    if (limit.has_value() && *limit <= 0) {
-        EtcdError err(EtcdErrorType::kInvalidParam, "limit must be positive");
-        set_error(err);
-        return std::unexpected(err);
-    }
+    try {
+        reset_last_operation();
+        if (key.empty()) {
+            EtcdError err(EtcdErrorType::kInvalidParam, "key must not be empty");
+            set_error(err);
+            return std::unexpected(err);
+        }
+        if (limit.has_value() && *limit <= 0) {
+            EtcdError err(EtcdErrorType::kInvalidParam, "limit must be positive");
+            set_error(err);
+            return std::unexpected(err);
+        }
 
-    auto response_body = execute_serialized_request(
-        "/kv/range",
-        std::nullopt,
-        [this, &key, prefix, limit](std::string& out, std::string_view auth_token) {
-            return serialize_get_http_request(
-                out, m_api_prefix, m_host_header, m_network_config.keepalive,
-                auth_token, key, prefix, limit);
-        });
-    if (!response_body.has_value()) {
-        return std::unexpected(response_body.error());
-    }
+        auto response_body = execute_serialized_request(
+            "/kv/range",
+            std::nullopt,
+            [this, &key, prefix, limit](std::string& out, std::string_view auth_token) {
+                return serialize_get_http_request(
+                    out, m_api_prefix, m_host_header, m_network_config.keepalive,
+                    auth_token, key, prefix, limit);
+            });
+        if (!response_body.has_value()) {
+            return std::unexpected(response_body.error());
+        }
 
-    auto kvs_result = parse_get_response_kvs(response_body.value());
-    if (!kvs_result.has_value()) {
+        auto kvs_result = parse_get_response_kvs(response_body.value());
+        if (!kvs_result.has_value()) {
+            ++m_stats.request_failures;
+            set_error(kvs_result.error());
+            return std::unexpected(kvs_result.error());
+        }
+
+        return std::move(kvs_result.value());
+    } catch (const std::exception& ex) {
         ++m_stats.request_failures;
-        set_error(kvs_result.error());
-        return std::unexpected(kvs_result.error());
+        EtcdError err = make_internal_exception_error("sync get exception", ex);
+        set_error(err);
+        return std::unexpected(std::move(err));
+    } catch (...) {
+        ++m_stats.request_failures;
+        EtcdError err(EtcdErrorType::kInternal);
+        set_error(err);
+        return std::unexpected(std::move(err));
     }
-
-    return std::move(kvs_result.value());
 }
 
 EtcdDeleteResult EtcdClient::del(const std::string& key, bool prefix)
 {
-    reset_last_operation();
-    if (key.empty()) {
-        EtcdError err(EtcdErrorType::kInvalidParam, "key must not be empty");
-        set_error(err);
-        return std::unexpected(err);
-    }
+    try {
+        reset_last_operation();
+        if (key.empty()) {
+            EtcdError err(EtcdErrorType::kInvalidParam, "key must not be empty");
+            set_error(err);
+            return std::unexpected(err);
+        }
 
-    auto response_body = execute_serialized_request(
-        "/kv/deleterange",
-        std::nullopt,
-        [this, &key, prefix](std::string& out, std::string_view auth_token) {
-            return serialize_delete_http_request(
-                out, m_api_prefix, m_host_header, m_network_config.keepalive,
-                auth_token, key, prefix);
-        });
-    if (!response_body.has_value()) {
-        return std::unexpected(response_body.error());
-    }
+        auto response_body = execute_serialized_request(
+            "/kv/deleterange",
+            std::nullopt,
+            [this, &key, prefix](std::string& out, std::string_view auth_token) {
+                return serialize_delete_http_request(
+                    out, m_api_prefix, m_host_header, m_network_config.keepalive,
+                    auth_token, key, prefix);
+            });
+        if (!response_body.has_value()) {
+            return std::unexpected(response_body.error());
+        }
 
-    auto deleted_result = parse_delete_response_deleted_count(response_body.value());
-    if (!deleted_result.has_value()) {
+        auto deleted_result = parse_delete_response_deleted_count(response_body.value());
+        if (!deleted_result.has_value()) {
+            ++m_stats.request_failures;
+            set_error(deleted_result.error());
+            return std::unexpected(deleted_result.error());
+        }
+        return deleted_result.value();
+    } catch (const std::exception& ex) {
         ++m_stats.request_failures;
-        set_error(deleted_result.error());
-        return std::unexpected(deleted_result.error());
+        EtcdError err = make_internal_exception_error("sync del exception", ex);
+        set_error(err);
+        return std::unexpected(std::move(err));
+    } catch (...) {
+        ++m_stats.request_failures;
+        EtcdError err(EtcdErrorType::kInternal);
+        set_error(err);
+        return std::unexpected(std::move(err));
     }
-    return deleted_result.value();
 }
 
 EtcdLeaseGrantResult EtcdClient::grant_lease(int64_t ttl_seconds)
 {
-    reset_last_operation();
-    if (ttl_seconds <= 0) {
-        EtcdError err(EtcdErrorType::kInvalidParam, "ttl must be positive");
-        set_error(err);
-        return std::unexpected(err);
-    }
+    try {
+        reset_last_operation();
+        if (ttl_seconds <= 0) {
+            EtcdError err(EtcdErrorType::kInvalidParam, "ttl must be positive");
+            set_error(err);
+            return std::unexpected(err);
+        }
 
-    auto response_body = execute_serialized_request(
-        "/lease/grant",
-        std::nullopt,
-        [this, ttl_seconds](std::string& out, std::string_view auth_token) {
-            return serialize_lease_grant_http_request(
-                out, m_api_prefix, m_host_header, m_network_config.keepalive,
-                auth_token, ttl_seconds);
-        });
-    if (!response_body.has_value()) {
-        return std::unexpected(response_body.error());
-    }
+        auto response_body = execute_serialized_request(
+            "/lease/grant",
+            std::nullopt,
+            [this, ttl_seconds](std::string& out, std::string_view auth_token) {
+                return serialize_lease_grant_http_request(
+                    out, m_api_prefix, m_host_header, m_network_config.keepalive,
+                    auth_token, ttl_seconds);
+            });
+        if (!response_body.has_value()) {
+            return std::unexpected(response_body.error());
+        }
 
-    auto lease_result = parse_lease_grant_response_id(response_body.value());
-    if (!lease_result.has_value()) {
+        auto lease_result = parse_lease_grant_response_id(response_body.value());
+        if (!lease_result.has_value()) {
+            ++m_stats.request_failures;
+            set_error(lease_result.error());
+            return std::unexpected(lease_result.error());
+        }
+        return lease_result.value();
+    } catch (const std::exception& ex) {
         ++m_stats.request_failures;
-        set_error(lease_result.error());
-        return std::unexpected(lease_result.error());
+        EtcdError err = make_internal_exception_error("sync grant_lease exception", ex);
+        set_error(err);
+        return std::unexpected(std::move(err));
+    } catch (...) {
+        ++m_stats.request_failures;
+        EtcdError err(EtcdErrorType::kInternal);
+        set_error(err);
+        return std::unexpected(std::move(err));
     }
-    return lease_result.value();
 }
 
 EtcdLeaseGrantResult EtcdClient::keep_alive_once(int64_t lease_id)
 {
-    reset_last_operation();
-    if (lease_id <= 0) {
-        EtcdError err(EtcdErrorType::kInvalidParam, "lease id must be positive");
-        set_error(err);
-        ++m_stats.lease_keepalive_failures;
-        return std::unexpected(err);
-    }
+    try {
+        reset_last_operation();
+        if (lease_id <= 0) {
+            EtcdError err(EtcdErrorType::kInvalidParam, "lease id must be positive");
+            set_error(err);
+            ++m_stats.lease_keepalive_failures;
+            return std::unexpected(err);
+        }
 
-    std::optional<std::chrono::milliseconds> timeout = std::nullopt;
-    if (!m_network_config.is_request_timeout_enabled()) {
-        timeout = std::chrono::seconds(5);
-    }
+        std::optional<std::chrono::milliseconds> timeout = std::nullopt;
+        if (!m_network_config.is_request_timeout_enabled()) {
+            timeout = std::chrono::seconds(5);
+        }
 
-    auto response_body = execute_serialized_request(
-        "/lease/keepalive",
-        timeout,
-        [this, lease_id](std::string& out, std::string_view auth_token) {
-            return serialize_lease_id_http_request(
-                out, m_api_prefix, "lease/keepalive", m_host_header,
-                m_network_config.keepalive, auth_token, lease_id);
-        });
-    if (!response_body.has_value()) {
-        ++m_stats.lease_keepalive_failures;
-        return std::unexpected(response_body.error());
-    }
+        auto response_body = execute_serialized_request(
+            "/lease/keepalive",
+            timeout,
+            [this, lease_id](std::string& out, std::string_view auth_token) {
+                return serialize_lease_id_http_request(
+                    out, m_api_prefix, "lease/keepalive", m_host_header,
+                    m_network_config.keepalive, auth_token, lease_id);
+            });
+        if (!response_body.has_value()) {
+            ++m_stats.lease_keepalive_failures;
+            return std::unexpected(response_body.error());
+        }
 
-    auto keepalive_result = parse_lease_keep_alive_response_id(response_body.value(), lease_id);
-    if (!keepalive_result.has_value()) {
+        auto keepalive_result = parse_lease_keep_alive_response_id(response_body.value(), lease_id);
+        if (!keepalive_result.has_value()) {
+            ++m_stats.request_failures;
+            ++m_stats.lease_keepalive_failures;
+            set_error(keepalive_result.error());
+            return std::unexpected(keepalive_result.error());
+        }
+
+        ++m_stats.lease_keepalive_successes;
+        return keepalive_result.value();
+    } catch (const std::exception& ex) {
         ++m_stats.request_failures;
         ++m_stats.lease_keepalive_failures;
-        set_error(keepalive_result.error());
-        return std::unexpected(keepalive_result.error());
+        EtcdError err = make_internal_exception_error("sync keep_alive_once exception", ex);
+        set_error(err);
+        return std::unexpected(std::move(err));
+    } catch (...) {
+        ++m_stats.request_failures;
+        ++m_stats.lease_keepalive_failures;
+        EtcdError err(EtcdErrorType::kInternal);
+        set_error(err);
+        return std::unexpected(std::move(err));
     }
-
-    ++m_stats.lease_keepalive_successes;
-    return keepalive_result.value();
 }
 
 EtcdBoolResult EtcdClient::revoke_lease(int64_t lease_id)
 {
-    reset_last_operation();
-    if (lease_id <= 0) {
-        EtcdError err(EtcdErrorType::kInvalidParam, "lease id must be positive");
-        set_error(err);
-        return std::unexpected(err);
-    }
+    try {
+        reset_last_operation();
+        if (lease_id <= 0) {
+            EtcdError err(EtcdErrorType::kInvalidParam, "lease id must be positive");
+            set_error(err);
+            return std::unexpected(err);
+        }
 
-    auto response_body = execute_serialized_request(
-        "/lease/revoke",
-        std::nullopt,
-        [this, lease_id](std::string& out, std::string_view auth_token) {
-            return serialize_lease_id_http_request(
-                out, m_api_prefix, "lease/revoke", m_host_header,
-                m_network_config.keepalive, auth_token, lease_id);
-        });
-    if (!response_body.has_value()) {
-        return std::unexpected(response_body.error());
-    }
+        auto response_body = execute_serialized_request(
+            "/lease/revoke",
+            std::nullopt,
+            [this, lease_id](std::string& out, std::string_view auth_token) {
+                return serialize_lease_id_http_request(
+                    out, m_api_prefix, "lease/revoke", m_host_header,
+                    m_network_config.keepalive, auth_token, lease_id);
+            });
+        if (!response_body.has_value()) {
+            return std::unexpected(response_body.error());
+        }
 
-    auto revoke_result = parse_lease_revoke_response(response_body.value());
-    if (!revoke_result.has_value()) {
+        auto revoke_result = parse_lease_revoke_response(response_body.value());
+        if (!revoke_result.has_value()) {
+            ++m_stats.request_failures;
+            set_error(revoke_result.error());
+            return std::unexpected(revoke_result.error());
+        }
+
+        return true;
+    } catch (const std::exception& ex) {
         ++m_stats.request_failures;
-        set_error(revoke_result.error());
-        return std::unexpected(revoke_result.error());
+        EtcdError err = make_internal_exception_error("sync revoke_lease exception", ex);
+        set_error(err);
+        return std::unexpected(std::move(err));
+    } catch (...) {
+        ++m_stats.request_failures;
+        EtcdError err(EtcdErrorType::kInternal);
+        set_error(err);
+        return std::unexpected(std::move(err));
     }
-
-    return true;
 }
 
 EtcdPipelineResult EtcdClient::pipeline(std::span<const PipelineOp> operations)
 {
-    reset_last_operation();
-    if (operations.empty()) {
-        EtcdError err(EtcdErrorType::kInvalidParam, "pipeline operations must not be empty");
-        set_error(err);
-        return std::unexpected(err);
-    }
+    try {
+        reset_last_operation();
+        if (operations.empty()) {
+            EtcdError err(EtcdErrorType::kInvalidParam, "pipeline operations must not be empty");
+            set_error(err);
+            return std::unexpected(err);
+        }
 
-    auto response_body = execute_serialized_request(
-        "/kv/txn",
-        std::nullopt,
-        [this, operations](std::string& out, std::string_view auth_token) {
-            return serialize_txn_http_request(
-                out, m_api_prefix, m_host_header, m_network_config.keepalive,
-                auth_token, operations);
-        });
-    if (!response_body.has_value()) {
-        return std::unexpected(response_body.error());
-    }
+        auto response_body = execute_serialized_request(
+            "/kv/txn",
+            std::nullopt,
+            [this, operations](std::string& out, std::string_view auth_token) {
+                return serialize_txn_http_request(
+                    out, m_api_prefix, m_host_header, m_network_config.keepalive,
+                    auth_token, operations);
+            });
+        if (!response_body.has_value()) {
+            return std::unexpected(response_body.error());
+        }
 
-    auto pipeline_results = parse_pipeline_txn_response(response_body.value(), operations);
-    if (!pipeline_results.has_value()) {
+        auto pipeline_results = parse_pipeline_txn_response(response_body.value(), operations);
+        if (!pipeline_results.has_value()) {
+            ++m_stats.request_failures;
+            set_error(pipeline_results.error());
+            return std::unexpected(pipeline_results.error());
+        }
+
+        return std::move(pipeline_results.value());
+    } catch (const std::exception& ex) {
         ++m_stats.request_failures;
-        set_error(pipeline_results.error());
-        return std::unexpected(pipeline_results.error());
+        EtcdError err = make_internal_exception_error("sync pipeline exception", ex);
+        set_error(err);
+        return std::unexpected(std::move(err));
+    } catch (...) {
+        ++m_stats.request_failures;
+        EtcdError err(EtcdErrorType::kInternal);
+        set_error(err);
+        return std::unexpected(std::move(err));
     }
-
-    return std::move(pipeline_results.value());
 }
 
 EtcdPipelineResult EtcdClient::pipeline(std::vector<PipelineOp> operations)

@@ -232,17 +232,21 @@ public:
         return self();
     }
     bool custom_affinity(std::vector<uint32_t> io_cpus, std::vector<uint32_t> parallel_cpus) {
-        const size_t expected_io =
-            detail::resolve_scheduler_count_for_affinity(m_config.io_scheduler_count);
-        const size_t expected_parallel =
-            detail::resolve_scheduler_count_for_affinity(m_config.parallel_scheduler_count);
-        if (io_cpus.size() != expected_io || parallel_cpus.size() != expected_parallel) {
+        try {
+            const size_t expected_io =
+                detail::resolve_scheduler_count_for_affinity(m_config.io_scheduler_count);
+            const size_t expected_parallel =
+                detail::resolve_scheduler_count_for_affinity(m_config.parallel_scheduler_count);
+            if (io_cpus.size() != expected_io || parallel_cpus.size() != expected_parallel) {
+                return false;
+            }
+            m_config.affinity.mode = RuntimeAffinityConfig::Mode::Custom;
+            m_config.affinity.custom_io_cpus = std::move(io_cpus);
+            m_config.affinity.custom_parallel_cpus = std::move(parallel_cpus);
+            return true;
+        } catch (...) {
             return false;
         }
-        m_config.affinity.mode = RuntimeAffinityConfig::Mode::Custom;
-        m_config.affinity.custom_io_cpus = std::move(io_cpus);
-        m_config.affinity.custom_parallel_cpus = std::move(parallel_cpus);
-        return true;
     }
     Config build_config() const {
         return Http2Conn::normalize_settings_config(m_config);
@@ -378,42 +382,57 @@ public:
     Http2ServerBase& operator=(const Http2ServerBase&) = delete;
 
     api::ApiResult<void> start() {
-        if (m_running.load()) return std::unexpected(api::ApiError{api::ApiErrorCode::kServerError,
-            "server is already running", 409});
-        if (m_start_attempted) return std::unexpected(api::ApiError{api::ApiErrorCode::kServerError,
-            "server has already attempted to start", 409});
-        m_start_attempted = true;
-        if (!start_internal()) {
+        try {
+            if (m_running.load()) return std::unexpected(api::ApiError{api::ApiErrorCode::kServerError,
+                "server is already running", 409});
+            if (m_start_attempted) return std::unexpected(api::ApiError{api::ApiErrorCode::kServerError,
+                "server has already attempted to start", 409});
+            m_start_attempted = true;
+            if (!start_internal()) {
+                stop();
+                return std::unexpected(api::ApiError{api::ApiErrorCode::kTransportError, m_start_error, 500});
+            }
+            return {};
+        } catch (...) {
             stop();
-            return std::unexpected(api::ApiError{api::ApiErrorCode::kTransportError, m_start_error, 500});
+            return std::unexpected(api::ApiError{api::ApiErrorCode::kServerError, "server start failed", 500});
         }
-        return {};
     }
 
     api::ApiResult<void> start(Http2ConnectionHandler handler) {
-        if (m_running.load()) return std::unexpected(api::ApiError{api::ApiErrorCode::kServerError,
-            "server is already running", 409});
-        if (m_start_attempted) return std::unexpected(api::ApiError{api::ApiErrorCode::kServerError,
-            "server has already attempted to start", 409});
-        m_stream_handler = std::move(handler);
-        m_active_conn_handler = nullptr;
-        m_config.stream_handler = m_stream_handler;
-        m_config.active_conn_handler = nullptr;
-        m_router_mode = false;
-        return start();
+        try {
+            if (m_running.load()) return std::unexpected(api::ApiError{api::ApiErrorCode::kServerError,
+                "server is already running", 409});
+            if (m_start_attempted) return std::unexpected(api::ApiError{api::ApiErrorCode::kServerError,
+                "server has already attempted to start", 409});
+            m_stream_handler = std::move(handler);
+            m_active_conn_handler = nullptr;
+            m_config.stream_handler = m_stream_handler;
+            m_config.active_conn_handler = nullptr;
+            m_router_mode = false;
+            return start();
+        } catch (...) {
+            stop();
+            return std::unexpected(api::ApiError{api::ApiErrorCode::kServerError, "server start failed", 500});
+        }
     }
 
     api::ApiResult<void> start(Http2ActiveConnHandler handler) {
-        if (m_running.load()) return std::unexpected(api::ApiError{api::ApiErrorCode::kServerError,
-            "server is already running", 409});
-        if (m_start_attempted) return std::unexpected(api::ApiError{api::ApiErrorCode::kServerError,
-            "server has already attempted to start", 409});
-        m_active_conn_handler = std::move(handler);
-        m_stream_handler = nullptr;
-        m_config.active_conn_handler = m_active_conn_handler;
-        m_config.stream_handler = nullptr;
-        m_router_mode = false;
-        return start();
+        try {
+            if (m_running.load()) return std::unexpected(api::ApiError{api::ApiErrorCode::kServerError,
+                "server is already running", 409});
+            if (m_start_attempted) return std::unexpected(api::ApiError{api::ApiErrorCode::kServerError,
+                "server has already attempted to start", 409});
+            m_active_conn_handler = std::move(handler);
+            m_stream_handler = nullptr;
+            m_config.active_conn_handler = m_active_conn_handler;
+            m_config.stream_handler = nullptr;
+            m_router_mode = false;
+            return start();
+        } catch (...) {
+            stop();
+            return std::unexpected(api::ApiError{api::ApiErrorCode::kServerError, "server start failed", 500});
+        }
     }
 
     void stop() {
@@ -460,11 +479,15 @@ public:
      * @return 注册成功返回 true；服务器已启动或 plugin 为空时返回 false。
      */
     bool add_accept_plugin(std::unique_ptr<galay::http::plugin::AcceptPlugin<SocketType>> plugin) {
-        if (m_running.load() || !plugin) {
+        try {
+            if (m_running.load() || !plugin) {
+                return false;
+            }
+            m_accept_plugins.push_back(std::move(plugin));
+            return true;
+        } catch (...) {
             return false;
         }
-        m_accept_plugins.push_back(std::move(plugin));
-        return true;
     }
 
 protected:
@@ -837,8 +860,15 @@ private:
         case DetectedProtocol::H2cPriorKnowledge:
         case DetectedProtocol::H2cUpgrade: {
             if (protocol == DetectedProtocol::H2cUpgrade) {
-                conn.set_last_peer_stream_id(1);
                 auto upgrade_stream = conn.create_stream(1);
+                if (!upgrade_stream) {
+                    HTTP_LOG_ERROR("[h2c] [upgrade-stream-fail]", "stream_id=1");
+                    if (const auto closed = co_await close_conn_with_scope(conn, connection_scope); !closed) {
+                        HTTP_LOG_WARN("[h2c] [close-task-fail]", "error={}", closed.error().message());
+                    }
+                    co_return;
+                }
+                conn.set_last_peer_stream_id(1);
                 upgrade_stream->on_headers_received(upgrade_body.empty());
                 upgrade_stream->set_end_headers_received();
 
@@ -1152,6 +1182,15 @@ private:
                 const size_t preface_start = body_start + upgrade_content_len;
                 if (header_data.size() > preface_start) {
                     const size_t remaining = header_data.size() - preface_start;
+                    if (rb.writable() < remaining) {
+                        if (rb.readable() > std::numeric_limits<size_t>::max() - remaining) {
+                            HTTP_LOG_ERROR("[upgrade] [buffer-full]", "h2c preface");
+                            co_return;
+                        }
+                        const size_t target_cap = detail::compute_ring_buffer_growth_capacity(
+                            rb.capacity(), rb.readable() + remaining);
+                        detail::grow_ring_buffer_preserving_unread(rb, target_cap);
+                    }
                     const size_t written = rb.try_write_batch(
                         header_data.data() + preface_start, remaining);
                     if (written != remaining) {
@@ -1189,9 +1228,19 @@ private:
             // 回退到 HTTP/1.1 链路时，无论默认还是自定义 m_http1_fallback，
             // 均把完整首个请求头和可能连带读出的 body 回灌到 RingBuffer。
             if (!header_data.empty()) {
+                const size_t needed = header_data.size();
+                if (rb.writable() < needed) {
+                    if (rb.readable() > std::numeric_limits<size_t>::max() - needed) {
+                        HTTP_LOG_ERROR("[protocol] [buffer-full]", "http1 fallback");
+                        co_return;
+                    }
+                    const size_t target_cap = detail::compute_ring_buffer_growth_capacity(
+                        rb.capacity(), rb.readable() + needed);
+                    detail::grow_ring_buffer_preserving_unread(rb, target_cap);
+                }
                 const size_t written =
-                    rb.try_write_batch(header_data.data(), header_data.size());
-                if (written != header_data.size()) {
+                    rb.try_write_batch(header_data.data(), needed);
+                if (written != needed) {
                     HTTP_LOG_ERROR("[protocol] [buffer-full]", "http1 fallback");
                     co_return;
                 }
@@ -1231,7 +1280,11 @@ private:
 
 template<bool EnableDocs>
 inline api::ApiResult<std::unique_ptr<H2cServer>> H2cServerBuilder<EnableDocs>::build() {
-    return this->template build_native<H2cServer>(this->build_config(), false);
+    try {
+        return this->template build_native<H2cServer>(this->build_config(), false);
+    } catch (...) {
+        return std::unexpected(api::ApiError{api::ApiErrorCode::kServerError, "server build failed", 500});
+    }
 }
 
 #ifdef GALAY_SSL_FEATURE_ENABLED
@@ -1482,7 +1535,11 @@ private:
 
 template<bool EnableDocs>
 inline api::ApiResult<std::unique_ptr<H2Server>> H2ServerBuilder<EnableDocs>::build() {
-    return this->template build_native<H2Server>(this->build_config(), false);
+    try {
+        return this->template build_native<H2Server>(this->build_config(), false);
+    } catch (...) {
+        return std::unexpected(api::ApiError{api::ApiErrorCode::kServerError, "server build failed", 500});
+    }
 }
 #endif
 

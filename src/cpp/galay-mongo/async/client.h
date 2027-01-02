@@ -56,6 +56,8 @@ struct AsyncMongoClientInternals;
 namespace detail
 {
 
+class MongoPoolSharedState;
+
 using MongoCloseWaiter = galay::kernel::AsyncWaiter<std::expected<void, IOError>>;
 using MongoRingBuffer =
     galay::utils::RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>;
@@ -65,7 +67,9 @@ struct MongoAsyncSession
     MongoAsyncSession(IOScheduler* sched, AsyncMongoConfig cfg)
         : scheduler(sched)
         , config(std::move(cfg))
-        , ring_buffer(config.buffer_size > 0 ? config.buffer_size : MongoRingBuffer::kDefaultCapacity)
+        , ring_buffer(config.buffer_size > 0
+                          ? std::max<size_t>(16, config.buffer_size)
+                          : MongoRingBuffer::kDefaultCapacity)
         , pipeline_reserve_per_command(std::max<size_t>(32, config.pipeline_reserve_per_command))
     {
     }
@@ -85,6 +89,7 @@ struct MongoAsyncSession
     int32_t last_server_request_id = 0;
     galay::kernel::IPType socket_ip_type = galay::kernel::IPType::IPV4;
     std::atomic<bool> is_closed{true};
+    std::atomic<bool> protocol_dirty{false};
     bool close_requested = false;
     bool op_active = false;
     bool socket_used = false;
@@ -581,6 +586,7 @@ public:
 
 private:
     friend struct AsyncMongoClientInternals;
+    friend class detail::MongoPoolSharedState;
 
     std::shared_ptr<detail::MongoAsyncSession>& ensure_session() const;
 

@@ -151,6 +151,154 @@ void test_batch_write_states_zero_copy_layout(test::TestResultWriter& result)
             codes[1] == RpcErrorCode::kResourceExhausted);
 }
 
+galay::kernel::Task<bool> run_batch_roundtrip_client(
+    int fd, std::string oversized_payload, std::string big_stream_chunk)
+{
+    RpcConn conn(::GHandle{.fd = fd}, RpcReaderSetting{}, 4096);
+    auto writer = conn.get_writer();
+    auto reader = conn.get_reader();
+
+    std::array<RpcRequest, 3> reqs{
+        RpcRequest(1, "BatchSvc", "m1"),
+        RpcRequest(2, "BatchSvc", "m2"),
+        RpcRequest(3, "BatchSvc", "oversized"),
+    };
+    reqs[0].payload("p1", 2);
+    reqs[1].payload("p2", 2);
+    reqs[2].payload_view(
+        RpcPayloadView{oversized_payload.data(), oversized_payload.size(), nullptr, 0});
+
+    auto s_req = co_await writer.send_requests(std::span<const RpcRequest>(reqs));
+    if (!s_req || !*s_req) {
+        (void)co_await conn.close();
+        co_return false;
+    }
+
+    std::vector<std::string> resp_payloads;
+    while (resp_payloads.size() < 3) {
+        auto n = co_await reader.get_responses([&](const RpcResponseView& v) {
+            resp_payloads.emplace_back(v.payload);
+        });
+        if (!n) {
+            (void)co_await conn.close();
+            co_return false;
+        }
+    }
+
+    // 接着在同一连接测试 RpcStream 批量 send_data + get_messages
+    RpcStream stream(conn.socket(), conn.ring_buffer(), 77, "StreamSvc", "Bidirectional");
+    auto s_init = co_await stream.send_init();
+    std::array<std::string_view, 3> stream_batch{{"chunk-1", big_stream_chunk, "chunk-3"}};
+    auto s_batch = co_await stream.send_data(std::span<const std::string_view>(stream_batch));
+    auto s_single = co_await stream.send_data(std::string_view("chunk-4-view"));
+    auto s_end = co_await stream.send_end();
+    if (!s_init || !s_batch || !s_single || !s_end) {
+        (void)co_await conn.close();
+        co_return false;
+    }
+
+    std::vector<std::string> echoed_stream;
+    bool got_end = false;
+    while (!got_end) {
+        auto n = co_await stream.get_messages([&](const StreamMessageView& mv) {
+            if (mv.is_end) {
+                got_end = true;
+            } else {
+                echoed_stream.emplace_back(mv.payload);
+            }
+        });
+        if (!n) {
+            (void)co_await conn.close();
+            co_return false;
+        }
+    }
+
+    (void)co_await conn.close();
+    co_return resp_payloads.size() == 3 &&
+              resp_payloads[0] == "r:p1" &&
+              resp_payloads[1] == "r:p2" &&
+              resp_payloads[2] == oversized_payload &&
+              echoed_stream.size() == 4 &&
+              echoed_stream[0] == "chunk-1" &&
+              echoed_stream[1] == big_stream_chunk &&
+              echoed_stream[2] == "chunk-3" &&
+              echoed_stream[3] == "chunk-4-view";
+}
+
+galay::kernel::Task<bool> run_batch_roundtrip_server(int fd)
+{
+    RpcConn conn(::GHandle{.fd = fd}, RpcReaderSetting{}, 4096);
+    auto reader = conn.get_reader();
+    auto writer = conn.get_writer();
+
+    std::vector<std::pair<uint32_t, std::string>> got_reqs;
+    while (got_reqs.size() < 3) {
+        auto n = co_await reader.get_requests([&](const RpcRequestView& v) {
+            got_reqs.emplace_back(v.request_id, std::string(v.payload));
+        });
+        if (!n) {
+            (void)co_await conn.close();
+            co_return false;
+        }
+    }
+
+    std::array<RpcResponse, 3> replies{
+        RpcResponse(got_reqs[0].first, RpcErrorCode::kOk),
+        RpcResponse(got_reqs[1].first, RpcErrorCode::kOk),
+        RpcResponse(got_reqs[2].first, RpcErrorCode::kOk),
+    };
+    const std::string r0 = "r:" + got_reqs[0].second;
+    const std::string r1 = "r:" + got_reqs[1].second;
+    replies[0].payload(r0.data(), r0.size());
+    replies[1].payload(r1.data(), r1.size());
+    replies[2].payload_view(
+        RpcPayloadView{got_reqs[2].second.data(), got_reqs[2].second.size(), nullptr, 0});
+
+    auto s_resp = co_await writer.send_responses(std::span<const RpcResponse>(replies));
+    if (!s_resp || !*s_resp) {
+        (void)co_await conn.close();
+        co_return false;
+    }
+
+    RpcStream stream(conn.socket(), conn.ring_buffer(), 77);
+    std::string init_svc;
+    std::string init_mth;
+    std::vector<std::string> stream_in;
+    bool stream_done = false;
+    while (!stream_done) {
+        auto n = co_await stream.get_messages([&](const StreamMessageView& mv) {
+            if (mv.message_type == RpcMessageType::STREAM_INIT) {
+                std::string_view s;
+                std::string_view m;
+                if (mv.try_parse_init_route(s, m)) {
+                    init_svc.assign(s);
+                    init_mth.assign(m);
+                }
+            } else if (mv.is_end) {
+                stream_done = true;
+            } else if (mv.message_type == RpcMessageType::STREAM_DATA) {
+                stream_in.emplace_back(mv.payload);
+            }
+        });
+        if (!n) {
+            (void)co_await conn.close();
+            co_return false;
+        }
+    }
+
+    std::vector<std::string_view> echo_views;
+    echo_views.reserve(stream_in.size());
+    for (const auto& item : stream_in) {
+        echo_views.emplace_back(item);
+    }
+    auto s_echo = co_await stream.send_data(std::span<const std::string_view>(echo_views));
+    auto s_end = co_await stream.send_end();
+    (void)co_await conn.close();
+    co_return s_echo && *s_echo && s_end && *s_end &&
+              init_svc == "StreamSvc" && init_mth == "Bidirectional" &&
+              stream_in.size() == 4;
+}
+
 void test_socket_rpc_and_stream_batch_roundtrip(test::TestResultWriter& result)
 {
     int fds[2]{-1, -1};
@@ -174,152 +322,9 @@ void test_socket_rpc_and_stream_batch_roundtrip(test::TestResultWriter& result)
     const std::string oversized_payload(8192, 'X');
     const std::string big_stream_chunk(1024, 'S');
 
-    auto client_fn = [fd = fds[0], &oversized_payload, &big_stream_chunk]() -> galay::kernel::Task<bool> {
-        RpcConn conn(::GHandle{.fd = fd}, RpcReaderSetting{}, 4096);
-        auto writer = conn.get_writer();
-        auto reader = conn.get_reader();
-
-        std::array<RpcRequest, 3> reqs{
-            RpcRequest(1, "BatchSvc", "m1"),
-            RpcRequest(2, "BatchSvc", "m2"),
-            RpcRequest(3, "BatchSvc", "oversized"),
-        };
-        reqs[0].payload("p1", 2);
-        reqs[1].payload("p2", 2);
-        reqs[2].payload_view(RpcPayloadView{oversized_payload.data(), oversized_payload.size(), nullptr, 0});
-
-        auto s_req = co_await writer.send_requests(std::span<const RpcRequest>(reqs));
-        if (!s_req || !*s_req) {
-            (void)co_await conn.close();
-            co_return false;
-        }
-
-        std::vector<std::string> resp_payloads;
-        while (resp_payloads.size() < 3) {
-            auto n = co_await reader.get_responses([&](const RpcResponseView& v) {
-                resp_payloads.emplace_back(v.payload);
-            });
-            if (!n) {
-                (void)co_await conn.close();
-                co_return false;
-            }
-        }
-
-        // 接着在同一连接测试 RpcStream 批量 send_data + get_messages
-        RpcStream stream(conn.socket(), conn.ring_buffer(), 77, "StreamSvc", "Bidirectional");
-        auto s_init = co_await stream.send_init();
-        std::array<std::string_view, 3> stream_batch{{"chunk-1", big_stream_chunk, "chunk-3"}};
-        auto s_batch = co_await stream.send_data(std::span<const std::string_view>(stream_batch));
-        auto s_single = co_await stream.send_data(std::string_view("chunk-4-view"));
-        auto s_end = co_await stream.send_end();
-        if (!s_init || !s_batch || !s_single || !s_end) {
-            (void)co_await conn.close();
-            co_return false;
-        }
-
-        std::vector<std::string> echoed_stream;
-        bool got_end = false;
-        while (!got_end) {
-            auto n = co_await stream.get_messages([&](const StreamMessageView& mv) {
-                if (mv.is_end) {
-                    got_end = true;
-                } else {
-                    echoed_stream.emplace_back(mv.payload);
-                }
-            });
-            if (!n) {
-                (void)co_await conn.close();
-                co_return false;
-            }
-        }
-
-        (void)co_await conn.close();
-        co_return resp_payloads.size() == 3 &&
-                  resp_payloads[0] == "r:p1" &&
-                  resp_payloads[1] == "r:p2" &&
-                  resp_payloads[2] == oversized_payload &&
-                  echoed_stream.size() == 4 &&
-                  echoed_stream[0] == "chunk-1" &&
-                  echoed_stream[1] == big_stream_chunk &&
-                  echoed_stream[2] == "chunk-3" &&
-                  echoed_stream[3] == "chunk-4-view";
-    };
-
-    auto server_fn = [fd = fds[1]]() -> galay::kernel::Task<bool> {
-        RpcConn conn(::GHandle{.fd = fd}, RpcReaderSetting{}, 4096);
-        auto reader = conn.get_reader();
-        auto writer = conn.get_writer();
-
-        std::vector<std::pair<uint32_t, std::string>> got_reqs;
-        while (got_reqs.size() < 3) {
-            auto n = co_await reader.get_requests([&](const RpcRequestView& v) {
-                got_reqs.emplace_back(v.request_id, std::string(v.payload));
-            });
-            if (!n) {
-                (void)co_await conn.close();
-                co_return false;
-            }
-        }
-
-        std::array<RpcResponse, 3> replies{
-            RpcResponse(got_reqs[0].first, RpcErrorCode::kOk),
-            RpcResponse(got_reqs[1].first, RpcErrorCode::kOk),
-            RpcResponse(got_reqs[2].first, RpcErrorCode::kOk),
-        };
-        const std::string r0 = "r:" + got_reqs[0].second;
-        const std::string r1 = "r:" + got_reqs[1].second;
-        replies[0].payload(r0.data(), r0.size());
-        replies[1].payload(r1.data(), r1.size());
-        replies[2].payload_view(
-            RpcPayloadView{got_reqs[2].second.data(), got_reqs[2].second.size(), nullptr, 0});
-
-        auto s_resp = co_await writer.send_responses(std::span<const RpcResponse>(replies));
-        if (!s_resp || !*s_resp) {
-            (void)co_await conn.close();
-            co_return false;
-        }
-
-        RpcStream stream(conn.socket(), conn.ring_buffer(), 77);
-        std::string init_svc;
-        std::string init_mth;
-        std::vector<std::string> stream_in;
-        bool stream_done = false;
-        while (!stream_done) {
-            auto n = co_await stream.get_messages([&](const StreamMessageView& mv) {
-                if (mv.message_type == RpcMessageType::STREAM_INIT) {
-                    std::string_view s;
-                    std::string_view m;
-                    if (mv.try_parse_init_route(s, m)) {
-                        init_svc.assign(s);
-                        init_mth.assign(m);
-                    }
-                } else if (mv.is_end) {
-                    stream_done = true;
-                } else if (mv.message_type == RpcMessageType::STREAM_DATA) {
-                    stream_in.emplace_back(mv.payload);
-                }
-            });
-            if (!n) {
-                (void)co_await conn.close();
-                co_return false;
-            }
-        }
-
-        std::vector<std::string_view> echo_views;
-        echo_views.reserve(stream_in.size());
-        for (const auto& item : stream_in) {
-            echo_views.emplace_back(item);
-        }
-        auto s_echo = co_await stream.send_data(std::span<const std::string_view>(echo_views));
-        auto s_end = co_await stream.send_end();
-        (void)co_await conn.close();
-        co_return s_echo && *s_echo && s_end && *s_end &&
-                  init_svc == "StreamSvc" && init_mth == "Bidirectional" &&
-                  stream_in.size() == 4;
-    };
-
-    auto j1 = runtime.spawn_io(client_fn());
-    auto j2 = runtime.spawn_io(server_fn());
+    auto j1 = runtime.spawn_io(
+        run_batch_roundtrip_client(fds[0], oversized_payload, big_stream_chunk));
+    auto j2 = runtime.spawn_io(run_batch_roundtrip_server(fds[1]));
     bool ok = false;
     if (j1.has_value() && j2.has_value()) {
         auto r1 = j1->join();

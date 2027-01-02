@@ -95,6 +95,41 @@ Task<void> run_heartbeat_client(uint16_t port, TestState* state, std::atomic<int
     }
 
     co_await client.close();
+
+    // RPC-012: pre-cancelled heartbeat must short-circuit before enqueueing and release backpressure.
+    RpcClientConfig tight_cfg;
+    tight_cfg.channel_options.max_outbound_bytes = RPC_HEADER_SIZE;
+    RpcClient tight_client(tight_cfg);
+    auto tight_conn = co_await tight_client.connect("127.0.0.1", port);
+    if (!tight_conn.has_value() || !tight_conn->has_value()) {
+        state->ok = false;
+        state->error = "RPC-012 tight client connect failed";
+        state->done.store(true, std::memory_order_release);
+        co_return;
+    }
+    RpcCancellationSource cancel_src;
+    cancel_src.cancel();
+    RpcCallOptions cancelled_opts;
+    cancelled_opts.cancellation_token(cancel_src.token());
+    auto cancelled_hb = co_await tight_client.send_heartbeat(cancelled_opts);
+    if (!cancelled_hb.has_value() || cancelled_hb->has_value() ||
+        cancelled_hb->error().code() != RpcErrorCode::kCancelled) {
+        state->ok = false;
+        state->error = "RPC-012 pre-cancelled heartbeat did not return kCancelled";
+        (void)co_await tight_client.close();
+        state->done.store(true, std::memory_order_release);
+        co_return;
+    }
+    auto follow_up_hb = co_await tight_client.send_heartbeat();
+    if (!ok_result(follow_up_hb)) {
+        state->ok = false;
+        state->error = "RPC-012 follow-up heartbeat failed (backpressure leaked)";
+        (void)co_await tight_client.close();
+        state->done.store(true, std::memory_order_release);
+        co_return;
+    }
+    (void)co_await tight_client.close();
+
     state->done.store(true, std::memory_order_release);
     co_return;
 }

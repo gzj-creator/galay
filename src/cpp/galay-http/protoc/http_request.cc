@@ -275,6 +275,7 @@ namespace galay::http
         }
         auto& pairs = m_header.header_pairs();
         const auto& headers_view = view.headers();
+        m_header.m_hasHost = headers_view.has_common(CommonHeaderIndex::Host);
         for (size_t i = 0; i < headers_view.size(); ++i) {
             const auto& [k, v] = headers_view.at(i);
             if (view.is_chunked() && fast_detail::equals_lower_literal(k, "transfer-encoding")) {

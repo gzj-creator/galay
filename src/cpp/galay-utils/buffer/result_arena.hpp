@@ -50,6 +50,10 @@ struct ResultArena
             cells.push_back(ResultArenaCell{0, 0, 0, false});
             return;
         }
+        if (data == nullptr) {
+            append_null();
+            return;
+        }
         if (len > std::numeric_limits<uint32_t>::max()) {
             // 保持 cells 数量与行列布局一致，避免静默漏写导致后续所有单元格错位。
             append_null();

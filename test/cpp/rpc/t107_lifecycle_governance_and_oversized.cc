@@ -182,8 +182,8 @@ Task<bool> run_unary_client_checks(uint16_t port)
         co_return false;
     }
 
-    // RPC-B5: 96KB 大负载往返（超过 4KB RingBuffer 容量）。
-    std::string large_payload(96 * 1024, '\0');
+    // RPC-B5 & RPC-011: 256KB 大负载往返（超过 4KB RingBuffer 与 64KB 保留阈值）后连续小包复用。
+    std::string large_payload(256 * 1024, '\0');
     for (size_t i = 0; i < large_payload.size(); ++i) {
         large_payload[i] = static_cast<char>('a' + (i % 26));
     }
@@ -191,9 +191,20 @@ Task<bool> run_unary_client_checks(uint16_t port)
     if (!echo_res.has_value() || !echo_res->has_value() || !echo_res->value().has_value() ||
         !echo_res->value()->is_ok() ||
         response_payload_str(*echo_res->value()) != large_payload) {
-        std::cerr << "96KB oversized unary echo failed\n";
+        std::cerr << "256KB oversized unary echo failed\n";
         (void)co_await client.close();
         co_return false;
+    }
+    for (int i = 0; i < 4; ++i) {
+        const std::string small_msg = "post-oversized-" + std::to_string(i);
+        auto small_res = co_await client.call("RegSvc", "echo", std::string_view(small_msg));
+        if (!small_res.has_value() || !small_res->has_value() || !small_res->value().has_value() ||
+            !small_res->value()->is_ok() ||
+            response_payload_str(*small_res->value()) != small_msg) {
+            std::cerr << "small echo after oversized response failed\n";
+            (void)co_await client.close();
+            co_return false;
+        }
     }
 
     // RPC-B10: 拦截器拒绝原因必须保留在响应错误载荷或错误消息中。
@@ -471,6 +482,37 @@ struct MockWatchableRegistry {
     void unwatch(const std::string&, uint64_t) noexcept {}
 };
 
+Task<bool> run_stream_frame_limit_check(uint16_t port)
+{
+    RpcClient client;
+    if (!(co_await client.connect("127.0.0.1", port)).has_value()) {
+        co_return false;
+    }
+    auto sres = client.create_stream(1, "StreamRegSvc", "burst");
+    if (!sres) {
+        (void)co_await client.close();
+        co_return false;
+    }
+    RpcStream stream = std::move(*sres);
+    if (!(co_await stream.send_init()).has_value()) {
+        (void)co_await client.close();
+        co_return false;
+    }
+    StreamMessage ack;
+    if (!(co_await stream.read(ack)).has_value() ||
+        ack.message_type() != RpcMessageType::STREAM_INIT_ACK) {
+        (void)co_await client.close();
+        co_return false;
+    }
+    // Send a 4096-byte STREAM_DATA frame (> max_stream_frame_bytes = 1024) -> server must reject & close!
+    std::string too_big(4096, 'X');
+    (void)co_await stream.send_data(too_big);
+    StreamMessage reply;
+    auto r = co_await stream.read(reply);
+    (void)co_await client.close();
+    co_return !r.has_value();
+}
+
 bool test_p1_rpc_pool_channel_registry_stream_limits_and_metadata_regressions()
 {
     // 1. P1-57: RpcMetadata move resets source m_encoded_bytes to 0 so reused source serializes cleanly
@@ -682,35 +724,7 @@ bool test_p1_rpc_pool_channel_registry_stream_limits_and_metadata_regressions()
             return false;
         }
         Runtime cli_rt = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
-        auto enforced = cli_rt.block_on_io([port = server.bound_port()]() -> Task<bool> {
-            RpcClient client;
-            if (!(co_await client.connect("127.0.0.1", port)).has_value()) {
-                co_return false;
-            }
-            auto sres = client.create_stream(1, "StreamRegSvc", "burst");
-            if (!sres) {
-                (void)co_await client.close();
-                co_return false;
-            }
-            RpcStream stream = std::move(*sres);
-            if (!(co_await stream.send_init()).has_value()) {
-                (void)co_await client.close();
-                co_return false;
-            }
-            StreamMessage ack;
-            if (!(co_await stream.read(ack)).has_value() ||
-                ack.message_type() != RpcMessageType::STREAM_INIT_ACK) {
-                (void)co_await client.close();
-                co_return false;
-            }
-            // Send a 4096-byte STREAM_DATA frame (> max_stream_frame_bytes = 1024) -> server must reject & close!
-            std::string too_big(4096, 'X');
-            (void)co_await stream.send_data(too_big);
-            StreamMessage reply;
-            auto r = co_await stream.read(reply);
-            (void)co_await client.close();
-            co_return !r.has_value();
-        }());
+        auto enforced = cli_rt.block_on_io(run_stream_frame_limit_check(server.bound_port()));
         cli_rt.stop();
         server.stop();
         if (!require_cond(enforced.has_value() && *enforced,
@@ -878,6 +892,47 @@ public:
     }
 };
 
+Task<bool> run_perf_one_call(std::shared_ptr<RpcChannel> client,
+                             std::string_view method,
+                             std::string expected)
+{
+    auto response = co_await client->call_with_mode_view(
+        "PerfTier1RpcService", method, RpcCallMode::UNARY, true, expected.data(), expected.size());
+    co_return response && *response && **response && response_payload_str(***response) == expected;
+}
+
+Task<bool> run_perf_channel_calls(Runtime* cli_rt,
+                                  std::shared_ptr<RpcChannel> channel,
+                                  uint16_t port,
+                                  std::string_view sync_mth,
+                                  std::string_view async_mth)
+{
+    auto connected = co_await channel->connect("127.0.0.1", port);
+    if (!connected || !*connected) {
+        co_return false;
+    }
+    std::vector<JoinHandle<bool>> handles;
+    handles.reserve(12);
+    for (int index = 0; index < 12; ++index) {
+        const auto method = index % 3 == 0 ? async_mth : sync_mth;
+        std::string expected(index % 2 == 1 ? 4096 : 256, static_cast<char>('A' + index));
+        auto handle = cli_rt->spawn_io(run_perf_one_call(channel, method, std::move(expected)));
+        if (!handle) {
+            break;
+        }
+        handles.push_back(std::move(*handle));
+    }
+    bool all_pass = handles.size() == 12;
+    for (auto& handle : handles) {
+        auto joined = co_await std::move(handle);
+        if (!joined || !*joined) {
+            all_pass = false;
+        }
+    }
+    const auto closed = co_await channel->close();
+    co_return closed && *closed && all_pass;
+}
+
 bool test_server_payload_lifetime_transparent_lookup_and_channel_writev()
 {
     PerfTier1RpcService svc;
@@ -905,39 +960,8 @@ bool test_server_payload_lifetime_transparent_lookup_and_channel_writev()
 
     Runtime cli_rt = RuntimeBuilder().io_scheduler_count(2).parallel_scheduler_count(0).build();
     auto channel = std::make_shared<RpcChannel>();
-    const auto run_one_call = [](std::shared_ptr<RpcChannel> client,
-                                 std::string_view method, std::string expected) -> Task<bool> {
-        auto response = co_await client->call_with_mode_view(
-            "PerfTier1RpcService", method, RpcCallMode::UNARY, true, expected.data(), expected.size());
-        co_return response && *response && **response && response_payload_str(***response) == expected;
-    };
-    const auto run_calls = [&]() -> Task<bool> {
-        auto connected = co_await channel->connect("127.0.0.1", server.bound_port());
-        if (!connected || !*connected) {
-            co_return false;
-        }
-        std::vector<JoinHandle<bool>> handles;
-        handles.reserve(12);
-        for (int index = 0; index < 12; ++index) {
-            const auto method = index % 3 == 0 ? async_mth : sync_mth;
-            std::string expected(index % 2 == 1 ? 4096 : 256, static_cast<char>('A' + index));
-            auto handle = cli_rt.spawn_io(run_one_call(channel, method, std::move(expected)));
-            if (!handle) {
-                break;
-            }
-            handles.push_back(std::move(*handle));
-        }
-        bool all_pass = handles.size() == 12;
-        for (auto& handle : handles) {
-            auto joined = co_await std::move(handle);
-            if (!joined || !*joined) {
-                all_pass = false;
-            }
-        }
-        const auto closed = co_await channel->close();
-        co_return closed && *closed && all_pass;
-    };
-    const auto result = cli_rt.block_on_io(run_calls());
+    const auto result = cli_rt.block_on_io(
+        run_perf_channel_calls(&cli_rt, channel, server.bound_port(), sync_mth, async_mth));
 
     cli_rt.stop();
     server.stop();

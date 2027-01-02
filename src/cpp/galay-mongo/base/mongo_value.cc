@@ -1,7 +1,10 @@
 #include "mongo_value.h"
+#include "wire_codec.h"
 
 #include <cmath>
 #include <cstring>
+#include <limits>
+#include <new>
 #include <string_view>
 
 namespace galay::mongo
@@ -10,23 +13,14 @@ namespace galay::mongo
 namespace
 {
 
-int hex_nibble(char ch) noexcept
-{
-    const auto c = static_cast<unsigned char>(ch);
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
-    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
-    return -1;
-}
-
 bool parse_hex_object_id(std::string_view oid, MongoValue::ObjectIdBytes& out) noexcept
 {
     if (oid.size() != 24) {
         return false;
     }
     for (size_t i = 0; i < 12; ++i) {
-        const int hi = hex_nibble(oid[i * 2]);
-        const int lo = hex_nibble(oid[i * 2 + 1]);
+        const int hi = detail::decode_hex_nibble(oid[i * 2]);
+        const int lo = detail::decode_hex_nibble(oid[i * 2 + 1]);
         if (hi < 0 || lo < 0) {
             return false;
         }
@@ -197,11 +191,19 @@ MongoValue MongoValue::from_binary(Binary bytes, uint8_t subtype) noexcept
 
 std::expected<MongoValue, std::string> MongoValue::from_object_id(std::string_view oid)
 {
-    ObjectIdBytes bytes{};
-    if (!parse_hex_object_id(oid, bytes)) {
-        return std::unexpected("ObjectId must be a 24-character hex string");
+    try {
+        ObjectIdBytes bytes{};
+        if (!parse_hex_object_id(oid, bytes)) {
+            return std::unexpected("ObjectId must be a 24-character hex string");
+        }
+        return MongoValue(ObjectIdTag{}, bytes);
+    } catch (const std::bad_alloc&) {
+        return std::unexpected(detail::make_oom_error_string());
+    } catch (const std::exception& e) {
+        return std::unexpected(detail::make_exception_error_string(e));
+    } catch (...) {
+        return std::unexpected(detail::make_unknown_error_string());
     }
-    return MongoValue(ObjectIdTag{}, bytes);
 }
 
 MongoValue MongoValue::from_object_id_bytes(const ObjectIdBytes& bytes) noexcept
@@ -523,10 +525,18 @@ bool MongoArray::empty() const
 
 std::expected<std::reference_wrapper<const MongoValue>, std::string> MongoArray::at(size_t index) const
 {
-    if (index >= m_values.size()) {
-        return std::unexpected("MongoArray index out of range");
+    try {
+        if (index >= m_values.size()) {
+            return std::unexpected("MongoArray index out of range");
+        }
+        return std::cref(m_values[index]);
+    } catch (const std::bad_alloc&) {
+        return std::unexpected(detail::make_oom_error_string());
+    } catch (const std::exception& e) {
+        return std::unexpected(detail::make_exception_error_string(e));
+    } catch (...) {
+        return std::unexpected(detail::make_unknown_error_string());
     }
-    return std::cref(m_values[index]);
 }
 
 const MongoValue& MongoArray::operator[](size_t index) const
@@ -603,13 +613,21 @@ MongoValue* MongoDocument::find(std::string_view key) noexcept
 std::expected<std::reference_wrapper<const MongoValue>, std::string>
 MongoDocument::at(std::string_view key) const
 {
-    const auto* value = find(key);
-    if (!value) {
-        std::string message = "MongoDocument key not found: ";
-        message.append(key.data(), key.size());
-        return std::unexpected(std::move(message));
+    try {
+        const auto* value = find(key);
+        if (!value) {
+            std::string message = "MongoDocument key not found: ";
+            message.append(key.data(), key.size());
+            return std::unexpected(std::move(message));
+        }
+        return std::cref(*value);
+    } catch (const std::bad_alloc&) {
+        return std::unexpected(detail::make_oom_error_string());
+    } catch (const std::exception& e) {
+        return std::unexpected(detail::make_exception_error_string(e));
+    } catch (...) {
+        return std::unexpected(detail::make_unknown_error_string());
     }
-    return std::cref(*value);
 }
 
 std::string MongoDocument::get_string(std::string_view key, std::string_view default_value) const

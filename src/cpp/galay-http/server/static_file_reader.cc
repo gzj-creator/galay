@@ -383,7 +383,7 @@ public:
              std::time_t mtime_sec,
              int64_t mtime_nsec,
              std::time_t ctime_sec,
-             int64_t ctime_nsec)
+             int64_t ctime_nsec) noexcept
     {
         if (content.size() > kMaxFileSize) {
             return;
@@ -400,18 +400,26 @@ public:
             m_index.erase(back.key);
             m_lru.pop_back();
         }
-        m_lru.push_front(SmallFileCacheEntry{
-            .key = path,
-            .content = content,
-            .inode = inode,
-            .file_size = content.size(),
-            .mtime_sec = mtime_sec,
-            .mtime_nsec = mtime_nsec,
-            .ctime_sec = ctime_sec,
-            .ctime_nsec = ctime_nsec,
-        });
-        m_index.emplace(m_lru.front().key, m_lru.begin());
-        m_total_bytes += content.size();
+        bool pushed = false;
+        try {
+            m_lru.push_front(SmallFileCacheEntry{
+                .key = path,
+                .content = content,
+                .inode = inode,
+                .file_size = content.size(),
+                .mtime_sec = mtime_sec,
+                .mtime_nsec = mtime_nsec,
+                .ctime_sec = ctime_sec,
+                .ctime_nsec = ctime_nsec,
+            });
+            pushed = true;
+            m_index.emplace(m_lru.front().key, m_lru.begin());
+            m_total_bytes += content.size();
+        } catch (...) {
+            if (pushed) {
+                m_lru.pop_front();
+            }
+        }
     }
 
 private:

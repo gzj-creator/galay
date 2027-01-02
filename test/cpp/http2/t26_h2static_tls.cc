@@ -137,6 +137,27 @@ Task<void> run_client(uint16_t port)
     co_return;
 }
 
+Task<void> fallback_500_active_conn_handler(Http2ConnContext& ctx)
+{
+    while (true) {
+        auto streams = co_await ctx.get_active_streams(16);
+        if (!streams) {
+            break;
+        }
+        for (auto& stream : *streams) {
+            auto events = stream->take_events();
+            if (!has_http2_stream_event(events, Http2StreamEvent::RequestComplete)) {
+                continue;
+            }
+            stream->send_headers(
+                Http2Headers().status(500).content_type("text/plain").content_length(0),
+                true,
+                true);
+        }
+    }
+    co_return;
+}
+
 } // namespace
 
 int main()
@@ -166,25 +187,7 @@ int main()
         .io_scheduler_count(1)
         .parallel_scheduler_count(0)
         .static_files("/files", H2StaticFileConfig{.root = root})
-        .active_conn_handler([](Http2ConnContext& ctx) -> Task<void> {
-            while (true) {
-                auto streams = co_await ctx.get_active_streams(16);
-                if (!streams) {
-                    break;
-                }
-                for (auto& stream : *streams) {
-                    auto events = stream->take_events();
-                    if (!has_http2_stream_event(events, Http2StreamEvent::RequestComplete)) {
-                        continue;
-                    }
-                    stream->send_headers(
-                        Http2Headers().status(500).content_type("text/plain").content_length(0),
-                        true,
-                        true);
-                }
-            }
-            co_return;
-        })
+        .active_conn_handler(fallback_500_active_conn_handler)
         .build_config());
 
     if (const auto started = server.start(); !started) {

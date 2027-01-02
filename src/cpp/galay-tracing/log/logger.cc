@@ -129,7 +129,10 @@ std::atomic<const ErasedLogWriter*> g_defaultLogWriterPtr{nullptr};
 
 void ErasedLogWriter::write_structured_fallback(StructuredLogRecord record) const {
     if (write_fn != nullptr) {
-        write_fn(object, make_log_record(std::move(record)));
+        try {
+            write_fn(object, make_log_record(std::move(record)));
+        } catch (...) {
+        }
     }
 }
 
@@ -264,7 +267,10 @@ void Logger::write(LogRecord record) {
 }
 
 void Logger::write(StructuredLogRecord record) {
-    publish(make_log_record(std::move(record)));
+    try {
+        publish(make_log_record(std::move(record)));
+    } catch (...) {
+    }
 }
 
 void Logger::publish(LogRecord record) {
@@ -293,7 +299,10 @@ void Logger::publish(LogRecord record) {
     } guard{snapshot};
 
     for (const auto& sink : snapshot->sinks) {
-        sink->write(record);
+        try {
+            sink->write(record);
+        } catch (...) {
+        }
     }
 }
 

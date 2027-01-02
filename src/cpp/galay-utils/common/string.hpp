@@ -574,11 +574,19 @@ public:
             }
             char* parse_end = nullptr;
             errno = 0;
-            const long double value = std::strtold(cstr, &parse_end);
+            using FloatT = std::remove_cv_t<T>;
+            FloatT value{};
+            if constexpr (std::same_as<FloatT, float>) {
+                value = std::strtof(cstr, &parse_end);
+            } else if constexpr (std::same_as<FloatT, double>) {
+                value = std::strtod(cstr, &parse_end);
+            } else {
+                value = static_cast<FloatT>(std::strtold(cstr, &parse_end));
+            }
             if (parse_end == cstr || *parse_end != '\0' || errno == ERANGE) {
                 return defaultValue;
             }
-            return static_cast<T>(value);
+            return value;
         } else {
             const std::string text(trimmed);
             std::istringstream iss{text};

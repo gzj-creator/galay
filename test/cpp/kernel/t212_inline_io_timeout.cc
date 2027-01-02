@@ -102,15 +102,17 @@ Task<bool> test_inline_timeout_paths(Runtime* runtime)
     }
 
     // 2. Warmup suspended recv + delayed write completion
-    auto writer_coro = [](AsyncTcpSocket* w) -> Task<void> {
-        for (int i = 0; i < 64; ++i) {
-            co_await sleep(1ms);
-            const char msg[] = "ping";
-            (void)co_await w->send(msg, 4);
+    struct DelayedWriterHelper {
+        static Task<void> run(AsyncTcpSocket* w) {
+            for (int i = 0; i < 64; ++i) {
+                co_await sleep(1ms);
+                const char msg[] = "ping";
+                (void)co_await w->send(msg, 4);
+            }
         }
-    }(&writer);
+    };
 
-    auto writer_handle = runtime->spawn_io(std::move(writer_coro));
+    auto writer_handle = runtime->spawn_io(DelayedWriterHelper::run(&writer));
     if (!writer_handle) {
         std::cerr << "[T212] failed to spawn writer coroutine\n";
         co_return false;

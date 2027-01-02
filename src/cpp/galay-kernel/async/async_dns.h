@@ -23,6 +23,7 @@
 #include "../core/waker.h"
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <coroutine>
 #include <cstddef>
@@ -32,6 +33,7 @@
 #include <memory>
 #include <optional>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 
 namespace galay::kernel
@@ -521,9 +523,21 @@ Task<void> run_slow_dns_connect(
     }
 
     auto& temp_client = bridge->connecting_client;
-    temp_client = std::make_unique<ClientT>(
-        client_scheduler, std::move(client_async_config));
-    auto fast_connect = make_fast_connect(*temp_client, std::move(config), *resolved);
+    using FastConnectT = std::remove_cvref_t<decltype(
+        make_fast_connect(*temp_client, std::move(config), *resolved))>;
+    std::optional<FastConnectT> fast_connect;
+    try {
+        temp_client = std::make_unique<ClientT>(
+            client_scheduler, std::move(client_async_config));
+        fast_connect.emplace(make_fast_connect(*temp_client, std::move(config), *resolved));
+    } catch (...) {
+        temp_client.reset();
+        std::unique_ptr<ClientT> empty_client;
+        (void)bridge->try_publish(
+            empty_client, ResultT(std::unexpected(make_dns_err(IOError(kOutOfMemory, ENOMEM)))));
+        co_return;
+    }
+
     std::optional<ResultT> conn_res;
     if (timeout_ms >= std::chrono::milliseconds::zero()) {
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -531,9 +545,9 @@ Task<void> run_slow_dns_connect(
         const auto rem = elapsed < timeout_ms
             ? (timeout_ms - elapsed)
             : std::chrono::milliseconds::zero();
-        conn_res.emplace(co_await std::move(fast_connect).timeout(rem));
+        conn_res.emplace(co_await std::move(*fast_connect).timeout(rem));
     } else {
-        conn_res.emplace(co_await std::move(fast_connect));
+        conn_res.emplace(co_await std::move(*fast_connect));
     }
 
     if (*conn_res && (*conn_res)->has_value()) {

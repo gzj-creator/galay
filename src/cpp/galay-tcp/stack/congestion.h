@@ -279,8 +279,6 @@ private:
     bool m_recovering = false;
 };
 
-using NewReno = CongestionControl;
-
 } // namespace galay::tcp::detail
 
 #endif

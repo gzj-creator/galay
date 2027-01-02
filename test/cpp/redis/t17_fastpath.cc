@@ -109,6 +109,7 @@ int main()
 
     std::unique_lock<std::mutex> lock(state.mutex);
     const bool done = state.cv.wait_for(lock, 10s, [&state]() { return state.done; });
+    lock.unlock();
     runtime.stop();
 
     if (!done) {

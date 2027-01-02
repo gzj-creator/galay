@@ -8,6 +8,7 @@
 #include <limits>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -214,6 +215,19 @@ void resource_and_scope_metadata_are_encoded() {
     assert(captured);
 }
 
+void throwing_transport_returns_failure() {
+    auto transport = [](galay::tracing::OtlpHttpRequest) -> galay::tracing::OtlpHttpResponse {
+        throw std::runtime_error("transport boom");
+    };
+
+    galay::tracing::OtlpHttpExporter exporter({}, transport);
+    std::vector<galay::tracing::Span> spans;
+    spans.push_back(make_span("throwing-transport"));
+
+    assert(exporter.export_spans(std::span<const galay::tracing::Span>(spans)) ==
+           galay::tracing::ExportResult::kFailure);
+}
+
 void non_finite_double_attributes_emit_valid_json() {
     bool captured = false;
     auto transport = [&](galay::tracing::OtlpHttpRequest request) {
@@ -359,6 +373,118 @@ void builtin_transport_enforces_single_request_deadline() {
     }
 #endif
 }
+
+void builtin_transport_validates_and_normalizes_endpoint_url() {
+    auto transport = galay::tracing::make_galay_http_otlp_transport();
+
+    // 1. Reject CR/LF and ASCII control characters in URL.
+    {
+        const auto crlf_resp = transport(galay::tracing::OtlpHttpRequest{
+            .endpoint = "http://127.0.0.1:4318/v1/traces\r\nX-Injected: 1",
+            .timeout = std::chrono::milliseconds(100),
+            .body = "{}",
+        });
+        assert(crlf_resp.status_code == 0);
+        assert(!crlf_resp.error.empty());
+
+        const std::string ctrl_url = std::string("http://127.0.0.1:4318/v1/traces") + '\x01';
+        const auto ctrl_resp = transport(galay::tracing::OtlpHttpRequest{
+            .endpoint = ctrl_url,
+            .timeout = std::chrono::milliseconds(100),
+            .body = "{}",
+        });
+        assert(ctrl_resp.status_code == 0);
+        assert(!ctrl_resp.error.empty());
+
+        for (const char* space_url : {
+                 "http://127.0.0.1:4318/v1/traces bad",
+                 "http://127.0.0.1 :4318/v1/traces",
+                 "http://127.0.0.1:4318/v1/traces?k=v 1",
+             }) {
+            const auto space_resp = transport(galay::tracing::OtlpHttpRequest{
+                .endpoint = space_url,
+                .timeout = std::chrono::milliseconds(100),
+                .body = "{}",
+            });
+            assert(space_resp.status_code == 0);
+            assert(!space_resp.error.empty());
+        }
+    }
+
+    // 2. Reject unbracketed multi-colon authority.
+    {
+        const auto resp = transport(galay::tracing::OtlpHttpRequest{
+            .endpoint = "http://a:b:c/v1/traces",
+            .timeout = std::chrono::milliseconds(100),
+            .body = "{}",
+        });
+        assert(resp.status_code == 0);
+        assert(!resp.error.empty());
+    }
+
+    // 3. Slashless query + fragment normalizes to "/?k=v" and strips "#frag".
+    {
+        LoopbackListener listener;
+        std::string captured_request;
+        std::thread server([&]() {
+            const int conn = ::accept(listener.fd, nullptr, nullptr);
+            if (conn < 0) {
+                return;
+            }
+            char buf[2048];
+            const ssize_t n = ::recv(conn, buf, sizeof(buf), 0);
+            if (n > 0) {
+                captured_request.assign(buf, static_cast<std::size_t>(n));
+            }
+            constexpr char kHttpOk[] =
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+            (void)::send(conn, kHttpOk, sizeof(kHttpOk) - 1, 0);
+            ::close(conn);
+        });
+
+        const std::string url = "http://127.0.0.1:" + std::to_string(listener.port) + "?k=v#frag";
+        const auto resp = transport(galay::tracing::OtlpHttpRequest{
+            .endpoint = url,
+            .timeout = std::chrono::milliseconds(2000),
+            .body = "{}",
+        });
+        server.join();
+
+        assert(resp.status_code == 200);
+        assert(captured_request.find("POST /?k=v HTTP/1.1") != std::string::npos);
+        assert(captured_request.find("#frag") == std::string::npos);
+    }
+}
+
+void builtin_transport_direct_invocation_returns_error_without_throwing() {
+    auto transport = galay::tracing::make_galay_http_otlp_transport();
+    for (const galay::tracing::OtlpHttpRequest& req : {
+             galay::tracing::OtlpHttpRequest{
+                 .endpoint = "",
+                 .timeout = std::chrono::milliseconds(50),
+                 .body = "{}",
+             },
+             galay::tracing::OtlpHttpRequest{
+                 .endpoint = "ftp://127.0.0.1:4318/v1/traces",
+                 .timeout = std::chrono::milliseconds(50),
+                 .body = "{}",
+             },
+             galay::tracing::OtlpHttpRequest{
+                 .endpoint = "http://127.0.0.1:4318/v1/traces",
+                 .timeout = std::chrono::milliseconds(0),
+                 .body = "{}",
+             },
+             galay::tracing::OtlpHttpRequest{
+                 .endpoint = "http://127.0.0.1:4318/v1/traces",
+                 .timeout = std::chrono::milliseconds(-10),
+                 .body = "{}",
+             },
+         }) {
+        const auto resp = transport(req);
+        assert(resp.status_code == 0);
+        assert(!resp.error.empty());
+    }
+}
 #endif
 
 } // namespace
@@ -486,9 +612,12 @@ int main() {
     multiple_spans_are_encoded_into_one_request();
     semantic_span_fields_are_encoded();
     resource_and_scope_metadata_are_encoded();
+    throwing_transport_returns_failure();
     non_finite_double_attributes_emit_valid_json();
 #if defined(GALAY_TRACING_ENABLE_OTLP_HTTP) && (defined(__unix__) || defined(__APPLE__))
     builtin_transport_enforces_single_request_deadline();
+    builtin_transport_validates_and_normalizes_endpoint_url();
+    builtin_transport_direct_invocation_returns_error_without_throwing();
 #endif
     p1_logger_clear_sinks_and_concurrent_exporter_regressions();
 }

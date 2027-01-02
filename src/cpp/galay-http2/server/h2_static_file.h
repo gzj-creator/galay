@@ -208,7 +208,12 @@ public:
             }
             m_order.emplace_back(std::string(key), std::move(value));
             auto node_it = std::prev(m_order.end());
-            m_index.emplace(std::string_view(node_it->first), node_it);
+            try {
+                m_index.emplace(std::string_view(node_it->first), node_it);
+            } catch (...) {
+                m_order.pop_back();
+                throw;
+            }
         }
 
         void erase(std::string_view key) noexcept {

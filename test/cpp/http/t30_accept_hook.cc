@@ -303,8 +303,8 @@ void test_start_failure_stops_already_started_plugins()
         fail("start-failure plugins should register before start");
     }
 
-    server.start([&state](HttpConn conn) -> Task<void> {
-        co_await respond_ok(std::move(conn), &state);
+    server.start([&state](HttpConn conn) {
+        return respond_ok(std::move(conn), &state);
     });
 
     if (server.is_running()) {
@@ -337,6 +337,27 @@ private:
     std::atomic<int>* m_call_count;
 };
 
+Task<void> handle_affinity_probe_conn(
+    HttpConn conn,
+    std::atomic<Scheduler*>* last_handler_scheduler,
+    std::atomic<int>* handler_calls)
+{
+    last_handler_scheduler->store(
+        galay::kernel::detail::current_scheduler(), std::memory_order_release);
+    handler_calls->fetch_add(1, std::memory_order_acq_rel);
+    HttpRequest req;
+    auto reader = conn.get_reader();
+    if (co_await reader.get_request(req)) {
+        auto resp = Http1_1ResponseBuilder::ok()
+            .header("Connection", "close")
+            .text("affinity-ok")
+            .build_move();
+        auto writer = conn.get_writer();
+        (void)co_await writer.send_response(resp);
+    }
+    (void)co_await conn.close();
+}
+
 void test_multi_scheduler_accept_plugin_runs_on_target_scheduler()
 {
     // R1-21: When io_scheduler_count > 1 (including macOS single-listener round-robin migration),
@@ -359,21 +380,8 @@ void test_multi_scheduler_accept_plugin_runs_on_target_scheduler()
         fail("failed to register SchedulerAffinityPlugin");
     }
 
-    server.start([&](HttpConn conn) -> Task<void> {
-        last_handler_scheduler.store(
-            galay::kernel::detail::current_scheduler(), std::memory_order_release);
-        handler_calls.fetch_add(1, std::memory_order_acq_rel);
-        HttpRequest req;
-        auto reader = conn.get_reader();
-        if (co_await reader.get_request(req)) {
-            auto resp = Http1_1ResponseBuilder::ok()
-                .header("Connection", "close")
-                .text("affinity-ok")
-                .build_move();
-            auto writer = conn.get_writer();
-            (void)co_await writer.send_response(resp);
-        }
-        (void)co_await conn.close();
+    server.start([&last_handler_scheduler, &handler_calls](HttpConn conn) {
+        return handle_affinity_probe_conn(std::move(conn), &last_handler_scheduler, &handler_calls);
     });
 
     for (int i = 0; i < 3; ++i) {
@@ -438,8 +446,8 @@ int main()
         fail("accept handlers should register before start");
     }
 
-    server.start([&state](HttpConn conn) -> Task<void> {
-        co_await respond_ok(std::move(conn), &state);
+    server.start([&state](HttpConn conn) {
+        return respond_ok(std::move(conn), &state);
     });
 
     bool registered_after_start = server.add_accept_plugin(

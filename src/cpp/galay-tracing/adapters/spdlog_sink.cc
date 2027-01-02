@@ -48,7 +48,10 @@ void SpdlogSink::write(const LogRecord& record) {
         return;
     }
 
-    m_logger->log(to_spdlog_level(record.level), "{}", detail::format_log_record(record, false));
+    try {
+        m_logger->log(to_spdlog_level(record.level), "{}", detail::format_log_record(record, false));
+    } catch (...) {
+    }
 }
 
 } // namespace galay::tracing

@@ -2,8 +2,12 @@
 
 #include <galay/cpp/galay-dpdk/core/app.h>
 #include <galay/cpp/galay-dpdk/stack/udp_receiver.h>
+#include <galay/cpp/galay-utils/system/cpu.hpp>
 
+#include <new>
 #include <string_view>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <rte_ethdev.h>
 #include <sched.h>
 
@@ -193,6 +197,34 @@ private:
     dpdk::QueueContext* m_context = nullptr;
 };
 
+struct ThrowingAppState {
+    int cpu = -1;
+    bool constructed_on_cpu = false;
+    bool started = false;
+    bool destroyed_on_cpu = false;
+};
+
+class ThrowingApplication {
+public:
+    explicit ThrowingApplication(ThrowingAppState& state) noexcept : m_state(state) {
+        m_state.constructed_on_cpu = (sched_getcpu() == m_state.cpu);
+    }
+
+    ~ThrowingApplication() {
+        m_state.destroyed_on_cpu = (sched_getcpu() == m_state.cpu);
+    }
+
+    std::expected<void, dpdk::DpdkError> on_start(dpdk::Port&, dpdk::QueueContext&) {
+        m_state.started = true;
+        throw std::bad_alloc{};
+    }
+
+    void on_packets(dpdk::QueueContext&, std::span<dpdk::Mbuf>) {}
+
+private:
+    ThrowingAppState& m_state;
+};
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -221,6 +253,44 @@ int main(int argc, char** argv) {
             break;
         }
     }
+    // DPDK-R1-06: Before parent initializes EAL, verify in an isolated child process that std::bad_alloc thrown
+    // after full AppResources startup is converted to kResourceAllocFailed (ENOMEM) and cleanly rolls back
+    // Port, Mempool, PollThread CPU claim, EAL, and original thread CPU affinity mask.
+    if (scenario == Scenario::kReceive) {
+        const pid_t child = ::fork();
+        CHECK(child >= 0);
+        if (child == 0) {
+            ThrowingAppState throw_state{.cpu = cpu};
+            std::stop_source child_stop;
+            const dpdk::AppConfig child_cfg{
+                .eal = {{"--no-huge", "--no-pci", "--no-shconf", "--iova-mode=va", "--no-telemetry",
+                         "--log-level=warning", "--vdev=net_ring_oom0"}},
+                .port = {},
+                .pool = {.name = "galay_udp_app_oom", .capacity = 63, .cache_size = 0},
+                .cpu = cpu,
+            };
+            const auto oom_res = dpdk::run_app<ThrowingApplication>(child_cfg, child_stop.get_token(), throw_state);
+            rte_cpuset_t child_after{};
+            const bool affinity_ok =
+                (rte_thread_get_affinity_by_id(rte_thread_self(), &child_after) == 0) &&
+                CPU_EQUAL(&original_cpus, &child_after);
+            const bool ok =
+                !oom_res &&
+                oom_res.error().code() == dpdk::DpdkErrorCode::kResourceAllocFailed &&
+                oom_res.error().rte_errno_value() == ENOMEM &&
+                throw_state.constructed_on_cpu &&
+                throw_state.started &&
+                throw_state.destroyed_on_cpu &&
+                affinity_ok &&
+                !galay::utils::CPU::is_claimed(static_cast<unsigned>(cpu)) &&
+                rte_eth_dev_is_valid_port(0) == 0;
+            ::_exit(ok ? 0 : 1);
+        }
+        int wstatus = 0;
+        CHECK(::waitpid(child, &wstatus, 0) == child);
+        CHECK(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
+    }
+
     State state{.stop = {}, .scenario = scenario, .cpu = cpu, .retained = {}};
     std::stop_source pre_stopped;
     CHECK(pre_stopped.request_stop());

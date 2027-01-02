@@ -523,7 +523,7 @@ public:
             return {};
         }
         if (m_state->is_cancelled()) {
-            callback();
+            invoke_callback_nothrow(callback);
             return {};
         }
         auto* node = new (std::nothrow) detail::CancellationNode{};
@@ -537,9 +537,7 @@ public:
             auto cb = std::move(node->callback);
             detail::CancellationNode::release(node);
             detail::CancellationNode::release(node);
-            if (cb) {
-                cb();
-            }
+            invoke_callback_nothrow(cb);
             return {};
         }
         return CancellationRegistration(m_state, node);
@@ -552,7 +550,7 @@ public:
             return false;
         }
         if (m_state->is_cancelled()) {
-            callback();
+            invoke_callback_nothrow(callback);
             return true;
         }
         auto reg = register_callback(std::move(callback));
@@ -564,6 +562,17 @@ public:
     }
 
 private:
+    static void invoke_callback_nothrow(std::function<void()>& cb) noexcept
+    {
+        if (!cb) {
+            return;
+        }
+        try {
+            cb();
+        } catch (...) {
+        }
+    }
+
     friend class CancellationSource;
     std::shared_ptr<detail::CancellationState> m_state;
 };
@@ -572,8 +581,12 @@ class CancellationSource
 {
 public:
     CancellationSource()
-        : m_state(std::make_shared<detail::CancellationState>())
     {
+        try {
+            m_state = std::make_shared<detail::CancellationState>();
+        } catch (...) {
+            m_state.reset();
+        }
     }
 
     CancellationSource(const CancellationSource&) = delete;

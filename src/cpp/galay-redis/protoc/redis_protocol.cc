@@ -210,15 +210,17 @@ namespace galay::redis::protocol
 
     RedisReply::RedisReply(RedisReply&& other) noexcept
         : m_data(std::move(other.m_data))
-        , m_type(other.m_type)
+        , m_type(std::exchange(other.m_type, RespType::Null))
     {
+        other.m_data.emplace<std::monostate>();
     }
 
     RedisReply& RedisReply::operator=(RedisReply&& other) noexcept
     {
         if (this != &other) {
-            m_type = other.m_type;
+            m_type = std::exchange(other.m_type, RespType::Null);
             m_data = std::move(other.m_data);
+            other.m_data.emplace<std::monostate>();
         }
         return *this;
     }
@@ -393,6 +395,7 @@ namespace galay::redis::protocol
         , m_in_streamed_bulk(other.m_in_streamed_bulk)
         , m_bulk_remaining(other.m_bulk_remaining)
         , m_consecutive_attrs(other.m_consecutive_attrs)
+        , m_max_aggregate_elements(other.m_max_aggregate_elements)
         , m_line_buf(other.m_line_buf)
         , m_bulk_buf(other.m_bulk_buf)
     {
@@ -412,6 +415,7 @@ namespace galay::redis::protocol
             m_in_streamed_bulk = other.m_in_streamed_bulk;
             m_bulk_remaining = other.m_bulk_remaining;
             m_consecutive_attrs = other.m_consecutive_attrs;
+            m_max_aggregate_elements = other.m_max_aggregate_elements;
             m_line_buf = other.m_line_buf;
             m_bulk_buf = other.m_bulk_buf;
             m_frames.clear();
@@ -421,6 +425,37 @@ namespace galay::redis::protocol
                     m_frames.push_back(frame.clone());
                 }
             }
+        }
+        return *this;
+    }
+
+    RespParser::RespParser(RespParser&& other) noexcept
+        : m_stream_state(other.m_stream_state)
+        , m_pending_bulk_type(other.m_pending_bulk_type)
+        , m_in_streamed_bulk(other.m_in_streamed_bulk)
+        , m_bulk_remaining(other.m_bulk_remaining)
+        , m_consecutive_attrs(other.m_consecutive_attrs)
+        , m_max_aggregate_elements(other.m_max_aggregate_elements)
+        , m_line_buf(std::move(other.m_line_buf))
+        , m_bulk_buf(std::move(other.m_bulk_buf))
+        , m_frames(std::move(other.m_frames))
+    {
+        other.reset();
+    }
+
+    RespParser& RespParser::operator=(RespParser&& other) noexcept
+    {
+        if (this != &other) {
+            m_stream_state = other.m_stream_state;
+            m_pending_bulk_type = other.m_pending_bulk_type;
+            m_in_streamed_bulk = other.m_in_streamed_bulk;
+            m_bulk_remaining = other.m_bulk_remaining;
+            m_consecutive_attrs = other.m_consecutive_attrs;
+            m_max_aggregate_elements = other.m_max_aggregate_elements;
+            m_line_buf = std::move(other.m_line_buf);
+            m_bulk_buf = std::move(other.m_bulk_buf);
+            m_frames = std::move(other.m_frames);
+            other.reset();
         }
         return *this;
     }
@@ -897,6 +932,7 @@ namespace galay::redis::protocol
         size_t length,
         RedisReply* out)
     {
+        try {
         if (out == nullptr) {
             reset();
             return IncrementalParseResult{0, IncrementalParseState::kError, ParseError::kInvalidFormat};
@@ -1043,23 +1079,35 @@ namespace galay::redis::protocol
         }
 
         return IncrementalParseResult{pos, IncrementalParseState::kIncomplete, ParseError::kIncomplete};
+        } catch (...) {
+            reset();
+            return IncrementalParseResult{0, IncrementalParseState::kError, ParseError::kBufferOverflow};
+        }
     }
 
     std::expected<std::pair<size_t, RedisReply>, ParseError>
     RespParser::parse(const char* data, size_t length)
     {
-        RedisReply reply;
-        auto fast_result = parse_fast(data, length, &reply);
-        if (!fast_result) {
-            return std::unexpected(fast_result.error());
+        try {
+            RedisReply reply;
+            auto fast_result = parse_fast(data, length, &reply);
+            if (!fast_result) {
+                return std::unexpected(fast_result.error());
+            }
+            return std::make_pair(fast_result.value(), std::move(reply));
+        } catch (...) {
+            return std::unexpected(ParseError::kBufferOverflow);
         }
-        return std::make_pair(fast_result.value(), std::move(reply));
     }
 
     std::expected<size_t, ParseError>
     RespParser::parse_fast(const char* data, size_t length, RedisReply* out)
     {
-        return parse_fast_impl(data, length, out, 0);
+        try {
+            return parse_fast_impl(data, length, out, 0);
+        } catch (...) {
+            return std::unexpected(ParseError::kBufferOverflow);
+        }
     }
 
     std::expected<size_t, ParseError>
@@ -1070,6 +1118,9 @@ namespace galay::redis::protocol
         }
         if (length < 1) {
             return std::unexpected(ParseError::kIncomplete);
+        }
+        if (data == nullptr) {
+            return std::unexpected(ParseError::kInvalidFormat);
         }
 
         size_t offset = 0;
@@ -1100,7 +1151,7 @@ namespace galay::redis::protocol
                 value_consumed = parse_simple_string_fast(value_data, value_length, out, RespType::SimpleString);
                 break;
             case '-':
-                value_consumed = parse_error_fast(value_data, value_length, out);
+                value_consumed = parse_simple_string_fast(value_data, value_length, out, RespType::Error);
                 break;
             case ':':
                 value_consumed = parse_integer_fast(value_data, value_length, out);
@@ -1124,7 +1175,7 @@ namespace galay::redis::protocol
                 value_consumed = parse_map_fast(value_data, value_length, out, RespType::Map, depth);
                 break;
             case '~':
-                value_consumed = parse_set_fast(value_data, value_length, out, depth);
+                value_consumed = parse_array_fast(value_data, value_length, out, RespType::Set, depth);
                 break;
             case '>':
                 value_consumed = parse_array_fast(value_data, value_length, out, RespType::Push, depth);
@@ -1175,24 +1226,6 @@ namespace galay::redis::protocol
         }
 
         out->assign_string(type, data + 1, payload_len);
-        return *crlf_pos + 2;
-    }
-
-    std::expected<size_t, ParseError>
-    RespParser::parse_error_fast(const char* data, size_t length, RedisReply* out)
-    {
-        auto crlf_pos = find_crlf(data, length, 1);
-        if (!crlf_pos) {
-            return std::unexpected(ParseError::kIncomplete);
-        }
-
-        const size_t payload_len = *crlf_pos - 1;
-        if (std::memchr(data + 1, '\r', payload_len) != nullptr ||
-            std::memchr(data + 1, '\n', payload_len) != nullptr) {
-            return std::unexpected(ParseError::kInvalidFormat);
-        }
-
-        out->assign_string(RespType::Error, data + 1, payload_len);
         return *crlf_pos + 2;
     }
 
@@ -1323,7 +1356,7 @@ namespace galay::redis::protocol
             return std::unexpected(ParseError::kIncomplete);
         }
 
-        if (type == RespType::Array && *crlf_pos == 2 && data[1] == '?') {
+        if ((type == RespType::Array || type == RespType::Set) && *crlf_pos == 2 && data[1] == '?') {
             size_t offset = *crlf_pos + 2;
             std::vector<RedisReply> elements;
             while (true) {
@@ -1541,80 +1574,20 @@ namespace galay::redis::protocol
         return offset;
     }
 
-    std::expected<size_t, ParseError>
-    RespParser::parse_set_fast(const char* data, size_t length, RedisReply* out, size_t depth)
-    {
-        if (depth >= kMaxRespDepth) {
-            return std::unexpected(ParseError::kInvalidFormat);
-        }
-        auto crlf_pos = find_crlf(data, length, 1);
-        if (!crlf_pos) {
-            return std::unexpected(ParseError::kIncomplete);
-        }
-
-        if (*crlf_pos == 2 && data[1] == '?') {
-            size_t offset = *crlf_pos + 2;
-            std::vector<RedisReply> set_data;
-            while (true) {
-                if (offset >= length) {
-                    return std::unexpected(ParseError::kIncomplete);
-                }
-                if (data[offset] == '.') {
-                    if (offset + 3 > length) {
-                        return std::unexpected(ParseError::kIncomplete);
-                    }
-                    if (data[offset + 1] != '\r' || data[offset + 2] != '\n') {
-                        return std::unexpected(ParseError::kInvalidFormat);
-                    }
-                    *out = RedisReply(RespType::Set, std::move(set_data));
-                    return offset + 3;
-                }
-                if (set_data.size() >= m_max_aggregate_elements) {
-                    return std::unexpected(ParseError::kInvalidLength);
-                }
-                RedisReply element;
-                auto elem_consumed = parse_fast_impl(data + offset, length - offset, &element, depth + 1);
-                if (!elem_consumed) {
-                    return std::unexpected(elem_consumed.error());
-                }
-                offset += elem_consumed.value();
-                set_data.push_back(std::move(element));
-            }
-        }
-
-        auto len_result = parse_integer_value(data + 1, *crlf_pos - 1);
-        if (!len_result) {
-            return std::unexpected(len_result.error());
-        }
-
-        const int64_t set_size = *len_result;
-        if (set_size < 0 || static_cast<uint64_t>(set_size) > m_max_aggregate_elements) {
-            return std::unexpected(ParseError::kInvalidLength);
-        }
-
-        size_t offset = *crlf_pos + 2;
-        const size_t remaining = length > offset ? length - offset : 0;
-        std::vector<RedisReply> set_data;
-        set_data.reserve(std::min<size_t>(static_cast<size_t>(set_size), remaining / 3));
-
-        for (int64_t i = 0; i < set_size; ++i) {
-            if (offset >= length) {
-                return std::unexpected(ParseError::kIncomplete);
-            }
-            RedisReply element;
-            auto elem_consumed = parse_fast_impl(data + offset, length - offset, &element, depth + 1);
-            if (!elem_consumed) {
-                return std::unexpected(elem_consumed.error());
-            }
-            offset += elem_consumed.value();
-            set_data.push_back(std::move(element));
-        }
-
-        *out = RedisReply(RespType::Set, std::move(set_data));
-        return offset;
-    }
-
     // ======================== RespEncoder ========================
+
+    namespace
+    {
+        template <typename Range>
+        size_t estimate_bulk_array_bytes(const Range& elements) noexcept
+        {
+            size_t estimated = 1 + RespEncoder::decimal_digits(elements.size()) + 2;
+            for (const auto& elem : elements) {
+                estimated += RespEncoder::estimate_bulk_string_bytes(elem.size());
+            }
+            return estimated;
+        }
+    } // namespace
 
     RespEncoder::RespEncoder() = default;
     RespEncoder::~RespEncoder() = default;
@@ -1664,19 +1637,9 @@ namespace galay::redis::protocol
 
     std::string RespEncoder::encode_array(const std::vector<std::string>& elements)
     {
-        size_t estimated = 1 + decimal_digits(elements.size()) + 2;
-        for (const auto& elem : elements) {
-            estimated += estimate_bulk_string_bytes(elem.size());
-        }
-
         std::string result;
-        result.reserve(estimated);
-        result.push_back('*');
-        append_unsigned_decimal(result, elements.size());
-        result.append("\r\n", 2);
-        for (const auto& elem : elements) {
-            append_bulk_string(result, elem);
-        }
+        result.reserve(estimate_bulk_array_bytes(elements));
+        append_command_fast(result, elements);
         return result;
     }
 
@@ -1686,13 +1649,8 @@ namespace galay::redis::protocol
             return "*0\r\n";
         }
 
-        size_t estimated = 1 + decimal_digits(cmd_parts.size()) + 2;
-        for (const auto& part : cmd_parts) {
-            estimated += estimate_bulk_string_bytes(part.size());
-        }
-
         std::string result;
-        result.reserve(estimated);
+        result.reserve(estimate_bulk_array_bytes(cmd_parts));
         result.push_back('*');
         append_unsigned_decimal(result, cmd_parts.size());
         result.append("\r\n", 2);
@@ -1708,59 +1666,24 @@ namespace galay::redis::protocol
             out += "*0\r\n";
             return;
         }
-
-        size_t estimated = out.size() + 1 + decimal_digits(cmd_parts.size()) + 2;
-        for (const auto& part : cmd_parts) {
-            estimated += estimate_bulk_string_bytes(part.size());
-        }
-        out.reserve(estimated);
-
-        out.push_back('*');
-        append_unsigned_decimal(out, cmd_parts.size());
-        out.append("\r\n", 2);
-        for (const auto& part : cmd_parts) {
-            append_bulk_string(out, part);
-        }
+        out.reserve(out.size() + estimate_bulk_array_bytes(cmd_parts));
+        append_command_fast(out, cmd_parts);
     }
 
     void RespEncoder::append(std::string& out,
                              std::string_view cmd,
                              const std::vector<std::string>& args) const
     {
-        const size_t arg_count = 1 + args.size();
-        size_t estimated = out.size() + 1 + decimal_digits(arg_count) + 2 + estimate_bulk_string_bytes(cmd.size());
-        for (const auto& arg : args) {
-            estimated += estimate_bulk_string_bytes(arg.size());
-        }
-        out.reserve(estimated);
-
-        out.push_back('*');
-        append_unsigned_decimal(out, arg_count);
-        out.append("\r\n", 2);
-        append_bulk_string(out, cmd);
-        for (const auto& arg : args) {
-            append_bulk_string(out, arg);
-        }
+        out.reserve(out.size() + estimate_command_bytes(cmd, args));
+        append_command_fast(out, cmd, args);
     }
 
     void RespEncoder::append(std::string& out,
                              std::string_view cmd,
                              std::span<const std::string_view> args) const
     {
-        const size_t arg_count = 1 + args.size();
-        size_t estimated = out.size() + 1 + decimal_digits(arg_count) + 2 + estimate_bulk_string_bytes(cmd.size());
-        for (const auto& arg : args) {
-            estimated += estimate_bulk_string_bytes(arg.size());
-        }
-        out.reserve(estimated);
-
-        out.push_back('*');
-        append_unsigned_decimal(out, arg_count);
-        out.append("\r\n", 2);
-        append_bulk_string(out, cmd);
-        for (const auto& arg : args) {
-            append_bulk_string(out, arg);
-        }
+        out.reserve(out.size() + estimate_command_bytes(cmd, args));
+        append_command_fast(out, cmd, args);
     }
 
     void RespEncoder::append(std::string& out,

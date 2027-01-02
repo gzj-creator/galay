@@ -99,10 +99,32 @@ void test_byte_queue_view_clone_and_move() {
 
     assert(moved.view(0, moved.size()) == "payload");
     assert(copy.view(0, copy.size()) == "payload");
+    assert(queue.empty());
+    assert(queue.size() == 0);
+    assert(queue.data() == nullptr);
+
+    queue.append("reused", 6);
+    assert(queue.size() == 6);
+    assert(queue.view(0, queue.size()) == "reused");
 
     moved.append("!", 1);
     assert(moved.view(0, moved.size()) == "payload!");
     assert(copy.view(0, copy.size()) == "payload");
+
+    ByteQueueView assigned;
+    assigned.append("prefix:old", 10);
+    assigned.consume(7);
+    assigned = std::move(moved);
+    assert(assigned.view(0, assigned.size()) == "payload!");
+    assert(moved.empty());
+    assert(moved.size() == 0);
+    moved.append("ok", 2);
+    assert(moved.size() == 2);
+    assert(moved.view(0, moved.size()) == "ok");
+
+    ByteQueueView& self = assigned;
+    assigned = std::move(self);
+    assert(assigned.view(0, assigned.size()) == "payload!");
 }
 
 void test_bloom_filter_clone_is_independent() {
@@ -119,6 +141,37 @@ void test_bloom_filter_clone_is_independent() {
     assert(copy.possibly_contains("alpha"));
     assert(copy.possibly_contains("beta"));
     assert(!filter.possibly_contains("alpha"));
+
+    auto moved = std::move(copy);
+    assert(moved.insertion_count() == 2);
+    assert(moved.possibly_contains("alpha"));
+    assert(moved.possibly_contains("beta"));
+    assert(copy.empty());
+    assert(copy.insertion_count() == 0);
+    assert(copy.block_count() == 0);
+    assert(copy.bit_count() == 0);
+    assert(!copy.possibly_contains("alpha"));
+    assert(!copy.possibly_contains_hash(0x123456789ABCDEF0ULL));
+    copy.add("gamma");
+    copy.add_hash(0x123456789ABCDEF0ULL);
+    assert(copy.empty());
+    assert(copy.insertion_count() == 0);
+    assert(!copy.possibly_contains("gamma"));
+
+    auto dest_res = BloomFilter<std::string>::from_expected_items(32, 0.01);
+    assert(dest_res.has_value());
+    auto dest = std::move(*dest_res);
+    dest = std::move(moved);
+    assert(dest.insertion_count() == 2);
+    assert(dest.possibly_contains("alpha"));
+    assert(moved.empty());
+    assert(moved.insertion_count() == 0);
+    assert(!moved.possibly_contains("alpha"));
+
+    auto& self = dest;
+    dest = std::move(self);
+    assert(dest.insertion_count() == 2);
+    assert(dest.possibly_contains("alpha"));
 }
 
 void test_huffman_table_clone_is_independent() {
@@ -133,6 +186,35 @@ void test_huffman_table_clone_is_independent() {
     assert(copy.has_symbol('a'));
     auto sym = copy.get_symbol(0b10, 2);
     assert(sym.has_value() && *sym == 'b');
+
+    HuffmanTable<char> moved(std::move(copy));
+    assert(moved.size() == 2);
+    assert(moved.min_code_length() == 1);
+    assert(moved.max_code_length() == 2);
+    assert(copy.size() == 0);
+    assert(copy.min_code_length() == 1);
+    assert(copy.max_code_length() == 0);
+    assert(copy.add_code('z', 0b101, 3).has_value());
+    assert(copy.size() == 1);
+    assert(copy.min_code_length() == 3);
+    assert(copy.max_code_length() == 3);
+
+    HuffmanTable<char> assigned;
+    assert(assigned.add_code('x', 0b1111, 4).has_value());
+    assigned = std::move(moved);
+    assert(assigned.size() == 2);
+    assert(assigned.min_code_length() == 1);
+    assert(assigned.max_code_length() == 2);
+    assert(moved.size() == 0);
+    assert(moved.add_code('y', 0b10101, 5).has_value());
+    assert(moved.min_code_length() == 5);
+    assert(moved.max_code_length() == 5);
+
+    HuffmanTable<char>& self = assigned;
+    assigned = std::move(self);
+    assert(assigned.size() == 2);
+    assert(assigned.min_code_length() == 1);
+    assert(assigned.max_code_length() == 2);
 }
 
 void test_config_parser_clone_is_independent() {
@@ -167,6 +249,50 @@ void test_load_balancer_clone_is_independent() {
     assert(weighted.size() == 3);
     assert(weightedCopy.size() == 2);
 
+    auto weightedMoved = std::move(weightedCopy);
+    assert(weightedMoved.size() == 2);
+    assert(weightedCopy.size() == 0);
+    assert(!weightedCopy.select().has_value());
+    weightedCopy.append("x", 1);
+    weightedCopy.append("y", 2);
+    int xCount = 0;
+    int yCount = 0;
+    for (int i = 0; i < 6; ++i) {
+        auto picked = weightedCopy.select();
+        assert(picked.has_value());
+        if (*picked == "x") {
+            ++xCount;
+        } else if (*picked == "y") {
+            ++yCount;
+        }
+    }
+    assert(xCount == 2 && yCount == 4);
+
+    WeightRoundRobinLoadBalancer<std::string> weightedAssigned;
+    weightedAssigned = std::move(weightedMoved);
+    assert(weightedAssigned.size() == 2);
+    assert(weightedMoved.size() == 0);
+    assert(!weightedMoved.select().has_value());
+    weightedMoved.append("x", 1);
+    weightedMoved.append("y", 2);
+    xCount = 0;
+    yCount = 0;
+    for (int i = 0; i < 6; ++i) {
+        auto picked = weightedMoved.select();
+        assert(picked.has_value());
+        if (*picked == "x") {
+            ++xCount;
+        } else if (*picked == "y") {
+            ++yCount;
+        }
+    }
+    assert(xCount == 2 && yCount == 4);
+
+    auto& weightedSelf = weightedAssigned;
+    weightedAssigned = std::move(weightedSelf);
+    assert(weightedAssigned.size() == 2);
+    assert(weightedAssigned.select().has_value());
+
     RandomLoadBalancer<std::string> random({"a", "b"});
     auto randomCopy = random.clone();
     random.append("c");
@@ -180,6 +306,32 @@ void test_load_balancer_clone_is_independent() {
     weightedRandom.append("c", 5);
     assert(weightedRandom.size() == 3);
     assert(weightedRandomCopy.size() == 2);
+
+    auto wrMoved = std::move(weightedRandomCopy);
+    assert(wrMoved.size() == 2);
+    assert(weightedRandomCopy.size() == 0);
+    assert(!weightedRandomCopy.select().has_value());
+    weightedRandomCopy.append("only", 1);
+    for (int i = 0; i < 32; ++i) {
+        auto picked = weightedRandomCopy.select();
+        assert(picked.has_value() && *picked == "only");
+    }
+
+    WeightedRandomLoadBalancer<std::string> wrAssigned;
+    wrAssigned = std::move(wrMoved);
+    assert(wrAssigned.size() == 2);
+    assert(wrMoved.size() == 0);
+    assert(!wrMoved.select().has_value());
+    wrMoved.append("only", 1);
+    for (int i = 0; i < 32; ++i) {
+        auto picked = wrMoved.select();
+        assert(picked.has_value() && *picked == "only");
+    }
+
+    auto& wrSelf = wrAssigned;
+    wrAssigned = std::move(wrSelf);
+    assert(wrAssigned.size() == 2);
+    assert(wrAssigned.select().has_value());
 }
 
 void test_moved_from_trie_is_empty_and_reusable() {

@@ -21,12 +21,70 @@ ApiResult<void> text_metadata(std::string_view value, ApiErrorCode code = ApiErr
     return schema_detail::validate_text(value, code);
 }
 
-bool numeric_less(const SchemaNumber& left, const SchemaNumber& right) {
-    return std::visit([](auto a, auto b) {
-        if constexpr (std::is_integral_v<decltype(a)> && std::is_integral_v<decltype(b)>) {
-            return std::cmp_less(a, b);
+int compare_int_double(std::int64_t a, double b) noexcept {
+    constexpr double kMinI64 = -9223372036854775808.0;     // -2^63 (exact INT64_MIN)
+    constexpr double kMaxI64Plus1 = 9223372036854775808.0; // +2^63 (exact INT64_MAX + 1)
+    if (b < kMinI64) return 1;
+    if (b >= kMaxI64Plus1) return -1;
+    const double floored = std::floor(b);
+    const auto bi = static_cast<std::int64_t>(floored);
+    if (a < bi) return -1;
+    if (a > bi) return 1;
+    return b > floored ? -1 : 0;
+}
+
+int compare_uint_double(std::uint64_t a, double b) noexcept {
+    constexpr double kMaxU64Plus1 = 18446744073709551616.0; // +2^64 (exact UINT64_MAX + 1)
+    if (b < 0.0) return 1;
+    if (b >= kMaxU64Plus1) return -1;
+    const double floored = std::floor(b);
+    const auto bu = static_cast<std::uint64_t>(floored);
+    if (a < bu) return -1;
+    if (a > bu) return 1;
+    return b > floored ? -1 : 0;
+}
+
+int numeric_compare(const SchemaNumber& left, const SchemaNumber& right) noexcept {
+    return std::visit([](auto a, auto b) noexcept -> int {
+        using A = std::remove_cvref_t<decltype(a)>;
+        using B = std::remove_cvref_t<decltype(b)>;
+        if constexpr (std::is_integral_v<A> && std::is_integral_v<B>) {
+            if (std::cmp_less(a, b)) return -1;
+            if (std::cmp_greater(a, b)) return 1;
+            return 0;
+        } else if constexpr (std::same_as<A, double> && std::same_as<B, double>) {
+            if (a < b) return -1;
+            if (a > b) return 1;
+            return 0;
+        } else if constexpr (std::same_as<A, std::int64_t> && std::same_as<B, double>) {
+            return compare_int_double(a, b);
+        } else if constexpr (std::same_as<A, double> && std::same_as<B, std::int64_t>) {
+            return -compare_int_double(b, a);
+        } else if constexpr (std::same_as<A, std::uint64_t> && std::same_as<B, double>) {
+            return compare_uint_double(a, b);
         } else {
-            return static_cast<long double>(a) < static_cast<long double>(b);
+            return -compare_uint_double(b, a);
+        }
+    }, left, right);
+}
+
+bool numeric_less(const SchemaNumber& left, const SchemaNumber& right) noexcept {
+    return numeric_compare(left, right) < 0;
+}
+
+bool enum_values_equal(const SchemaValue& left, const SchemaValue& right) noexcept {
+    return std::visit([](const auto& a, const auto& b) noexcept -> bool {
+        using A = std::remove_cvref_t<decltype(a)>;
+        using B = std::remove_cvref_t<decltype(b)>;
+        if constexpr (std::same_as<A, std::string> && std::same_as<B, std::string>) {
+            return a == b;
+        } else if constexpr (std::same_as<A, bool> && std::same_as<B, bool>) {
+            return a == b;
+        } else if constexpr (!std::same_as<A, std::string> && !std::same_as<A, bool> &&
+                             !std::same_as<B, std::string> && !std::same_as<B, bool>) {
+            return numeric_compare(SchemaNumber{a}, SchemaNumber{b}) == 0;
+        } else {
+            return false;
         }
     }, left, right);
 }
@@ -113,7 +171,7 @@ ApiResult<void> check_schema(const Schema& schema, std::vector<const Schema*>& p
         }, value);
         if (!checked) return checked;
         for (std::size_t j = 0; j < i; ++j) {
-            if (value == schema.enum_values[j]) return invalid("duplicate schema enum value");
+            if (enum_values_equal(value, schema.enum_values[j])) return invalid("duplicate schema enum value");
         }
     }
     parents.push_back(&schema);

@@ -9,6 +9,40 @@
 
     namespace detail
     {
+        template <typename WaiterT>
+        class PoolWaitTimeoutTimer final : public galay::kernel::Timer
+        {
+        public:
+            PoolWaitTimeoutTimer(std::chrono::milliseconds duration,
+                                 std::weak_ptr<WaiterT> waiter)
+                : galay::kernel::Timer(duration)
+                , m_waiter(std::move(waiter))
+            {
+            }
+
+            void handle_timeout() override
+            {
+                if (cancelled()) {
+                    return;
+                }
+                galay::kernel::Timer::handle_timeout();
+                if (auto waiter = m_waiter.lock()) {
+                    if (detail::try_complete_waiter(waiter->state,
+                                                    detail::PoolWaiterState::TimedOut)) {
+                        wake_pool_waiter(*waiter);
+                    }
+                }
+            }
+
+            void on_wheel_clear() noexcept override
+            {
+                m_waiter.reset();
+            }
+
+        private:
+            std::weak_ptr<WaiterT> m_waiter;
+        };
+
         template <typename PoolT, typename DerivedT>
         BasicPoolAcquireAwaitable<PoolT, DerivedT>::BasicPoolAcquireAwaitable(PoolT& pool) noexcept
             : m_pool(pool.m_state)
@@ -31,6 +65,7 @@
             , m_connection(std::move(other.m_connection))
             , m_waiter(std::move(other.m_waiter))
             , m_config_fallback_timer(std::move(other.m_config_fallback_timer))
+            , m_wait_fallback_timer(std::move(other.m_wait_fallback_timer))
             , m_config_scheduler(std::exchange(other.m_config_scheduler, nullptr))
             , m_pool(std::exchange(other.m_pool, nullptr))
             , m_start_time(other.m_start_time)
@@ -63,6 +98,7 @@
                 m_connection = std::move(other.m_connection);
                 m_waiter = std::move(other.m_waiter);
                 m_config_fallback_timer = std::move(other.m_config_fallback_timer);
+                m_wait_fallback_timer = std::move(other.m_wait_fallback_timer);
                 m_config_scheduler = std::exchange(other.m_config_scheduler, nullptr);
                 m_pool = std::exchange(other.m_pool, nullptr);
                 m_start_time = other.m_start_time;
@@ -94,6 +130,9 @@
             if (auto timer = std::move(m_config_fallback_timer)) {
                 timer->clear_waker();
                 timer->cancel();
+            }
+            if (auto wait_timer = std::move(m_wait_fallback_timer)) {
+                wait_timer->cancel();
             }
             cancel_bound_timeout_timer();
         }
@@ -211,7 +250,12 @@
             } else if ((m_connection = m_pool->create_connection_slot())) {
                 m_state = State::Creating;
             } else {
-                m_waiter = std::make_shared<WaiterType>(std::move(waiter_waker));
+                try {
+                    m_waiter = std::make_shared<WaiterType>(std::move(waiter_waker));
+                } catch (...) {
+                    m_state = State::EnqueueFailed;
+                    return SuspendAction::Error;
+                }
                 if (m_waiter == nullptr) {
                     m_state = State::EnqueueFailed;
                     return SuspendAction::Error;
@@ -246,25 +290,31 @@
                 return SuspendAction::Ready;
             }
             if (m_state != State::Creating || !m_connection) {
+                if (m_connection) {
+                    m_pool->destroy_connection_slot(m_connection);
+                    m_connection.reset();
+                }
                 m_state = State::Error;
                 set_acquire_error(m_error, RedisErrorType::kInternal, "Invalid connection acquire state");
                 return SuspendAction::Error;
             }
 
-            RedisConnectOptions options;
-            options.username = m_pool->m_config.username;
-            options.password = m_pool->m_config.password;
-            options.db_index = m_pool->m_config.db_index;
-            options.version = m_pool->m_config.version;
-            const bool connect_stored = emplace_optional(
-                m_connect_awaitable,
-                m_connection->get()->connect(
-                    m_pool->m_config.host, m_pool->m_config.port, std::move(options)));
-            if (!connect_stored) {
+            try {
+                RedisConnectOptions options;
+                options.username = m_pool->m_config.username;
+                options.password = m_pool->m_config.password;
+                options.db_index = m_pool->m_config.db_index;
+                options.version = m_pool->m_config.version;
+                m_connect_awaitable.emplace(
+                    m_connection->get()->connect(
+                        m_pool->m_config.host, m_pool->m_config.port, std::move(options)));
+            } catch (...) {
+                m_pool->destroy_connection_slot(m_connection);
+                m_connection.reset();
                 m_state = State::Error;
                 set_acquire_error(m_error,
                                   RedisErrorType::kInternal,
-                                  "Failed to store Redis connect awaitable");
+                                  "Failed to initialize Redis connect awaitable");
                 return SuspendAction::Error;
             }
             return SuspendAction::Connect;
@@ -275,7 +325,13 @@
             galay::kernel::Scheduler* scheduler) noexcept
         {
             if (m_state == State::Waiting) {
-                static_cast<DerivedT*>(this)->mark_timeout();
+                try {
+                    static_cast<DerivedT*>(this)->mark_timeout();
+                } catch (...) {
+                    m_state = State::Error;
+                    m_error.emplace(RedisErrorType::kInternal);
+                    return false;
+                }
                 return m_state == State::Waiting;
             }
             if (!owns_io_registration()) {
@@ -290,7 +346,19 @@
                     }
                 }
             }
-            static_cast<DerivedT*>(this)->mark_timeout();
+            try {
+                static_cast<DerivedT*>(this)->mark_timeout();
+            } catch (...) {
+                if (m_state == State::Creating) {
+                    m_connect_awaitable.reset();
+                    if (m_connection != nullptr && m_pool != nullptr) {
+                        m_pool->destroy_connection_slot(m_connection);
+                        m_connection.reset();
+                    }
+                }
+                m_state = State::Error;
+                m_error.emplace(RedisErrorType::kInternal);
+            }
             return false;
         }
 
@@ -333,6 +401,25 @@
             }
 
             m_config_scheduler = scheduler;
+            if (m_state == State::Waiting) {
+                galay::kernel::Timer::ptr wait_timer;
+                try {
+                    wait_timer = std::make_shared<PoolWaitTimeoutTimer<WaiterType>>(duration, m_waiter);
+                } catch (...) {
+                    return abort_for_immediate_timeout(scheduler);
+                }
+                if (wait_timer == nullptr) {
+                    return abort_for_immediate_timeout(scheduler);
+                }
+                m_wait_fallback_timer = wait_timer;
+                if (!scheduler->add_timer(wait_timer)) {
+                    wait_timer->cancel();
+                    m_wait_fallback_timer.reset();
+                    return abort_for_immediate_timeout(scheduler);
+                }
+                return true;
+            }
+
             if (scheduler->type() == galay::kernel::kIOScheduler &&
                 galay::kernel::detail::current_scheduler() == scheduler) {
                 m_config_inline_timer.arm_on_owner(duration, waiter_state);
@@ -348,20 +435,29 @@
                 return true;
             }
 
-            m_config_fallback_timer = galay::kernel::TimeoutTimer::create(duration);
-            m_config_fallback_timer->set_waker(std::move(fallback_waker));
-            bind_timeout_timer(m_config_fallback_timer.get());
-            if (!scheduler->add_timer(m_config_fallback_timer)) {
-                m_config_fallback_timer->timeout_now();
-            }
-            if (!m_config_fallback_timer->arm_waker()) {
-                cancel_bound_timeout_timer();
-                m_config_fallback_timer->cancel();
-                m_config_fallback_timer->clear_waker();
-                m_config_fallback_timer.reset();
+            galay::kernel::TimeoutTimer::ptr timer;
+            try {
+                timer = galay::kernel::TimeoutTimer::create(duration);
+            } catch (...) {
                 return abort_for_immediate_timeout(scheduler);
             }
-            return true;
+            if (timer == nullptr) {
+                return abort_for_immediate_timeout(scheduler);
+            }
+            m_config_fallback_timer = timer;
+            timer->set_waker(std::move(fallback_waker));
+            bind_timeout_timer(timer.get());
+            if (!scheduler->add_timer(timer)) {
+                timer->timeout_now();
+            }
+            if (timer->arm_io_waker()) {
+                return true;
+            }
+            cancel_bound_timeout_timer();
+            timer->clear_waker();
+            timer->cancel();
+            m_config_fallback_timer.reset();
+            return abort_for_immediate_timeout(scheduler);
         }
 
         template <typename PoolT, typename DerivedT>
@@ -379,9 +475,25 @@
                                 m_config_scheduler, ctrl, mask);
                         }
                     }
-                    static_cast<DerivedT*>(this)->mark_timeout();
+                    try {
+                        static_cast<DerivedT*>(this)->mark_timeout();
+                    } catch (...) {
+                        if (m_state == State::Creating) {
+                            m_connect_awaitable.reset();
+                            if (m_connection != nullptr && m_pool != nullptr) {
+                                m_pool->destroy_connection_slot(m_connection);
+                                m_connection.reset();
+                            }
+                        }
+                        m_state = State::Error;
+                        m_error.emplace(RedisErrorType::kTimeout);
+                    }
                 }
                 return;
+            }
+
+            if (auto wait_timer = std::move(m_wait_fallback_timer)) {
+                wait_timer->cancel();
             }
 
             if (auto timer = std::move(m_config_fallback_timer)) {
@@ -395,7 +507,19 @@
                                 m_config_scheduler, ctrl, mask);
                         }
                     }
-                    static_cast<DerivedT*>(this)->mark_timeout();
+                    try {
+                        static_cast<DerivedT*>(this)->mark_timeout();
+                    } catch (...) {
+                        if (m_state == State::Creating) {
+                            m_connect_awaitable.reset();
+                            if (m_connection != nullptr && m_pool != nullptr) {
+                                m_pool->destroy_connection_slot(m_connection);
+                                m_connection.reset();
+                            }
+                        }
+                        m_state = State::Error;
+                        m_error.emplace(RedisErrorType::kTimeout);
+                    }
                 }
                 timer->cancel();
             }

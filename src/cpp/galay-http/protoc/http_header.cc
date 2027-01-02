@@ -1578,6 +1578,9 @@ namespace galay::http
         copy.m_parseHeaderKey = m_parseHeaderKey;
         copy.m_parseHeaderValue = m_parseHeaderValue;
         copy.m_parsedBytes = m_parsedBytes;
+        copy.m_maxHeaderCount = m_maxHeaderCount;
+        copy.m_maxHeaderLineSize = m_maxHeaderLineSize;
+        copy.m_headerCount = m_headerCount;
         copy.m_code = m_code;
         copy.m_version = m_version;
         copy.m_parseState = m_parseState;
@@ -1590,6 +1593,16 @@ namespace galay::http
 
     HttpErrorCode HttpResponseHeader::commit_parsed_header_pair()
     {
+        const size_t line_size = m_parseHeaderKey.size() + 2 + m_parseHeaderValue.size();
+        if (m_maxHeaderLineSize != 0 && line_size > m_maxHeaderLineSize) {
+            return kHeaderTooLarge;
+        }
+
+        ++m_headerCount;
+        if (m_maxHeaderCount != 0 && m_headerCount > m_maxHeaderCount) {
+            return kHeaderTooLarge;
+        }
+
         const bool is_content_length =
             (m_headerPairs.mode() == HeaderPair::Mode::ServerSide)
                 ? (m_currentCommonHeaderIdx == CommonHeaderIndex::ContentLength)
@@ -2066,6 +2079,7 @@ namespace galay::http
         m_parseHeaderValue.clear();
         m_parsedBytes = 0;
         m_currentCommonHeaderIdx = CommonHeaderIndex::NotCommon;
+        m_headerCount = 0;
         m_hasContentLength = false;
         m_duplicateContentLength = false;
         m_forceClose = false;

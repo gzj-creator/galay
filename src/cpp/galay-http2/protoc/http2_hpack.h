@@ -112,8 +112,8 @@ class HpackDynamicTable
 {
 public:
     HpackDynamicTable(size_t max_size = kDefaultHeaderTableSize);
-    HpackDynamicTable(HpackDynamicTable&&) noexcept = default;
-    HpackDynamicTable& operator=(HpackDynamicTable&&) noexcept = default;
+    HpackDynamicTable(HpackDynamicTable&& other) noexcept;
+    HpackDynamicTable& operator=(HpackDynamicTable&& other) noexcept;
 
     // 添加条目到动态表头部
     void add(const Http2HeaderField& field);
@@ -189,8 +189,8 @@ class HpackEncoder
 {
 public:
     HpackEncoder(size_t max_table_size = kDefaultHeaderTableSize);
-    HpackEncoder(HpackEncoder&&) noexcept = default;
-    HpackEncoder& operator=(HpackEncoder&&) noexcept = default;
+    HpackEncoder(HpackEncoder&& other) noexcept;
+    HpackEncoder& operator=(HpackEncoder&& other) noexcept;
 
     // 编码头部列表
     std::string encode(const std::vector<Http2HeaderField>& headers);
@@ -277,8 +277,8 @@ public:
     };
 
     HpackDecoder(size_t max_table_size = kDefaultHeaderTableSize);
-    HpackDecoder(HpackDecoder&&) noexcept = default;
-    HpackDecoder& operator=(HpackDecoder&&) noexcept = default;
+    HpackDecoder(HpackDecoder&& other) noexcept;
+    HpackDecoder& operator=(HpackDecoder&& other) noexcept;
 
     // 解码头部块
     std::expected<std::vector<Http2HeaderField>, Http2ErrorCode> decode(const uint8_t* data, size_t length);

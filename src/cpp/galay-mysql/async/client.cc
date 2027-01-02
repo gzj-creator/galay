@@ -1,13 +1,21 @@
 #include "client.h"
 #include "../details/awaitable.inl"
+#include "../details/packet_codec_internal.h"
+
+#include <limits>
 
 namespace galay::mysql
 {
 
+namespace
+{
+constexpr const char* kAsyncInternalErrorMsg = "internal error";
+} // namespace
+
 // ======================== AsyncMysqlClient 实现 ========================
 
 AsyncMysqlClient::AsyncMysqlClient(IOScheduler* scheduler,
-                                             AsyncMysqlConfig config)
+                                   AsyncMysqlConfig config)
     : m_socket(IPType::IPV4)
     , m_scheduler(scheduler)
     , m_config(std::move(config))
@@ -49,11 +57,21 @@ AsyncMysqlClient::AsyncMysqlClient(AsyncMysqlClient&& other) noexcept
     , m_in_transaction(std::exchange(other.m_in_transaction, false))
     , m_is_closed(other.m_is_closed.exchange(true, std::memory_order_acq_rel))
 {
+    other.m_close_generation.fetch_add(1, std::memory_order_acq_rel);
+    other.m_dns_owner.store(nullptr, std::memory_order_release);
+    other.m_dns_bridge.reset();
 }
 
 AsyncMysqlClient& AsyncMysqlClient::operator=(AsyncMysqlClient&& other) noexcept
 {
     if (this != &other) {
+        m_close_generation.fetch_add(1, std::memory_order_acq_rel);
+        other.m_close_generation.fetch_add(1, std::memory_order_acq_rel);
+        m_dns_owner.store(nullptr, std::memory_order_release);
+        m_dns_bridge.reset();
+        other.m_dns_owner.store(nullptr, std::memory_order_release);
+        other.m_dns_bridge.reset();
+
         m_socket = std::move(other.m_socket);
         m_scheduler = other.m_scheduler;
         m_config = std::move(other.m_config);
@@ -115,7 +133,7 @@ IOScheduler* AsyncMysqlClient::resolve_owner_scheduler() noexcept
 std::expected<void, IOError>
 AsyncMysqlClient::close_on_owner(IOScheduler* owner) noexcept
 {
-    ++m_close_generation;
+    m_close_generation.fetch_add(1, std::memory_order_acq_rel);
     auto* ctrl = m_socket.controller();
     std::expected<void, IOError> result{};
     if (auto bridge = m_dns_bridge.lock(); bridge && bridge->is_pending()) {
@@ -124,9 +142,22 @@ AsyncMysqlClient::close_on_owner(IOScheduler* owner) noexcept
         }
         // Finish the caller even if DNS is still pending. A timeout may already own the wake.
         std::unique_ptr<AsyncMysqlClient> empty;
-        if (!bridge->try_publish(empty, std::unexpected(MysqlError(
-                MysqlErrorType::kConnectionClosed, "MySQL connection closed during DNS connect")))) {
-            MYSQL_LOG_DEBUG("[client]", "DNS connect already completed or timed out");
+        bool published = false;
+        try {
+            published = bridge->try_publish(empty, std::unexpected(MysqlError(
+                MysqlErrorType::kConnectionClosed, "MySQL connection closed during DNS connect")));
+        } catch (...) {
+            try {
+                published = bridge->try_publish(
+                    empty, std::unexpected(MysqlError(MysqlErrorType::kConnectionClosed)));
+            } catch (...) {
+            }
+        }
+        if (!published) {
+            try {
+                MYSQL_LOG_DEBUG("[client]", "DNS connect already completed or timed out");
+            } catch (...) {
+            }
         }
     }
     if (ctrl == nullptr || ctrl->m_handle == GHandle::invalid()) {
@@ -195,116 +226,150 @@ void AsyncMysqlClient::ensure_socket_for_ip_type(IPType ip_type, bool force_recr
 std::expected<void, MysqlError>
 AsyncMysqlClient::init_tls([[maybe_unused]] const MysqlConfig& config)
 {
+    try {
 #if defined(GALAY_SSL_FEATURE_ENABLED)
-    auto state = std::make_unique<TlsState>();
-    const bool verify_ca = config.ssl_mode == MysqlSslMode::kVerifyCa;
-    const bool verify_identity = config.ssl_mode == MysqlSslMode::kVerifyIdentity;
-    const std::string_view target_host = verify_identity
-        ? (config.ssl_server_name.empty()
-               ? std::string_view(config.host)
-               : std::string_view(config.ssl_server_name))
-        : std::string_view(config.ssl_server_name);
-    if (auto configured = state->configure_client_tls(
-            config.ssl_ca_path,
-            config.ssl_cert_path,
-            config.ssl_key_path,
-            target_host,
-            verify_ca,
-            verify_identity);
-        !configured) {
+        auto state = std::make_unique<TlsState>();
+        const bool verify_ca = config.ssl_mode == MysqlSslMode::kVerifyCa;
+        const bool verify_identity = config.ssl_mode == MysqlSslMode::kVerifyIdentity;
+        const std::string_view target_host = verify_identity
+            ? (config.ssl_server_name.empty()
+                   ? std::string_view(config.host)
+                   : std::string_view(config.ssl_server_name))
+            : std::string_view(config.ssl_server_name);
+        if (auto configured = state->configure_client_tls(
+                config.ssl_ca_path,
+                config.ssl_cert_path,
+                config.ssl_key_path,
+                target_host,
+                verify_ca,
+                verify_identity);
+            !configured) {
+            return std::unexpected(MysqlError(
+                MysqlErrorType::kConnection,
+                "Failed to configure MySQL TLS: " + configured.error().message()));
+        }
+        m_tls = std::move(state);
+        return {};
+#else
         return std::unexpected(MysqlError(
             MysqlErrorType::kConnection,
-            "Failed to configure MySQL TLS: " + configured.error().message()));
-    }
-    m_tls = std::move(state);
-    return {};
-#else
-    return std::unexpected(MysqlError(
-        MysqlErrorType::kConnection,
-        "MySQL TLS requested but galay-ssl is not enabled in this build"));
+            "MySQL TLS requested but galay-ssl is not enabled in this build"));
 #endif
+    } catch (...) {
+        return std::unexpected(MysqlError(MysqlErrorType::kInternal, kAsyncInternalErrorMsg));
+    }
 }
 
 MysqlConnectAwaitable AsyncMysqlClient::connect(MysqlConfig config)
 {
-    const bool input_plausible =
-        !config.host.empty() &&
-        config.host.size() <= galay::kernel::DnsResolveAwaitable::kMaxHostBytes &&
-        config.port != 0;
-    if (!has_in_flight_io() && input_plausible) {
-        clear_tls();
+    try {
+        return MysqlConnectAwaitable(*this, std::move(config));
+    } catch (...) {
+        return MysqlConnectAwaitable::make_error(
+            MysqlError(MysqlErrorType::kInternal, kAsyncInternalErrorMsg));
     }
-    std::expected<Host, IOError> fast_host{std::unexpected(IOError(galay::kernel::kNotReady, 0))};
-    if (input_plausible &&
-        galay::kernel::detail::try_resolve_host_fast(config.host, config.port, IPType::AUTO, fast_host) &&
-        fast_host.has_value()) {
-        const IPType target_ip = fast_host->is_ipv6() ? IPType::IPV6 : IPType::IPV4;
-        ensure_socket_for_ip_type(target_ip, false);
-    } else if (m_socket.handle() == GHandle::invalid()) {
-        ensure_socket_for_ip_type(IPType::IPV4, false);
-    }
-    return MysqlConnectAwaitable(*this, std::move(config));
 }
 
 MysqlConnectAwaitable AsyncMysqlClient::connect(std::string_view host, uint16_t port,
-                                                                    std::string_view user, std::string_view password,
-                                                                    std::string_view database)
+                                                std::string_view user, std::string_view password,
+                                                std::string_view database)
 {
-    MysqlConfig config;
-    config.host.assign(host.data(), host.size());
-    config.port = port;
-    config.username.assign(user.data(), user.size());
-    config.password.assign(password.data(), password.size());
-    config.database.assign(database.data(), database.size());
-    config.tcp_no_delay = m_config.tcp_no_delay;
-    config.max_packet_size = m_config.max_packet_size;
-    return connect(std::move(config));
+    try {
+        MysqlConfig config;
+        config.host.assign(host.data(), host.size());
+        config.port = port;
+        config.username.assign(user.data(), user.size());
+        config.password.assign(password.data(), password.size());
+        config.database.assign(database.data(), database.size());
+        config.tcp_no_delay = m_config.tcp_no_delay;
+        config.max_packet_size = m_config.max_packet_size;
+        return connect(std::move(config));
+    } catch (...) {
+        return MysqlConnectAwaitable::make_error(
+            MysqlError(MysqlErrorType::kInternal, kAsyncInternalErrorMsg));
+    }
 }
 
 MysqlQueryAwaitable AsyncMysqlClient::query(std::string_view sql)
 {
-    return MysqlQueryAwaitable(*this, sql);
+    try {
+        return MysqlQueryAwaitable(*this, sql);
+    } catch (...) {
+        return MysqlQueryAwaitable::make_error(
+            MysqlError(MysqlErrorType::kInternal, kAsyncInternalErrorMsg));
+    }
 }
 
 MysqlQueryAwaitable AsyncMysqlClient::query_view(
     std::string_view sql,
     RowViewCallback on_row)
 {
-    return MysqlQueryAwaitable(*this, sql, std::move(on_row));
+    try {
+        return MysqlQueryAwaitable(*this, sql, std::move(on_row));
+    } catch (...) {
+        return MysqlQueryAwaitable::make_error(
+            MysqlError(MysqlErrorType::kInternal, kAsyncInternalErrorMsg));
+    }
 }
 
 MysqlPipelineAwaitable AsyncMysqlClient::batch(std::span<const protocol::MysqlCommandView> commands)
 {
-    return MysqlPipelineAwaitable(*this, commands);
+    try {
+        return MysqlPipelineAwaitable(*this, commands);
+    } catch (...) {
+        return MysqlPipelineAwaitable::make_error(
+            MysqlError(MysqlErrorType::kInternal, kAsyncInternalErrorMsg));
+    }
 }
 
 MysqlPipelineAwaitable AsyncMysqlClient::pipeline(std::span<const std::string_view> sqls)
 {
-    size_t reserve_bytes = 0;
-    for (const auto sql : sqls) {
-        reserve_bytes += protocol::MYSQL_PACKET_HEADER_SIZE + 1 + sql.size();
-    }
+    try {
+        if (sqls.empty()) {
+            return MysqlPipelineAwaitable(*this, protocol::MysqlEncodedBatch{});
+        }
 
-    protocol::MysqlCommandBuilder builder;
-    builder.set_max_packet_size(m_effective_max_packet_size);
-    builder.reserve(sqls.size(), reserve_bytes);
-    for (const auto sql : sqls) {
-        builder.append_query(sql);
+        size_t reserve_bytes = 0;
+        for (const auto sql : sqls) {
+            if (m_effective_max_packet_size < 1U ||
+                sql.size() > m_effective_max_packet_size - 1U) {
+                return MysqlPipelineAwaitable(*this, protocol::MysqlEncodedBatch{"", 1});
+            }
+            const size_t wire_bytes =
+                protocol::detail::estimate_simple_command_wire_bytes(sql.size());
+            if (wire_bytes == 0 ||
+                reserve_bytes > std::numeric_limits<size_t>::max() - wire_bytes) {
+                return MysqlPipelineAwaitable(*this, protocol::MysqlEncodedBatch{"", 1});
+            }
+            reserve_bytes += wire_bytes;
+        }
+
+        protocol::MysqlCommandBuilder builder;
+        builder.set_max_packet_size(m_effective_max_packet_size);
+        builder.reserve(sqls.size(), reserve_bytes);
+        for (const auto sql : sqls) {
+            builder.append_query(sql);
+        }
+        auto released = builder.release();
+        if (released.expected_responses == 0) {
+            // Contains an invalid/oversized command
+            return MysqlPipelineAwaitable(*this, protocol::MysqlEncodedBatch{"", 1});
+        }
+        return MysqlPipelineAwaitable(*this, std::move(released));
+    } catch (...) {
+        return MysqlPipelineAwaitable::make_error(
+            MysqlError(MysqlErrorType::kInternal, kAsyncInternalErrorMsg));
     }
-    if (sqls.empty()) {
-        return MysqlPipelineAwaitable(*this, protocol::MysqlEncodedBatch{});
-    }
-    auto released = builder.release();
-    if (released.expected_responses == 0) {
-        // Contains an invalid/oversized command
-        return MysqlPipelineAwaitable(*this, protocol::MysqlEncodedBatch{"", 1});
-    }
-    return MysqlPipelineAwaitable(*this, std::move(released));
 }
 
 MysqlPrepareAwaitable AsyncMysqlClient::prepare(std::string_view sql)
 {
-    return MysqlPrepareAwaitable(*this, sql);
+    try {
+        return MysqlPrepareAwaitable(*this, sql);
+    } catch (...) {
+        return MysqlPrepareAwaitable::make_error(
+            MysqlError(MysqlErrorType::kInternal, kAsyncInternalErrorMsg));
+    }
 }
 
 MysqlStmtExecuteAwaitable AsyncMysqlClient::stmt_execute(
@@ -312,7 +377,13 @@ MysqlStmtExecuteAwaitable AsyncMysqlClient::stmt_execute(
     std::span<const std::optional<std::string>> params,
     std::span<const uint8_t> param_types)
 {
-    return MysqlStmtExecuteAwaitable(*this, m_encoder.encode_stmt_execute(stmt_id, params, param_types, 0));
+    try {
+        return MysqlStmtExecuteAwaitable(
+            *this, m_encoder.encode_stmt_execute(stmt_id, params, param_types, 0));
+    } catch (...) {
+        return MysqlStmtExecuteAwaitable::make_error(
+            MysqlError(MysqlErrorType::kInternal, kAsyncInternalErrorMsg));
+    }
 }
 
 MysqlStmtExecuteAwaitable AsyncMysqlClient::stmt_execute(
@@ -320,13 +391,24 @@ MysqlStmtExecuteAwaitable AsyncMysqlClient::stmt_execute(
     std::span<const std::optional<std::string_view>> params,
     std::span<const uint8_t> param_types)
 {
-    return MysqlStmtExecuteAwaitable(*this, m_encoder.encode_stmt_execute(stmt_id, params, param_types, 0));
+    try {
+        return MysqlStmtExecuteAwaitable(
+            *this, m_encoder.encode_stmt_execute(stmt_id, params, param_types, 0));
+    } catch (...) {
+        return MysqlStmtExecuteAwaitable::make_error(
+            MysqlError(MysqlErrorType::kInternal, kAsyncInternalErrorMsg));
+    }
 }
 
 MysqlQueryAwaitable AsyncMysqlClient::stmt_close(uint32_t stmt_id)
 {
-    return MysqlQueryAwaitable::from_encoded(
-        *this, m_encoder.encode_stmt_close(stmt_id, 0), false);
+    try {
+        return MysqlQueryAwaitable::from_encoded(
+            *this, m_encoder.encode_stmt_close(stmt_id, 0), false);
+    } catch (...) {
+        return MysqlQueryAwaitable::make_error(
+            MysqlError(MysqlErrorType::kInternal, kAsyncInternalErrorMsg));
+    }
 }
 
 MysqlQueryAwaitable AsyncMysqlClient::begin_transaction()
@@ -346,21 +428,35 @@ MysqlQueryAwaitable AsyncMysqlClient::rollback()
 
 MysqlQueryAwaitable AsyncMysqlClient::ping()
 {
-    return MysqlQueryAwaitable::from_encoded(
-        *this, m_encoder.encode_ping(0), true);
+    try {
+        return MysqlQueryAwaitable::from_encoded(
+            *this, m_encoder.encode_ping(0), true);
+    } catch (...) {
+        return MysqlQueryAwaitable::make_error(
+            MysqlError(MysqlErrorType::kInternal, kAsyncInternalErrorMsg));
+    }
 }
 
 MysqlQueryAwaitable AsyncMysqlClient::reset_connection()
 {
-    return MysqlQueryAwaitable::from_encoded(
-        *this, m_encoder.encode_reset_connection(0), true);
+    try {
+        return MysqlQueryAwaitable::from_encoded(
+            *this, m_encoder.encode_reset_connection(0), true);
+    } catch (...) {
+        return MysqlQueryAwaitable::make_error(
+            MysqlError(MysqlErrorType::kInternal, kAsyncInternalErrorMsg));
+    }
 }
 
 MysqlQueryAwaitable AsyncMysqlClient::use_database(std::string_view database)
 {
-    return MysqlQueryAwaitable::from_encoded(
-        *this, m_encoder.encode_init_db(database, 0), true);
+    try {
+        return MysqlQueryAwaitable::from_encoded(
+            *this, m_encoder.encode_init_db(database, 0), true);
+    } catch (...) {
+        return MysqlQueryAwaitable::make_error(
+            MysqlError(MysqlErrorType::kInternal, kAsyncInternalErrorMsg));
+    }
 }
-
 
 } // namespace galay::mysql

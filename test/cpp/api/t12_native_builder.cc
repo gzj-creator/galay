@@ -49,6 +49,18 @@ galay::kernel::Task<HttpResponseResult> ordinary(HttpRequest)
     co_return HttpResponse{};
 }
 
+galay::kernel::Task<void> raw_connection(HttpConn&, HttpRequest)
+{
+    co_return;
+}
+
+#ifdef GALAY_HTTP2_FEATURE_ENABLED
+galay::kernel::Task<void> noop_stream(galay::http2::Http2Stream::ptr)
+{
+    co_return;
+}
+#endif
+
 void test_registration()
 {
     HttpServerBuilder<> builder;
@@ -93,8 +105,7 @@ void test_transport_restriction()
 {
     Builder builder;
     builder.io_scheduler_count(1).parallel_scheduler_count(1);
-    const auto added = builder.template add_handler<HttpMethod::GET>("/raw",
-        [](HttpConn&, HttpRequest) -> galay::kernel::Task<void> { co_return; });
+    const auto added = builder.template add_handler<HttpMethod::GET>("/raw", raw_connection);
     require(added.has_value(), "register connection-bound route for validation");
     const auto built = builder.build();
     require(!built && built.error().code == ApiErrorCode::kInvalidBinding,
@@ -108,7 +119,7 @@ void test_http2_modes()
     Builder builder;
     builder.io_scheduler_count(1).parallel_scheduler_count(1);
     require(register_service(builder).has_value(), "typed HTTP/2 route");
-    builder.stream_handler([](galay::http2::Http2Stream::ptr) -> galay::kernel::Task<void> { co_return; });
+    builder.stream_handler(noop_stream);
     const auto conflict = builder.build();
     require(!conflict && conflict.error().code == ApiErrorCode::kInvalidBinding,
         "native stream handlers cannot replace builder routes");
@@ -145,8 +156,7 @@ int main()
     require(register_service(visible).has_value(), "same generated registration with document generation enabled");
     auto document = visible.export_openapi();
     require(document && document->find("getValue") != std::string::npos, "offline document");
-    require(visible.add_request_handler<HttpMethod::GET>("/docs",
-        [](HttpRequest) -> galay::kernel::Task<HttpResponseResult> { co_return HttpResponse{}; }).has_value(),
+    require(visible.add_request_handler<HttpMethod::GET>("/docs", ordinary).has_value(),
         "register ordinary route");
     auto conflicting = visible.build();
     require(!conflicting && conflicting.error().code == ApiErrorCode::kRouteConflict,

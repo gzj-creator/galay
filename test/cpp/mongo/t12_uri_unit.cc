@@ -96,6 +96,41 @@ bool test_invalid_uri_cases_return_typed_errors()
         return false;
     }
 
+    // [MONGO-R1-12] Empty or half-empty credentials
+    if (!expect_error("mongodb://:@host1/test", MongoErrorType::kInvalidParam) ||
+        !expect_error("mongodb://:secret@host1/test", MongoErrorType::kInvalidParam) ||
+        !expect_error("mongodb://user:@host1/test", MongoErrorType::kInvalidParam)) {
+        return false;
+    }
+
+    // [MONGO-R1-12] Unescaped or percent-encoded '/' in database path
+    if (!expect_error("mongodb://host1/db/coll", MongoErrorType::kInvalidParam) ||
+        !expect_error("mongodb://host1/db/", MongoErrorType::kInvalidParam) ||
+        !expect_error("mongodb://host1/db%2Fcoll", MongoErrorType::kInvalidParam)) {
+        return false;
+    }
+    {
+        auto empty_db_ok = parse_mongo_uri("mongodb://host1/?appName=ok");
+        if (!empty_db_ok || empty_db_ok->database != MongoConfig::kDefaultDatabase || empty_db_ok->app_name != "ok") {
+            return fail_case("mongodb://host1/?appName=ok must remain valid");
+        }
+    }
+
+    // [MONGO-R1-12] Embedded NUL bytes (%00)
+    if (!expect_error("mongodb://user%00a:pass@host1/db", MongoErrorType::kInvalidParam) ||
+        !expect_error("mongodb://host1/db%00name", MongoErrorType::kInvalidParam) ||
+        !expect_error("mongodb://host1/db?appName=a%00b", MongoErrorType::kInvalidParam)) {
+        return false;
+    }
+
+    // [MONGO-R1-12] Dangling or empty '&' query segments
+    if (!expect_error("mongodb://host1/db?appName=a&", MongoErrorType::kInvalidParam) ||
+        !expect_error("mongodb://host1/db?&appName=a", MongoErrorType::kInvalidParam) ||
+        !expect_error("mongodb://host1/db?appName=a&&connectTimeoutMS=100",
+                      MongoErrorType::kInvalidParam)) {
+        return false;
+    }
+
     std::cout << "  PASSED" << std::endl;
     return true;
 }

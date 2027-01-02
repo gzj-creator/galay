@@ -758,9 +758,7 @@ private:
         bool result_set = false;                         ///< 结果是否已设置
         bool flush_success = false;                      ///< 是否已成功刷新对端关闭响应
     } m_shutdown;
-    std::unique_ptr<char[]> m_read_scratch;              ///< 按需借出的 16KB 读密文临时块
     OperationKind m_operation = OperationKind::kNone;    ///< 当前操作类型
-    bool m_read_in_flight = false;                       ///< 底层读 IO 是否尚未完成
 };
 
 /**
@@ -919,10 +917,22 @@ public:
             m_running_signal = SslMachineSignal::kContinue;
             (void)pump();
         } catch (...) {
+            if ((m_has_active_task && m_active_task.type == SEND) ||
+                m_running_signal == SslMachineSignal::kSend) {
+                m_driver.mark_send_timed_out();
+            }
+            clear_active_task();
+            m_running_signal = SslMachineSignal::kContinue;
             set_failure(SslError(SslErrorCode::kTimeout));
             return;
         }
         if (!m_result_set) {
+            if ((m_has_active_task && m_active_task.type == SEND) ||
+                m_running_signal == SslMachineSignal::kSend) {
+                m_driver.mark_send_timed_out();
+            }
+            clear_active_task();
+            m_running_signal = SslMachineSignal::kContinue;
             set_failure(SslError(SslErrorCode::kTimeout));
         }
     }
@@ -1167,6 +1177,22 @@ private:
     }
 
     SequenceProgress pump()
+    {
+        try {
+            return pump_impl();
+        } catch (...) {
+            if ((m_has_active_task && m_active_task.type == SEND) ||
+                m_running_signal == SslMachineSignal::kSend) {
+                m_driver.mark_send_timed_out();
+            }
+            clear_active_task();
+            m_running_signal = SslMachineSignal::kContinue;
+            set_failure(SslError(SslErrorCode::kUnknown));
+            return SequenceProgress::kCompleted;
+        }
+    }
+
+    SequenceProgress pump_impl()
     {
         size_t total_continue_steps = 0;
         for (size_t zero_progress_steps = 0; zero_progress_steps < kInlineTransitionCap;) {
@@ -1470,6 +1496,13 @@ public:
         if (m_error.has_value()) {
             return SslMachineAction<result_type>::complete(std::unexpected(std::move(*m_error)));
         }
+        if (m_length == 0) {
+            if (!m_dispatched) {
+                m_dispatched = true;
+                return SslMachineAction<result_type>::recv(m_buffer, 0);
+            }
+            return SslMachineAction<result_type>::complete(size_t{0});
+        }
         if (m_offset >= m_length) {
             return SslMachineAction<result_type>::complete(m_offset);
         }
@@ -1481,6 +1514,9 @@ public:
     {
         if (!result.has_value()) {
             m_error = std::move(result.error());
+            return;
+        }
+        if (m_length == 0) {
             return;
         }
         if (*result == 0) {
@@ -1495,6 +1531,7 @@ public:
     char* m_buffer = nullptr;
     size_t m_length = 0;
     size_t m_offset = 0;
+    bool m_dispatched = false;
     std::optional<SslError> m_error{};
 };
 
@@ -1566,7 +1603,8 @@ inline SslCoalescedChunk select_ssl_coalesced_chunk(
     }
 
     if (next_idx >= segments.size() ||
-        first_len + ssl_segment_size(segments[next_idx]) > scratch.size()) {
+        first_len > scratch.size() ||
+        ssl_segment_size(segments[next_idx]) > scratch.size() - first_len) {
         return SslCoalescedChunk{
             std::string_view(first_ptr, first_len),
             first_idx + 1,
@@ -1583,7 +1621,7 @@ inline SslCoalescedChunk select_ssl_coalesced_chunk(
             ++idx;
             continue;
         }
-        if (ptr == nullptr || filled + len > scratch.size()) {
+        if (ptr == nullptr || len > scratch.size() - filled) {
             break;
         }
         std::memcpy(scratch.data() + filled, ptr, len);
@@ -1659,6 +1697,7 @@ public:
             m_next_index = other.m_next_index;
             m_next_segment_offset = other.m_next_segment_offset;
             m_total_sent = other.m_total_sent;
+            m_dispatched = other.m_dispatched;
             m_error = std::move(other.m_error);
             m_coalesce_buf = std::move(other.m_coalesce_buf);
         }
@@ -1688,6 +1727,12 @@ public:
         }
         if (m_index >= m_segments.size()) {
             release_coalesce_scratch();
+            if (!m_dispatched) {
+                m_dispatched = true;
+                m_next_index = m_segments.size();
+                m_next_segment_offset = 0;
+                return SslMachineAction<result_type>::send(nullptr, 0);
+            }
             return SslMachineAction<result_type>::complete(m_total_sent);
         }
 
@@ -1766,6 +1811,7 @@ public:
     void on_recv(std::expected<size_t, SslError>) {}
     void on_send(std::expected<size_t, SslError> result)
     {
+        m_dispatched = true;
         if (!result.has_value()) {
             release_coalesce_scratch();
             m_error = std::move(result.error());
@@ -1795,6 +1841,7 @@ public:
     size_t m_next_index = 0;
     size_t m_next_segment_offset = 0;
     size_t m_total_sent = 0;
+    bool m_dispatched = false;
     std::optional<SslError> m_error{};
     std::unique_ptr<char[]> m_coalesce_buf{};
 };

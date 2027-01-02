@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <exception>
 #include <string_view>
 #include <unordered_set>
 #include <vector>
@@ -180,55 +181,80 @@ WsUpgradeResult WsUpgrade::handle_upgrade(HttpRequest& request,
 {
     WsUpgradeResult result;
 
-    // 验证请求
-    auto [valid, error_msg] = validate_upgrade_request(request);
-    if (!valid) {
-        result.success = false;
-        result.error_message = error_msg;
+    try {
+        // 验证请求
+        auto [valid, error_msg] = validate_upgrade_request(request);
+        if (!valid) {
+            result.success = false;
+            result.error_message = error_msg;
 
-        if (error_msg == "Only WebSocket version 13 is supported") {
-            result.response = Http1_1ResponseBuilder()
-                .status(HttpStatusCode::UpgradeRequired_426)
-                .header("Sec-WebSocket-Version", "13")
-                .text("WebSocket upgrade failed: " + error_msg)
-                .build_move();
-        } else {
-            result.response = Http1_1ResponseBuilder::bad_request()
-                .text("WebSocket upgrade failed: " + error_msg)
-                .build_move();
+            if (error_msg == "Only WebSocket version 13 is supported") {
+                result.response = Http1_1ResponseBuilder()
+                    .status(HttpStatusCode::UpgradeRequired_426)
+                    .header("Sec-WebSocket-Version", "13")
+                    .text("WebSocket upgrade failed: " + error_msg)
+                    .build_move();
+            } else {
+                result.response = Http1_1ResponseBuilder::bad_request()
+                    .text("WebSocket upgrade failed: " + error_msg)
+                    .build_move();
+            }
+
+            return result;
         }
 
-        return result;
-    }
+        const auto& headers = request.header().header_pairs();
+        const auto* raw_key = headers.get_value_ptr("Sec-WebSocket-Key");
+        const std::string_view trimmed_key =
+            raw_key != nullptr ? detail::trim_ws_header_ascii(*raw_key) : std::string_view{};
 
-    const auto& headers = request.header().header_pairs();
-    const auto* raw_key = headers.get_value_ptr("Sec-WebSocket-Key");
-    const std::string_view trimmed_key =
-        raw_key != nullptr ? detail::trim_ws_header_ascii(*raw_key) : std::string_view{};
+        // 生成 Sec-WebSocket-Accept
+        std::string accept_key = generate_accept_key(trimmed_key);
 
-    // 生成 Sec-WebSocket-Accept
-    std::string accept_key = generate_accept_key(trimmed_key);
-
-    // RFC 6455 §4.2.2：绝不能将逗号分隔的多候选子协议原样回显
-    std::string subprotocol;
-    std::vector<std::string_view> candidates;
-    if (!parse_subprotocols(headers, candidates)) {
-        result.error_message = "Invalid Sec-WebSocket-Protocol list";
-        result.response = Http1_1ResponseBuilder::bad_request().text(result.error_message).build_move();
-        return result;
-    }
-    if (!candidates.empty()) {
-        subprotocol = selector ? selector(candidates) : std::string(candidates.front());
-        if (!subprotocol.empty() && std::ranges::find(candidates, subprotocol) == candidates.end()) {
-            result.error_message = "Selected WebSocket subprotocol was not offered";
+        // RFC 6455 §4.2.2：绝不能将逗号分隔的多候选子协议原样回显
+        std::string subprotocol;
+        std::vector<std::string_view> candidates;
+        if (!parse_subprotocols(headers, candidates)) {
+            result.error_message = "Invalid Sec-WebSocket-Protocol list";
             result.response = Http1_1ResponseBuilder::bad_request().text(result.error_message).build_move();
             return result;
         }
-    }
+        if (!candidates.empty()) {
+            subprotocol = selector ? selector(candidates) : std::string(candidates.front());
+            if (!subprotocol.empty() && std::ranges::find(candidates, subprotocol) == candidates.end()) {
+                result.error_message = "Selected WebSocket subprotocol was not offered";
+                result.response = Http1_1ResponseBuilder::bad_request().text(result.error_message).build_move();
+                return result;
+            }
+        }
 
-    // 创建 101 响应
-    result.success = true;
-    result.response = create_upgrade_response(accept_key, subprotocol);
+        // 创建 101 响应
+        result.success = true;
+        result.response = create_upgrade_response(accept_key, subprotocol);
+    } catch (const std::exception& e) {
+        result.success = false;
+        try {
+            const char* what = e.what();
+            result.error_message = (what != nullptr && what[0] != '\0')
+                ? std::string(what)
+                : std::string("WebSocket upgrade failed: internal error");
+            result.response = Http1_1ResponseBuilder::internal_server_error()
+                .text("WebSocket upgrade failed: " + result.error_message)
+                .build_move();
+        } catch (...) {
+            result.success = false;
+        }
+    } catch (...) {
+        result.success = false;
+        try {
+            result.error_message = "WebSocket upgrade failed: unknown internal error";
+            result.response = Http1_1ResponseBuilder::internal_server_error()
+                .text(result.error_message)
+                .build_move();
+        } catch (...) {
+            result.success = false;
+        }
+    }
 
     return result;
 }

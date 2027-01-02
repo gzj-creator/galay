@@ -300,34 +300,38 @@ public:
         using Fn = std::decay_t<F>;
         using Result = std::invoke_result_t<Fn&>;
 
-        auto completion = std::make_shared<TaskCompletionState<Result>>();
-        auto submitted = m_blockingExecutor.submit([runtime = this, completion, function = Fn(std::forward<F>(func))]() mutable {
-            detail::CurrentRuntimeScope runtime_scope(runtime);
+        try {
+            auto completion = std::make_shared<TaskCompletionState<Result>>();
+            auto submitted = m_blockingExecutor.submit([runtime = this, completion, function = Fn(std::forward<F>(func))]() mutable {
+                detail::CurrentRuntimeScope runtime_scope(runtime);
 #if defined(__cpp_exceptions)
-            try {
+                try {
+                    if constexpr (std::is_void_v<Result>) {
+                        std::invoke(function);
+                        completion->set_value();
+                    } else {
+                        completion->set_value(std::invoke(function));
+                    }
+                } catch (...) {
+                    completion->set_error(detail::TaskResultError(detail::TaskResultErrorCode::kTaskException));
+                }
+#else
                 if constexpr (std::is_void_v<Result>) {
                     std::invoke(function);
                     completion->set_value();
                 } else {
                     completion->set_value(std::invoke(function));
                 }
-            } catch (...) {
-                completion->set_error(detail::TaskResultError(detail::TaskResultErrorCode::kTaskException));
-            }
-#else
-            if constexpr (std::is_void_v<Result>) {
-                std::invoke(function);
-                completion->set_value();
-            } else {
-                completion->set_value(std::invoke(function));
-            }
 #endif
-        });
-        if (!submitted.has_value()) {
+            });
+            if (!submitted.has_value()) {
+                return std::unexpected(RuntimeError(RuntimeErrorCode::kBlockingSubmitFailed));
+            }
+
+            return JoinHandle<Result>(std::move(completion));
+        } catch (...) {
             return std::unexpected(RuntimeError(RuntimeErrorCode::kBlockingSubmitFailed));
         }
-
-        return JoinHandle<Result>(std::move(completion));
     }
 
     /**

@@ -187,36 +187,55 @@ FileSpanExporter::FileSpanExporter(const std::filesystem::path& path)
 }
 
 ExportResult FileSpanExporter::export_spans(std::span<const Span> spans) {
-    std::string batch;
-    if (!spans.empty()) {
-        batch.reserve(spans.size() * 256);
-        for (const auto& span : spans) {
-            append_span_json(batch, span);
-            batch.push_back('\n');
+    try {
+        std::string batch;
+        if (!spans.empty()) {
+            batch.reserve(spans.size() * 256);
+            for (const auto& span : spans) {
+                append_span_json(batch, span);
+                batch.push_back('\n');
+            }
         }
-    }
 
-    std::lock_guard lock(m_mutex);
-    if (!m_out) {
+        std::lock_guard lock(m_mutex);
+        if (!m_out.is_open() || !m_out) {
+            return ExportResult::kFailure;
+        }
+        if (!batch.empty()) {
+            m_out.write(batch.data(), static_cast<std::streamsize>(batch.size()));
+        }
+        return m_out ? ExportResult::kSuccess : ExportResult::kFailure;
+    } catch (...) {
         return ExportResult::kFailure;
     }
-    if (!batch.empty()) {
-        m_out.write(batch.data(), static_cast<std::streamsize>(batch.size()));
-    }
-    return m_out ? ExportResult::kSuccess : ExportResult::kFailure;
 }
 
 bool FileSpanExporter::force_flush(std::chrono::milliseconds) {
-    std::lock_guard lock(m_mutex);
-    m_out.flush();
-    return static_cast<bool>(m_out);
+    try {
+        std::lock_guard lock(m_mutex);
+        if (!m_out.is_open()) {
+            return false;
+        }
+        m_out.flush();
+        return static_cast<bool>(m_out);
+    } catch (...) {
+        return false;
+    }
 }
 
 bool FileSpanExporter::shutdown([[maybe_unused]] std::chrono::milliseconds timeout) {
-    std::lock_guard lock(m_mutex);
-    m_out.flush();
-    m_out.close();
-    return true;
+    try {
+        std::lock_guard lock(m_mutex);
+        if (m_out.is_open()) {
+            m_out.flush();
+            const bool flush_ok = static_cast<bool>(m_out);
+            m_out.close();
+            return flush_ok && static_cast<bool>(m_out);
+        }
+        return static_cast<bool>(m_out);
+    } catch (...) {
+        return false;
+    }
 }
 
 } // namespace galay::tracing

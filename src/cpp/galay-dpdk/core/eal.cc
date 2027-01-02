@@ -30,14 +30,21 @@ std::expected<Eal, DpdkError> Eal::init(const EalConfig& config) {
         return std::unexpected(DpdkError{DpdkErrorCode::kEalInitFailed, EALREADY});
     }
 
-    auto arguments = config.arguments;
-    arguments.insert(arguments.begin(), "galay-dpdk");
+    std::vector<std::string> arguments;
     std::vector<char*> argv;
-    argv.reserve(arguments.size() + 1);
-    for (auto& argument : arguments) {
-        argv.push_back(argument.data());
+    try {
+        arguments.reserve(config.arguments.size() + 1);
+        arguments.emplace_back("galay-dpdk");
+        arguments.insert(arguments.end(), config.arguments.begin(), config.arguments.end());
+        argv.reserve(arguments.size() + 1);
+        for (auto& argument : arguments) {
+            argv.push_back(argument.data());
+        }
+        argv.push_back(nullptr);
+    } catch (...) {
+        g_eal_state.store(static_cast<uint8_t>(EalState::kIdle), std::memory_order_release);
+        return std::unexpected(DpdkError{DpdkErrorCode::kResourceAllocFailed, ENOMEM});
     }
-    argv.push_back(nullptr);
     if (rte_eal_init(static_cast<int>(arguments.size()), argv.data()) < 0) {
         const int err = rte_errno;
         g_eal_state.store(static_cast<uint8_t>(EalState::kIdle), std::memory_order_release);

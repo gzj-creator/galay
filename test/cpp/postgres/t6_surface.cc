@@ -113,6 +113,22 @@ int main()
     if (k8s_connect.is_invalid()) {
         return 11;
     }
+    // PG-11: trailing-dot FQDNs and underscore service hostnames
+    if (client.connect("localhost.", 5432, "user", "password").is_invalid()) {
+        return 12;
+    }
+    if (client.connect("db.svc.cluster.local.", 5432, "user", "password").is_invalid()) {
+        return 13;
+    }
+    if (client.connect("postgres_primary", 5432, "user", "password").is_invalid()) {
+        return 14;
+    }
+    for (const std::string_view bad_host :
+         {".", "..", "db..local.", "127.0.0.1.", "-bad.local", "bad-.local."}) {
+        if (!client.connect(bad_host, 5432, "user", "password").is_invalid()) {
+            return 15;
+        }
+    }
 
     std::array<protocol::PostgresCommandView, 1> invalid_commands{
         protocol::PostgresCommandView{"", protocol::PostgresCommandKind::Query}};

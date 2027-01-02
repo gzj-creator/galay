@@ -1,5 +1,6 @@
 #include "h2_helper.h"
 
+#include <algorithm>
 #include <cstring>
 
 namespace galay::http2
@@ -30,15 +31,16 @@ std::string build_h2_frame_bytes(Http2FrameType type,
                               uint32_t stream_id,
                               std::string_view payload)
 {
+    const size_t capped_len = std::min<size_t>(payload.size(), kMaxFrameSize);
     std::string result;
-    result.resize(kHttp2FrameHeaderLength + payload.size());
+    result.resize(kHttp2FrameHeaderLength + capped_len);
 
     const auto header = build_h2_frame_header_bytes(
-        type, flags, stream_id, static_cast<uint32_t>(payload.size()));
+        type, flags, stream_id, static_cast<uint32_t>(capped_len));
     std::memcpy(result.data(), header.data(), header.size());
 
-    if (!payload.empty()) {
-        std::memcpy(result.data() + kHttp2FrameHeaderLength, payload.data(), payload.size());
+    if (capped_len > 0) {
+        std::memcpy(result.data() + kHttp2FrameHeaderLength, payload.data(), capped_len);
     }
     return result;
 }

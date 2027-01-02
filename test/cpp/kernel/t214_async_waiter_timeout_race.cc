@@ -20,6 +20,21 @@ using namespace std::chrono_literals;
 namespace
 {
 
+Task<void> notify_waiter_coro(std::shared_ptr<AsyncWaiter<int>> w, int idx)
+{
+    if ((idx & 1) == 0) {
+        co_await sleep(1ms);
+    }
+    (void)w->notify(1000 + idx);
+    co_return;
+}
+
+Task<void> standalone_sleep_coro(std::atomic<bool>* finished)
+{
+    co_await sleep(15ms);
+    finished->store(true, std::memory_order_release);
+}
+
 Task<bool> verify_waiter_timeout_and_race(Runtime* runtime)
 {
     // 1. Typed AsyncWaiter<std::string> timeout expiration + late notify safety
@@ -48,17 +63,9 @@ Task<bool> verify_waiter_timeout_and_race(Runtime* runtime)
     }
 
     // 3. Tight notify-vs-timeout race across 128 iterations on CPU threads
-    auto notify_coro = [](std::shared_ptr<AsyncWaiter<int>> w, int idx) -> Task<void> {
-        if ((idx & 1) == 0) {
-            co_await sleep(1ms);
-        }
-        (void)w->notify(1000 + idx);
-        co_return;
-    };
-
     for (int i = 0; i < 128; ++i) {
         auto race_waiter = std::make_shared<AsyncWaiter<int>>();
-        auto notifier = runtime->spawn_cpu(notify_coro(race_waiter, i));
+        auto notifier = runtime->spawn_cpu(notify_waiter_coro(race_waiter, i));
         if (!notifier) {
             std::cerr << "[T214] spawn_cpu failed at iter " << i << "\n";
             co_return false;
@@ -83,12 +90,7 @@ bool verify_standalone_parallel_scheduler_timer()
     }
 
     std::atomic<bool> finished{false};
-    auto task = [&finished]() -> Task<void> {
-        co_await sleep(15ms);
-        finished.store(true, std::memory_order_release);
-    };
-
-    if (!schedule_task(scheduler, task())) {
+    if (!schedule_task(scheduler, standalone_sleep_coro(&finished))) {
         scheduler.stop();
         return false;
     }

@@ -101,6 +101,8 @@ public:
         } else if (ssl_error.code() == galay::ssl::SslErrorCode::kPeerClosed) {
             m_extra_msg = "Connection closed by peer";
             m_code = kWsConnectionClosed;
+        } else if (ssl_error.code() == galay::ssl::SslErrorCode::kWriteFailed) {
+            m_code = kWsSendError;
         }
     }
 #endif

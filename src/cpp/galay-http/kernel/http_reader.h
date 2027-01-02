@@ -109,7 +109,7 @@ struct HttpRingReadStateBase {
     const struct iovec* recv_iovecs_data() const { return m_write_iovecs.data(); }
     size_t recv_iovecs_count() const { return m_write_iovecs.size(); }
 
-    void on_disconnect_error() { static_cast<Derived*>(this)->on_peer_closed(); }
+    void on_disconnect_error(const IOError&) { static_cast<Derived*>(this)->on_peer_closed(); }
 
     void set_recv_error(const IOError& io_error) {
         if (IOError::contains(io_error.code(), kTimeout)) {
@@ -117,7 +117,7 @@ struct HttpRingReadStateBase {
             return;
         }
         if (IOError::contains(io_error.code(), kDisconnectError)) {
-            static_cast<Derived*>(this)->on_disconnect_error();
+            static_cast<Derived*>(this)->on_disconnect_error(io_error);
             return;
         }
         m_http_error = HttpError(kRecvError, io_error.message());
@@ -316,6 +316,11 @@ struct HttpResponseReadState : HttpRingReadStateBase<HttpResponseReadState> {
                 return false;
             }
 
+            detail::set_response_header_parse_limits(
+                m_response->header(),
+                m_setting->get_max_header_count(),
+                m_setting->get_max_header_line_size());
+
             auto [error_code, consumed] =
                 m_response->from_io_vec(m_parse_iovecs, m_setting->get_max_body_size(), m_request_method);
             if (consumed > 0) {
@@ -365,7 +370,13 @@ struct HttpResponseReadState : HttpRingReadStateBase<HttpResponseReadState> {
         }
     }
 
-    void on_disconnect_error() { m_http_error = HttpError(kConnectionClose); }
+    void on_disconnect_error(const IOError& io_error) {
+        if ((io_error.code() >> 32) == 0) {
+            on_peer_closed();
+            return;
+        }
+        m_http_error = HttpError(kConnectionClose);
+    }
 
     void on_peer_closed() {
         if (m_ring_buffer->readable() > 0) {
@@ -411,6 +422,11 @@ struct HttpResponseHeaderReadState : HttpRingReadStateBase<HttpResponseHeaderRea
         auto read_iovecs = borrow_read_iovecs(*m_ring_buffer);
         if (read_iovecs.empty()) return false;
         if (IoVecWindow::build_window(read_iovecs, m_parse_iovecs) == 0) return false;
+
+        detail::set_response_header_parse_limits(
+            *m_header,
+            m_setting->get_max_header_count(),
+            m_setting->get_max_header_line_size());
 
         auto [error_code, consumed] = m_header->from_io_vec(m_parse_iovecs);
         if (consumed > 0) m_ring_buffer->consume(static_cast<size_t>(consumed));
@@ -666,10 +682,21 @@ inline bool try_parse_one_chunk_contiguous(const char* data,
 }
 
 struct HttpBatchRingReadBase : HttpRingReadStateBase<HttpBatchRingReadBase> {
-    HttpBatchRingReadBase(RingBufferType& ring_buffer, const HttpReaderSetting& setting) noexcept
-        : HttpRingReadStateBase(ring_buffer, setting) {}
+    HttpBatchRingReadBase(RingBufferType& ring_buffer,
+                          const HttpReaderSetting& setting,
+                          std::string* accum_scratch = nullptr) noexcept
+        : HttpRingReadStateBase(ring_buffer, setting)
+        , m_external_accum_scratch(accum_scratch) {}
 
     static HttpError make_ring_full_error() { return HttpError(kRecvError, "RingBuffer is full"); }
+
+    std::string& accum_scratch() noexcept {
+        return m_external_accum_scratch != nullptr ? *m_external_accum_scratch : m_local_accum_scratch;
+    }
+
+    const std::string& accum_scratch() const noexcept {
+        return m_external_accum_scratch != nullptr ? *m_external_accum_scratch : m_local_accum_scratch;
+    }
 
     void drain_ring_to_accum() {
         std::array<struct iovec, 2> iov{};
@@ -681,10 +708,11 @@ struct HttpBatchRingReadBase : HttpRingReadStateBase<HttpBatchRingReadBase> {
         for (size_t i = 0; i < n; ++i) {
             total += iov[i].iov_len;
         }
-        m_accum_scratch.reserve(m_accum_scratch.size() + total);
+        auto& accum = accum_scratch();
+        accum.reserve(accum.size() + total);
         for (size_t i = 0; i < n; ++i) {
             if (iov[i].iov_len > 0) {
-                m_accum_scratch.append(static_cast<const char*>(iov[i].iov_base), iov[i].iov_len);
+                accum.append(static_cast<const char*>(iov[i].iov_base), iov[i].iov_len);
             }
         }
         m_ring_buffer->consume(total);
@@ -692,12 +720,13 @@ struct HttpBatchRingReadBase : HttpRingReadStateBase<HttpBatchRingReadBase> {
 
     template <typename StepFn>
     bool scan_batch_frames(StepFn&& step_fn, size_t& out_delivered) {
-        if (!m_accum_scratch.empty()) {
+        auto& accum = accum_scratch();
+        if (!accum.empty()) {
             drain_ring_to_accum();
             galay::utils::RingScanOutcome<HttpError> outcome{};
             const size_t cursor = galay::utils::detail::scan_contiguous_slice<HttpError>(
-                m_accum_scratch.data(),
-                m_accum_scratch.size(),
+                accum.data(),
+                accum.size(),
                 true,
                 step_fn,
                 outcome);
@@ -706,15 +735,15 @@ struct HttpBatchRingReadBase : HttpRingReadStateBase<HttpBatchRingReadBase> {
                 return true;
             }
             if (outcome.delivered > 0) {
-                const size_t leftover = m_accum_scratch.size() - cursor;
+                const size_t leftover = accum.size() - cursor;
                 if (leftover == 0) {
-                    m_accum_scratch.clear();
+                    accum.clear();
                 } else if (leftover <= m_ring_buffer->writable()) {
                     (void)m_ring_buffer->try_write_batch(
-                        m_accum_scratch.data() + cursor, leftover);
-                    m_accum_scratch.clear();
+                        accum.data() + cursor, leftover);
+                    accum.clear();
                 } else {
-                    m_accum_scratch.erase(0, cursor);
+                    accum.erase(0, cursor);
                 }
                 out_delivered = outcome.delivered;
                 return true;
@@ -742,7 +771,8 @@ struct HttpBatchRingReadBase : HttpRingReadStateBase<HttpBatchRingReadBase> {
     void on_peer_closed() { m_http_error = HttpError(kConnectionClose); }
 
     std::string m_linear_scratch;
-    std::string m_accum_scratch;
+    std::string m_local_accum_scratch;
+    std::string* m_external_accum_scratch = nullptr;
 };
 
 template<typename Visitor>
@@ -752,8 +782,9 @@ struct HttpRequestsReadState : HttpBatchRingReadBase {
     HttpRequestsReadState(
         RingBufferType& ring_buffer,
         const HttpReaderSetting& setting,
-        Visitor&& visitor)
-        : HttpBatchRingReadBase(ring_buffer, setting)
+        Visitor&& visitor,
+        std::string* accum_scratch = nullptr)
+        : HttpBatchRingReadBase(ring_buffer, setting, accum_scratch)
         , m_visitor(std::forward<Visitor>(visitor)) {}
 
     HttpRequestLimits build_limits() const noexcept {
@@ -854,8 +885,9 @@ struct HttpChunksReadState : HttpBatchRingReadBase {
         RingBufferType& ring_buffer,
         const HttpReaderSetting& setting,
         Visitor&& visitor,
-        size_t* accumulated_body_bytes = nullptr)
-        : HttpBatchRingReadBase(ring_buffer, setting)
+        size_t* accumulated_body_bytes = nullptr,
+        std::string* accum_scratch = nullptr)
+        : HttpBatchRingReadBase(ring_buffer, setting, accum_scratch)
         , m_visitor(std::forward<Visitor>(visitor))
         , m_accumulated_body_bytes_ptr(accumulated_body_bytes != nullptr
                                            ? accumulated_body_bytes
@@ -1026,7 +1058,8 @@ public:
         , m_setting(other.m_setting)
         , m_socket(other.m_socket)
         , m_request_read_state(nullptr)
-        , m_chunks_accumulated_body_bytes(other.m_chunks_accumulated_body_bytes) {}
+        , m_chunks_accumulated_body_bytes(other.m_chunks_accumulated_body_bytes)
+        , m_batch_accum_scratch(other.m_batch_accum_scratch) {}
 
     HttpReaderImpl& operator=(const HttpReaderImpl& other) {
         if (this != &other) {
@@ -1034,6 +1067,7 @@ public:
             m_setting = other.m_setting;
             m_socket = other.m_socket;
             m_chunks_accumulated_body_bytes = other.m_chunks_accumulated_body_bytes;
+            m_batch_accum_scratch = other.m_batch_accum_scratch;
             if (m_request_read_state && !m_request_read_state->m_read_active) {
                 m_request_read_state->m_ring_buffer = m_ring_buffer;
                 m_request_read_state->m_setting = &m_setting;
@@ -1056,7 +1090,8 @@ private:
         , m_setting(std::move(other.m_setting))
         , m_socket(other.m_socket)
         , m_request_read_state(std::move(other.m_request_read_state))
-        , m_chunks_accumulated_body_bytes(other.m_chunks_accumulated_body_bytes) {
+        , m_chunks_accumulated_body_bytes(other.m_chunks_accumulated_body_bytes)
+        , m_batch_accum_scratch(std::move(other.m_batch_accum_scratch)) {
         if (m_request_read_state) {
             m_request_read_state->m_ring_buffer = m_ring_buffer;
             m_request_read_state->m_setting = &m_setting;
@@ -1071,6 +1106,7 @@ public:
             m_socket = other.m_socket;
             m_request_read_state = std::move(other.m_request_read_state);
             m_chunks_accumulated_body_bytes = other.m_chunks_accumulated_body_bytes;
+            m_batch_accum_scratch = std::move(other.m_batch_accum_scratch);
             if (m_request_read_state) {
                 m_request_read_state->m_ring_buffer = m_ring_buffer;
                 m_request_read_state->m_setting = &m_setting;
@@ -1105,7 +1141,7 @@ public:
         using State = detail::HttpRequestsReadState<std::decay_t<Visitor>>;
         return ReadOperation<State>(
             *this,
-            State(*m_ring_buffer, m_setting, std::forward<Visitor>(visitor)));
+            State(*m_ring_buffer, m_setting, std::forward<Visitor>(visitor), &m_batch_accum_scratch));
     }
 
     /**
@@ -1174,7 +1210,8 @@ public:
         using State = detail::HttpChunksReadState<std::decay_t<Visitor>>;
         return ReadOperation<State>(
             *this,
-            State(*m_ring_buffer, m_setting, std::forward<Visitor>(visitor), &m_chunks_accumulated_body_bytes));
+            State(*m_ring_buffer, m_setting, std::forward<Visitor>(visitor),
+                  &m_chunks_accumulated_body_bytes, &m_batch_accum_scratch));
     }
 
 private:
@@ -1330,7 +1367,7 @@ private:
         }
         auto result = state_ref.take_result();
         if constexpr (std::is_base_of_v<detail::HttpBatchRingReadBase, StateT>) {
-            if (!result && !state_ref.m_accum_scratch.empty() &&
+            if (!result && !state_ref.accum_scratch().empty() &&
                 (result.error().code() == kRecvTimeOut || result.error().code() == kRequestTimeOut)) {
                 // The partial frame has left the ring and belongs to this operation.
                 // Close the transport before destroying it so a retry cannot skip bytes.
@@ -1368,6 +1405,7 @@ private:
     SocketType* m_socket;                                               ///< Socket 指针
     std::shared_ptr<detail::HttpRequestReadState> m_request_read_state; ///< 可复用的请求读取状态
     size_t m_chunks_accumulated_body_bytes = 0;                         ///< get_chunks 跨批次累计正文长度
+    std::string m_batch_accum_scratch;                                  ///< get_requests/get_chunks 跨调用残留缓冲
 };
 
 using HttpReader = HttpReaderImpl<AsyncTcpSocket>; ///< HTTP 明文读取器类型别名

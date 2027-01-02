@@ -12,6 +12,7 @@
 #ifndef GALAY_WS_RING_BUFFER_H
 #define GALAY_WS_RING_BUFFER_H
 
+#include <atomic>
 #include <memory>
 #include <utility>
 
@@ -40,6 +41,7 @@ namespace detail {
 
 #ifdef GALAY_SSL_FEATURE_ENABLED
 struct WsSslIoGate {
+    std::atomic<galay::kernel::Scheduler*> owner_scheduler{nullptr};
     void* reader_ctx = nullptr;
     galay::kernel::SequenceAwaitableBase* reader_seq = nullptr;
     void (*on_preempted)(void*) noexcept = nullptr;
@@ -49,7 +51,23 @@ struct WsSslIoGate {
     bool reader_preempted = false;
     bool reader_deferred = false;
 
+    bool claim_or_match_current_io_scheduler() noexcept {
+        auto* cur = galay::kernel::detail::current_scheduler();
+        if (cur == nullptr || cur->type() != galay::kernel::kIOScheduler) {
+            return false;
+        }
+        galay::kernel::Scheduler* expected = nullptr;
+        if (owner_scheduler.compare_exchange_strong(
+                expected, cur, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            return true;
+        }
+        return expected == cur;
+    }
+
     bool try_acquire_for_write() noexcept {
+        if (!claim_or_match_current_io_scheduler()) {
+            return false;
+        }
         if (writer_active) {
             return false;
         }

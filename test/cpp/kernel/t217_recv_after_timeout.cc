@@ -21,6 +21,12 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
+Task<void> delayed_ping_writer(AsyncTcpSocket* w)
+{
+    co_await sleep(5ms);
+    (void)co_await w->send("ping", 4);
+}
+
 Task<bool> recv_after_timeout(Runtime* runtime)
 {
     int fds[2]{-1, -1};
@@ -45,10 +51,7 @@ Task<bool> recv_after_timeout(Runtime* runtime)
             break;
         }
 
-        auto writer_handle = runtime->spawn_io([](AsyncTcpSocket* w) -> Task<void> {
-            co_await sleep(5ms);
-            (void)co_await w->send("ping", 4);
-        }(&writer));
+        auto writer_handle = runtime->spawn_io(delayed_ping_writer(&writer));
         if (!writer_handle) {
             std::cerr << "[T217] failed to spawn writer\n";
             ok = false;

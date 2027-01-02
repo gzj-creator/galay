@@ -27,8 +27,8 @@ class ScramSha256
 {
 public:
     ScramSha256() = default;
-    ScramSha256(ScramSha256&&) noexcept = default;
-    ScramSha256& operator=(ScramSha256&&) noexcept = default;
+    ScramSha256(ScramSha256&& other) noexcept;
+    ScramSha256& operator=(ScramSha256&& other) noexcept;
     ScramSha256(const ScramSha256&) = delete;
     ScramSha256& operator=(const ScramSha256&) = delete;
 

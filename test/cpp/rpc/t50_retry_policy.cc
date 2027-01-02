@@ -3,7 +3,10 @@
 #include <chrono>
 #include <expected>
 #include <iostream>
+#include <atomic>
 #include <optional>
+#include <thread>
+#include <vector>
 
 using namespace galay::rpc;
 
@@ -107,6 +110,37 @@ int main()
     }
     if (auto rc = expect(attempts == 2, "max attempts override was not exact")) {
         return rc;
+    }
+
+    // RPC-009: Multithreaded compute_backoff with jitter must use noexcept seed init and stay in bounds.
+    {
+        RpcRetryPolicy jitter_policy;
+        jitter_policy.initial_backoff = std::chrono::milliseconds(10);
+        jitter_policy.max_backoff = std::chrono::milliseconds(100);
+        jitter_policy.jitter_ratio = 0.5;
+
+        std::atomic<bool> bounds_ok{true};
+        std::vector<std::thread> workers;
+        workers.reserve(4);
+        for (int t = 0; t < 4; ++t) {
+            workers.emplace_back([&]() {
+                for (uint32_t i = 1; i <= 200; ++i) {
+                    const uint32_t attempt = (i % 6) + 1;
+                    const auto backoff = RpcRetryController::compute_backoff(jitter_policy, attempt);
+                    if (backoff < std::chrono::milliseconds(0) ||
+                        backoff > std::chrono::milliseconds(150)) {
+                        bounds_ok.store(false, std::memory_order_release);
+                    }
+                }
+            });
+        }
+        for (auto& w : workers) {
+            w.join();
+        }
+        if (auto rc = expect(bounds_ok.load(std::memory_order_acquire),
+                             "RPC-009 compute_backoff jitter returned out-of-range duration")) {
+            return rc;
+        }
     }
 
     std::cout << "RPC retry policy PASS\n";

@@ -5,18 +5,30 @@
 
 #include <arpa/inet.h>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <memory>
 #include <netinet/in.h>
+#include <new>
 #include <string_view>
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
+#if defined(__linux__)
+#include <dirent.h>
+#endif
+
+#if !defined(__SANITIZE_ADDRESS__) && (!defined(__has_feature) || !__has_feature(address_sanitizer))
+#define GALAY_DOC_FAULT_INJECTION 1
+#else
+#define GALAY_DOC_FAULT_INJECTION 0
+#endif
 
 using namespace galay::api;
 using galay::api::router_detail::install_docs;
@@ -26,6 +38,50 @@ namespace fs = std::filesystem;
 using namespace std::chrono_literals;
 
 namespace {
+
+#if GALAY_DOC_FAULT_INJECTION
+enum class HookMode { kNone, kCountOnly, kFailAtStep, kAppendOnSize, kFailOnSize };
+
+std::atomic<bool> g_hook_active{false};
+HookMode g_hook_mode = HookMode::kNone;
+std::size_t g_alloc_steps = 0;
+std::size_t g_fail_step = 0;
+std::size_t g_target_min_size = 0;
+std::size_t g_target_max_size = 0;
+int g_append_fd = -1;
+
+void* hooked_allocate(std::size_t size)
+{
+    if (g_hook_active.load(std::memory_order_relaxed)) {
+        if (g_hook_mode == HookMode::kCountOnly) {
+            ++g_alloc_steps;
+        } else if (g_hook_mode == HookMode::kFailAtStep) {
+            ++g_alloc_steps;
+            if (g_alloc_steps == g_fail_step) {
+                g_hook_active.store(false, std::memory_order_relaxed);
+                throw std::bad_alloc();
+            }
+        } else if (size >= g_target_min_size && size <= g_target_max_size) {
+            const HookMode mode = g_hook_mode;
+            g_hook_active.store(false, std::memory_order_relaxed);
+            if (mode == HookMode::kAppendOnSize) {
+                const char extra = 'X';
+                if (g_append_fd >= 0) {
+                    // 单字节追加用于模拟 fstat 之后、read 完成前的文件并发增长。
+                    const auto written = ::write(g_append_fd, &extra, 1);
+                    (void)written;
+                }
+            } else if (mode == HookMode::kFailOnSize) {
+                throw std::bad_alloc();
+            }
+        }
+    }
+    if (void* ptr = std::malloc(size == 0 ? 1 : size)) {
+        return ptr;
+    }
+    throw std::bad_alloc();
+}
+#endif
 
 constexpr std::array<std::string_view, 9> asset_names{
     "swagger-ui.css", "swagger-ui-bundle.js", "swagger-ui-standalone-preset.js",
@@ -565,7 +621,154 @@ void loopback_and_lifetime(const DocsConfig& config, bool from_directory)
     server.stop();
 }
 
+#if defined(__linux__)
+std::size_t fd_count()
+{
+    auto* dir = ::opendir("/proc/self/fd");
+    require(dir != nullptr, "open /proc/self/fd failed");
+    std::size_t count = 0;
+    for (;;) {
+        errno = 0;
+        const auto* entry = ::readdir(dir);
+        if (!entry) {
+            require(errno == 0, "readdir /proc/self/fd failed");
+            break;
+        }
+        const std::string_view name(entry->d_name);
+        if (name != "." && name != "..") ++count;
+    }
+    require(::closedir(dir) == 0, "closedir /proc/self/fd failed");
+    return count;
+}
+#endif
+
+void resource_limits_and_fault_safety()
+{
+    const DocsConfig config;
+
+    // 1) > 16 MiB asset rejected with kResourceError and zero FD leak
+    {
+        Assets assets;
+        const auto oversized_path = (assets.path / asset_names[0]).string();
+        require(::truncate(oversized_path.c_str(), 16 * 1024 * 1024 + 1) == 0,
+                "truncate oversized asset failed");
+#if defined(__linux__)
+        const auto before_fds = fd_count();
+#endif
+        auto api = prepared();
+        const auto oversized = install_docs_from_directory(api, config, assets.path.string());
+        require(!oversized && oversized.error().code == ApiErrorCode::kResourceError,
+                "DOC-001 oversized >16 MiB asset must fail with kResourceError");
+        require_uninstalled(api, config);
+#if defined(__linux__)
+        require(fd_count() == before_fds, "DOC-001 oversized asset check must not leak FDs");
+#endif
+    }
+
+#if GALAY_DOC_FAULT_INJECTION
+    // 2a) Concurrent file growth after fstat is caught by 1-byte EOF probe without FD leak
+    {
+        Assets assets;
+        constexpr std::size_t target_size = 262144;
+        assets.write(asset_names[0], std::string(target_size, 'a'));
+        const auto first_asset = (assets.path / asset_names[0]).string();
+        const int append_fd = ::open(first_asset.c_str(), O_WRONLY | O_APPEND | O_CLOEXEC);
+        require(append_fd >= 0, "open append_fd for growth test failed");
+#if defined(__linux__)
+        const auto before_fds = fd_count();
+#endif
+        auto api = prepared();
+        g_append_fd = append_fd;
+        g_target_min_size = target_size;
+        g_target_max_size = target_size + 256;
+        g_hook_mode = HookMode::kAppendOnSize;
+        g_hook_active.store(true, std::memory_order_relaxed);
+        const auto grew = install_docs_from_directory(api, config, assets.path.string());
+        g_hook_active.store(false, std::memory_order_relaxed);
+        g_append_fd = -1;
+        require(!grew && grew.error().code == ApiErrorCode::kResourceError &&
+                    grew.error().message.find("grew") != std::string::npos,
+                "DOC-001 concurrent asset growth after fstat must fail with kResourceError");
+        require_uninstalled(api, config);
+#if defined(__linux__)
+        require(fd_count() == before_fds, "DOC-001 concurrent growth failure must not leak FDs");
+#endif
+        close_fd(append_fd);
+    }
+
+    // 2b) std::bad_alloc while FdGuard holds open asset FD neither leaks FD nor escapes exception
+    {
+        Assets assets;
+        constexpr std::size_t target_size = 262144;
+        assets.write(asset_names[0], std::string(target_size, 'b'));
+#if defined(__linux__)
+        const auto before_fds = fd_count();
+#endif
+        auto api = prepared();
+        g_target_min_size = target_size;
+        g_target_max_size = target_size + 256;
+        g_hook_mode = HookMode::kFailOnSize;
+        g_hook_active.store(true, std::memory_order_relaxed);
+        const auto oom = install_docs_from_directory(api, config, assets.path.string());
+        g_hook_active.store(false, std::memory_order_relaxed);
+        require(!oom && oom.error().code == ApiErrorCode::kResourceError &&
+                    oom.error().message == "out of memory",
+                "DOC-001/DOC-003 load_asset bad_alloc must convert to SSO kResourceError");
+        require_uninstalled(api, config);
+#if defined(__linux__)
+        require(fd_count() == before_fds, "DOC-001 FdGuard must close FD on bad_alloc stack unwinding");
+#endif
+    }
+
+    // 2c) std::bad_alloc at every allocation point (including midway in add_fast_handler<GET, HEAD>)
+    //     atomically rolls back all partially registered GET/HEAD routes and remains retryable
+    {
+        auto probe = prepared();
+        g_alloc_steps = 0;
+        g_hook_mode = HookMode::kCountOnly;
+        g_hook_active.store(true, std::memory_order_relaxed);
+        const auto probe_ok = install_docs(probe, config);
+        g_hook_active.store(false, std::memory_order_relaxed);
+        require(probe_ok.has_value() && g_alloc_steps > docs_paths(config).size(),
+                "probe install_docs allocation count");
+        const std::size_t total_steps = g_alloc_steps;
+
+        auto api = prepared();
+        for (std::size_t step = 1; step <= total_steps; ++step) {
+            g_alloc_steps = 0;
+            g_fail_step = step;
+            g_hook_mode = HookMode::kFailAtStep;
+            g_hook_active.store(true, std::memory_order_relaxed);
+            const auto failed = install_docs(api, config);
+            g_hook_active.store(false, std::memory_order_relaxed);
+            require(!failed && failed.error().code == ApiErrorCode::kResourceError &&
+                        failed.error().message == "out of memory",
+                    "DOC-003 install_docs bad_alloc must return kResourceError 'out of memory'");
+            require(api.router.size() == 0, "DOC-003 failed install_docs must rollback router size to 0");
+            require_uninstalled(api, config);
+            for (const auto& path : docs_paths(config)) {
+                require(!api.router.find_handler(HttpMethod::HEAD, path),
+                        "DOC-003 failed install_docs partially registered HEAD " + path);
+            }
+        }
+        const auto retry = install_docs(api, config);
+        require(retry.has_value() && api.docs_installed &&
+                    api.router.size() == docs_paths(config).size() * 2,
+                "DOC-003 same PreparedRoutes succeeds on retry after mid-loop bad_alloc rollback");
+    }
+#endif
+}
+
 } // namespace
+
+#if GALAY_DOC_FAULT_INJECTION
+void* operator new(std::size_t size) { return hooked_allocate(size); }
+void* operator new[](std::size_t size) { return hooked_allocate(size); }
+void operator delete(void* ptr) noexcept { std::free(ptr); }
+void operator delete(void* ptr, std::size_t) noexcept { std::free(ptr); }
+void operator delete[](void* ptr) noexcept { std::free(ptr); }
+void operator delete[](void* ptr, std::size_t) noexcept { std::free(ptr); }
+#endif
 
 int main()
 {
@@ -578,5 +781,6 @@ int main()
         loopback_and_lifetime(config, false);
         loopback_and_lifetime(config, true);
     }
+    resource_limits_and_fault_safety();
     std::cout << "api.docs PASS\n";
 }

@@ -1136,7 +1136,12 @@ HttpRouteEntry* HttpRouter::search_route_path_view(RouteTrieNode* root,
 {
     params.clear();
     std::array<std::string_view, kMaxStackRouteParams> paramValues{};
-    return search_route_path_recursive(root, path, 0, paramValues, 0, params);
+    try {
+        return search_route_path_recursive(root, path, 0, paramValues, 0, params);
+    } catch (...) {
+        params.clear();
+        return nullptr;
+    }
 }
 
 template<typename ParamsTarget>

@@ -11,6 +11,7 @@
 #include <limits>
 #include <memory>
 #include <new>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -20,6 +21,15 @@ namespace {
 struct Resettable {
     int value = 7;
     void reset() { value = 0; }
+};
+
+struct ThrowingResettable {
+    bool throw_on_reset = false;
+    void reset() {
+        if (throw_on_reset) {
+            throw std::runtime_error("reset failed");
+        }
+    }
 };
 
 void test_object_pool_lease_can_outlive_pool()
@@ -43,6 +53,95 @@ void test_object_pool_lease_can_outlive_pool()
     }
 
     blocking_lease.reset();
+}
+
+void test_blocking_object_pool_noexcept_release_exceptions()
+{
+    // 1. Throwing reset() falls back to destroyer and does not re-pool or terminate.
+    {
+        int destroyed = 0;
+        galay::utils::BlockingObjectPool<ThrowingResettable> pool(
+            1,
+            []() { return new ThrowingResettable(); },
+            [&destroyed](ThrowingResettable* p) {
+                ++destroyed;
+                delete p;
+            });
+        auto lease = pool.acquire();
+        assert(lease != nullptr);
+        lease->throw_on_reset = true;
+        lease.reset();
+        assert(destroyed == 1);
+        assert(pool.available() == 0);
+    }
+
+    // 2. Throwing reset() + throwing destroyer() must not terminate.
+    {
+        int destroyed = 0;
+        galay::utils::BlockingObjectPool<ThrowingResettable> pool(
+            1,
+            []() { return new ThrowingResettable(); },
+            [&destroyed](ThrowingResettable* p) {
+                ++destroyed;
+                delete p;
+                throw std::runtime_error("destroyer failed");
+            });
+        auto lease = pool.acquire();
+        assert(lease != nullptr);
+        lease->throw_on_reset = true;
+        lease.reset();
+        assert(destroyed == 1);
+        assert(pool.available() == 0);
+    }
+
+    // 3. Throwing destroyer() on lease release after pool destruction must not terminate.
+    {
+        int destroyed = 0;
+        bool throw_on_destroy = false;
+        galay::utils::BlockingObjectPool<ThrowingResettable>::Ptr lease;
+        {
+            galay::utils::BlockingObjectPool<ThrowingResettable> pool(
+                1,
+                []() { return new ThrowingResettable(); },
+                [&destroyed, &throw_on_destroy](ThrowingResettable* p) {
+                    ++destroyed;
+                    delete p;
+                    if (throw_on_destroy) {
+                        throw std::runtime_error("post-shutdown destroyer failed");
+                    }
+                });
+            lease = pool.acquire();
+            assert(lease != nullptr);
+        }
+        throw_on_destroy = true;
+        lease.reset();
+        assert(destroyed == 1);
+    }
+}
+
+void test_base64_encode_append_guards()
+{
+    std::string out = "prefix:";
+    galay::utils::Base64Util::base64_encode_append(out, nullptr, 0);
+    assert(out == "prefix:");
+    galay::utils::Base64Util::base64_encode_append(out, nullptr, 16);
+    assert(out == "prefix:");
+
+    const unsigned char hello[] = {'H', 'e', 'l', 'l', 'o'};
+    galay::utils::Base64Util::base64_encode_append(out, hello, 0);
+    assert(out == "prefix:");
+
+    galay::utils::Base64Util::base64_encode_append(out, hello, sizeof(hello));
+    assert(out == "prefix:SGVsbG8=");
+
+    const unsigned char special[] = {0xFB, 0xFF};
+    std::string std_out = "s:";
+    galay::utils::Base64Util::base64_encode_append(std_out, special, sizeof(special), false);
+    assert(std_out == "s:+/8=");
+
+    std::string url_out = "u:";
+    galay::utils::Base64Util::base64_encode_append(url_out, special, sizeof(special), true);
+    assert(url_out == "u:-_8=");
 }
 
 inline void require_true(bool cond)
@@ -233,6 +332,8 @@ void test_signal_handler_concurrency_and_rollback()
 int main()
 {
     test_object_pool_lease_can_outlive_pool();
+    test_blocking_object_pool_noexcept_release_exceptions();
+    test_base64_encode_append_guards();
     test_base64_short_malformed_reports_decode_error();
     test_base64_crlf_whitespace_decode();
     test_bytes_owned_c_str_is_nul_terminated();

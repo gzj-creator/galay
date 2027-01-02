@@ -1,8 +1,11 @@
 #include <galay/cpp/galay-tracing/context/context_storage.h>
 #include <galay/cpp/galay-tracing/kernel/sampler.h>
 #include <galay/cpp/galay-tracing/kernel/span_guard.h>
+#include <galay/cpp/galay-tracing/kernel/tracer_provider.h>
 
 #include <cassert>
+#include <limits>
+#include <stdexcept>
 #include <type_traits>
 #include <utility>
 
@@ -368,6 +371,55 @@ void replacing_active_span_restores_original_context() {
     assert(current_context() == previous);
 }
 
+void ratio_sampler_normalizes_nan_and_infinities() {
+    const auto low_trace = galay::tracing::TraceId::from_hex("00000000000000000000000000000001");
+    const auto high_trace = galay::tracing::TraceId::from_hex("ffffffffffffffffffffffffffffffff");
+    assert(low_trace.is_valid());
+    assert(high_trace.is_valid());
+
+    galay::tracing::TraceIdRatioSampler nan_sampler(std::numeric_limits<double>::quiet_NaN());
+    assert(!nan_sampler.should_sample(nullptr, low_trace));
+    assert(!nan_sampler.should_sample(nullptr, high_trace));
+
+    galay::tracing::TraceIdRatioSampler pos_inf(std::numeric_limits<double>::infinity());
+    assert(pos_inf.should_sample(nullptr, high_trace));
+
+    galay::tracing::TraceIdRatioSampler neg_inf(-std::numeric_limits<double>::infinity());
+    assert(!neg_inf.should_sample(nullptr, low_trace));
+}
+
+class ThrowingSpanProcessor final : public galay::tracing::SpanProcessor {
+public:
+    void on_end(galay::tracing::Span&&) override {
+        ++calls;
+        throw std::runtime_error("processor on_end boom");
+    }
+
+    bool force_flush(std::chrono::milliseconds) override { return true; }
+    bool shutdown(std::chrono::milliseconds) override { return true; }
+
+    int calls{0};
+};
+
+void span_guard_swallows_throwing_processor_and_restores_context() {
+    galay::tracing::clear_current_context();
+    auto outer = galay::tracing::start_span("outer");
+    const auto outer_context = galay::tracing::current_context();
+    assert(outer_context.has_value());
+
+    ThrowingSpanProcessor processor;
+    {
+        galay::tracing::SpanProcessorScope scope(&processor);
+        {
+            auto inner = galay::tracing::start_span("inner");
+            assert(galay::tracing::current_context() != outer_context);
+        }
+    }
+
+    assert(processor.calls == 1);
+    assert(galay::tracing::current_context() == outer_context);
+}
+
 } // namespace
 
 int main() {
@@ -387,4 +439,6 @@ int main() {
     ratio_sampler_uses_trace_id_high_bits_threshold();
     span_guard_is_move_only_and_restores_once();
     replacing_active_span_restores_original_context();
+    ratio_sampler_normalizes_nan_and_infinities();
+    span_guard_swallows_throwing_processor_and_restores_context();
 }

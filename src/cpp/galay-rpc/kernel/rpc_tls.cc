@@ -89,6 +89,7 @@ Task<std::expected<RpcResponse, RpcError>>
 RpcTlsClient::call(std::string service, std::string method, std::string payload, const RpcCallOptions& options) {
     const auto cancel_token = options.cancellation_token();
     const auto deadline = options.effective_deadline(RpcClock::now());
+    const RpcMetadata metadata = options.metadata();
     if (auto pre = check_call_preconditions(cancel_token, deadline, "TLS RPC client not connected"); !pre) {
         co_return std::unexpected(pre.error());
     }
@@ -96,6 +97,14 @@ RpcTlsClient::call(std::string service, std::string method, std::string payload,
         co_return std::unexpected(lock_err.error());
     }
     UnlockGuard guard{&m_io_mutex};
+    struct ScratchShrinkGuard {
+        std::vector<char>* wire;
+        std::vector<char>* body;
+        ~ScratchShrinkGuard() {
+            tls_detail::shrink_buffer_if_oversized(*wire);
+            tls_detail::shrink_buffer_if_oversized(*body);
+        }
+    } scratch_guard{&m_wire_scratch, &m_body_scratch};
     if (auto post = check_call_preconditions(cancel_token, deadline, "TLS RPC client closed"); !post) {
         co_return std::unexpected(post.error());
     }
@@ -113,7 +122,7 @@ RpcTlsClient::call(std::string service, std::string method, std::string payload,
             true,
             service,
             method,
-            options.metadata(),
+            metadata,
             payload.data(),
             payload.size());
         !enc.has_value()) {
@@ -224,6 +233,10 @@ Task<std::expected<void, RpcError>> RpcTlsClient::send_heartbeat(const RpcCallOp
     auto pong = tls_detail::unwrap_task(
         co_await tls_detail::read_rpc_frame(*m_socket, m_body_scratch, RpcMessageType::HEARTBEAT, deadline));
     cancel_reg.deactivate();
+    if (cancelled_during_io) {
+        mark_disconnected_and_abort();
+        co_return std::unexpected(RpcError(RpcErrorCode::kCancelled, "TLS RPC heartbeat cancelled"));
+    }
     if (!pong.has_value() || pong->m_request_id != hb_id) {
         mark_disconnected_and_abort();
         if (cancelled_during_io || (cancel_token.has_value() && cancel_token->cancelled())) {
@@ -315,6 +328,14 @@ Task<void> RpcTlsServer::handle_tls_connection(GHandle accepted_handle,
         std::vector<char> body_buf;
         std::vector<char> write_buf;
         while (is_running()) {
+            struct FrameBufferShrinkGuard {
+                std::vector<char>* body;
+                std::vector<char>* write;
+                ~FrameBufferShrinkGuard() {
+                    tls_detail::shrink_buffer_if_oversized(*body);
+                    tls_detail::shrink_buffer_if_oversized(*write);
+                }
+            } frame_shrink_guard{&body_buf, &write_buf};
             auto frame_res = tls_detail::unwrap_task(co_await tls_detail::read_rpc_frame(sock, body_buf));
             if (!frame_res.has_value()) {
                 break;
@@ -353,7 +374,17 @@ Task<void> RpcTlsServer::handle_tls_connection(GHandle accepted_handle,
                 response.error_code(handler.error());
             } else {
                 RpcContext ctx(request, response);
-                co_await (**handler)(ctx);
+                auto handler_res = co_await (**handler)(ctx);
+                if (!handler_res.has_value()) {
+                    const RpcError err(RpcErrorCode::kInternalError, handler_res.error().message());
+                    m_core.record_last_error(err);
+                    RPC_LOG_WARN("[tls-server] [handler] [fail]",
+                                 "service={} method={} error={}",
+                                 request.service_name(),
+                                 request.method_name(),
+                                 err.message());
+                    response.error_code(RpcErrorCode::kInternalError);
+                }
             }
 
             if (!tls_detail::unwrap_task(co_await tls_detail::write_rpc_message(sock, response, write_buf))) {

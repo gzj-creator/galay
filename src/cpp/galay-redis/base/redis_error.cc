@@ -41,32 +41,33 @@ namespace galay::redis
     }
 
     RedisError::RedisError(const galay::kernel::IOError& io_error)
-        : m_extra_msg(io_error.message())
-        , m_type(RedisErrorType::kNetwork)
+        : m_type(RedisErrorType::kNetwork)
     {
         using galay::kernel::IOError;
         using namespace galay::kernel;
 
         if (IOError::contains(io_error.code(), kTimeout)) {
             m_type = RedisErrorType::kTimeout;
-            return;
-        }
-        if (IOError::contains(io_error.code(), kDisconnectError)) {
+        } else if (IOError::contains(io_error.code(), kDisconnectError) ||
+                   IOError::contains(io_error.code(), kClosed)) {
             m_type = RedisErrorType::kConnectionClosed;
-            return;
-        }
-        if (IOError::contains(io_error.code(), kNotRunningOnIOScheduler) ||
-            IOError::contains(io_error.code(), kNotReady)) {
+        } else if (IOError::contains(io_error.code(), kNotRunningOnIOScheduler) ||
+                   IOError::contains(io_error.code(), kNotReady) ||
+                   IOError::contains(io_error.code(), kOutOfMemory)) {
             m_type = RedisErrorType::kInternal;
-            return;
+        } else {
+            m_type = RedisErrorType::kConnection;
         }
-        m_type = RedisErrorType::kConnection;
+
+        try {
+            m_extra_msg = io_error.message();
+        } catch (...) {
+        }
     }
 
 #ifdef GALAY_SSL_FEATURE_ENABLED
     RedisError::RedisError(const galay::ssl::SslError& ssl_error)
-        : m_extra_msg(ssl_error.message())
-        , m_type(RedisErrorType::kConnection)
+        : m_type(RedisErrorType::kConnection)
     {
         using galay::ssl::SslErrorCode;
 
@@ -74,24 +75,29 @@ namespace galay::redis
         case SslErrorCode::kTimeout:
         case SslErrorCode::kHandshakeTimeout:
             m_type = RedisErrorType::kTimeout;
-            return;
+            break;
         case SslErrorCode::kPeerClosed:
             m_type = RedisErrorType::kConnectionClosed;
-            return;
+            break;
         case SslErrorCode::kReadFailed:
             m_type = RedisErrorType::kRecv;
-            return;
+            break;
         case SslErrorCode::kWriteFailed:
             m_type = RedisErrorType::kSend;
-            return;
+            break;
         case SslErrorCode::kVerificationFailed:
         case SslErrorCode::kHandshakeFailed:
         case SslErrorCode::kSNISetFailed:
             m_type = RedisErrorType::kConnection;
-            return;
+            break;
         default:
             m_type = RedisErrorType::kConnection;
-            return;
+            break;
+        }
+
+        try {
+            m_extra_msg = ssl_error.message();
+        } catch (...) {
         }
     }
 #endif
@@ -105,9 +111,17 @@ namespace galay::redis
     {
         auto idx = static_cast<size_t>(m_type);
         const char* base_msg = (idx < msg.size()) ? msg[idx] : "unknown error";
-        if(! m_extra_msg.empty()) {
-            return std::string(base_msg) + " extra:" + m_extra_msg;
+        try {
+            if (!m_extra_msg.empty()) {
+                return std::string(base_msg) + " extra:" + m_extra_msg;
+            }
+            return base_msg;
+        } catch (...) {
+            try {
+                return base_msg;
+            } catch (...) {
+                return {};
+            }
         }
-        return base_msg;
     }
 }

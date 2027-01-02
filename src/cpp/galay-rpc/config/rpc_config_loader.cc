@@ -5,6 +5,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <exception>
 #include <fcntl.h>
 #include <optional>
 #include <system_error>
@@ -186,6 +187,19 @@ std::expected<RpcConfig, RpcConfigError> build_config(ConfigFile&& file)
     return config;
 }
 
+struct FdGuard {
+    int fd = -1;
+    explicit FdGuard(int f) noexcept : fd(f) {}
+    ~FdGuard() {
+        if (fd >= 0) {
+            (void)::close(fd); // 异常退栈兜底释放 fd
+        }
+    }
+    int release() noexcept { return std::exchange(fd, -1); }
+    FdGuard(const FdGuard&) = delete;
+    FdGuard& operator=(const FdGuard&) = delete;
+};
+
 std::expected<std::string, RpcConfigError> read_config(int fd, size_t limit)
 {
     std::string content;
@@ -211,27 +225,35 @@ std::expected<std::string, RpcConfigError> read_config(int fd, size_t limit)
 
 std::expected<RpcConfig, RpcConfigError> load_rpc_config(const std::filesystem::path& path)
 {
-    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
-        const std::error_code error(errno, std::generic_category());
-        return std::unexpected(RpcConfigError{RpcConfigErrorCode::kMissingFile, error.message()});
-    }
+    try {
+        const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+            const std::error_code error(errno, std::generic_category());
+            return std::unexpected(RpcConfigError{RpcConfigErrorCode::kMissingFile, error.message()});
+        }
+        FdGuard fd_guard(fd);
 
-    constexpr toml::ParseOptions options{.unknown_fields = toml::UnknownFieldPolicy::reject};
-    auto content = read_config(fd, options.max_input_bytes);
-    if (::close(fd) != 0) {
-        const std::error_code error(errno, std::generic_category());
-        std::string message = "cannot close config: " + error.message();
-        if (!content) message = content.error().message + ", " + message;
-        return std::unexpected(RpcConfigError{RpcConfigErrorCode::kMalformed, std::move(message)});
-    }
-    if (!content) return std::unexpected(std::move(content.error()));
+        constexpr toml::ParseOptions options{.unknown_fields = toml::UnknownFieldPolicy::reject};
+        auto content = read_config(fd, options.max_input_bytes);
+        if (::close(fd_guard.release()) != 0) {
+            const std::error_code error(errno, std::generic_category());
+            std::string message = "cannot close config: " + error.message();
+            if (!content) message = content.error().message + ", " + message;
+            return std::unexpected(RpcConfigError{RpcConfigErrorCode::kMalformed, std::move(message)});
+        }
+        if (!content) return std::unexpected(std::move(content.error()));
 
-    auto file = toml::deserialize<ConfigFile>(*content, options);
-    if (!file) {
-        return std::unexpected(RpcConfigError{RpcConfigErrorCode::kMalformed, std::move(file.error())});
+        auto file = toml::deserialize<ConfigFile>(*content, options);
+        if (!file) {
+            return std::unexpected(RpcConfigError{RpcConfigErrorCode::kMalformed, std::move(file.error())});
+        }
+        return build_config(std::move(*file));
+    } catch (const std::exception& ex) {
+        return std::unexpected(RpcConfigError{RpcConfigErrorCode::kMalformed, ex.what()});
+    } catch (...) {
+        return std::unexpected(RpcConfigError{RpcConfigErrorCode::kMalformed,
+                                              "unknown error while loading RPC config"});
     }
-    return build_config(std::move(*file));
 }
 
 } // namespace galay::rpc

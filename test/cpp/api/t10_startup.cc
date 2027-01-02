@@ -105,6 +105,18 @@ galay::kernel::Task<ApiResult<std::string>> get_value(ApiContext&, NoInput)
     co_return "value";
 }
 
+#ifdef GALAY_HTTP2_FEATURE_ENABLED
+galay::kernel::Task<void> native_stream(galay::http2::Http2Stream::ptr)
+{
+    co_return;
+}
+#endif
+
+galay::kernel::Task<galay::http::HttpResponseResult> native_request(galay::http::HttpRequest)
+{
+    co_return galay::http::HttpResponse{};
+}
+
 template<class Builder>
 ApiResult<void> register_value(Builder& builder, bool conflict = false)
 {
@@ -159,16 +171,13 @@ void test_lifecycle(Config config)
     require(native.has_value(), "build low-level native server");
 #ifdef GALAY_HTTP2_FEATURE_ENABLED
     if constexpr (requires { config.stream_handler; }) {
-        require((*native)->start([](galay::http2::Http2Stream::ptr) -> galay::kernel::Task<void> { co_return; }).has_value(),
+        require((*native)->start(native_stream).has_value(),
             "low-level native HTTP/2 startup succeeds");
     } else
 #endif
     {
         galay::http::HttpRouter router;
-        router.add_request_handler<galay::http::HttpMethod::GET>("/native",
-            [](galay::http::HttpRequest) -> galay::kernel::Task<galay::http::HttpResponseResult> {
-                co_return galay::http::HttpResponse{};
-            });
+        router.add_request_handler<galay::http::HttpMethod::GET>("/native", native_request);
         (*native)->start(std::move(router));
     }
     require((*native)->is_running(), "low-level native startup succeeds");

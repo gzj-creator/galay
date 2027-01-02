@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 
 namespace galay::tracing {
@@ -61,7 +62,7 @@ bool ParentBasedSampler::should_sample(const SpanContext* parent, const TraceId&
 }
 
 TraceIdRatioSampler::TraceIdRatioSampler(double ratio) noexcept
-    : m_ratio(std::clamp(ratio, 0.0, 1.0)) {
+    : m_ratio(std::isnan(ratio) ? 0.0 : std::clamp(ratio, 0.0, 1.0)) {
 }
 
 bool TraceIdRatioSampler::should_sample(const SpanContext*, const TraceId& trace_id) const noexcept {

@@ -189,10 +189,10 @@ inline std::expected<size_t, RpcError> try_parse_request_message(std::span<const
         return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest, "Unsupported request reserved bits"));
     }
 
-    const size_t msg_len = RPC_HEADER_SIZE + header.m_body_length;
-    if (msg_len > max_message_size + RPC_HEADER_SIZE) {
+    if (header.m_body_length > max_message_size) {
         return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest, "Message too large"));
     }
+    const size_t msg_len = RPC_HEADER_SIZE + static_cast<size_t>(header.m_body_length);
 
     if (total_readable < msg_len) {
         return 0;
@@ -271,10 +271,10 @@ inline std::expected<size_t, RpcError> try_parse_response_message(std::span<cons
         return std::unexpected(RpcError(RpcErrorCode::kInvalidResponse, "Not a response message"));
     }
 
-    const size_t msg_len = RPC_HEADER_SIZE + header.m_body_length;
-    if (msg_len > max_message_size + RPC_HEADER_SIZE) {
+    if (header.m_body_length > max_message_size) {
         return std::unexpected(RpcError(RpcErrorCode::kInvalidResponse, "Message too large"));
     }
+    const size_t msg_len = RPC_HEADER_SIZE + static_cast<size_t>(header.m_body_length);
 
     if (total_readable < msg_len) {
         return 0;

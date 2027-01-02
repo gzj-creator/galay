@@ -6,6 +6,7 @@
 #include <chrono>
 #include <memory>
 #include <span>
+#include <stdexcept>
 #include <string_view>
 #include <sys/wait.h>
 #include <thread>
@@ -88,6 +89,44 @@ public:
 
     std::chrono::milliseconds delay;
     std::atomic<bool> export_started{false};
+};
+
+class ThrowingExporter final : public galay::tracing::SpanExporter {
+public:
+    galay::tracing::ExportResult export_spans(std::span<const galay::tracing::Span>) override {
+        export_calls.fetch_add(1, std::memory_order_relaxed);
+        throw std::runtime_error("export_spans exception");
+    }
+
+    bool force_flush(std::chrono::milliseconds) override {
+        flush_calls.fetch_add(1, std::memory_order_relaxed);
+        throw std::runtime_error("force_flush exception");
+    }
+
+    bool shutdown(std::chrono::milliseconds) override {
+        shutdown_calls.fetch_add(1, std::memory_order_relaxed);
+        throw std::runtime_error("shutdown exception");
+    }
+
+    std::atomic<std::size_t> export_calls{0};
+    std::atomic<std::size_t> flush_calls{0};
+    std::atomic<std::size_t> shutdown_calls{0};
+};
+
+class FailingFirstExportExporter final : public galay::tracing::SpanExporter {
+public:
+    galay::tracing::ExportResult export_spans(std::span<const galay::tracing::Span>) override {
+        const auto call = export_calls.fetch_add(1, std::memory_order_acq_rel) + 1;
+        if (call == 1) {
+            first_export_entered.store(true, std::memory_order_release);
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            return galay::tracing::ExportResult::kFailure;
+        }
+        return galay::tracing::ExportResult::kSuccess;
+    }
+
+    std::atomic<std::size_t> export_calls{0};
+    std::atomic<bool> first_export_entered{false};
 };
 
 galay::tracing::Span make_span(std::string_view name, bool sampled = true) {
@@ -397,6 +436,91 @@ void destructor_waits_for_slow_exporter_instead_of_terminating()
     assert(WEXITSTATUS(status) == 0);
 }
 
+void throwing_exporter_does_not_terminate_or_hang() {
+    auto exporter = std::make_unique<ThrowingExporter>();
+    auto* raw = exporter.get();
+    {
+        galay::tracing::BatchSpanProcessor processor(std::move(exporter), test_config());
+        processor.on_end(make_span("throw-on-flush"));
+        assert(!processor.force_flush(std::chrono::seconds(1)));
+
+        processor.on_end(make_span("throw-on-shutdown"));
+        assert(!processor.shutdown(std::chrono::seconds(1)));
+        assert(raw->export_calls.load(std::memory_order_relaxed) >= 1);
+        assert(raw->flush_calls.load(std::memory_order_relaxed) >= 1);
+        assert(raw->shutdown_calls.load(std::memory_order_relaxed) == 1);
+    }
+}
+
+void shutdown_preserves_export_failure_across_concurrent_force_flush() {
+    for (int round = 0; round < 8; ++round) {
+        auto config = test_config();
+        config.schedule_mode = galay::tracing::BatchSpanScheduleMode::kTimed;
+        auto exporter = std::make_unique<FailingFirstExportExporter>();
+        auto* raw = exporter.get();
+        galay::tracing::BatchSpanProcessor processor(std::move(exporter), config);
+
+        processor.on_end(make_span("failing-batch"));
+
+        std::atomic<bool> stop_flushers{false};
+        std::thread flusher([&] {
+            while (!stop_flushers.load(std::memory_order_acquire)) {
+                (void)processor.force_flush(std::chrono::milliseconds(50));
+            }
+        });
+
+        const bool ok = processor.shutdown(std::chrono::seconds(1));
+        stop_flushers.store(true, std::memory_order_release);
+        flusher.join();
+
+        assert(raw->export_calls.load(std::memory_order_acquire) >= 1);
+        assert(!ok);
+    }
+}
+
+void force_flush_early_returns_and_concurrent_shutdown_do_not_hang() {
+    {
+        auto exporter = std::make_unique<RecordingExporter>();
+        galay::tracing::BatchSpanProcessor processor(std::move(exporter), test_config());
+        assert(!processor.force_flush(std::chrono::milliseconds(-1)));
+        assert(processor.shutdown(std::chrono::seconds(1)));
+        assert(processor.force_flush(std::chrono::milliseconds(10)));
+        assert(!processor.force_flush(std::chrono::milliseconds(-5)));
+    }
+
+    for (int round = 0; round < 16; ++round) {
+        auto config = test_config();
+        config.schedule_mode = galay::tracing::BatchSpanScheduleMode::kTimed;
+        auto exporter = std::make_unique<RecordingExporter>();
+        galay::tracing::BatchSpanProcessor processor(std::move(exporter), config);
+
+        std::atomic<bool> stop{false};
+        std::vector<std::thread> flushers;
+        flushers.reserve(4);
+        for (int t = 0; t < 4; ++t) {
+            flushers.emplace_back([&processor, &stop, t] {
+                int iter = 0;
+                while (!stop.load(std::memory_order_acquire)) {
+                    if ((iter++ + t) % 5 == 0) {
+                        assert(!processor.force_flush(std::chrono::milliseconds(-1)));
+                    } else {
+                        (void)processor.force_flush(std::chrono::milliseconds(10));
+                    }
+                }
+            });
+        }
+
+        for (int i = 0; i < 8; ++i) {
+            processor.on_end(make_span("race-span"));
+        }
+        (void)processor.shutdown(std::chrono::seconds(1));
+        stop.store(true, std::memory_order_release);
+        for (auto& flusher : flushers) {
+            flusher.join();
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -414,4 +538,7 @@ int main() {
     shutdown_checks_deadline_between_queued_batches();
     shutdown_limits_in_flight_force_flush();
     destructor_waits_for_slow_exporter_instead_of_terminating();
+    throwing_exporter_does_not_terminate_or_hang();
+    shutdown_preserves_export_failure_across_concurrent_force_flush();
+    force_flush_early_returns_and_concurrent_shutdown_do_not_hang();
 }

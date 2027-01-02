@@ -500,39 +500,42 @@ private:
             return;
         }
         m_parsed = true;
-        const bool has_percent =
-            std::memchr(m_raw.data(), '%', m_raw.size()) != nullptr;
-        if (has_percent) {
-            m_decoded_storage.clear();
-            m_decoded_storage.reserve(m_raw.size());
-        }
-        auto decode_component = [&](std::string_view comp) -> std::string_view {
-            if (!has_percent || std::memchr(comp.data(), '%', comp.size()) == nullptr) {
-                return comp;
+        try {
+            const bool has_percent =
+                std::memchr(m_raw.data(), '%', m_raw.size()) != nullptr;
+            if (has_percent) {
+                m_decoded_storage.clear();
+                m_decoded_storage.reserve(m_raw.size());
             }
-            const size_t start = m_decoded_storage.size();
-            if (!detail::append_decoded_uri(comp, m_decoded_storage)) {
-                m_decoded_storage.resize(start);
-                return comp;
+            auto decode_component = [&](std::string_view comp) -> std::string_view {
+                if (!has_percent || std::memchr(comp.data(), '%', comp.size()) == nullptr) {
+                    return comp;
+                }
+                const size_t start = m_decoded_storage.size();
+                if (!detail::append_decoded_uri(comp, m_decoded_storage)) {
+                    m_decoded_storage.resize(start);
+                    return comp;
+                }
+                return std::string_view(m_decoded_storage.data() + start,
+                                        m_decoded_storage.size() - start);
+            };
+            const char* p = m_raw.data();
+            const char* const end = p + m_raw.size();
+            while (p < end) {
+                const char* amp = static_cast<const char*>(std::memchr(p, '&', static_cast<size_t>(end - p)));
+                const char* seg_end = amp ? amp : end;
+                const char* eq = static_cast<const char*>(std::memchr(p, '=', static_cast<size_t>(seg_end - p)));
+                if (eq != nullptr) {
+                    const std::string_view raw_k(p, static_cast<size_t>(eq - p));
+                    const std::string_view raw_v(eq + 1, static_cast<size_t>(seg_end - (eq + 1)));
+                    upsert(decode_component(raw_k), decode_component(raw_v));
+                }
+                if (amp == nullptr) {
+                    break;
+                }
+                p = amp + 1;
             }
-            return std::string_view(m_decoded_storage.data() + start,
-                                    m_decoded_storage.size() - start);
-        };
-        const char* p = m_raw.data();
-        const char* const end = p + m_raw.size();
-        while (p < end) {
-            const char* amp = static_cast<const char*>(std::memchr(p, '&', static_cast<size_t>(end - p)));
-            const char* seg_end = amp ? amp : end;
-            const char* eq = static_cast<const char*>(std::memchr(p, '=', static_cast<size_t>(seg_end - p)));
-            if (eq != nullptr) {
-                const std::string_view raw_k(p, static_cast<size_t>(eq - p));
-                const std::string_view raw_v(eq + 1, static_cast<size_t>(seg_end - (eq + 1)));
-                upsert(decode_component(raw_k), decode_component(raw_v));
-            }
-            if (amp == nullptr) {
-                break;
-            }
-            p = amp + 1;
+        } catch (...) {
         }
     }
 
@@ -641,11 +644,16 @@ public:
             m_folded_uncommon_scratch.append(", ", 2);
             m_folded_uncommon_scratch.append(entry.second.data(), entry.second.size());
         };
-        for (size_t i = 0; i < m_inline_size; ++i) {
-            visit(m_inline[i]);
-        }
-        for (const auto& entry : m_overflow) {
-            visit(entry);
+        try {
+            for (size_t i = 0; i < m_inline_size; ++i) {
+                visit(m_inline[i]);
+            }
+            for (const auto& entry : m_overflow) {
+                visit(entry);
+            }
+        } catch (...) {
+            folded_any = false;
+            m_folded_uncommon_scratch.clear();
         }
         if (!found_first) {
             return std::nullopt;
@@ -1193,16 +1201,24 @@ inline std::pair<HttpErrorCode, size_t> parse_http1_request_fast(
  * - 对超出当前缓冲的大正文或未收齐的 chunked 正文，返回已消费的字节数并置位 `is_header_parsed()`，
  *   调用方后续可无缝通过 `HttpResponse::from_io_vec` 继续增量读取剩余正文
  */
-inline std::pair<HttpErrorCode, size_t> parse_http1_response_fast(
+namespace fast_detail {
+
+inline std::pair<HttpErrorCode, size_t> parse_http1_response_fast_impl(
     const char* data,
     size_t len,
     size_t max_body_size,
     HttpMethod request_method,
     HttpResponse& out,
-    size_t max_header_size = 0)
+    size_t max_header_size,
+    size_t max_header_count,
+    size_t max_header_line_size)
 {
     static constexpr size_t kMaxResponseHeaderCount = 1024;
     static constexpr size_t kMaxResponseHeaderLineSize = 65536;
+    const size_t effective_max_header_count =
+        max_header_count > 0 ? max_header_count : kMaxResponseHeaderCount;
+    const size_t effective_max_header_line_size =
+        max_header_line_size > 0 ? max_header_line_size : kMaxResponseHeaderLineSize;
 
     if (len == 0) {
         return {kIncomplete, 0};
@@ -1334,7 +1350,7 @@ inline std::pair<HttpErrorCode, size_t> parse_http1_response_fast(
             if (max_header_size != 0 && len >= max_header_size) {
                 return {kHeaderTooLarge, 0};
             }
-            if (static_cast<size_t>(end - p) > kMaxResponseHeaderLineSize) {
+            if (static_cast<size_t>(end - p) > effective_max_header_line_size) {
                 return {kHeaderTooLarge, 0};
             }
             return {kIncomplete, 0};
@@ -1366,11 +1382,11 @@ inline std::pair<HttpErrorCode, size_t> parse_http1_response_fast(
         }
         const size_t val_len = static_cast<size_t>(val_end - val_begin);
         const size_t line_size = key_len + 2 + val_len;
-        if (line_size > kMaxResponseHeaderLineSize) {
+        if (line_size > effective_max_header_line_size) {
             return {kHeaderTooLarge, 0};
         }
         ++header_count;
-        if (header_count > kMaxResponseHeaderCount) {
+        if (header_count > effective_max_header_count) {
             return {kHeaderTooLarge, 0};
         }
 
@@ -1570,6 +1586,20 @@ inline std::pair<HttpErrorCode, size_t> parse_http1_response_fast(
     out.m_body.assign(p, avail_body);
     out.m_bodyParsed = avail_body;
     return {kNoError, header_length + avail_body};
+}
+
+} // namespace fast_detail
+
+inline std::pair<HttpErrorCode, size_t> parse_http1_response_fast(
+    const char* data,
+    size_t len,
+    size_t max_body_size,
+    HttpMethod request_method,
+    HttpResponse& out,
+    size_t max_header_size = 0)
+{
+    return fast_detail::parse_http1_response_fast_impl(
+        data, len, max_body_size, request_method, out, max_header_size, 0, 0);
 }
 
 struct HttpBodyCaptureTag {};

@@ -13,7 +13,10 @@
         RedisConnectOptions opts) noexcept
         : options(std::move(opts))
     {
-        values.reserve(1);
+        try {
+            values.reserve(1);
+        } catch (...) {
+        }
     }
 
     bool detail::RedisHandshakeProtocolState::prepare_next_command()
@@ -453,64 +456,72 @@
     detail::RedisExchangeMachine<ResultT>::advance()
     {
         using Action = galay::kernel::MachineAction<result_type>;
-        if (m_state.core.result.has_value()) {
-            return Action::complete(std::move(*m_state.core.result));
-        }
+        try {
+            if (m_state.core.result.has_value()) {
+                return Action::complete(std::move(*m_state.core.result));
+            }
 
-        const std::string_view encoded_view = m_state.active_encoded_view();
-        switch (m_state.core.phase) {
-        case RedisExchangePhase::Invalid:
+            const std::string_view encoded_view = m_state.active_encoded_view();
+            switch (m_state.core.phase) {
+            case RedisExchangePhase::Invalid:
+                set_error(RedisError(
+                    RedisErrorType::kInternal,
+                    "Redis exchange machine in invalid state"));
+                return Action::complete(std::move(*m_state.core.result));
+            case RedisExchangePhase::Start:
+                if (m_state.client == nullptr || !m_state.client->is_connected()) {
+                    set_error(RedisError(
+                        RedisErrorType::kConnectionClosed,
+                        "Redis client is not connected"));
+                    return Action::complete(std::move(*m_state.core.result));
+                }
+                m_state.core.enter_initial_phase(m_state.client->state_tracker());
+                return Action::continue_();
+            case RedisExchangePhase::Send:
+                if (m_state.core.sent >= encoded_view.size()) {
+                    (void)m_state.core.advance_after_send(0, m_state.client->state_tracker());
+                    return Action::continue_();
+                }
+                return Action::wait_write(
+                    encoded_view.data() + m_state.core.sent,
+                    encoded_view.size() - m_state.core.sent);
+            case RedisExchangePhase::Parse: {
+                auto parsed = m_state.core.try_parse_replies(
+                    m_state.client->ring_buffer(),
+                    m_state.client->parser(),
+                    m_state.client->state_tracker(),
+                    m_state.client->push_handler());
+                if (!parsed.has_value()) {
+                    set_error(std::move(parsed.error()));
+                    return Action::complete(std::move(*m_state.core.result));
+                }
+                if (parsed.value()) {
+                    m_state.core.apply_command_state_on_complete(m_state.client->state_tracker());
+                    m_state.core.complete_values();
+                    return Action::continue_();
+                }
+                if (!prepare_read_window()) {
+                    return Action::complete(std::move(*m_state.core.result));
+                }
+                return Action::wait_readv(
+                    m_state.read_iovecs.data(),
+                    m_state.read_iov_count);
+            }
+            case RedisExchangePhase::Done:
+                return Action::complete(std::move(*m_state.core.result));
+            }
+
             set_error(RedisError(
                 RedisErrorType::kInternal,
-                "Redis exchange machine in invalid state"));
+                "Unknown redis exchange machine state"));
             return Action::complete(std::move(*m_state.core.result));
-        case RedisExchangePhase::Start:
-            if (m_state.client == nullptr || !m_state.client->is_connected()) {
-                set_error(RedisError(
-                    RedisErrorType::kConnectionClosed,
-                    "Redis client is not connected"));
-                return Action::complete(std::move(*m_state.core.result));
+        } catch (...) {
+            if (m_state.client != nullptr) {
+                m_state.client->set_closed(true);
             }
-            m_state.core.enter_initial_phase(m_state.client->state_tracker());
-            return Action::continue_();
-        case RedisExchangePhase::Send:
-            if (m_state.core.sent >= encoded_view.size()) {
-                (void)m_state.core.advance_after_send(0, m_state.client->state_tracker());
-                return Action::continue_();
-            }
-            return Action::wait_write(
-                encoded_view.data() + m_state.core.sent,
-                encoded_view.size() - m_state.core.sent);
-        case RedisExchangePhase::Parse: {
-            auto parsed = m_state.core.try_parse_replies(
-                m_state.client->ring_buffer(),
-                m_state.client->parser(),
-                m_state.client->state_tracker(),
-                m_state.client->push_handler());
-            if (!parsed.has_value()) {
-                set_error(std::move(parsed.error()));
-                return Action::complete(std::move(*m_state.core.result));
-            }
-            if (parsed.value()) {
-                m_state.core.apply_command_state_on_complete(m_state.client->state_tracker());
-                m_state.core.complete_values();
-                return Action::continue_();
-            }
-            if (!prepare_read_window()) {
-                return Action::complete(std::move(*m_state.core.result));
-            }
-            return Action::wait_readv(
-                m_state.read_iovecs.data(),
-                m_state.read_iov_count);
-        }
-        case RedisExchangePhase::Done:
+            set_error(RedisError(RedisErrorType::kInternal));
             return Action::complete(std::move(*m_state.core.result));
         }
-
-        set_error(RedisError(
-            RedisErrorType::kInternal,
-            "Unknown redis exchange machine state"));
-        return Action::complete(std::move(*m_state.core.result));
     }
 
     template<typename ResultT>
@@ -634,66 +645,71 @@
     detail::RedisConnectMachine::advance()
     {
         using Action = galay::kernel::MachineAction<result_type>;
-        if (m_state.result.has_value()) {
-            return Action::complete(std::move(*m_state.result));
-        }
-
-        switch (m_state.phase) {
-        case RedisConnectSharedState::Phase::Invalid:
-            set_error(RedisError(
-                RedisErrorType::kInternal,
-                "Redis connect machine in invalid state"));
-            return Action::complete(std::move(*m_state.result));
-        case RedisConnectSharedState::Phase::Connect:
-            return Action::wait_connect(m_state.host);
-        case RedisConnectSharedState::Phase::Send:
-            if (m_state.handshake.sent >= m_state.handshake.encoded_cmd.size()) {
-                m_state.phase = RedisConnectSharedState::Phase::Parse;
-                return Action::continue_();
-            }
-            return Action::wait_write(
-                m_state.handshake.encoded_cmd.data() + m_state.handshake.sent,
-                m_state.handshake.encoded_cmd.size() - m_state.handshake.sent);
-        case RedisConnectSharedState::Phase::Parse: {
-            bool handshake_complete = false;
-            auto parsed = m_state.handshake.try_parse_reply(
-                m_state.client->ring_buffer(),
-                m_state.client->parser(),
-                m_state.client->state_tracker(),
-                m_state.client->push_handler(),
-                handshake_complete);
-            if (!parsed.has_value()) {
-                set_error(std::move(parsed.error()));
+        try {
+            if (m_state.result.has_value()) {
                 return Action::complete(std::move(*m_state.result));
             }
-            if (parsed.value()) {
-                if (!handshake_complete) {
-                    m_state.phase = RedisConnectSharedState::Phase::Send;
-                } else {
-                    m_state.client->set_connected(true);
-                    m_state.phase = RedisConnectSharedState::Phase::Done;
+
+            switch (m_state.phase) {
+            case RedisConnectSharedState::Phase::Invalid:
+                set_error(RedisError(
+                    RedisErrorType::kInternal,
+                    "Redis connect machine in invalid state"));
+                return Action::complete(std::move(*m_state.result));
+            case RedisConnectSharedState::Phase::Connect:
+                return Action::wait_connect(m_state.host);
+            case RedisConnectSharedState::Phase::Send:
+                if (m_state.handshake.sent >= m_state.handshake.encoded_cmd.size()) {
+                    m_state.phase = RedisConnectSharedState::Phase::Parse;
+                    return Action::continue_();
+                }
+                return Action::wait_write(
+                    m_state.handshake.encoded_cmd.data() + m_state.handshake.sent,
+                    m_state.handshake.encoded_cmd.size() - m_state.handshake.sent);
+            case RedisConnectSharedState::Phase::Parse: {
+                bool handshake_complete = false;
+                auto parsed = m_state.handshake.try_parse_reply(
+                    m_state.client->ring_buffer(),
+                    m_state.client->parser(),
+                    m_state.client->state_tracker(),
+                    m_state.client->push_handler(),
+                    handshake_complete);
+                if (!parsed.has_value()) {
+                    set_error(std::move(parsed.error()));
+                    return Action::complete(std::move(*m_state.result));
+                }
+                if (parsed.value()) {
+                    if (!handshake_complete) {
+                        m_state.phase = RedisConnectSharedState::Phase::Send;
+                    } else {
+                        m_state.client->set_connected(true);
+                        m_state.phase = RedisConnectSharedState::Phase::Done;
+                        m_state.result = RedisVoidResult{};
+                    }
+                    return Action::continue_();
+                }
+                if (!prepare_read_window()) {
+                    return Action::complete(std::move(*m_state.result));
+                }
+                return Action::wait_readv(
+                    m_state.read_iovecs.data(),
+                    m_state.read_iov_count);
+            }
+            case RedisConnectSharedState::Phase::Done:
+                if (!m_state.result.has_value()) {
                     m_state.result = RedisVoidResult{};
                 }
-                return Action::continue_();
-            }
-            if (!prepare_read_window()) {
                 return Action::complete(std::move(*m_state.result));
             }
-            return Action::wait_readv(
-                m_state.read_iovecs.data(),
-                m_state.read_iov_count);
-        }
-        case RedisConnectSharedState::Phase::Done:
-            if (!m_state.result.has_value()) {
-                m_state.result = RedisVoidResult{};
-            }
+
+            set_error(RedisError(
+                RedisErrorType::kInternal,
+                "Unknown redis connect machine state"));
+            return Action::complete(std::move(*m_state.result));
+        } catch (...) {
+            set_error(RedisError(RedisErrorType::kInternal));
             return Action::complete(std::move(*m_state.result));
         }
-
-        set_error(RedisError(
-            RedisErrorType::kInternal,
-            "Unknown redis connect machine state"));
-        return Action::complete(std::move(*m_state.result));
     }
 
     void detail::RedisConnectMachine::on_connect(std::expected<void, IOError> result)
@@ -777,15 +793,25 @@
 
     template<typename Traits>
     detail::BasicRedisExchangeOperation<Traits>::BasicRedisExchangeOperation(
+        result_type ready_result) noexcept
+        : m_ready_result(std::move(ready_result))
+    {
+    }
+
+    template<typename Traits>
+    detail::BasicRedisExchangeOperation<Traits>::BasicRedisExchangeOperation(
         BasicRedisExchangeOperation&& other) noexcept
-        : m_op([&other]() noexcept -> StateMachineOp&& {
+        : m_op([&other]() noexcept -> std::optional<StateMachineOp>&& {
               if (other.m_using_config_inline_timer) {
-                  other.m_op.cancel_bound_timeout_timer();
+                  if (other.m_op.has_value()) {
+                      other.m_op->cancel_bound_timeout_timer();
+                  }
                   other.m_config_inline_timer.cancel_on_owner();
                   other.m_using_config_inline_timer = false;
               }
               return std::move(other.m_op);
           }())
+        , m_ready_result(std::move(other.m_ready_result))
         , m_hook_state(std::move(other.m_hook_state))
         , m_config_fallback_timer(std::move(other.m_config_fallback_timer))
         , m_config_scheduler(std::exchange(other.m_config_scheduler, nullptr))
@@ -795,9 +821,11 @@
         , m_use_config_timeout(std::exchange(other.m_use_config_timeout, false))
         , m_using_config_inline_timer(false)
     {
-        Traits::rebind_phase_hook(m_op, m_hook_state, &other, this);
-        if (m_config_fallback_timer != nullptr) {
-            m_op.bind_timeout_timer(m_config_fallback_timer.get());
+        if (m_op.has_value()) {
+            Traits::rebind_phase_hook(*m_op, m_hook_state, &other, this);
+            if (m_config_fallback_timer != nullptr) {
+                m_op->bind_timeout_timer(m_config_fallback_timer.get());
+            }
         }
     }
 
@@ -808,13 +836,18 @@
     {
         if (this != &other) {
             cancel_config_timer();
-            m_op.cancel_bound_timeout_timer();
+            if (m_op.has_value()) {
+                m_op->cancel_bound_timeout_timer();
+            }
             if (other.m_using_config_inline_timer) {
-                other.m_op.cancel_bound_timeout_timer();
+                if (other.m_op.has_value()) {
+                    other.m_op->cancel_bound_timeout_timer();
+                }
                 other.m_config_inline_timer.cancel_on_owner();
                 other.m_using_config_inline_timer = false;
             }
             m_op = std::move(other.m_op);
+            m_ready_result = std::move(other.m_ready_result);
             m_hook_state = std::move(other.m_hook_state);
             m_config_fallback_timer = std::move(other.m_config_fallback_timer);
             m_config_scheduler = std::exchange(other.m_config_scheduler, nullptr);
@@ -823,9 +856,11 @@
             m_recv_timeout = other.m_recv_timeout;
             m_use_config_timeout = std::exchange(other.m_use_config_timeout, false);
             m_using_config_inline_timer = false;
-            Traits::rebind_phase_hook(m_op, m_hook_state, &other, this);
-            if (m_config_fallback_timer != nullptr) {
-                m_op.bind_timeout_timer(m_config_fallback_timer.get());
+            if (m_op.has_value()) {
+                Traits::rebind_phase_hook(*m_op, m_hook_state, &other, this);
+                if (m_config_fallback_timer != nullptr) {
+                    m_op->bind_timeout_timer(m_config_fallback_timer.get());
+                }
             }
         }
         return *this;
@@ -835,7 +870,9 @@
     detail::BasicRedisExchangeOperation<Traits>::~BasicRedisExchangeOperation() noexcept
     {
         cancel_config_timer();
-        m_op.cancel_bound_timeout_timer();
+        if (m_op.has_value()) {
+            m_op->cancel_bound_timeout_timer();
+        }
     }
 
     template<typename Traits>
@@ -850,15 +887,18 @@
     bool detail::BasicRedisExchangeOperation<Traits>::arm_phase_timeout_on_owner(
         std::chrono::milliseconds duration)
     {
+        if (!m_op.has_value()) {
+            return false;
+        }
         const auto effective = duration > std::chrono::milliseconds(0)
             ? duration
             : std::chrono::milliseconds(1);
         m_config_inline_timer.arm_on_owner(effective, m_config_waiter_state);
-        m_op.bind_inline_timeout_timer(&m_config_inline_timer);
+        m_op->bind_inline_timeout_timer(&m_config_inline_timer);
         const bool added = m_config_scheduler->add_raw_timer(&m_config_inline_timer);
         m_config_inline_timer.finish_arming();
         if (!added || m_config_inline_timer.timed_out()) {
-            m_op.cancel_bound_timeout_timer();
+            m_op->cancel_bound_timeout_timer();
             m_config_inline_timer.cancel_on_owner();
             m_using_config_inline_timer = false;
             return false;
@@ -870,7 +910,8 @@
     template<typename Traits>
     void detail::BasicRedisExchangeOperation<Traits>::on_enter_recv_phase() noexcept
     {
-        if (!m_use_config_timeout ||
+        if (!m_op.has_value() ||
+            !m_use_config_timeout ||
             m_config_scheduler == nullptr ||
             m_config_scheduler->type() != galay::kernel::kIOScheduler ||
             galay::kernel::detail::current_scheduler() != m_config_scheduler) {
@@ -878,7 +919,7 @@
         }
 
         if (m_using_config_inline_timer) {
-            m_op.cancel_bound_timeout_timer();
+            m_op->cancel_bound_timeout_timer();
             m_config_inline_timer.cancel_on_owner();
             m_using_config_inline_timer = false;
         }
@@ -888,13 +929,13 @@
                 ? m_recv_timeout
                 : std::chrono::milliseconds(1);
             m_config_inline_timer.arm_on_owner(effective, m_config_waiter_state);
-            m_op.bind_inline_timeout_timer(&m_config_inline_timer);
+            m_op->bind_inline_timeout_timer(&m_config_inline_timer);
             const bool added = m_config_scheduler->add_raw_timer(&m_config_inline_timer);
             m_config_inline_timer.finish_arming();
             if (added) {
                 m_using_config_inline_timer = true;
             } else {
-                m_op.cancel_bound_timeout_timer();
+                m_op->cancel_bound_timeout_timer();
                 m_config_inline_timer.cancel_on_owner();
             }
         }
@@ -906,17 +947,21 @@
         galay::kernel::TaskState* waiter_state,
         galay::kernel::Waker fallback_waker)
     {
+        if (!m_op.has_value()) {
+            return false;
+        }
         if (scheduler == nullptr) {
-            if (owns_io_registration()) {
-                m_op.mark_timeout();
+            if (!owns_io_registration()) {
+                return true;
             }
+            m_op->mark_timeout();
             return false;
         }
 
         m_config_scheduler = scheduler;
         m_config_waiter_state = waiter_state;
 
-        const bool in_send = Traits::is_send_phase(m_op, m_hook_state);
+        const bool in_send = Traits::is_send_phase(*m_op, m_hook_state);
         const std::chrono::milliseconds initial_duration =
             in_send ? m_send_timeout : m_recv_timeout;
 
@@ -924,7 +969,7 @@
             galay::kernel::detail::current_scheduler() == scheduler) {
             if (in_send) {
                 Traits::set_phase_hook(
-                    m_op,
+                    *m_op,
                     m_hook_state,
                     ExchangePhaseTimerHook{&on_enter_recv_trampoline, this});
             }
@@ -933,17 +978,18 @@
             }
             if (initial_duration == std::chrono::milliseconds(0) ||
                 !arm_phase_timeout_on_owner(initial_duration)) {
-                Traits::detach_phase_hook(m_op, m_hook_state, this);
-                if (owns_io_registration()) {
-                    if (auto* ctrl = io_registration_controller(); ctrl != nullptr) {
-                        const uint8_t mask = owned_io_slot_mask();
-                        if (mask != 0) {
-                            (void)galay::kernel::detail::remove_timed_out_io_registration(
-                                scheduler, ctrl, mask);
-                        }
-                    }
-                    m_op.mark_timeout();
+                Traits::detach_phase_hook(*m_op, m_hook_state, this);
+                if (!owns_io_registration()) {
+                    return true;
                 }
+                if (auto* ctrl = io_registration_controller(); ctrl != nullptr) {
+                    const uint8_t mask = owned_io_slot_mask();
+                    if (mask != 0) {
+                        (void)galay::kernel::detail::remove_timed_out_io_registration(
+                            scheduler, ctrl, mask);
+                    }
+                }
+                m_op->mark_timeout();
                 return false;
             }
             return true;
@@ -955,19 +1001,47 @@
         if (fallback_duration < std::chrono::milliseconds(0)) {
             return true;
         }
-        m_config_fallback_timer = galay::kernel::TimeoutTimer::create(fallback_duration);
-        m_config_fallback_timer->set_waker(std::move(fallback_waker));
-        m_op.bind_timeout_timer(m_config_fallback_timer.get());
-        if (!scheduler->add_timer(m_config_fallback_timer)) {
-            m_config_fallback_timer->timeout_now();
+        galay::kernel::TimeoutTimer::ptr timer;
+        try {
+            timer = galay::kernel::TimeoutTimer::create(fallback_duration);
+        } catch (...) {
+            timer.reset();
         }
-        return m_config_fallback_timer->arm_waker();
+        if (timer != nullptr) {
+            m_config_fallback_timer = timer;
+            timer->set_waker(std::move(fallback_waker));
+            m_op->bind_timeout_timer(timer.get());
+            if (!scheduler->add_timer(timer)) {
+                timer->timeout_now();
+            }
+            if (timer->arm_io_waker()) {
+                return true;
+            }
+            m_op->cancel_bound_timeout_timer();
+            timer->clear_waker();
+            timer->cancel();
+            m_config_fallback_timer.reset();
+        }
+        if (!owns_io_registration()) {
+            return true;
+        }
+        if (auto* ctrl = io_registration_controller(); ctrl != nullptr) {
+            const uint8_t mask = owned_io_slot_mask();
+            if (mask != 0) {
+                (void)galay::kernel::detail::remove_timed_out_io_registration(
+                    scheduler, ctrl, mask);
+            }
+        }
+        m_op->mark_timeout();
+        return false;
     }
 
     template<typename Traits>
     void detail::BasicRedisExchangeOperation<Traits>::cancel_config_timer() noexcept
     {
-        Traits::detach_phase_hook(m_op, m_hook_state, this);
+        if (m_op.has_value()) {
+            Traits::detach_phase_hook(*m_op, m_hook_state, this);
+        }
         if (m_using_config_inline_timer) {
             m_using_config_inline_timer = false;
             m_config_inline_timer.cancel_on_owner();
@@ -983,7 +1057,15 @@
     typename detail::BasicRedisExchangeOperation<Traits>::result_type
     detail::BasicRedisExchangeOperation<Traits>::await_resume()
     {
-        Traits::detach_phase_hook(m_op, m_hook_state, this);
+        if (!m_op.has_value()) {
+            cancel_config_timer();
+            if (m_ready_result.has_value()) {
+                return std::move(*m_ready_result);
+            }
+            return std::unexpected(RedisError(RedisErrorType::kInternal));
+        }
+
+        Traits::detach_phase_hook(*m_op, m_hook_state, this);
         if (m_using_config_inline_timer) {
             m_using_config_inline_timer = false;
             const bool timed_out = m_config_inline_timer.timed_out();
@@ -996,9 +1078,9 @@
                             m_config_scheduler, ctrl, mask);
                     }
                 }
-                m_op.mark_timeout();
+                m_op->mark_timeout();
             }
-            return m_op.await_resume();
+            return m_op->await_resume();
         }
 
         if (auto timer = std::move(m_config_fallback_timer)) {
@@ -1012,12 +1094,12 @@
                             m_config_scheduler, ctrl, mask);
                     }
                 }
-                m_op.mark_timeout();
+                m_op->mark_timeout();
             }
             timer->cancel();
         }
 
-        return m_op.await_resume();
+        return m_op->await_resume();
     }
 
     // ==================== BasicRedisConnectOperation ====================
@@ -1034,16 +1116,20 @@
         }
     }
 
-    detail::RedisConnectTraits::StateMachineOp
+    std::expected<detail::RedisConnectTraits::StateMachineOp, RedisError>
     detail::RedisConnectTraits::build_resolved_sm(
         ColdDnsParams& params,
         const galay::kernel::Host& resolved_host)
     {
-        return params.client->build_resolved_connect_sm(
-            resolved_host,
-            std::move(params.host),
-            params.port,
-            std::move(params.options));
+        try {
+            return params.client->build_resolved_connect_sm(
+                resolved_host,
+                std::move(params.host),
+                params.port,
+                std::move(params.options));
+        } catch (...) {
+            return std::unexpected(RedisError(RedisErrorType::kInternal));
+        }
     }
 
     template<typename Traits>
@@ -1117,7 +1203,7 @@
             m_cold_live_token->store(false, std::memory_order_release);
             m_cold_live_token.reset();
             // A close releases the old owner itself. A retry may already own this slot.
-            if (Traits::is_current(*m_cold_params)) {
+            if (m_cold_params != nullptr && Traits::is_current(*m_cold_params)) {
                 m_cold_params->dns_owner->store(nullptr, std::memory_order_release);
             }
             m_cold_params.reset();
@@ -1144,12 +1230,22 @@
                 auto params = std::move(m_cold_params);
                 if (!fast_host || !fast_host->valid()) {
                     Traits::on_cold_dns_error(*params);
-                    m_ready_result = std::unexpected(
-                        RedisError(RedisErrorType::kHostInvalid,
-                                   "Failed to resolve redis host: " + params->host));
+                    try {
+                        m_ready_result = std::unexpected(
+                            RedisError(RedisErrorType::kHostInvalid,
+                                       "Failed to resolve redis host: " + params->host));
+                    } catch (...) {
+                        m_ready_result = std::unexpected(RedisError(RedisErrorType::kHostInvalid));
+                    }
                     return true;
                 }
-                auto& built = m_op.emplace(Traits::build_resolved_sm(*params, *fast_host));
+                auto built_sm = Traits::build_resolved_sm(*params, *fast_host);
+                if (!built_sm) {
+                    Traits::on_cold_dns_error(*params);
+                    m_ready_result = std::unexpected(std::move(built_sm.error()));
+                    return true;
+                }
+                auto& built = m_op.emplace(std::move(*built_sm));
                 return built.await_ready();
             }
         }
@@ -1182,12 +1278,13 @@
         }
 
         std::shared_ptr<std::atomic<bool>> live_token;
+        std::string host_copy;
         try {
             live_token = std::make_shared<std::atomic<bool>>(true);
+            host_copy = m_cold_params->host;
         } catch (...) {
             Traits::on_cold_dns_error(*m_cold_params);
-            m_ready_result = std::unexpected(
-                RedisError(RedisErrorType::kInternal, "Out of memory starting async DNS"));
+            m_ready_result = std::unexpected(RedisError(RedisErrorType::kInternal));
             return false;
         }
 
@@ -1197,7 +1294,6 @@
         m_suspend_op_fn = suspend_fn;
 
         auto* io_scheduler = static_cast<IOScheduler*>(scheduler);
-        const std::string host_copy = m_cold_params->host;
         const uint16_t port_copy = static_cast<uint16_t>(m_cold_params->port);
 
         // Keep close on the DNS caller until the replacement socket is installed.
@@ -1221,43 +1317,71 @@
             return;
         }
 
-        if ((m_observed_inline_timer != nullptr && m_observed_inline_timer->timed_out()) ||
-            (m_observed_raw_timer != nullptr && m_observed_raw_timer->timeouted())) {
+        try {
+            if ((m_observed_inline_timer != nullptr && m_observed_inline_timer->timed_out()) ||
+                (m_observed_raw_timer != nullptr && m_observed_raw_timer->timeouted())) {
+                if (Traits::is_current(*params)) {
+                    Traits::on_cold_dns_error(*params);
+                }
+                m_ready_result = std::unexpected(
+                    RedisError(RedisErrorType::kTimeout, Traits::kTimeoutMessage));
+                return;
+            }
+
+            if (!Traits::is_current(*params)) {
+                m_ready_result = std::unexpected(
+                    RedisError(RedisErrorType::kConnectionClosed, "Redis connection closed during DNS lookup"));
+                cancel_bound_timeout_timer();
+                m_cold_waker.wake_up();
+                return;
+            }
+
+            if (!resolved || !resolved->valid()) {
+                Traits::on_cold_dns_error(*params);
+                m_ready_result = std::unexpected(
+                    RedisError(RedisErrorType::kHostInvalid,
+                               "Failed to resolve redis host: " + params->host));
+                cancel_bound_timeout_timer();
+                m_cold_waker.wake_up();
+                return;
+            }
+
+            auto built_sm = Traits::build_resolved_sm(*params, *resolved);
+            if (!built_sm) {
+                Traits::on_cold_dns_error(*params);
+                m_ready_result = std::unexpected(std::move(built_sm.error()));
+                cancel_bound_timeout_timer();
+                m_cold_waker.wake_up();
+                return;
+            }
+
+            auto& built = m_op.emplace(std::move(*built_sm));
+            this->forward_bound_timeout_timer(built);
+            m_observed_inline_timer = nullptr;
+            m_observed_raw_timer = nullptr;
+
+            const bool suspended = m_suspend_op_fn != nullptr &&
+                                   m_suspend_op_fn(built, m_caller_handle_addr);
+            if (!suspended) {
+                built.cancel_bound_timeout_timer();
+                m_cold_waker.wake_up();
+            }
+        } catch (...) {
+            if ((m_observed_inline_timer != nullptr && m_observed_inline_timer->timed_out()) ||
+                (m_observed_raw_timer != nullptr && m_observed_raw_timer->timeouted())) {
+                if (Traits::is_current(*params)) {
+                    Traits::on_cold_dns_error(*params);
+                }
+                m_op.reset();
+                m_ready_result = std::unexpected(RedisError(RedisErrorType::kTimeout));
+                return;
+            }
             if (Traits::is_current(*params)) {
                 Traits::on_cold_dns_error(*params);
             }
-            m_ready_result = std::unexpected(
-                RedisError(RedisErrorType::kTimeout, Traits::kTimeoutMessage));
-            return;
-        }
-
-        if (!Traits::is_current(*params)) {
-            m_ready_result = std::unexpected(
-                RedisError(RedisErrorType::kConnectionClosed, "Redis connection closed during DNS lookup"));
+            m_op.reset();
+            m_ready_result = std::unexpected(RedisError(RedisErrorType::kInternal));
             cancel_bound_timeout_timer();
-            m_cold_waker.wake_up();
-            return;
-        }
-
-        if (!resolved || !resolved->valid()) {
-            Traits::on_cold_dns_error(*params);
-            m_ready_result = std::unexpected(
-                RedisError(RedisErrorType::kHostInvalid,
-                           "Failed to resolve redis host: " + params->host));
-            cancel_bound_timeout_timer();
-            m_cold_waker.wake_up();
-            return;
-        }
-
-        auto& built = m_op.emplace(Traits::build_resolved_sm(*params, *resolved));
-        this->forward_bound_timeout_timer(built);
-        m_observed_inline_timer = nullptr;
-        m_observed_raw_timer = nullptr;
-
-        const bool suspended = m_suspend_op_fn != nullptr &&
-                               m_suspend_op_fn(built, m_caller_handle_addr);
-        if (!suspended) {
-            built.cancel_bound_timeout_timer();
             m_cold_waker.wake_up();
         }
     }
@@ -1287,8 +1411,12 @@
             if (m_cold_params && Traits::is_current(*m_cold_params)) {
                 Traits::on_cold_dns_error(*m_cold_params);
             }
-            m_ready_result = std::unexpected(
-                RedisError(RedisErrorType::kTimeout, Traits::kTimeoutMessage));
+            try {
+                m_ready_result = std::unexpected(
+                    RedisError(RedisErrorType::kTimeout, Traits::kTimeoutMessage));
+            } catch (...) {
+                m_ready_result = std::unexpected(RedisError(RedisErrorType::kTimeout));
+            }
         }
         cancel_cold_dns_token();
     }

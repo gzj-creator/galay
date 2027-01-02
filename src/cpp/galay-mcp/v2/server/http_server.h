@@ -79,6 +79,7 @@ private:
                                          AcquireStatus& status) noexcept;
         Operation(Operation&& other) noexcept : m_count(std::exchange(other.m_count, nullptr)) {}
         ~Operation();
+        void release() noexcept;
         explicit operator bool() const noexcept { return m_count != nullptr; }
     private:
         explicit Operation(std::atomic<std::size_t>* count) noexcept : m_count(count) {}
@@ -133,16 +134,17 @@ private:
         std::optional<std::string> encoded_id;
         SubscriptionFilter filter;
         std::shared_ptr<Subscription> next;
-        std::atomic_flag socket_lock = ATOMIC_FLAG_INIT;
+        detail::AtomicSpinLock socket_lock;
         int socket_fd = -1;
         std::atomic<bool> overflowed{false};
         std::atomic<bool> finished{false};
     };
 
     struct SubscriptionGuard {
-        McpHttpServer& server;
-        Subscription& subscription;
+        McpHttpServer* server = nullptr;
+        Subscription* subscription = nullptr;
 
+        void reset() noexcept;
         ~SubscriptionGuard() noexcept;
     };
 
@@ -166,9 +168,11 @@ private:
     galay::kernel::Task<void> process(http::HttpConn& conn, http::HttpRequest& request);
     galay::kernel::Task<void> listen(http::HttpConn& conn,
                                      const ParsedRequest& request,
-                                     bool keep_alive = true);
+                                     bool keep_alive = true,
+                                     bool close_after_send = false,
+                                     const detail::HttpConnectionLease* lease = nullptr);
     galay::kernel::Task<void> send_response(http::HttpConn& conn,
-                                            const HttpResult& result,
+                                            HttpResult result,
                                             bool keep_alive = true,
                                             bool close_after_send = false,
                                             const detail::HttpConnectionLease* lease = nullptr);
@@ -190,7 +194,7 @@ private:
     void wake_owner() noexcept;
     bool process_commands();
     void publish(CommandKind notification, const std::string& uri);
-    void index_subscription(Subscription* subscription);
+    bool index_subscription(Subscription* subscription) noexcept;
     void unindex_subscription(Subscription* subscription) noexcept;
     void reap_subscriptions();
     void close_subscriptions();

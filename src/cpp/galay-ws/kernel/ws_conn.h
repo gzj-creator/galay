@@ -318,7 +318,261 @@ struct WsEchoCore {
         if (m_result.has_value()) {
             return ActionType::complete(std::move(*m_result));
         }
-        return (m_stage == Stage::kRead) ? advance_read() : advance_write();
+
+        try {
+            while (true) {
+                if (m_stage == Stage::kRead) {
+                    if (!m_preserve_message && try_prepare_zero_copy()) {
+                        m_stage = Stage::kWrite;
+                        continue;
+                    }
+
+                    if (m_read_state.parse_from_buffer()) {
+                        auto parsed = m_read_state.take_result();
+                        if (!parsed.has_value()) {
+                            m_result = std::unexpected(parsed.error());
+                            return ActionType::complete(std::move(*m_result));
+                        }
+
+                        if (*m_opcode_ptr == WsOpcode::Text || *m_opcode_ptr == WsOpcode::Binary) {
+                            ++m_conn->m_echo_counters.composite_hits;
+                            if constexpr (kIsSsl) {
+                                ++m_conn->m_echo_counters.ssl_direct_message_hits;
+                                if (m_preserve_message) {
+                                    m_writer.prepare_ssl_message(*m_opcode_ptr, *m_message_ptr);
+                                } else {
+                                    m_writer.prepare_ssl_message(*m_opcode_ptr, std::move(*m_message_ptr));
+                                }
+                            } else {
+                                auto frame = (*m_opcode_ptr == WsOpcode::Text)
+                                    ? (m_preserve_message
+                                           ? WsFrameParser::create_text_frame(*m_message_ptr)
+                                           : WsFrameParser::create_text_frame(std::move(*m_message_ptr)))
+                                    : (m_preserve_message
+                                           ? WsFrameParser::create_binary_frame(*m_message_ptr)
+                                           : WsFrameParser::create_binary_frame(std::move(*m_message_ptr)));
+                                m_writer.prepare_send_frame(std::move(frame));
+                            }
+                            m_stage = Stage::kWrite;
+                            continue;
+                        }
+
+                        if (m_loop_until_close) {
+                            if (*m_opcode_ptr == WsOpcode::Ping) {
+                                if constexpr (kIsSsl) {
+                                    m_writer.prepare_ssl_message(WsOpcode::Pong, *m_message_ptr);
+                                } else {
+                                    m_writer.prepare_send_frame(
+                                        WsFrameParser::create_pong_frame(*m_message_ptr));
+                                }
+                                m_stage = Stage::kWrite;
+                                continue;
+                            }
+                            if (*m_opcode_ptr == WsOpcode::Close) {
+                                if (m_conn->m_fragment_progress != nullptr) {
+                                    m_conn->m_fragment_progress->reset();
+                                }
+                                m_writer.prepare_send_frame(
+                                    WsFrameParser::create_close_frame(WsCloseCode::Normal));
+                                m_close_after_send = true;
+                                m_stage = Stage::kWrite;
+                                continue;
+                            }
+                            finish_loop_message();
+                            continue;
+                        }
+
+                        ++m_conn->m_echo_counters.composite_fallbacks;
+                        m_result = true;
+                        return ActionType::complete(true);
+                    }
+
+                    if constexpr (kIsSsl) {
+#ifdef GALAY_SSL_FEATURE_ENABLED
+                        char* recv_buffer = nullptr;
+                        size_t recv_length = 0;
+                        if (!m_read_state.prepare_recv_window(recv_buffer, recv_length)) {
+                            m_result = m_read_state.take_result();
+                            return ActionType::complete(std::move(*m_result));
+                        }
+                        return ActionType::recv(recv_buffer, recv_length);
+#endif
+                    } else {
+                        if (!m_read_state.prepare_recv_window()) {
+                            m_result = m_read_state.take_result();
+                            return ActionType::complete(std::move(*m_result));
+                        }
+                        return ActionType::wait_readv(
+                            m_read_state.recv_iovecs_data(),
+                            m_read_state.recv_iovecs_count());
+                    }
+                }
+
+                if (m_writer.is_write_poisoned()) {
+                    abort_direct_send();
+                    release_echo_coalesce_buf();
+                    m_writer.reset_pending_state();
+                    release_echo_write_lock();
+                    m_result = std::unexpected(WsError(
+                        kWsSendError, "WebSocket write stream poisoned after partial frame abort"));
+                    return ActionType::complete(std::move(*m_result));
+                }
+                if (!acquire_echo_write_lock()) {
+                    abort_direct_send();
+                    release_echo_coalesce_buf();
+                    m_writer.reset_pending_state();
+                    m_result = std::unexpected(WsError(
+                        kWsSendError, "WebSocket write lock busy during echo"));
+                    return ActionType::complete(std::move(*m_result));
+                }
+
+                if (m_direct_send.active()) {
+                    if (m_direct_send.use_contiguous()) {
+                        if (m_direct_send.sent_bytes >= m_direct_send.total_bytes) {
+                            m_conn->m_ring_buffer.consume(m_direct_send.consume_bytes);
+                            m_direct_send.reset();
+                            release_echo_write_lock();
+                            if (m_loop_until_close) {
+                                finish_loop_message();
+                                continue;
+                            }
+                            m_result = true;
+                            return ActionType::complete(true);
+                        }
+
+                        char* const ptr = m_direct_send.data + m_direct_send.sent_bytes;
+                        const size_t len = m_direct_send.total_bytes - m_direct_send.sent_bytes;
+                        if constexpr (kIsSsl) {
+#ifdef GALAY_SSL_FEATURE_ENABLED
+                            return ActionType::send(ptr, len);
+#endif
+                        } else {
+                            m_direct_iovec = {ptr, len};
+                            return ActionType::wait_writev(&m_direct_iovec, 1);
+                        }
+                    }
+
+                    if (m_direct_send.cursor.empty()) {
+                        m_conn->m_ring_buffer.consume(m_direct_send.consume_bytes);
+                        m_direct_send.reset();
+                        release_echo_write_lock();
+                        if (m_loop_until_close) {
+                            finish_loop_message();
+                            continue;
+                        }
+                        m_result = true;
+                        return ActionType::complete(true);
+                    }
+
+                    if constexpr (kIsSsl) {
+#ifdef GALAY_SSL_FEATURE_ENABLED
+                        const auto* direct_iov = m_direct_send.cursor.data();
+                        return ActionType::send(
+                            static_cast<const char*>(direct_iov->iov_base),
+                            direct_iov->iov_len);
+#endif
+                    } else {
+                        return ActionType::wait_writev(
+                            m_direct_send.cursor.data(),
+                            m_direct_send.cursor.count());
+                    }
+                }
+
+                if (m_writer.get_remaining_bytes() == 0) {
+                    release_echo_coalesce_buf();
+                    release_echo_write_lock();
+                    if (m_loop_until_close && !m_close_after_send) {
+                        finish_loop_message();
+                        continue;
+                    }
+                    m_result = true;
+                    return ActionType::complete(true);
+                }
+
+                const auto* iov_data = m_writer.get_iovecs_data();
+                const size_t iov_count = m_writer.get_iovecs_count();
+                if constexpr (kIsSsl) {
+#ifdef GALAY_SSL_FEATURE_ENABLED
+                    if (iov_data != nullptr && iov_count > 0) {
+                        m_writer_using_writev = true;
+                        if (iov_count == 1 ||
+                            iov_data[0].iov_len >= galay::ssl::detail::kSslBatchCoalesceCap) {
+                            return ActionType::send(
+                                static_cast<const char*>(iov_data[0].iov_base),
+                                iov_data[0].iov_len);
+                        }
+                        if (!m_echo_coalesce_buf) {
+                            m_echo_coalesce_buf =
+                                galay::ssl::detail::thread_local_ssl_coalesce_pool().acquire();
+                        }
+                        const auto sel = galay::ssl::detail::select_ssl_coalesced_chunk(
+                            std::span<const struct iovec>(iov_data, iov_count),
+                            std::span<char>(
+                                m_echo_coalesce_buf.get(),
+                                m_echo_coalesce_buf ? galay::ssl::detail::kSslBatchCoalesceCap : 0));
+                        if (sel.invalid_segment) {
+                            release_echo_coalesce_buf();
+                            release_echo_write_lock();
+                            m_result =
+                                std::unexpected(WsError(kWsSendError, "Invalid SSL writev segment"));
+                            return ActionType::complete(std::move(*m_result));
+                        }
+                        if (sel.chunk.empty()) {
+                            release_echo_coalesce_buf();
+                            release_echo_write_lock();
+                            if (m_loop_until_close && !m_close_after_send) {
+                                finish_loop_message();
+                                continue;
+                            }
+                            m_result = true;
+                            return ActionType::complete(true);
+                        }
+                        return ActionType::send(sel.chunk.data(), sel.chunk.size());
+                    }
+
+                    m_writer_using_writev = false;
+                    return ActionType::send(
+                        m_writer.buffer_data() + m_writer.sent_bytes(),
+                        m_writer.get_remaining_bytes());
+#endif
+                } else {
+                    if (iov_data == nullptr || iov_count == 0) {
+                        release_echo_write_lock();
+                        m_result = std::unexpected(WsError(kWsSendError, "No remaining iovec to write"));
+                        return ActionType::complete(std::move(*m_result));
+                    }
+                    return ActionType::wait_writev(iov_data, iov_count);
+                }
+            }
+        } catch (const std::length_error& e) {
+            abort_direct_send();
+            release_echo_coalesce_buf();
+            m_writer.reset_pending_state();
+            release_echo_write_lock();
+            m_result = std::unexpected(WsError(kWsMessageTooLarge, e.what()));
+            return ActionType::complete(std::move(*m_result));
+        } catch (const std::bad_alloc&) {
+            abort_direct_send();
+            release_echo_coalesce_buf();
+            m_writer.reset_pending_state();
+            release_echo_write_lock();
+            m_result = std::unexpected(WsError(kWsConnectionError, "Out of memory during WebSocket echo"));
+            return ActionType::complete(std::move(*m_result));
+        } catch (const std::exception& e) {
+            abort_direct_send();
+            release_echo_coalesce_buf();
+            m_writer.reset_pending_state();
+            release_echo_write_lock();
+            m_result = std::unexpected(WsError(kWsUnknownError, e.what()));
+            return ActionType::complete(std::move(*m_result));
+        } catch (...) {
+            abort_direct_send();
+            release_echo_coalesce_buf();
+            m_writer.reset_pending_state();
+            release_echo_write_lock();
+            m_result = std::unexpected(WsError(kWsUnknownError, "Unexpected error during WebSocket echo"));
+            return ActionType::complete(std::move(*m_result));
+        }
     }
 
     void on_read(std::expected<size_t, galay::kernel::IOError> result) {
@@ -376,6 +630,31 @@ private:
         kWrite,
     };
 
+    void mark_ssl_echo_write_corrupted_and_poisoned() noexcept {
+#ifdef GALAY_SSL_FEATURE_ENABLED
+        if constexpr (kIsSsl) {
+            if (m_conn != nullptr && m_conn->m_socket.engine() != nullptr) {
+                m_conn->m_socket.engine()->mark_write_corrupted();
+            }
+        }
+#endif
+        m_writer.mark_write_poisoned();
+    }
+
+    void poison_if_ssl_echo_write_dirty() noexcept {
+#ifdef GALAY_SSL_FEATURE_ENABLED
+        if constexpr (kIsSsl) {
+            if (m_conn != nullptr && m_conn->m_socket.engine() != nullptr) {
+                auto* eng = m_conn->m_socket.engine();
+                if (eng->is_write_corrupted() || eng->pending_encrypted_output() > 0) {
+                    eng->mark_write_corrupted();
+                    m_writer.mark_write_poisoned();
+                }
+            }
+        }
+#endif
+    }
+
     template<typename IoResultT>
     void handle_write_result(const IoResultT& result) {
         constexpr const char* kZeroWriteMsg =
@@ -383,7 +662,9 @@ private:
         if (m_direct_send.active()) {
             if (!result) {
                 if (m_direct_send.has_partial_progress()) {
-                    m_writer.mark_write_poisoned();
+                    mark_ssl_echo_write_corrupted_and_poisoned();
+                } else {
+                    poison_if_ssl_echo_write_dirty();
                 }
                 abort_direct_send();
                 release_echo_write_lock();
@@ -392,7 +673,9 @@ private:
             }
             if (result.value() == 0) {
                 if (m_direct_send.has_partial_progress()) {
-                    m_writer.mark_write_poisoned();
+                    mark_ssl_echo_write_corrupted_and_poisoned();
+                } else {
+                    poison_if_ssl_echo_write_dirty();
                 }
                 abort_direct_send();
                 release_echo_write_lock();
@@ -423,7 +706,9 @@ private:
 
         if (!result) {
             if (m_writer.sent_bytes() > 0 && m_writer.get_remaining_bytes() > 0) {
-                m_writer.mark_write_poisoned();
+                mark_ssl_echo_write_corrupted_and_poisoned();
+            } else {
+                poison_if_ssl_echo_write_dirty();
             }
             release_echo_coalesce_buf();
             m_writer.reset_pending_state();
@@ -435,7 +720,9 @@ private:
         const size_t written = result.value();
         if (written == 0) {
             if (m_writer.sent_bytes() > 0 && m_writer.get_remaining_bytes() > 0) {
-                m_writer.mark_write_poisoned();
+                mark_ssl_echo_write_corrupted_and_poisoned();
+            } else {
+                poison_if_ssl_echo_write_dirty();
             }
             release_echo_coalesce_buf();
             m_writer.reset_pending_state();
@@ -477,229 +764,6 @@ private:
         }
     }
 
-    ActionType advance_read() {
-        if (!m_preserve_message && try_prepare_zero_copy()) {
-            m_stage = Stage::kWrite;
-            return advance_write();
-        }
-
-        if (m_read_state.parse_from_buffer()) {
-            return on_parsed_message();
-        }
-
-        if constexpr (kIsSsl) {
-#ifdef GALAY_SSL_FEATURE_ENABLED
-            char* recv_buffer = nullptr;
-            size_t recv_length = 0;
-            if (!m_read_state.prepare_recv_window(recv_buffer, recv_length)) {
-                m_result = m_read_state.take_result();
-                return ActionType::complete(std::move(*m_result));
-            }
-            return ActionType::recv(recv_buffer, recv_length);
-#endif
-        } else {
-            if (!m_read_state.prepare_recv_window()) {
-                m_result = m_read_state.take_result();
-                return ActionType::complete(std::move(*m_result));
-            }
-            return ActionType::wait_readv(
-                m_read_state.recv_iovecs_data(),
-                m_read_state.recv_iovecs_count());
-        }
-    }
-
-    ActionType on_parsed_message() {
-        auto parsed = m_read_state.take_result();
-        if (!parsed.has_value()) {
-            m_result = std::unexpected(parsed.error());
-            return ActionType::complete(std::move(*m_result));
-        }
-
-        if (*m_opcode_ptr == WsOpcode::Text || *m_opcode_ptr == WsOpcode::Binary) {
-            ++m_conn->m_echo_counters.composite_hits;
-            if constexpr (kIsSsl) {
-                ++m_conn->m_echo_counters.ssl_direct_message_hits;
-                if (m_preserve_message) {
-                    m_writer.prepare_ssl_message(*m_opcode_ptr, *m_message_ptr);
-                } else {
-                    m_writer.prepare_ssl_message(*m_opcode_ptr, std::move(*m_message_ptr));
-                }
-            } else {
-                auto frame = (*m_opcode_ptr == WsOpcode::Text)
-                    ? (m_preserve_message
-                           ? WsFrameParser::create_text_frame(*m_message_ptr)
-                           : WsFrameParser::create_text_frame(std::move(*m_message_ptr)))
-                    : (m_preserve_message
-                           ? WsFrameParser::create_binary_frame(*m_message_ptr)
-                           : WsFrameParser::create_binary_frame(std::move(*m_message_ptr)));
-                m_writer.prepare_send_frame(std::move(frame));
-            }
-            m_stage = Stage::kWrite;
-            return advance_write();
-        }
-
-        if (m_loop_until_close) {
-            if (*m_opcode_ptr == WsOpcode::Ping) {
-                if constexpr (kIsSsl) {
-                    m_writer.prepare_ssl_message(WsOpcode::Pong, *m_message_ptr);
-                } else {
-                    m_writer.prepare_send_frame(WsFrameParser::create_pong_frame(*m_message_ptr));
-                }
-                m_stage = Stage::kWrite;
-                return advance_write();
-            }
-            if (*m_opcode_ptr == WsOpcode::Close) {
-                if (m_conn->m_fragment_progress != nullptr) {
-                    m_conn->m_fragment_progress->reset();
-                }
-                m_writer.prepare_send_frame(WsFrameParser::create_close_frame(WsCloseCode::Normal));
-                m_close_after_send = true;
-                m_stage = Stage::kWrite;
-                return advance_write();
-            }
-            finish_loop_message();
-            return advance_read();
-        }
-
-        ++m_conn->m_echo_counters.composite_fallbacks;
-        m_result = true;
-        return ActionType::complete(true);
-    }
-
-    ActionType advance_write() {
-        if (m_writer.is_write_poisoned()) {
-            abort_direct_send();
-            release_echo_coalesce_buf();
-            m_writer.reset_pending_state();
-            release_echo_write_lock();
-            m_result = std::unexpected(WsError(
-                kWsSendError, "WebSocket write stream poisoned after partial frame abort"));
-            return ActionType::complete(std::move(*m_result));
-        }
-        if (!acquire_echo_write_lock()) {
-            abort_direct_send();
-            release_echo_coalesce_buf();
-            m_writer.reset_pending_state();
-            m_result = std::unexpected(WsError(
-                kWsSendError, "WebSocket write lock busy during echo"));
-            return ActionType::complete(std::move(*m_result));
-        }
-
-        if (m_direct_send.active()) {
-            if (m_direct_send.use_contiguous()) {
-                if (m_direct_send.sent_bytes >= m_direct_send.total_bytes) {
-                    m_conn->m_ring_buffer.consume(m_direct_send.consume_bytes);
-                    m_direct_send.reset();
-                    release_echo_write_lock();
-                    if (m_loop_until_close) {
-                        finish_loop_message();
-                        return advance_read();
-                    }
-                    m_result = true;
-                    return ActionType::complete(true);
-                }
-
-                char* const ptr = m_direct_send.data + m_direct_send.sent_bytes;
-                const size_t len = m_direct_send.total_bytes - m_direct_send.sent_bytes;
-                if constexpr (kIsSsl) {
-#ifdef GALAY_SSL_FEATURE_ENABLED
-                    return ActionType::send(ptr, len);
-#endif
-                } else {
-                    m_direct_iovec = {ptr, len};
-                    return ActionType::wait_writev(&m_direct_iovec, 1);
-                }
-            }
-
-            if (m_direct_send.cursor.empty()) {
-                m_conn->m_ring_buffer.consume(m_direct_send.consume_bytes);
-                m_direct_send.reset();
-                release_echo_write_lock();
-                if (m_loop_until_close) {
-                    finish_loop_message();
-                    return advance_read();
-                }
-                m_result = true;
-                return ActionType::complete(true);
-            }
-
-            if constexpr (kIsSsl) {
-#ifdef GALAY_SSL_FEATURE_ENABLED
-                const auto* direct_iov = m_direct_send.cursor.data();
-                return ActionType::send(
-                    static_cast<const char*>(direct_iov->iov_base),
-                    direct_iov->iov_len);
-#endif
-            } else {
-                return ActionType::wait_writev(
-                    m_direct_send.cursor.data(),
-                    m_direct_send.cursor.count());
-            }
-        }
-
-        if (m_writer.get_remaining_bytes() == 0) {
-            release_echo_coalesce_buf();
-            release_echo_write_lock();
-            if (m_loop_until_close && !m_close_after_send) {
-                finish_loop_message();
-                return advance_read();
-            }
-            m_result = true;
-            return ActionType::complete(true);
-        }
-
-        const auto* iov_data = m_writer.get_iovecs_data();
-        const size_t iov_count = m_writer.get_iovecs_count();
-        if constexpr (kIsSsl) {
-#ifdef GALAY_SSL_FEATURE_ENABLED
-            if (iov_data != nullptr && iov_count > 0) {
-                m_writer_using_writev = true;
-                if (iov_count == 1 || iov_data[0].iov_len >= galay::ssl::detail::kSslBatchCoalesceCap) {
-                    return ActionType::send(
-                        static_cast<const char*>(iov_data[0].iov_base),
-                        iov_data[0].iov_len);
-                }
-                if (!m_echo_coalesce_buf) {
-                    m_echo_coalesce_buf = galay::ssl::detail::thread_local_ssl_coalesce_pool().acquire();
-                }
-                const auto sel = galay::ssl::detail::select_ssl_coalesced_chunk(
-                    std::span<const struct iovec>(iov_data, iov_count),
-                    std::span<char>(m_echo_coalesce_buf.get(),
-                                    m_echo_coalesce_buf ? galay::ssl::detail::kSslBatchCoalesceCap : 0));
-                if (sel.invalid_segment) {
-                    release_echo_coalesce_buf();
-                    release_echo_write_lock();
-                    m_result = std::unexpected(WsError(kWsSendError, "Invalid SSL writev segment"));
-                    return ActionType::complete(std::move(*m_result));
-                }
-                if (sel.chunk.empty()) {
-                    release_echo_coalesce_buf();
-                    release_echo_write_lock();
-                    if (m_loop_until_close && !m_close_after_send) {
-                        finish_loop_message();
-                        return advance_read();
-                    }
-                    m_result = true;
-                    return ActionType::complete(true);
-                }
-                return ActionType::send(sel.chunk.data(), sel.chunk.size());
-            }
-
-            m_writer_using_writev = false;
-            return ActionType::send(
-                m_writer.buffer_data() + m_writer.sent_bytes(),
-                m_writer.get_remaining_bytes());
-#endif
-        } else {
-            if (iov_data == nullptr || iov_count == 0) {
-                release_echo_write_lock();
-                m_result = std::unexpected(WsError(kWsSendError, "No remaining iovec to write"));
-                return ActionType::complete(std::move(*m_result));
-            }
-            return ActionType::wait_writev(iov_data, iov_count);
-        }
-    }
-
     bool try_prepare_zero_copy() {
         return try_prepare_ws_echo_zero_copy(
             m_conn,
@@ -719,9 +783,13 @@ private:
     }
 
     void teardown_write_state() noexcept {
-        if (m_direct_send.has_partial_progress() ||
-            (m_writer.sent_bytes() > 0 && m_writer.get_remaining_bytes() > 0)) {
-            m_writer.mark_write_poisoned();
+        if (m_write_lock.held && (m_direct_send.active() || m_writer.get_remaining_bytes() > 0)) {
+            if constexpr (kIsSsl) {
+                mark_ssl_echo_write_corrupted_and_poisoned();
+            } else if (m_direct_send.has_partial_progress() ||
+                       (m_writer.sent_bytes() > 0 && m_writer.get_remaining_bytes() > 0)) {
+                mark_ssl_echo_write_corrupted_and_poisoned();
+            }
         }
         abort_direct_send();
         release_echo_coalesce_buf();

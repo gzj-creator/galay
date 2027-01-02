@@ -23,9 +23,12 @@
 #include <cerrno>
 #include <cctype>
 #include <charconv>
+#include <exception>
 #include <expected>
 #include <functional>
 #include <memory>
+#include <new>
+#include <stdexcept>
 #include <string>
 #include <system_error>
 #include <type_traits>
@@ -296,8 +299,18 @@ public:
         if (!m_socket) {
             return std::unexpected(HttpError(kTcpConnectError, "Client not connected"));
         }
-        return std::make_unique<HttpSessionImpl<SocketType>>(
-            *m_socket, ring_buffer_size, reader_setting, writer_setting, m_url.host_header_value());
+        try {
+            return std::make_unique<HttpSessionImpl<SocketType>>(
+                *m_socket, ring_buffer_size, reader_setting, writer_setting, m_url.host_header_value());
+        } catch (const std::bad_alloc&) {
+            return std::unexpected(HttpError(kInternalError, "out of memory"));
+        } catch (const std::length_error&) {
+            return std::unexpected(HttpError(kInternalError, "size overflow"));
+        } catch (const std::exception&) {
+            return std::unexpected(HttpError(kInternalError, "session init"));
+        } catch (...) {
+            return std::unexpected(HttpError(kInternalError, "session init"));
+        }
     }
 
     /**
@@ -330,14 +343,28 @@ public:
             co_return co_await sock->close();
         }
 
-        AsyncWaiter<std::expected<void, IOError>> waiter;
-        auto state = std::make_unique<CrossSchedulerCloseState>();
+        std::shared_ptr<AsyncWaiter<std::expected<void, IOError>>> waiter;
+        std::unique_ptr<CrossSchedulerCloseState> state;
+        try {
+            waiter = std::make_shared<AsyncWaiter<std::expected<void, IOError>>>();
+            state = std::make_unique<CrossSchedulerCloseState>();
+        } catch (...) {
+            sock.reset();
+            co_return std::unexpected(IOError(kOutOfMemory, ENOMEM));
+        }
         state->sock = std::move(sock);
-        state->waiter = &waiter;
-        if (!schedule_task(owner, close_on_owner_task(std::move(state)))) {
+        state->waiter = waiter;
+        auto task = close_on_owner_task(std::move(state));
+        bool scheduled = false;
+        if (task.is_valid()) {
+            auto ref = galay::kernel::detail::TaskAccess::detach_task(std::move(task));
+            ref.state()->m_scheduler = owner;
+            scheduled = owner->schedule_resume(std::move(ref));
+        }
+        if (!scheduled) {
             HTTP_LOG_DEBUG("[client] [close-fallback]", "owner scheduler unavailable; closed inline");
         }
-        auto waited = co_await waiter.wait();
+        auto waited = co_await waiter->wait();
         if (!waited) {
             co_return std::unexpected(waited.error());
         }
@@ -473,7 +500,7 @@ protected:
 private:
     struct CrossSchedulerCloseState {
         std::unique_ptr<SocketType> sock;
-        AsyncWaiter<std::expected<void, IOError>>* waiter = nullptr;
+        std::shared_ptr<AsyncWaiter<std::expected<void, IOError>>> waiter;
         bool completed = false;
 
         ~CrossSchedulerCloseState() {

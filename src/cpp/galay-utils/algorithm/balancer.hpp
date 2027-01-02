@@ -105,8 +105,8 @@ public:
     using ptr = std::shared_ptr<WeightRoundRobinLoadBalancer>;
 
     WeightRoundRobinLoadBalancer() = default;
-    WeightRoundRobinLoadBalancer(WeightRoundRobinLoadBalancer&&) noexcept = default;
-    WeightRoundRobinLoadBalancer& operator=(WeightRoundRobinLoadBalancer&&) noexcept = default;
+    WeightRoundRobinLoadBalancer(WeightRoundRobinLoadBalancer&& other) noexcept;
+    WeightRoundRobinLoadBalancer& operator=(WeightRoundRobinLoadBalancer&& other) noexcept;
 
     [[nodiscard]] static std::expected<WeightRoundRobinLoadBalancer, LoadBalancerError>
     create(const std::vector<Type>& nodes, const std::vector<uint32_t>& weights);
@@ -182,8 +182,8 @@ public:
     using ptr = std::shared_ptr<WeightedRandomLoadBalancer>;
 
     WeightedRandomLoadBalancer() = default;
-    WeightedRandomLoadBalancer(WeightedRandomLoadBalancer&&) noexcept = default;
-    WeightedRandomLoadBalancer& operator=(WeightedRandomLoadBalancer&&) noexcept = default;
+    WeightedRandomLoadBalancer(WeightedRandomLoadBalancer&& other) noexcept;
+    WeightedRandomLoadBalancer& operator=(WeightedRandomLoadBalancer&& other) noexcept;
 
     [[nodiscard]] static std::expected<WeightedRandomLoadBalancer, LoadBalancerError>
     create(const std::vector<Type>& nodes, const std::vector<uint32_t>& weights);

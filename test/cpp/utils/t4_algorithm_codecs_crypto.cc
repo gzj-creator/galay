@@ -1,4 +1,5 @@
 #include "test_common.hpp"
+#include <limits>
 #include <map>
 #include <set>
 
@@ -638,11 +639,46 @@ void test_salt_generator() {
 
 // ==================== LoadBalancer Tests ====================
 
+void test_huffman_decode_bits_boundaries() {
+    std::cout << "=== Testing Huffman decode_bits boundaries ===" << std::endl;
+
+    HuffmanTable<char> table;
+    assert(table.add_code('a', 0b0, 1).has_value());
+    assert(table.add_code('b', 0b1, 1).has_value());
+    HuffmanDecoder<char> decoder(table);
+
+    const std::array<uint8_t, 1> one_byte{0b01010101U};
+
+    auto exact = decoder.decode_bits(one_byte, 8);
+    assert(exact.has_value());
+    assert(exact->size() == 8);
+    assert((*exact)[0] == 'a' && (*exact)[1] == 'b' && (*exact)[6] == 'a' && (*exact)[7] == 'b');
+
+    auto plus_one = decoder.decode_bits(one_byte, 9);
+    assert(!plus_one.has_value());
+    assert(plus_one.error() == HuffmanError::kTruncatedInput);
+
+    auto overflow = decoder.decode_bits(one_byte, std::numeric_limits<size_t>::max());
+    assert(!overflow.has_value());
+    assert(overflow.error() == HuffmanError::kTruncatedInput);
+
+    const std::span<const uint8_t> empty_span{};
+    auto empty_zero = decoder.decode_bits(empty_span, 0);
+    assert(empty_zero.has_value() && empty_zero->empty());
+
+    auto empty_one = decoder.decode_bits(empty_span, 1);
+    assert(!empty_one.has_value());
+    assert(empty_one.error() == HuffmanError::kTruncatedInput);
+
+    std::cout << "Huffman decode_bits boundary tests passed!" << std::endl;
+}
+
 int main() {
     std::cout << "\n=== algorithm_test ===" << std::endl;
     test_base64();
     test_md5();
     test_murmur_hash3();
     test_salt_generator();
+    test_huffman_decode_bits_boundaries();
     return 0;
 }

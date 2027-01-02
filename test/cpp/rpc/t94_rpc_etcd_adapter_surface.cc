@@ -127,6 +127,36 @@ bool test_unwatch_while_poll_is_parked()
 // (such as inside RpcServer handler coroutines), EtcdServiceRegistry::discover_async / watch_async
 // and RpcRegistryDiscovery::resolve_infos_async must offload blocking etcd I/O to the lazy
 // BlockingExecutor instead of stalling the IOScheduler thread.
+galay::kernel::Task<void> run_sibling_flag(std::atomic<bool>* flag)
+{
+    flag->store(true, std::memory_order_release);
+    flag->notify_all();
+    co_return;
+}
+
+galay::kernel::Task<void> run_discovery_without_runtime_handle(
+    galay::kernel::IOScheduler* sched,
+    galay::rpc::RpcRegistryDiscovery<galay::rpc::EtcdServiceRegistry>* disc,
+    std::atomic<bool>* sib_ran,
+    bool* ok_out,
+    std::atomic<bool>* done_out)
+{
+    // Confirm RuntimeHandle::try_current() is absent on raw schedule_task coroutines.
+    const bool no_handle = !galay::kernel::RuntimeHandle::try_current().has_value();
+    const bool sibling_scheduled = galay::kernel::schedule_task(sched, run_sibling_flag(sib_ran));
+
+    // resolve_infos_async invokes discover_async + watch_async; with 1 IO thread,
+    // sibling() can ONLY run if discover_async suspends off the IOScheduler thread!
+    auto resolved = co_await disc->resolve_infos_async("adapter");
+    *ok_out = no_handle && sibling_scheduled &&
+        sib_ran->load(std::memory_order_acquire) &&
+        resolved.has_value() && !resolved->has_value() &&
+        resolved->error().code() == galay::rpc::RpcErrorCode::kUnavailable;
+    done_out->store(true, std::memory_order_release);
+    done_out->notify_all();
+    co_return;
+}
+
 bool test_async_discovery_without_runtime_handle_does_not_block_io_scheduler()
 {
     using namespace galay::rpc;
@@ -200,36 +230,8 @@ bool test_async_discovery_without_runtime_handle_does_not_block_io_scheduler()
         RpcRegistryDiscovery<EtcdServiceRegistry> discovery(registry);
 
         IOScheduler* io_sched = runtime.get_io_scheduler(0);
-        auto run_without_runtime_handle =
-            [](IOScheduler* sched,
-               RpcRegistryDiscovery<EtcdServiceRegistry>* disc,
-               std::atomic<bool>* sib_ran,
-               bool* ok_out,
-               std::atomic<bool>* done_out) -> Task<void> {
-            // Confirm RuntimeHandle::try_current() is absent on raw schedule_task coroutines.
-            const bool no_handle = !RuntimeHandle::try_current().has_value();
-
-            auto sibling = [](std::atomic<bool>* flag) -> Task<void> {
-                flag->store(true, std::memory_order_release);
-                flag->notify_all();
-                co_return;
-            };
-            const bool sibling_scheduled = schedule_task(sched, sibling(sib_ran));
-
-            // resolve_infos_async invokes discover_async + watch_async; with 1 IO thread,
-            // sibling() can ONLY run if discover_async suspends off the IOScheduler thread!
-            auto resolved = co_await disc->resolve_infos_async("adapter");
-            *ok_out = no_handle && sibling_scheduled &&
-                sib_ran->load(std::memory_order_acquire) &&
-                resolved.has_value() && !resolved->has_value() &&
-                resolved->error().code() == RpcErrorCode::kUnavailable;
-            done_out->store(true, std::memory_order_release);
-            done_out->notify_all();
-            co_return;
-        };
-
         if (!schedule_task(io_sched,
-                           run_without_runtime_handle(
+                           run_discovery_without_runtime_handle(
                                io_sched, &discovery, &io_thread_sibling_ran, &coroutine_ok, &done))) {
             io_thread_sibling_ran.store(true, std::memory_order_release);
             io_thread_sibling_ran.notify_all();

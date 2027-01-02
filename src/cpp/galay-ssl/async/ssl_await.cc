@@ -39,13 +39,10 @@ SslOperationDriver::SslOperationDriver(SslOperationDriver&& other) noexcept
     , m_recv(std::move(other.m_recv))
     , m_send(std::move(other.m_send))
     , m_shutdown(std::move(other.m_shutdown))
-    , m_read_scratch(std::move(other.m_read_scratch))
     , m_operation(other.m_operation)
-    , m_read_in_flight(other.m_read_in_flight)
 {
     other.m_socket = nullptr;
     other.m_operation = OperationKind::kNone;
-    other.m_read_in_flight = false;
     other.reset_contexts();
 }
 
@@ -60,13 +57,10 @@ SslOperationDriver& SslOperationDriver::operator=(SslOperationDriver&& other) no
         m_recv = std::move(other.m_recv);
         m_send = std::move(other.m_send);
         m_shutdown = std::move(other.m_shutdown);
-        m_read_scratch = std::move(other.m_read_scratch);
         m_operation = other.m_operation;
-        m_read_in_flight = other.m_read_in_flight;
 
         other.m_socket = nullptr;
         other.m_operation = OperationKind::kNone;
-        other.m_read_in_flight = false;
         other.reset_contexts();
     }
     return *this;
@@ -76,7 +70,6 @@ void SslOperationDriver::release_read_buffer([[maybe_unused]] bool completed_cle
 {
     m_recv_context.m_buffer = nullptr;
     m_recv_context.m_length = 0;
-    m_read_in_flight = false;
 }
 
 void SslOperationDriver::reset_contexts()
@@ -227,6 +220,10 @@ void SslOperationDriver::start_handshake()
     if (m_socket == nullptr || !m_socket->is_valid() || !m_socket->init_engine()) {
         SSL_LOG_ERROR("[driver] [init]", "SslEngine initialization failed");
         set_handshake_failure(SslError(SslErrorCode::kHandshakeFailed));
+        return;
+    }
+    if (m_socket->m_engine.is_write_corrupted() || m_socket->m_engine.is_read_corrupted()) {
+        set_handshake_failure(SslError(SslErrorCode::kHandshakeFailed));
     }
 }
 
@@ -263,7 +260,8 @@ void SslOperationDriver::start_send(const char* buffer, size_t length)
     m_send.plain_buffer = buffer;
     m_send.plain_length = length;
 
-    if (m_socket == nullptr || !m_socket->is_valid() || !m_socket->m_engineInitialized) {
+    if (m_socket == nullptr || !m_socket->is_valid() || !m_socket->m_engineInitialized ||
+        m_socket->m_engine.is_write_corrupted()) {
         set_send_failure(SslError(SslErrorCode::kWriteFailed));
         return;
     }
@@ -294,7 +292,6 @@ bool SslOperationDriver::prepare_read_buffer()
     }
     m_recv_context.m_buffer = t_ready_cipher_read_scratch;
     m_recv_context.m_length = kCipherBufSize;
-    m_read_in_flight = false;
     return true;
 }
 
@@ -604,7 +601,7 @@ SslOperationDriver::WaitAction SslOperationDriver::poll_recv()
         }
         return {&m_send_context, WaitKind::kWrite};
     case RecvPollAction::kNeedRecv:
-        {
+        if (!m_socket->m_engine.is_write_corrupted()) {
             const size_t pending = m_socket->m_engine.pending_encrypted_output();
             if (pending > 0) {
                 if (!prepare_recv_send_chunk(pending)) {
@@ -736,7 +733,6 @@ void SslOperationDriver::on_read(std::expected<size_t, IOError> result)
         return;
     case OperationKind::kNone:
         release_read_buffer(true);
-        set_send_failure(SslError(SslErrorCode::kWriteFailed));
         return;
     }
 }
@@ -779,6 +775,11 @@ void SslOperationDriver::on_handshake_read(std::expected<size_t, IOError> result
 void SslOperationDriver::on_handshake_write(std::expected<size_t, IOError> result)
 {
     if (!result || result.value() == 0) {
+        if (m_socket != nullptr) {
+            m_socket->m_engine.mark_write_corrupted();
+        }
+        m_send_context.m_buffer = nullptr;
+        m_send_context.m_length = 0;
         set_handshake_failure(SslError(SslErrorCode::kHandshakeFailed));
         return;
     }
@@ -853,7 +854,11 @@ void SslOperationDriver::on_recv_read(std::expected<size_t, IOError> result)
 void SslOperationDriver::on_recv_write(std::expected<size_t, IOError> result)
 {
     if (!result || result.value() == 0) {
-        m_socket->m_engine.mark_write_corrupted();
+        if (m_socket != nullptr) {
+            m_socket->m_engine.mark_write_corrupted();
+        }
+        m_send_context.m_buffer = nullptr;
+        m_send_context.m_length = 0;
         if (m_recv.flush_success) {
             m_recv.flush_success = false;
             m_recv.result_set = true;
@@ -883,6 +888,9 @@ void SslOperationDriver::on_send_read(std::expected<size_t, IOError> result)
 {
     if (!result || result.value() == 0) {
         release_read_buffer(true);
+        if (m_socket != nullptr) {
+            m_socket->m_engine.mark_write_corrupted();
+        }
         set_send_failure(SslError(SslErrorCode::kWriteFailed));
         return;
     }
@@ -890,6 +898,9 @@ void SslOperationDriver::on_send_read(std::expected<size_t, IOError> result)
     const auto fed = m_socket->m_engine.feed_encrypted_input(m_recv_context.m_buffer, result.value());
     release_read_buffer(true);
     if (!fed) {
+        if (m_socket != nullptr) {
+            m_socket->m_engine.mark_write_corrupted();
+        }
         set_send_failure(std::move(fed.error()));
     }
 }
@@ -897,6 +908,11 @@ void SslOperationDriver::on_send_read(std::expected<size_t, IOError> result)
 void SslOperationDriver::on_send_write(std::expected<size_t, IOError> result)
 {
     if (!result || result.value() == 0) {
+        if (m_socket != nullptr) {
+            m_socket->m_engine.mark_write_corrupted();
+        }
+        m_send_context.m_buffer = nullptr;
+        m_send_context.m_length = 0;
         set_send_failure(SslError(SslErrorCode::kWriteFailed));
         return;
     }
@@ -930,6 +946,11 @@ void SslOperationDriver::on_shutdown_read(std::expected<size_t, IOError> result)
 void SslOperationDriver::on_shutdown_write(std::expected<size_t, IOError> result)
 {
     if (!result || result.value() == 0) {
+        if (m_socket != nullptr) {
+            m_socket->m_engine.mark_write_corrupted();
+        }
+        m_send_context.m_buffer = nullptr;
+        m_send_context.m_length = 0;
         if (!result) {
             SSL_LOG_ERROR("[driver] [shutdown]", "error={}", result.error().message());
         }

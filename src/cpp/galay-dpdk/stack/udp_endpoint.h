@@ -50,7 +50,11 @@ public:
             return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EADDRINUSE});
         }
         if ((m_count + m_tombstones + 1) * 2 > m_table.size()) {
-            rehash(std::bit_ceil(std::max<size_t>(16, (m_count + 1) * 4)));
+            try {
+                rehash(std::bit_ceil(std::max<size_t>(16, (m_count + 1) * 4)));
+            } catch (...) {
+                return std::unexpected(DpdkError{DpdkErrorCode::kResourceAllocFailed, ENOMEM});
+            }
         }
         insert_unchecked(port, &handler);
         ++m_count;
@@ -125,15 +129,24 @@ private:
         m_table[idx] = Slot{port, SlotState::kOccupied, handler};
     }
 
+    static void insert_into(std::vector<Slot>& table, uint16_t port, Handler* handler) noexcept {
+        const size_t mask = table.size() - 1;
+        size_t idx = hash_port(port) & mask;
+        while (table[idx].state == SlotState::kOccupied) {
+            idx = (idx + 1) & mask;
+        }
+        table[idx] = Slot{port, SlotState::kOccupied, handler};
+    }
+
     void rehash(size_t new_size) {
-        std::vector<Slot> old = std::move(m_table);
-        m_table.assign(std::bit_ceil(new_size), Slot{});
-        m_tombstones = 0;
-        for (const auto& slot : old) {
+        std::vector<Slot> next(std::bit_ceil(new_size), Slot{});
+        for (const auto& slot : m_table) {
             if (slot.state == SlotState::kOccupied) {
-                insert_unchecked(slot.port, slot.handler);
+                insert_into(next, slot.port, slot.handler);
             }
         }
+        m_table = std::move(next);
+        m_tombstones = 0;
     }
 
     std::vector<Slot> m_table;

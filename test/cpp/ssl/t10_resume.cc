@@ -16,7 +16,9 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <string_view>
 #include <sys/socket.h>
@@ -148,6 +150,56 @@ int main()
     const auto read_ret = server.m_engine.read(plaintext.data(), plaintext.size(), bytes_read);
     expect(read_ret == SslIOResult::Success, "server engine did not accept fed record");
     expect(std::string_view(plaintext.data(), bytes_read) == kIncomingPayload, "decrypted payload mismatch");
+
+    // SSL-R2-04: on_send_read() failure paths must latch mark_write_corrupted() on SslEngine.
+    auto run_send_read_failure_case = [&](auto&& trigger_on_read, bool expect_write_failed_code) {
+        int pair_fds[2]{-1, -1};
+        expect(::socketpair(AF_UNIX, SOCK_STREAM, 0, pair_fds) == 0, "socketpair failed");
+        SslSocket c(&client_ctx);
+        SslSocket s(&server_ctx);
+        expect(c.set_hostname("localhost").has_value(), "set hostname failed");
+        replace_socket_fd(c, pair_fds[0], false);
+        replace_socket_fd(s, pair_fds[1], true);
+        complete_handshake(c, s);
+
+        SslOperationDriver send_driver(&s);
+        send_driver.start_send(kOutgoingPayload.data(), kOutgoingPayload.size());
+        send_driver.m_send.read_pending = true;
+        const auto wait_act = send_driver.poll();
+        expect(wait_act.kind == SslOperationDriver::WaitKind::kRead, "send did not wait for read");
+        expect(!s.m_engine.is_write_corrupted(), "write corruption should start false");
+
+        trigger_on_read(send_driver);
+
+        expect(send_driver.completed(), "send driver must complete on read failure");
+        expect(s.m_engine.is_write_corrupted(), "on_send_read failure must latch write corruption");
+        const auto res = send_driver.take_send_result();
+        expect(!res.has_value(), "send result must be unexpected");
+        if (expect_write_failed_code) {
+            expect(res.error().code() == SslErrorCode::kWriteFailed, "expected kWriteFailed");
+        }
+    };
+
+    // (a) socket read error
+    run_send_read_failure_case(
+        [](SslOperationDriver& d) {
+            d.on_read(std::unexpected(galay::kernel::IOError(galay::kernel::kReadFailed, ECONNRESET)));
+        },
+        true);
+
+    // (b) socket EOF (0 bytes)
+    run_send_read_failure_case(
+        [](SslOperationDriver& d) {
+            d.on_read(size_t{0});
+        },
+        true);
+
+    // (c) feed_encrypted_input() failure (oversized length > INT_MAX -> kBufferTooLarge)
+    run_send_read_failure_case(
+        [](SslOperationDriver& d) {
+            d.on_read(static_cast<size_t>(std::numeric_limits<int>::max()) + 1U);
+        },
+        false);
 
     return 0;
 }

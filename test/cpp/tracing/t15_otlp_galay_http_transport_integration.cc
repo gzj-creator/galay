@@ -22,6 +22,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -92,6 +93,15 @@ uint16_t pick_free_port() {
     return port;
 }
 
+galay::kernel::Task<std::expected<galay::http::HttpResponse, galay::http::HttpError>>
+handle_otlp_traces_request(galay::http::HttpRequest req, std::atomic<int>* received_requests) {
+    assert(req.body_str().find("\"resourceSpans\"") != std::string::npos);
+    received_requests->fetch_add(1, std::memory_order_relaxed);
+    co_return galay::http::Http1_1ResponseBuilder::ok()
+        .json("{}")
+        .build();
+}
+
 void exports_batches_over_persistent_https() {
     const auto certs_dir =
         std::filesystem::path(__FILE__).parent_path().parent_path() / "ssl" / "certs";
@@ -103,13 +113,8 @@ void exports_batches_over_persistent_https() {
     galay::http::HttpRouter router;
     std::atomic<int> received_requests{0};
     router.add_request_handler<galay::http::HttpMethod::POST>("/v1/traces",
-        [&received_requests](galay::http::HttpRequest req)
-            -> galay::kernel::Task<std::expected<galay::http::HttpResponse, galay::http::HttpError>> {
-            assert(req.body_str().find("\"resourceSpans\"") != std::string::npos);
-            received_requests.fetch_add(1, std::memory_order_relaxed);
-            co_return galay::http::Http1_1ResponseBuilder::ok()
-                .json("{}")
-                .build();
+        [&received_requests](galay::http::HttpRequest req) {
+            return handle_otlp_traces_request(std::move(req), &received_requests);
         });
 
     auto server_config = galay::http::HttpsServerBuilder()

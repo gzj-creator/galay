@@ -551,6 +551,26 @@ namespace galay::http {
     };
 
     class HttpResponse;
+    class HttpResponseHeader;
+
+    namespace detail {
+        void set_response_header_parse_limits(
+            HttpResponseHeader& header,
+            size_t max_header_count,
+            size_t max_header_line_size) noexcept;
+    }
+
+    namespace fast_detail {
+        std::pair<HttpErrorCode, size_t> parse_http1_response_fast_impl(
+            const char* data,
+            size_t len,
+            size_t max_body_size,
+            HttpMethod request_method,
+            HttpResponse& out,
+            size_t max_header_size,
+            size_t max_header_count,
+            size_t max_header_line_size);
+    }
 
     /**
      * @brief HTTP 响应头
@@ -576,6 +596,10 @@ namespace galay::http {
         HttpResponseHeader clone() const;
 
         friend class HttpResponse;
+        friend void detail::set_response_header_parse_limits(
+            HttpResponseHeader& header,
+            size_t max_header_count,
+            size_t max_header_line_size) noexcept;
         friend std::pair<HttpErrorCode, size_t> parse_http1_response_fast(
             const char* data,
             size_t len,
@@ -583,6 +607,15 @@ namespace galay::http {
             HttpMethod request_method,
             HttpResponse& out,
             size_t max_header_size);
+        friend std::pair<HttpErrorCode, size_t> fast_detail::parse_http1_response_fast_impl(
+            const char* data,
+            size_t len,
+            size_t max_body_size,
+            HttpMethod request_method,
+            HttpResponse& out,
+            size_t max_header_size,
+            size_t max_header_count,
+            size_t max_header_line_size);
 
         /**
          * @brief 获取 HTTP 版本的可变引用
@@ -684,6 +717,11 @@ namespace galay::http {
          * @return HttpErrorCode 操作结果
          */
         HttpErrorCode commit_parsed_header_pair();
+
+        void set_parse_limits(size_t max_header_count, size_t max_header_line_size) noexcept {
+            m_maxHeaderCount = max_header_count;
+            m_maxHeaderLineSize = max_header_line_size;
+        }
     private:
         HeaderPair m_headerPairs;                             ///< 头部键值对
         std::string m_parseVersionStr;                        ///< 解析中的版本字符串
@@ -691,6 +729,9 @@ namespace galay::http {
         std::string m_parseHeaderKey;                         ///< 解析中的头部键名
         std::string m_parseHeaderValue;                       ///< 解析中的头部值
         size_t m_parsedBytes = 0;                             ///< 已解析的字节数
+        size_t m_maxHeaderCount = 0;                          ///< 最大头字段数，0 表示不限制
+        size_t m_maxHeaderLineSize = 0;                       ///< 单行头字段长度上限，0 表示不限制
+        size_t m_headerCount = 0;                             ///< 已提交头字段数
         HttpStatusCode m_code = HttpStatusCode::OK_200;       ///< 状态码
         HttpVersion m_version = HttpVersion::HttpVersion_1_1; ///< HTTP 版本
         ResponseParseState m_parseState = ResponseParseState::Version; ///< 解析状态
@@ -699,6 +740,16 @@ namespace galay::http {
         bool m_duplicateContentLength = false;                ///< 是否出现重复 Content-Length 头
         bool m_forceClose = false;                            ///< close-delimited 等必须关闭连接的响应
     };
+
+    namespace detail {
+        inline void set_response_header_parse_limits(
+            HttpResponseHeader& header,
+            size_t max_header_count,
+            size_t max_header_line_size) noexcept
+        {
+            header.set_parse_limits(max_header_count, max_header_line_size);
+        }
+    }
 
 }
 

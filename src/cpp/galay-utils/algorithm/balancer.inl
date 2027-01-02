@@ -56,6 +56,25 @@ inline void RoundRobinLoadBalancer<Type>::append(Type node)
 }
 
 template<typename Type>
+inline WeightRoundRobinLoadBalancer<Type>::WeightRoundRobinLoadBalancer(
+    WeightRoundRobinLoadBalancer&& other) noexcept
+    : m_nodes(std::move(other.m_nodes))
+    , m_total_weight(std::exchange(other.m_total_weight, 0))
+{
+}
+
+template<typename Type>
+inline WeightRoundRobinLoadBalancer<Type>&
+WeightRoundRobinLoadBalancer<Type>::operator=(WeightRoundRobinLoadBalancer&& other) noexcept
+{
+    if (this != &other) {
+        m_nodes = std::move(other.m_nodes);
+        m_total_weight = std::exchange(other.m_total_weight, 0);
+    }
+    return *this;
+}
+
+template<typename Type>
 inline std::expected<WeightRoundRobinLoadBalancer<Type>, LoadBalancerError>
 WeightRoundRobinLoadBalancer<Type>::create(const std::vector<Type>& nodes,
                                            const std::vector<uint32_t>& weights)
@@ -163,6 +182,25 @@ template<typename Type>
 inline void RandomLoadBalancer<Type>::append(Type node)
 {
     m_nodes.emplace_back(std::move(node));
+}
+
+template<typename Type>
+inline WeightedRandomLoadBalancer<Type>::WeightedRandomLoadBalancer(
+    WeightedRandomLoadBalancer&& other) noexcept
+    : m_nodes(std::move(other.m_nodes))
+    , m_total_weight(std::exchange(other.m_total_weight, 0))
+{
+}
+
+template<typename Type>
+inline WeightedRandomLoadBalancer<Type>&
+WeightedRandomLoadBalancer<Type>::operator=(WeightedRandomLoadBalancer&& other) noexcept
+{
+    if (this != &other) {
+        m_nodes = std::move(other.m_nodes);
+        m_total_weight = std::exchange(other.m_total_weight, 0);
+    }
+    return *this;
 }
 
 template<typename Type>

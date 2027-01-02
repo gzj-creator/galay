@@ -162,6 +162,20 @@ Task<bool> check_replay_policy(uint16_t backup_port, const ManagedService& backu
     co_return true;
 }
 
+Task<void> run_mux_call(RpcManagedClient* client_ptr,
+                        int index,
+                        std::atomic<int>* completed_ptr,
+                        std::atomic<bool>* ok_ptr)
+{
+    const std::string msg = "mux-" + std::to_string(index);
+    auto mux_res = co_await client_ptr->call("ManagedService", "echo", msg);
+    if (!payload_equals(mux_res, msg)) {
+        ok_ptr->store(false, std::memory_order_release);
+    }
+    completed_ptr->fetch_add(1, std::memory_order_acq_rel);
+    co_return;
+}
+
 Task<void> run_managed_checks(uint16_t port, uint16_t unavailable_port, TestState* state)
 {
     RpcStaticDiscovery discovery;
@@ -292,18 +306,8 @@ Task<void> run_managed_checks(uint16_t port, uint16_t unavailable_port, TestStat
     std::atomic<int> completed_calls{0};
     std::atomic<bool> concurrent_ok{true};
     for (int i = 0; i < kConcurrentCalls; ++i) {
-        auto spawned = runtime->spawn_io([](RpcManagedClient* client_ptr,
-                                            int index,
-                                            std::atomic<int>* completed_ptr,
-                                            std::atomic<bool>* ok_ptr) -> Task<void> {
-            const std::string msg = "mux-" + std::to_string(index);
-            auto mux_res = co_await client_ptr->call("ManagedService", "echo", msg);
-            if (!payload_equals(mux_res, msg)) {
-                ok_ptr->store(false, std::memory_order_release);
-            }
-            completed_ptr->fetch_add(1, std::memory_order_acq_rel);
-            co_return;
-        }(&client, i, &completed_calls, &concurrent_ok));
+        auto spawned = runtime->spawn_io(
+            run_mux_call(&client, i, &completed_calls, &concurrent_ok));
         if (!spawned.has_value()) {
             fail(state, "failed to spawn concurrent managed call");
             state->done.store(true, std::memory_order_release);
@@ -467,6 +471,145 @@ std::expected<void, std::string> run_multi_scheduler_managed_checks(uint16_t por
     return {};
 }
 
+Task<void> run_pool_shutdown_waiter(RpcConnectionPool* pool_ptr,
+                                    RpcEndpoint endpoint,
+                                    std::atomic<bool>* done_ptr,
+                                    std::atomic<bool>* rejected_ptr)
+{
+    auto res = co_await pool_ptr->acquire(endpoint);
+    if (res.has_value() && !res->has_value() &&
+        res->error().code() == RpcErrorCode::kConnectionClosed) {
+        rejected_ptr->store(true, std::memory_order_release);
+    }
+    done_ptr->store(true, std::memory_order_release);
+    co_return;
+}
+
+Task<void> run_warmup_slow_call(RpcManagedClient* client_ptr,
+                                int idx,
+                                std::atomic<int>* ok_ptr,
+                                std::atomic<int>* done_ptr)
+{
+    const std::string msg = "warm-" + std::to_string(idx);
+    auto r = co_await client_ptr->call("ManagedService", "slow_echo", msg);
+    if (payload_equals(r, msg)) {
+        ok_ptr->fetch_add(1, std::memory_order_relaxed);
+    }
+    done_ptr->fetch_add(1, std::memory_order_acq_rel);
+    co_return;
+}
+
+Task<bool> run_post_restart_checks(RpcManagedClient* client_ptr, uint16_t srv_port)
+{
+    auto res = co_await client_ptr->call("ManagedService", "echo", "after-restart");
+    if (!payload_equals(res, "after-restart")) {
+        co_return false;
+    }
+    // Also verify RpcClient send_heartbeat() after failed connect never null-derefs m_channel.
+    RpcClient disconnected_client;
+    auto bad_conn = co_await disconnected_client.connect("127.0.0.1", 1);
+    if (!bad_conn.has_value()) {
+        co_return false;
+    }
+    auto hb = co_await disconnected_client.send_heartbeat();
+    if (!hb.has_value() || hb->has_value() ||
+        hb->error().code() != RpcErrorCode::kConnectionClosed) {
+        co_return false;
+    }
+    // Verify cross-scheduler channel close + concurrent close/call safety on RpcClient.
+    RpcClient shared_client;
+    auto good_conn = co_await shared_client.connect("127.0.0.1", srv_port);
+    if (!good_conn.has_value() || !good_conn->has_value()) {
+        co_return false;
+    }
+    auto call_res = co_await shared_client.call("ManagedService", "echo", "ok");
+    if (!payload_equals(call_res, "ok")) {
+        auto cl = co_await shared_client.close();
+        co_return cl.has_value() && false;
+    }
+    auto cl = co_await shared_client.close();
+    co_return cl.has_value() && cl->has_value();
+}
+
+Task<bool> run_close_managed_client(RpcManagedClient* client_ptr)
+{
+    auto r = co_await client_ptr->close_async();
+    co_return r.has_value() && r->has_value();
+}
+
+#ifdef USE_KQUEUE
+Task<std::expected<void, IOError>> connect_reservation_socket(galay::async::AsyncTcpSocket* socket,
+                                                            uint16_t port)
+{
+    co_return co_await socket->connect(Host(IPType::IPV4, "127.0.0.1", port));
+}
+#endif
+
+// RPC-R2-001 regression: instantiate RpcManagedClientImpl with a non-default Discovery type.
+class CustomLoopbackDiscovery {
+public:
+    explicit CustomLoopbackDiscovery(uint16_t port)
+        : m_port(port) {}
+
+    std::expected<RpcEndpointList, RpcError> resolve(const std::string& service) const
+    {
+        if (service != "ManagedService") {
+            return std::unexpected(RpcError(RpcErrorCode::kUnavailable, "unknown service"));
+        }
+        return RpcEndpointList{RpcEndpoint{"127.0.0.1", m_port}};
+    }
+
+private:
+    uint16_t m_port = 0;
+};
+
+Task<bool> run_custom_discovery_check(uint16_t port)
+{
+    CustomLoopbackDiscovery discovery(port);
+    RpcManagedClientImpl<CustomLoopbackDiscovery> client(discovery);
+    auto res = co_await client.call("ManagedService", "echo", "custom-discovery");
+    auto closed = co_await client.close_async();
+    co_return payload_equals(res, "custom-discovery") && closed.has_value() && closed->has_value();
+}
+
+// RPC-001 regression: early coroutine destruction during co_await must release
+// governance permit (PermitGuard) and pool lease (LeaseGuard) without leaking or deadlocking.
+Task<bool> run_early_destroy_raii_cleanup_checks(uint16_t port)
+{
+    RpcStaticDiscovery discovery;
+    discovery.set("ManagedService", {RpcEndpoint{"127.0.0.1", port}});
+
+    RpcManagedClientConfig cfg;
+    cfg.governance.rate_limit.enabled = true;
+    cfg.governance.rate_limit.capacity = 1;
+    cfg.governance.rate_limit.refill_per_second = 0.0; // semaphore mode: capacity 1
+    cfg.pool.max_connections_per_endpoint = 1;
+    cfg.pool.max_in_flight_per_connection = 1;
+    cfg.pool.max_waiters_per_endpoint = 4;
+
+    RpcManagedClient client(discovery, cfg);
+
+    // Warm up the single pooled connection so the subsequent slow_echo suspends inside call_preencoded.
+    auto warm = co_await client.call("ManagedService", "echo", "warm");
+    if (!payload_equals(warm, "warm")) {
+        (void)co_await client.close_async();
+        co_return false;
+    }
+
+    // Start slow_echo, advance once to acquire permit + lease and suspend on I/O, then destroy frame.
+    {
+        auto aborted_call = client.call("ManagedService", "slow_echo", "abort-me");
+        TaskRef ref = galay::kernel::detail::TaskAccess::detach_task(std::move(aborted_call));
+        ref.state()->m_handle.resume();
+        galay::kernel::detail::destroy_task_frame(ref.state());
+    }
+
+    // Both the capacity-1 governance permit and the capacity-1 pool lease must have been reclaimed.
+    auto after_abort = co_await client.call("ManagedService", "echo", "after-abort");
+    auto closed = co_await client.close_async();
+    co_return payload_equals(after_abort, "after-abort") && closed.has_value() && closed->has_value();
+}
+
 Task<bool> run_pool_shutdown_race_checks()
 {
     RpcConnectionPoolConfig cfg;
@@ -490,18 +633,8 @@ Task<bool> run_pool_shutdown_race_checks()
 
     std::atomic<bool> waiter_done{false};
     std::atomic<bool> waiter_rejected{false};
-    auto spawned = rt->spawn_io([](RpcConnectionPool* pool_ptr,
-                                   RpcEndpoint endpoint,
-                                   std::atomic<bool>* done_ptr,
-                                   std::atomic<bool>* rejected_ptr) -> Task<void> {
-        auto res = co_await pool_ptr->acquire(endpoint);
-        if (res.has_value() && !res->has_value() &&
-            res->error().code() == RpcErrorCode::kConnectionClosed) {
-            rejected_ptr->store(true, std::memory_order_release);
-        }
-        done_ptr->store(true, std::memory_order_release);
-        co_return;
-    }(&pool, ep, &waiter_done, &waiter_rejected));
+    auto spawned = rt->spawn_io(
+        run_pool_shutdown_waiter(&pool, ep, &waiter_done, &waiter_rejected));
     if (!spawned.has_value()) {
         auto rel = pool.release(std::move(first_lease));
         co_return rel.has_value() && false;
@@ -574,18 +707,7 @@ std::expected<void, std::string> run_stale_pool_eviction_and_client_race_checks(
     std::atomic<int> warm_done{0};
     std::atomic<int> warm_ok{0};
     for (int i = 0; i < 4; ++i) {
-        auto sp = rt.spawn_io([](RpcManagedClient* client_ptr,
-                                 int idx,
-                                 std::atomic<int>* ok_ptr,
-                                 std::atomic<int>* done_ptr) -> Task<void> {
-            const std::string msg = "warm-" + std::to_string(idx);
-            auto r = co_await client_ptr->call("ManagedService", "slow_echo", msg);
-            if (payload_equals(r, msg)) {
-                ok_ptr->fetch_add(1, std::memory_order_relaxed);
-            }
-            done_ptr->fetch_add(1, std::memory_order_acq_rel);
-            co_return;
-        }(&client, i, &warm_ok, &warm_done));
+        auto sp = rt.spawn_io(run_warmup_slow_call(&client, i, &warm_ok, &warm_done));
         if (!sp.has_value()) {
             auto sd = client.shutdown();
             rt.stop();
@@ -624,41 +746,9 @@ std::expected<void, std::string> run_stale_pool_eviction_and_client_race_checks(
                                               : "failed to restart server and shutdown");
     }
 
-    auto recovered_ok = rt.block_on_io([](RpcManagedClient* client_ptr, uint16_t srv_port) -> Task<bool> {
-        auto res = co_await client_ptr->call("ManagedService", "echo", "after-restart");
-        if (!payload_equals(res, "after-restart")) {
-            co_return false;
-        }
-        // Also verify RpcClient send_heartbeat() after failed connect never null-derefs m_channel.
-        RpcClient disconnected_client;
-        auto bad_conn = co_await disconnected_client.connect("127.0.0.1", 1);
-        if (!bad_conn.has_value()) {
-            co_return false;
-        }
-        auto hb = co_await disconnected_client.send_heartbeat();
-        if (!hb.has_value() || hb->has_value() ||
-            hb->error().code() != RpcErrorCode::kConnectionClosed) {
-            co_return false;
-        }
-        // Verify cross-scheduler channel close + concurrent close/call safety on RpcClient.
-        RpcClient shared_client;
-        auto good_conn = co_await shared_client.connect("127.0.0.1", srv_port);
-        if (!good_conn.has_value() || !good_conn->has_value()) {
-            co_return false;
-        }
-        auto call_res = co_await shared_client.call("ManagedService", "echo", "ok");
-        if (!payload_equals(call_res, "ok")) {
-            auto cl = co_await shared_client.close();
-            co_return cl.has_value() && false;
-        }
-        auto cl = co_await shared_client.close();
-        co_return cl.has_value() && cl->has_value();
-    }(&client, port));
+    auto recovered_ok = rt.block_on_io(run_post_restart_checks(&client, port));
 
-    auto closed = rt.block_on_io([](RpcManagedClient* client_ptr) -> Task<bool> {
-        auto r = co_await client_ptr->close_async();
-        co_return r.has_value() && r->has_value();
-    }(&client));
+    auto closed = rt.block_on_io(run_close_managed_client(&client));
 
     rt.stop();
     server2->stop();
@@ -727,13 +817,24 @@ int main()
         std::cerr << "managed client ignored retry policy after peer received request and closed\n";
         return 1;
     }
+    const auto raii_cleanup = runtime.block_on_io(run_early_destroy_raii_cleanup_checks(port));
+    if (!raii_cleanup || !*raii_cleanup) {
+        runtime.stop();
+        server.stop();
+        std::cerr << "managed client RAII cleanup failed on early coroutine destruction\n";
+        return 1;
+    }
+    const auto custom_discovery_ok = runtime.block_on_io(run_custom_discovery_check(port));
+    if (!custom_discovery_ok || !*custom_discovery_ok) {
+        runtime.stop();
+        server.stop();
+        std::cerr << "managed client failed with custom non-default Discovery type\n";
+        return 1;
+    }
 #ifdef USE_KQUEUE
     // macOS 上仅 bind 会让连接停在 SYN_SENT。用已建立连接的源端口模拟拒绝连接，
     // 既保留端口，又能让客户端收到 ECONNREFUSED 并切换到可用端点。
-    auto connected = runtime.block_on_io([](galay::async::AsyncTcpSocket& socket,
-                                             uint16_t port) -> Task<std::expected<void, IOError>> {
-        co_return co_await socket.connect(Host(IPType::IPV4, "127.0.0.1", port));
-    }(reservation->socket, port));
+    auto connected = runtime.block_on_io(connect_reservation_socket(&reservation->socket, port));
     if (!connected || !*connected) {
         std::cerr << "failed to prepare unavailable loopback endpoint: "
                   << (connected ? connected->error().message() : connected.error().message()) << '\n';

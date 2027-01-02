@@ -44,6 +44,196 @@ uint16_t query_bound_port(int fd) {
     return ntohs(addr.sin_port);
 }
 
+Task<void> tcp_view_reader_coro(AsyncTcpSocket* reader,
+                                const std::string* expected,
+                                bool* reader_ok) {
+    // 1. 单段视图 read_exact(span)
+    std::array<char, 9> greet_buf{};
+    auto r0 = co_await reader->read_exact(std::span<char>(greet_buf));
+    if (!r0 || *r0 != greet_buf.size() ||
+        std::string_view(greet_buf.data(), greet_buf.size()) != "view-ping") {
+        co_return;
+    }
+
+    // 2. 读取 write_all(span<const string_view>) 的全量数据
+    std::string got1(expected->size(), '\0');
+    auto r1 = co_await reader->read_exact(std::span<char>(got1.data(), got1.size()));
+    if (!r1 || *r1 != expected->size() || got1 != *expected) {
+        co_return;
+    }
+
+    // 3. 读取 writev_all(span<const iovec>) 的全量数据
+    std::string got2(expected->size(), '\0');
+    auto r2 = co_await reader->read_exact(std::span<char>(got2.data(), got2.size()));
+    if (!r2 || *r2 != expected->size() || got2 != *expected) {
+        co_return;
+    }
+
+    *reader_ok = true;
+    (void)co_await reader->close();
+}
+
+Task<void> tcp_view_writer_coro(AsyncTcpSocket* writer,
+                                const std::vector<std::string_view>* views,
+                                const std::vector<struct iovec>* iovecs,
+                                size_t expected_size,
+                                bool* writer_ok) {
+    auto w0 = co_await writer->write_all(std::string_view("view-ping"));
+    auto w1 = co_await writer->write_all(std::span<const std::string_view>(*views));
+    auto w2 = co_await writer->writev_all(std::span<const struct iovec>(*iovecs));
+
+    *writer_ok = w0.has_value() && *w0 == 9 &&
+                 w1.has_value() && *w1 == expected_size &&
+                 w2.has_value() && *w2 == expected_size;
+
+    (void)co_await writer->close();
+}
+
+Task<bool> run_tcp_view_and_batch_coro(int writer_fd,
+                                       int reader_fd,
+                                       const std::string* expected,
+                                       const std::vector<std::string_view>* views,
+                                       const std::vector<struct iovec>* iovecs,
+                                       bool* writer_ok,
+                                       bool* reader_ok) {
+    AsyncTcpSocket writer(GHandle{.fd = writer_fd});
+    AsyncTcpSocket reader(GHandle{.fd = reader_fd});
+
+    auto [r_done, w_done] = co_await when_all(
+        tcp_view_reader_coro(&reader, expected, reader_ok),
+        tcp_view_writer_coro(&writer, views, iovecs, expected->size(), writer_ok));
+    co_return r_done.has_value() && w_done.has_value() && *writer_ok && *reader_ok;
+}
+
+Task<bool> run_udp_view_and_batch_coro() {
+    auto server_created = AsyncUdpSocket::create(IPType::IPV4);
+    auto client_created = AsyncUdpSocket::create(IPType::IPV4);
+    if (!server_created || !client_created) {
+        std::cerr << "[t239] UDP create failed\n";
+        co_return false;
+    }
+    AsyncUdpSocket server = std::move(*server_created);
+    AsyncUdpSocket client = std::move(*client_created);
+
+    if (!server.bind(Host(IPType::IPV4, "127.0.0.1", 0)) ||
+        !client.bind(Host(IPType::IPV4, "127.0.0.1", 0))) {
+        std::cerr << "[t239] UDP bind failed\n";
+        co_return false;
+    }
+
+    const uint16_t server_port = query_bound_port(server.handle().fd);
+    const uint16_t client_port = query_bound_port(client.handle().fd);
+    if (server_port == 0 || client_port == 0) {
+        std::cerr << "[t239] query_bound_port failed\n";
+        co_return false;
+    }
+    const Host server_host(IPType::IPV4, "127.0.0.1", server_port);
+
+    // 1. 空批次与非法地址校验
+    auto empty_send = co_await client.send_batch({});
+    auto empty_recv = co_await server.recv_batch({});
+    if (!empty_send || *empty_send != 0 || !empty_recv || *empty_recv != 0) {
+        std::cerr << "[t239] empty UDP batch failed\n";
+        co_return false;
+    }
+
+    const std::array<UdpSendPacket, 1> bad_pkt{{
+        UdpSendPacket{"bad", Host(IPType::IPV4, "not-an-ip", 0)},
+    }};
+    auto bad_send = co_await client.send_batch(bad_pkt);
+    if (bad_send.has_value() ||
+        !IOError::contains(bad_send.error().code(), kParamInvalid)) {
+        std::cerr << "[t239] invalid Host should fail with kParamInvalid\n";
+        co_return false;
+    }
+
+    // 2. 单条视图 sendto(string_view) + recvfrom(span)
+    auto s_one = co_await client.sendto(std::string_view("udp-view-1"), server_host);
+    std::array<char, 64> single_buf{};
+    Host single_from{};
+    auto r_one = co_await server.recvfrom(std::span<char>(single_buf), &single_from);
+    if (!s_one || *s_one != 10 || !r_one || *r_one != 10 ||
+        std::string_view(single_buf.data(), *r_one) != "udp-view-1" ||
+        single_from.port() != client_port) {
+        std::cerr << "[t239] single UDP view roundtrip failed\n";
+        co_return false;
+    }
+
+    // 3. 批量发送 32 条不同长度数据报（含第 5 条合法 0 字节空数据报）并用 recv_batch 排空
+    static constexpr size_t kBatchCount = 32;
+    std::vector<std::string> payloads;
+    std::vector<UdpSendPacket> send_pkts;
+    payloads.reserve(kBatchCount);
+    send_pkts.reserve(kBatchCount);
+    for (size_t i = 0; i < kBatchCount; ++i) {
+        if (i == 5) {
+            payloads.emplace_back(); // 合法 0 字节 UDP 数据报
+        } else {
+            payloads.push_back("dgram#" + std::to_string(i) + ":" + std::string(i + 1, 'X'));
+        }
+        send_pkts.push_back(UdpSendPacket{payloads.back(), server_host});
+    }
+
+    auto batch_sent = co_await client.send_batch(send_pkts);
+    if (!batch_sent || *batch_sent != kBatchCount) {
+        std::cerr << "[t239] send_batch failed\n";
+        co_return false;
+    }
+
+    std::array<std::array<char, 128>, kBatchCount> recv_storage{};
+    std::vector<UdpRecvPacket> recv_pkts(kBatchCount);
+    for (size_t i = 0; i < kBatchCount; ++i) {
+        recv_pkts[i].buffer = std::span<char>(recv_storage[i]);
+    }
+
+    size_t total_got = 0;
+    size_t wakeups = 0;
+    while (total_got < kBatchCount) {
+        auto span_left = std::span<UdpRecvPacket>(recv_pkts).subspan(total_got);
+        auto batch_got = co_await server.recv_batch(span_left).timeout(500ms);
+        if (!batch_got || *batch_got == 0) {
+            std::cerr << "[t239] recv_batch failed or returned 0\n";
+            co_return false;
+        }
+        total_got += *batch_got;
+        ++wakeups;
+    }
+
+    for (size_t i = 0; i < kBatchCount; ++i) {
+        const std::string_view got_view(recv_pkts[i].buffer.data(), recv_pkts[i].bytes);
+        if (got_view != payloads[i] || recv_pkts[i].from.port() != client_port) {
+            std::cerr << "[t239] UDP datagram boundary or sender mismatch at " << i << "\n";
+            co_return false;
+        }
+    }
+    if (wakeups >= kBatchCount) {
+        std::cerr << "[t239] expected recv_batch to coalesce multiple datagrams (wakeups="
+                  << wakeups << ")\n";
+        co_return false;
+    }
+
+    // 4. 空闲超时验证
+    auto idle_res = co_await server.recv_batch(std::span<UdpRecvPacket>(recv_pkts.data(), 4)).timeout(30ms);
+    if (idle_res.has_value() || !IOError::contains(idle_res.error().code(), kTimeout)) {
+        std::cerr << "[t239] idle recv_batch should time out\n";
+        co_return false;
+    }
+    if (server.controller()->m_awaitable[IOController::READ] != nullptr ||
+        (server.controller()->m_type & RECVFROM) != 0) {
+        std::cerr << "[t239] timed-out recv_batch still owns the read slot\n";
+        co_return false;
+    }
+
+    auto sent_after_timeout = co_await client.sendto("next", server_host);
+    auto next = co_await server.recv_batch(recv_pkts).timeout(500ms);
+    auto client_closed = co_await client.close();
+    auto server_closed = co_await server.close();
+    co_return sent_after_timeout && *sent_after_timeout == 4 &&
+              next && *next == 1 && recv_pkts[0].from.port() == client_port &&
+              std::string_view(recv_pkts[0].buffer.data(), recv_pkts[0].bytes) == "next" &&
+              client_closed && server_closed;
+}
+
 bool test_tcp_view_and_batch(Runtime& runtime) {
     int sv[2] = {-1, -1};
     if (test_socket_pair(sv, true) != 0) {
@@ -81,52 +271,8 @@ bool test_tcp_view_and_batch(Runtime& runtime) {
     bool writer_ok = false;
     bool reader_ok = false;
 
-    auto io_res = runtime.block_on_io([&]() -> Task<bool> {
-        AsyncTcpSocket writer(GHandle{.fd = sv[0]});
-        AsyncTcpSocket reader(GHandle{.fd = sv[1]});
-
-        auto reader_coro = [&]() -> Task<void> {
-            // 1. 单段视图 read_exact(span)
-            std::array<char, 9> greet_buf{};
-            auto r0 = co_await reader.read_exact(std::span<char>(greet_buf));
-            if (!r0 || *r0 != greet_buf.size() ||
-                std::string_view(greet_buf.data(), greet_buf.size()) != "view-ping") {
-                co_return;
-            }
-
-            // 2. 读取 write_all(span<const string_view>) 的全量数据
-            std::string got1(expected.size(), '\0');
-            auto r1 = co_await reader.read_exact(std::span<char>(got1.data(), got1.size()));
-            if (!r1 || *r1 != expected.size() || got1 != expected) {
-                co_return;
-            }
-
-            // 3. 读取 writev_all(span<const iovec>) 的全量数据
-            std::string got2(expected.size(), '\0');
-            auto r2 = co_await reader.read_exact(std::span<char>(got2.data(), got2.size()));
-            if (!r2 || *r2 != expected.size() || got2 != expected) {
-                co_return;
-            }
-
-            reader_ok = true;
-            (void)co_await reader.close();
-        };
-
-        auto writer_coro = [&]() -> Task<void> {
-            auto w0 = co_await writer.write_all(std::string_view("view-ping"));
-            auto w1 = co_await writer.write_all(std::span<const std::string_view>(views));
-            auto w2 = co_await writer.writev_all(std::span<const struct iovec>(iovecs));
-
-            writer_ok = w0.has_value() && *w0 == 9 &&
-                        w1.has_value() && *w1 == expected.size() &&
-                        w2.has_value() && *w2 == expected.size();
-
-            (void)co_await writer.close();
-        };
-
-        auto [r_done, w_done] = co_await when_all(reader_coro(), writer_coro());
-        co_return r_done.has_value() && w_done.has_value() && writer_ok && reader_ok;
-    }());
+    auto io_res = runtime.block_on_io(
+        run_tcp_view_and_batch_coro(sv[0], sv[1], &expected, &views, &iovecs, &writer_ok, &reader_ok));
 
     if (!io_res || !*io_res) {
         std::cerr << "[t239] TCP view/batch transfer failed (writer_ok=" << writer_ok
@@ -146,135 +292,7 @@ bool test_tcp_view_and_batch(Runtime& runtime) {
 }
 
 bool test_udp_view_and_batch(Runtime& runtime) {
-    auto res = runtime.block_on_io([]() -> Task<bool> {
-        auto server_created = AsyncUdpSocket::create(IPType::IPV4);
-        auto client_created = AsyncUdpSocket::create(IPType::IPV4);
-        if (!server_created || !client_created) {
-            std::cerr << "[t239] UDP create failed\n";
-            co_return false;
-        }
-        AsyncUdpSocket server = std::move(*server_created);
-        AsyncUdpSocket client = std::move(*client_created);
-
-        if (!server.bind(Host(IPType::IPV4, "127.0.0.1", 0)) ||
-            !client.bind(Host(IPType::IPV4, "127.0.0.1", 0))) {
-            std::cerr << "[t239] UDP bind failed\n";
-            co_return false;
-        }
-
-        const uint16_t server_port = query_bound_port(server.handle().fd);
-        const uint16_t client_port = query_bound_port(client.handle().fd);
-        if (server_port == 0 || client_port == 0) {
-            std::cerr << "[t239] query_bound_port failed\n";
-            co_return false;
-        }
-        const Host server_host(IPType::IPV4, "127.0.0.1", server_port);
-
-        // 1. 空批次与非法地址校验
-        auto empty_send = co_await client.send_batch({});
-        auto empty_recv = co_await server.recv_batch({});
-        if (!empty_send || *empty_send != 0 || !empty_recv || *empty_recv != 0) {
-            std::cerr << "[t239] empty UDP batch failed\n";
-            co_return false;
-        }
-
-        const std::array<UdpSendPacket, 1> bad_pkt{{
-            UdpSendPacket{"bad", Host(IPType::IPV4, "not-an-ip", 0)},
-        }};
-        auto bad_send = co_await client.send_batch(bad_pkt);
-        if (bad_send.has_value() ||
-            !IOError::contains(bad_send.error().code(), kParamInvalid)) {
-            std::cerr << "[t239] invalid Host should fail with kParamInvalid\n";
-            co_return false;
-        }
-
-        // 2. 单条视图 sendto(string_view) + recvfrom(span)
-        auto s_one = co_await client.sendto(std::string_view("udp-view-1"), server_host);
-        std::array<char, 64> single_buf{};
-        Host single_from{};
-        auto r_one = co_await server.recvfrom(std::span<char>(single_buf), &single_from);
-        if (!s_one || *s_one != 10 || !r_one || *r_one != 10 ||
-            std::string_view(single_buf.data(), *r_one) != "udp-view-1" ||
-            single_from.port() != client_port) {
-            std::cerr << "[t239] single UDP view roundtrip failed\n";
-            co_return false;
-        }
-
-        // 3. 批量发送 32 条不同长度数据报（含第 5 条合法 0 字节空数据报）并用 recv_batch 排空
-        static constexpr size_t kBatchCount = 32;
-        std::vector<std::string> payloads;
-        std::vector<UdpSendPacket> send_pkts;
-        payloads.reserve(kBatchCount);
-        send_pkts.reserve(kBatchCount);
-        for (size_t i = 0; i < kBatchCount; ++i) {
-            if (i == 5) {
-                payloads.emplace_back(); // 合法 0 字节 UDP 数据报
-            } else {
-                payloads.push_back("dgram#" + std::to_string(i) + ":" + std::string(i + 1, 'X'));
-            }
-            send_pkts.push_back(UdpSendPacket{payloads.back(), server_host});
-        }
-
-        auto batch_sent = co_await client.send_batch(send_pkts);
-        if (!batch_sent || *batch_sent != kBatchCount) {
-            std::cerr << "[t239] send_batch failed\n";
-            co_return false;
-        }
-
-        std::array<std::array<char, 128>, kBatchCount> recv_storage{};
-        std::vector<UdpRecvPacket> recv_pkts(kBatchCount);
-        for (size_t i = 0; i < kBatchCount; ++i) {
-            recv_pkts[i].buffer = std::span<char>(recv_storage[i]);
-        }
-
-        size_t total_got = 0;
-        size_t wakeups = 0;
-        while (total_got < kBatchCount) {
-            auto span_left = std::span<UdpRecvPacket>(recv_pkts).subspan(total_got);
-            auto batch_got = co_await server.recv_batch(span_left).timeout(500ms);
-            if (!batch_got || *batch_got == 0) {
-                std::cerr << "[t239] recv_batch failed or returned 0\n";
-                co_return false;
-            }
-            total_got += *batch_got;
-            ++wakeups;
-        }
-
-        for (size_t i = 0; i < kBatchCount; ++i) {
-            const std::string_view got_view(recv_pkts[i].buffer.data(), recv_pkts[i].bytes);
-            if (got_view != payloads[i] || recv_pkts[i].from.port() != client_port) {
-                std::cerr << "[t239] UDP datagram boundary or sender mismatch at " << i << "\n";
-                co_return false;
-            }
-        }
-        if (wakeups >= kBatchCount) {
-            std::cerr << "[t239] expected recv_batch to coalesce multiple datagrams (wakeups="
-                      << wakeups << ")\n";
-            co_return false;
-        }
-
-        // 4. 空闲超时验证
-        auto idle_res = co_await server.recv_batch(std::span<UdpRecvPacket>(recv_pkts.data(), 4)).timeout(30ms);
-        if (idle_res.has_value() || !IOError::contains(idle_res.error().code(), kTimeout)) {
-            std::cerr << "[t239] idle recv_batch should time out\n";
-            co_return false;
-        }
-        if (server.controller()->m_awaitable[IOController::READ] != nullptr ||
-            (server.controller()->m_type & RECVFROM) != 0) {
-            std::cerr << "[t239] timed-out recv_batch still owns the read slot\n";
-            co_return false;
-        }
-
-        auto sent_after_timeout = co_await client.sendto("next", server_host);
-        auto next = co_await server.recv_batch(recv_pkts).timeout(500ms);
-        auto client_closed = co_await client.close();
-        auto server_closed = co_await server.close();
-        co_return sent_after_timeout && *sent_after_timeout == 4 &&
-                  next && *next == 1 && recv_pkts[0].from.port() == client_port &&
-                  std::string_view(recv_pkts[0].buffer.data(), recv_pkts[0].bytes) == "next" &&
-                  client_closed && server_closed;
-    }());
-
+    auto res = runtime.block_on_io(run_udp_view_and_batch_coro());
     return res.has_value() && *res;
 }
 

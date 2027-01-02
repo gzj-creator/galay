@@ -10,6 +10,7 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <tuple>
 #include <unordered_map>
@@ -183,6 +184,47 @@ constexpr auto reflect_fields(const TemporalAndPolicyDto&) {
 
 template<class T>
 struct Box { T value; };
+
+struct ThrowingCtorDto {
+    int value = 1;
+    ThrowingCtorDto() { throw std::runtime_error("probe ctor failed"); }
+    explicit ThrowingCtorDto(int v) : value(v) {}
+};
+constexpr auto reflect_fields(std::type_identity<ThrowingCtorDto>) {
+    return std::make_tuple(reflect::make_field("value", &ThrowingCtorDto::value));
+}
+inline auto reflect_fields(const ThrowingCtorDto&) {
+    return std::make_tuple(reflect::make_field("value", &ThrowingCtorDto::value));
+}
+
+inline bool g_throw_reflect_fields = false;
+struct ThrowingReflectDto {
+    int value = 1;
+};
+constexpr auto reflect_fields(std::type_identity<ThrowingReflectDto>) {
+    return std::make_tuple(reflect::make_field("value", &ThrowingReflectDto::value));
+}
+inline auto reflect_fields(const ThrowingReflectDto&) {
+    if (g_throw_reflect_fields) {
+        throw std::runtime_error("instance reflect_fields failed");
+    }
+    return std::make_tuple(reflect::make_field("value", &ThrowingReflectDto::value));
+}
+
+inline bool g_throw_static_fields = false;
+struct ThrowingFieldDto {
+    int value = 1;
+};
+constexpr auto reflect_fields(std::type_identity<ThrowingFieldDto>) {
+    if consteval {
+        return std::make_tuple(reflect::make_field("value", &ThrowingFieldDto::value));
+    } else {
+        if (g_throw_static_fields) {
+            throw std::runtime_error("runtime static_fields failed");
+        }
+        return std::make_tuple(reflect::make_field("value", &ThrowingFieldDto::value));
+    }
+}
 
 } // namespace fixture
 
@@ -505,6 +547,33 @@ int main(int argc, char** argv) {
         passed &= expect(ao_in && !ao_in->nullable && ao_out && !ao_out->nullable,
                          "R4-07 raw optional vector with array_only is non-nullable on input and output");
     }
+    // DOC-006: exception boundaries on schema_for, validate_contract, schema_for_field
+    {
+        const auto ctor_err = schema_for<fixture::ThrowingCtorDto>(SchemaUse::output);
+        passed &= expect(!ctor_err && ctor_err.error().code == ApiErrorCode::kInvalidMetadata &&
+                         ctor_err.error().status == 500 &&
+                         ctor_err.error().message.find("probe ctor failed") != std::string::npos,
+                         "DOC-006 schema_for catches probe default constructor exception");
+
+        fixture::g_throw_reflect_fields = true;
+        const auto contract_err = validate_contract(fixture::ThrowingReflectDto{});
+        fixture::g_throw_reflect_fields = false;
+        passed &= expect(!contract_err && contract_err.error().code == ApiErrorCode::kInvalidMetadata &&
+                         contract_err.error().status == 500 &&
+                         contract_err.error().message.find("instance reflect_fields failed") != std::string::npos,
+                         "DOC-006 validate_contract catches instance reflect_fields exception");
+
+        fixture::g_throw_static_fields = true;
+        const auto field_err = schema_for_field(
+            reflect::make_field("nested", &fixture::Box<fixture::ThrowingFieldDto>::value),
+            SchemaUse::input);
+        fixture::g_throw_static_fields = false;
+        passed &= expect(!field_err && field_err.error().code == ApiErrorCode::kInvalidMetadata &&
+                         field_err.error().status == 500 &&
+                         field_err.error().message.find("runtime static_fields failed") != std::string::npos,
+                         "DOC-006 schema_for_field catches descriptor build exception");
+    }
+
     if (passed) std::cout << "api schema contract passed\n";
     return passed ? 0 : 1;
 }

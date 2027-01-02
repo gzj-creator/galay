@@ -2,11 +2,43 @@
 #include "../details/awaitable.inl"
 #include "../../galay-kernel/async/async_waiter.h"
 
+#include <algorithm>
+#include <limits>
 #include <new>
 #include <utility>
 
 namespace galay::postgres
 {
+
+namespace
+{
+
+constexpr size_t kDefaultAsyncRingBufferSize = 16384;
+
+[[nodiscard]] size_t normalize_ring_buffer_size(size_t size) noexcept
+{
+    if (size == 0) {
+        return kDefaultAsyncRingBufferSize;
+    }
+    return std::max(size, protocol::kMessageHeaderSize);
+}
+
+[[nodiscard]] std::vector<std::optional<std::string_view>> build_param_views(
+    std::span<const std::optional<std::string>> params)
+{
+    std::vector<std::optional<std::string_view>> views;
+    views.reserve(params.size());
+    for (const auto& param : params) {
+        if (param.has_value()) {
+            views.emplace_back(*param);
+        } else {
+            views.push_back(std::nullopt);
+        }
+    }
+    return views;
+}
+
+} // namespace
 
 AsyncPostgresClientBuilder&
 AsyncPostgresClientBuilder::scheduler(galay::kernel::IOScheduler* scheduler) noexcept
@@ -68,7 +100,7 @@ AsyncPostgresClient AsyncPostgresClientBuilder::build() const
 
 AsyncPostgresClient::AsyncPostgresClient(galay::kernel::IOScheduler* scheduler,
                                                    AsyncPostgresConfig config)
-    : m_ring_buffer(config.buffer_size)
+    : m_ring_buffer(normalize_ring_buffer_size(config.buffer_size))
     , m_active_max_packet_size(config.max_packet_size > 0
                                    ? config.max_packet_size
                                    : protocol::kDefaultMaxPacketSize)
@@ -93,7 +125,7 @@ AsyncPostgresClient::AsyncPostgresClient(AsyncPostgresClient&& other) noexcept
     , m_server_parameters(std::move(other.m_server_parameters))
     , m_prepared_fields(std::move(other.m_prepared_fields))
     , m_config(std::move(other.m_config))
-    , m_backend_key_data(std::move(other.m_backend_key_data))
+    , m_backend_key_data(std::exchange(other.m_backend_key_data, std::nullopt))
     , m_scheduler(other.m_scheduler)
     , m_parser(std::move(other.m_parser))
     , m_encoder(std::move(other.m_encoder))
@@ -102,6 +134,8 @@ AsyncPostgresClient::AsyncPostgresClient(AsyncPostgresClient&& other) noexcept
     , m_transaction_status(other.m_transaction_status)
     , m_socket_used(other.m_socket_used)
     , m_is_closed(other.m_is_closed.exchange(true, std::memory_order_acq_rel))
+    , m_slow_connect_in_flight(
+          other.m_slow_connect_in_flight.exchange(false, std::memory_order_acq_rel))
 {
     other.m_scheduler = nullptr;
     other.m_transaction_status = 'I';
@@ -125,7 +159,7 @@ AsyncPostgresClient::operator=(AsyncPostgresClient&& other) noexcept
     m_server_parameters = std::move(other.m_server_parameters);
     m_prepared_fields = std::move(other.m_prepared_fields);
     m_config = std::move(other.m_config);
-    m_backend_key_data = std::move(other.m_backend_key_data);
+    m_backend_key_data = std::exchange(other.m_backend_key_data, std::nullopt);
     m_scheduler = other.m_scheduler;
     m_parser = std::move(other.m_parser);
     m_encoder = std::move(other.m_encoder);
@@ -135,6 +169,9 @@ AsyncPostgresClient::operator=(AsyncPostgresClient&& other) noexcept
     m_socket_used = other.m_socket_used;
     m_is_closed.store(other.m_is_closed.exchange(true, std::memory_order_acq_rel),
                       std::memory_order_release);
+    m_slow_connect_in_flight.store(
+        other.m_slow_connect_in_flight.exchange(false, std::memory_order_acq_rel),
+        std::memory_order_release);
 
     other.m_scheduler = nullptr;
     other.m_transaction_status = 'I';
@@ -144,6 +181,9 @@ AsyncPostgresClient::operator=(AsyncPostgresClient&& other) noexcept
 
 bool AsyncPostgresClient::has_in_flight_io() noexcept
 {
+    if (m_slow_connect_in_flight.load(std::memory_order_acquire)) {
+        return true;
+    }
     const auto* ctrl = m_socket.controller();
     return ctrl != nullptr &&
            (ctrl->m_sequence_owner[galay::kernel::IOController::READ] != nullptr ||
@@ -199,34 +239,39 @@ void AsyncPostgresClient::deactivate_tls_without_free() noexcept
 std::expected<void, PostgresError>
 AsyncPostgresClient::init_tls([[maybe_unused]] const PostgresConfig& config)
 {
+    try {
 #if defined(GALAY_SSL_FEATURE_ENABLED)
-    auto state = std::make_unique<TlsState>();
-    const bool verify_ca = config.ssl_mode == PostgresSslMode::kVerifyCa;
-    const bool verify_identity = config.ssl_mode == PostgresSslMode::kVerifyFull;
-    const std::string_view target_host = verify_identity
-        ? (config.ssl_server_name.empty()
-               ? std::string_view(config.host)
-               : std::string_view(config.ssl_server_name))
-        : std::string_view(config.ssl_server_name);
-    if (auto configured = state->configure_client_tls(
-            config.ssl_ca_path,
-            config.ssl_cert_path,
-            config.ssl_key_path,
-            target_host,
-            verify_ca,
-            verify_identity);
-        !configured) {
+        auto state = std::make_unique<TlsState>();
+        const bool verify_ca = config.ssl_mode == PostgresSslMode::kVerifyCa;
+        const bool verify_identity = config.ssl_mode == PostgresSslMode::kVerifyFull;
+        std::string_view target_host = config.ssl_server_name.empty()
+            ? std::string_view(config.host)
+            : std::string_view(config.ssl_server_name);
+        if (target_host.size() > 1 && target_host.back() == '.') {
+            target_host.remove_suffix(1);
+        }
+        if (auto configured = state->configure_client_tls(
+                config.ssl_ca_path,
+                config.ssl_cert_path,
+                config.ssl_key_path,
+                target_host,
+                verify_ca,
+                verify_identity);
+            !configured) {
+            return std::unexpected(PostgresError(
+                PostgresErrorType::kConnection,
+                "Failed to configure PostgreSQL TLS: " + configured.error().message()));
+        }
+        m_tls = std::move(state);
+        return {};
+#else
         return std::unexpected(PostgresError(
             PostgresErrorType::kConnection,
-            "Failed to configure PostgreSQL TLS: " + configured.error().message()));
-    }
-    m_tls = std::move(state);
-    return {};
-#else
-    return std::unexpected(PostgresError(
-        PostgresErrorType::kConnection,
-        "PostgreSQL TLS requested but galay-ssl is not enabled in this build"));
+            "PostgreSQL TLS requested but galay-ssl is not enabled in this build"));
 #endif
+    } catch (...) {
+        return std::unexpected(PostgresError(PostgresErrorType::kInternal));
+    }
 }
 
 void AsyncPostgresClient::ensure_socket_for_ip_type(
@@ -255,27 +300,11 @@ void AsyncPostgresClient::ensure_socket_for_ip_type(
 AsyncPostgresClient::ConnectAwaitable
 AsyncPostgresClient::connect(PostgresConfig config)
 {
-    const bool config_syntactically_valid =
-        details::detail::is_syntactically_valid_host(config.host) &&
-        !config.username.empty() &&
-        config.port != 0;
-    if (!has_in_flight_io() && config_syntactically_valid) {
-        clear_tls();
-        std::expected<galay::kernel::Host, galay::kernel::IOError> fast_host{
-            std::unexpected(galay::kernel::IOError(galay::kernel::kNotReady, 0))};
-        if (galay::kernel::detail::try_resolve_host_fast(
-                config.host, config.port, galay::kernel::IPType::AUTO, fast_host) &&
-            fast_host && fast_host->valid()) {
-            ensure_socket_for_ip_type(
-                fast_host->is_ipv6()
-                    ? galay::kernel::IPType::IPV6
-                    : galay::kernel::IPType::IPV4,
-                false);
-        } else if (m_socket.handle() == GHandle::invalid()) {
-            ensure_socket_for_ip_type(galay::kernel::IPType::IPV4, false);
-        }
+    try {
+        return ConnectAwaitable(*this, std::move(config));
+    } catch (...) {
+        return ConnectAwaitable(*this, PostgresErrorType::kInternal, ConnectAwaitable::ErrorTag{});
     }
-    return ConnectAwaitable(*this, std::move(config));
 }
 
 AsyncPostgresClient::ConnectAwaitable
@@ -285,15 +314,19 @@ AsyncPostgresClient::connect(std::string_view host,
                                        std::string_view password,
                                        std::string_view database)
 {
-    PostgresConfig config;
-    config.host.assign(host);
-    config.port = port;
-    config.username.assign(user);
-    config.password.assign(password);
-    config.database.assign(database);
-    config.tcp_no_delay = m_config.tcp_no_delay;
-    config.max_packet_size = m_config.max_packet_size;
-    return connect(std::move(config));
+    try {
+        PostgresConfig config;
+        config.host.assign(host);
+        config.port = port;
+        config.username.assign(user);
+        config.password.assign(password);
+        config.database.assign(database);
+        config.tcp_no_delay = m_config.tcp_no_delay;
+        config.max_packet_size = m_config.max_packet_size;
+        return connect(std::move(config));
+    } catch (...) {
+        return ConnectAwaitable(*this, PostgresErrorType::kInternal, ConnectAwaitable::ErrorTag{});
+    }
 }
 
 AsyncPostgresClient::QueryAwaitable
@@ -318,24 +351,36 @@ AsyncPostgresClient::batch(
 AsyncPostgresClient::PipelineAwaitable
 AsyncPostgresClient::pipeline(std::span<const std::string_view> sqls)
 {
-    if (sqls.empty()) {
-        return PipelineAwaitable(*this, protocol::PostgresEncodedBatch{}, true);
-    }
-    const size_t max_packet = effective_max_packet_size();
-    size_t encoded_bytes = 0;
-    for (std::string_view sql : sqls) {
-        if (sql.size() + 1 > max_packet) {
-            return PipelineAwaitable(*this, protocol::PostgresEncodedBatch{}, false);
+    try {
+        if (sqls.empty()) {
+            return PipelineAwaitable(*this, protocol::PostgresEncodedBatch{}, true);
         }
-        encoded_bytes += protocol::kMessageHeaderSize + sql.size() + 1;
-    }
+        const size_t max_packet = effective_max_packet_size();
+        size_t encoded_bytes = 0;
+        for (std::string_view sql : sqls) {
+            if (max_packet == 0 || sql.size() > max_packet - 1) {
+                return PipelineAwaitable(*this, protocol::PostgresEncodedBatch{}, false);
+            }
+            const size_t overhead = protocol::kMessageHeaderSize + 1;
+            if (sql.size() > std::numeric_limits<size_t>::max() - overhead) {
+                return PipelineAwaitable(*this, protocol::PostgresEncodedBatch{}, false);
+            }
+            const size_t frame_bytes = sql.size() + overhead;
+            if (frame_bytes > std::numeric_limits<size_t>::max() - encoded_bytes) {
+                return PipelineAwaitable(*this, protocol::PostgresEncodedBatch{}, false);
+            }
+            encoded_bytes += frame_bytes;
+        }
 
-    protocol::PostgresCommandBuilder builder;
-    builder.reserve(sqls.size(), encoded_bytes);
-    for (std::string_view sql : sqls) {
-        builder.append_query(sql);
+        protocol::PostgresCommandBuilder builder;
+        builder.reserve(sqls.size(), encoded_bytes);
+        for (std::string_view sql : sqls) {
+            builder.append_query(sql);
+        }
+        return PipelineAwaitable(*this, builder.release(), false);
+    } catch (...) {
+        return PipelineAwaitable(*this, PostgresErrorType::kInternal, PipelineAwaitable::ErrorTag{});
     }
-    return PipelineAwaitable(*this, builder.release(), false);
 }
 
 AsyncPostgresClient::PrepareAwaitable
@@ -351,16 +396,12 @@ AsyncPostgresClient::execute(
     std::string_view name,
     std::span<const std::optional<std::string>> params)
 {
-    std::vector<std::optional<std::string_view>> views;
-    views.reserve(params.size());
-    for (const auto& param : params) {
-        if (param.has_value()) {
-            views.emplace_back(*param);
-        } else {
-            views.push_back(std::nullopt);
-        }
+    try {
+        auto views = build_param_views(params);
+        return ExecuteAwaitable(*this, name, views);
+    } catch (...) {
+        return ExecuteAwaitable(*this, PostgresErrorType::kInternal, ExecuteAwaitable::ErrorTag{});
     }
-    return ExecuteAwaitable(*this, name, views);
 }
 
 AsyncPostgresClient::ExecuteAwaitable
@@ -377,16 +418,12 @@ AsyncPostgresClient::execute_view(
     std::span<const std::optional<std::string>> params,
     RowViewCallback on_row)
 {
-    std::vector<std::optional<std::string_view>> views;
-    views.reserve(params.size());
-    for (const auto& param : params) {
-        if (param.has_value()) {
-            views.emplace_back(*param);
-        } else {
-            views.push_back(std::nullopt);
-        }
+    try {
+        auto views = build_param_views(params);
+        return ExecuteAwaitable(*this, name, views, std::move(on_row));
+    } catch (...) {
+        return ExecuteAwaitable(*this, PostgresErrorType::kInternal, ExecuteAwaitable::ErrorTag{});
     }
-    return ExecuteAwaitable(*this, name, views, std::move(on_row));
 }
 
 AsyncPostgresClient::ExecuteAwaitable
@@ -402,11 +439,17 @@ AsyncPostgresClient::PipelineAwaitable
 AsyncPostgresClient::close_prepared(std::string_view name)
 {
     erase_prepared_fields(name);
-    protocol::PostgresCommandBuilder builder;
-    builder.reserve(2, protocol::kMessageHeaderSize + name.size() + 2 + protocol::kMessageHeaderSize);
-    builder.append_close_statement(name);
-    builder.append_sync();
-    return PipelineAwaitable(*this, builder.release(), false);
+    try {
+        protocol::PostgresCommandBuilder builder;
+        builder.reserve(2, protocol::kMessageHeaderSize + name.size() + 2 + protocol::kMessageHeaderSize);
+        builder.append_close_statement(name);
+        builder.append_sync();
+        auto batch = builder.release();
+        batch.invalidates_prepared_cache = false;
+        return PipelineAwaitable(*this, std::move(batch), false);
+    } catch (...) {
+        return PipelineAwaitable(*this, PostgresErrorType::kInternal, PipelineAwaitable::ErrorTag{});
+    }
 }
 
 void AsyncPostgresClient::cache_prepared_fields(
@@ -416,16 +459,20 @@ void AsyncPostgresClient::cache_prepared_fields(
     if (name.empty()) {
         return;
     }
-    std::vector<PostgresField> copy;
-    copy.reserve(fields.size());
-    for (const auto& field : fields) {
-        copy.push_back(field.clone());
-    }
-    auto shared = std::make_shared<const std::vector<PostgresField>>(std::move(copy));
-    if (auto it = m_prepared_fields.find(name); it != m_prepared_fields.end()) {
-        it->second = std::move(shared);
-    } else {
-        m_prepared_fields.emplace(std::string(name), std::move(shared));
+    try {
+        std::vector<PostgresField> copy;
+        copy.reserve(fields.size());
+        for (const auto& field : fields) {
+            copy.push_back(field.clone());
+        }
+        auto shared = std::make_shared<const std::vector<PostgresField>>(std::move(copy));
+        if (auto it = m_prepared_fields.find(name); it != m_prepared_fields.end()) {
+            it->second = std::move(shared);
+        } else {
+            m_prepared_fields.emplace(std::string(name), std::move(shared));
+        }
+    } catch (...) {
+        erase_prepared_fields(name);
     }
 }
 
@@ -500,15 +547,58 @@ galay::kernel::Task<PostgresVoidResult> AsyncPostgresClient::close()
     return close_off_owner(owner);
 }
 
+struct AsyncPostgresClient::OwnerCloseWaiterGuard
+{
+    using Waiter = galay::kernel::AsyncWaiter<PostgresVoidResult>;
+
+    explicit OwnerCloseWaiterGuard(std::shared_ptr<Waiter> waiter) noexcept
+        : m_waiter(std::move(waiter))
+    {
+    }
+    OwnerCloseWaiterGuard(OwnerCloseWaiterGuard&& other) noexcept
+        : m_waiter(std::exchange(other.m_waiter, nullptr))
+    {
+    }
+    OwnerCloseWaiterGuard& operator=(OwnerCloseWaiterGuard&& other) noexcept
+    {
+        if (this != &other) {
+            notify(std::unexpected(PostgresError(PostgresErrorType::kConnectionClosed)));
+            m_waiter = std::exchange(other.m_waiter, nullptr);
+        }
+        return *this;
+    }
+    OwnerCloseWaiterGuard(const OwnerCloseWaiterGuard&) = delete;
+    OwnerCloseWaiterGuard& operator=(const OwnerCloseWaiterGuard&) = delete;
+    ~OwnerCloseWaiterGuard() noexcept
+    {
+        notify(std::unexpected(PostgresError(PostgresErrorType::kConnectionClosed)));
+    }
+
+    void notify(PostgresVoidResult&& result) noexcept
+    {
+        auto waiter = std::exchange(m_waiter, nullptr);
+        if (waiter == nullptr) {
+            return;
+        }
+        try {
+            (void)waiter->notify(std::move(result));
+        } catch (...) {
+        }
+    }
+
+private:
+    std::shared_ptr<Waiter> m_waiter;
+};
+
 galay::kernel::Task<void> AsyncPostgresClient::run_close_on_owner(
     AsyncPostgresClient* self,
-    std::shared_ptr<galay::kernel::AsyncWaiter<PostgresVoidResult>> waiter)
+    OwnerCloseWaiterGuard guard)
 {
     auto res = co_await self->close_impl();
     if (res.has_value()) {
-        (void)waiter->notify(std::move(*res));
+        guard.notify(std::move(*res));
     } else {
-        (void)waiter->notify(std::unexpected(PostgresError(
+        guard.notify(std::unexpected(PostgresError(
             PostgresErrorType::kConnectionClosed,
             "PostgreSQL owner close task failed")));
     }
@@ -528,7 +618,7 @@ AsyncPostgresClient::close_off_owner(galay::kernel::IOScheduler* owner)
             "Failed to allocate waiter for off-owner PostgreSQL close"));
     }
 
-    auto task = run_close_on_owner(this, waiter);
+    auto task = run_close_on_owner(this, OwnerCloseWaiterGuard(waiter));
     if (!task.is_valid()) {
         co_return std::unexpected(PostgresError(
             PostgresErrorType::kInternal,
@@ -602,6 +692,7 @@ galay::kernel::Task<PostgresVoidResult> AsyncPostgresClient::close_impl()
             terminate.clear();
         }
     }
+    set_closed(true);
 
     const bool explicit_send_timeout = m_config.is_send_timeout_enabled();
     const auto send_budget = explicit_send_timeout
@@ -640,7 +731,10 @@ galay::kernel::Task<PostgresVoidResult> AsyncPostgresClient::close_impl()
             const PostgresErrorType type = galay::kernel::IOError::contains(
                 send_result.error().code(), galay::kernel::kTimeout)
                 ? PostgresErrorType::kTimeout
-                : PostgresErrorType::kSend;
+                : (galay::kernel::IOError::contains(send_result.error().code(),
+                                                    galay::kernel::kClosed)
+                       ? PostgresErrorType::kConnectionClosed
+                       : PostgresErrorType::kSend);
             first_error.emplace(type, send_result.error().message());
             break;
         }
@@ -678,7 +772,10 @@ galay::kernel::Task<PostgresVoidResult> AsyncPostgresClient::close_impl()
 
 void AsyncPostgresClient::set_server_parameter(std::string name, std::string value)
 {
-    m_server_parameters.insert_or_assign(std::move(name), std::move(value));
+    try {
+        m_server_parameters.insert_or_assign(std::move(name), std::move(value));
+    } catch (...) {
+    }
 }
 
 void AsyncPostgresClient::set_backend_key_data(

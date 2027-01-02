@@ -458,7 +458,18 @@ private:
             }
 
             auto* handler = handler_result.value();
-            co_await (*handler)(stream);
+            auto handler_res = co_await (*handler)(stream);
+            if (!handler_res.has_value()) {
+                const RpcError err(RpcErrorCode::kInternalError, handler_res.error().message());
+                record_last_error(err);
+                RPC_LOG_WARN("[server] [stream] [handler-fail]",
+                             "stream_id={} service={} method={} error={}",
+                             stream_id,
+                             init_req.service_name(),
+                             init_req.method_name(),
+                             err.message());
+                co_return;
+            }
         }
         co_return;
     }
@@ -548,6 +559,21 @@ private:
 
     void abort_connection_socket(ConnPipelineState& state) noexcept {
         detail::RpcServerCore::shutdown_raw_fd(state.conn->socket().handle().fd);
+    }
+
+    void handle_pipeline_flush_failure(ConnPipelineState& state,
+                                       const galay::kernel::detail::TaskResultError& err) {
+        const RpcError flush_err(RpcErrorCode::kInternalError, err.message());
+        record_last_error(flush_err);
+        RPC_LOG_WARN("[server] [send] [flush-task-fail]",
+                     "code={} error={}",
+                     static_cast<int>(flush_err.code()),
+                     flush_err.message());
+        state.sending_buf.clear();
+        state.clear_write_buf();
+        state.write_in_progress = false;
+        state.conn_failed = true;
+        abort_connection_socket(state);
     }
 
     bool try_flush_write_buf_inline(ConnPipelineState& state) noexcept {
@@ -751,7 +777,10 @@ private:
                        is_running()) {
                     state.reading_batch = false;
                     if (state.has_pending_writes() && !state.write_in_progress) {
-                        co_await flush_pipeline_writes(&state);
+                        auto flush_res = co_await flush_pipeline_writes(&state);
+                        if (!flush_res.has_value()) {
+                            handle_pipeline_flush_failure(state, flush_res.error());
+                        }
                         if (state.conn_failed || state.in_flight < max_in_flight) {
                             state.reading_batch = true;
                             break;
@@ -809,8 +838,15 @@ private:
                     hb_reply.serialize(state.write_buf.data() + base);
                     if (state.pending_write_bytes() >= kWriteFlushThreshold && !state.write_in_progress) {
                         state.reading_batch = false;
-                        co_await flush_pipeline_writes(&state);
+                        auto flush_res = co_await flush_pipeline_writes(&state);
                         state.reading_batch = true;
+                        if (!flush_res.has_value()) {
+                            handle_pipeline_flush_failure(state, flush_res.error());
+                            break;
+                        }
+                        if (state.conn_failed) {
+                            break;
+                        }
                     }
                     continue;
                 }
@@ -867,8 +903,11 @@ private:
                     // 超出 RingBuffer 容量的超大请求：先刷出已有响应，再流式读满 slot->body_storage。
                     if (state.has_pending_writes() && !state.write_in_progress) {
                         state.reading_batch = false;
-                        co_await flush_pipeline_writes(&state);
+                        auto flush_res = co_await flush_pipeline_writes(&state);
                         state.reading_batch = true;
+                        if (!flush_res.has_value()) {
+                            handle_pipeline_flush_failure(state, flush_res.error());
+                        }
                         if (state.conn_failed) {
                             state.recycle_slot(std::move(slot));
                             break;
@@ -1037,8 +1076,11 @@ private:
                 if (state.pending_write_bytes() >= kWriteFlushThreshold && !state.write_in_progress) {
                     if (!try_flush_write_buf_inline(state) && !state.conn_failed) {
                         state.reading_batch = false;
-                        co_await flush_pipeline_writes(&state);
+                        auto flush_res = co_await flush_pipeline_writes(&state);
                         state.reading_batch = true;
+                        if (!flush_res.has_value()) {
+                            handle_pipeline_flush_failure(state, flush_res.error());
+                        }
                     }
                     if (state.conn_failed) {
                         break;
@@ -1049,7 +1091,10 @@ private:
 
             if (state.has_pending_writes() && !state.write_in_progress && !state.conn_failed) {
                 if (!try_flush_write_buf_inline(state) && !state.conn_failed) {
-                    co_await flush_pipeline_writes(&state);
+                    auto flush_res = co_await flush_pipeline_writes(&state);
+                    if (!flush_res.has_value()) {
+                        handle_pipeline_flush_failure(state, flush_res.error());
+                    }
                 }
             }
             if (switch_to_stream || state.conn_failed || !is_running()) {
@@ -1098,11 +1143,22 @@ private:
             }
         }
         if (!state.conn_failed && state.has_pending_writes()) {
-            co_await flush_pipeline_writes(&state);
+            auto flush_res = co_await flush_pipeline_writes(&state);
+            if (!flush_res.has_value()) {
+                handle_pipeline_flush_failure(state, flush_res.error());
+            }
         }
 
         if (switch_to_stream && !state.conn_failed && is_running()) {
-            co_await handle_stream_connection(conn);
+            auto stream_res = co_await handle_stream_connection(conn);
+            if (!stream_res.has_value()) {
+                const RpcError stream_err(RpcErrorCode::kInternalError, stream_res.error().message());
+                record_last_error(stream_err);
+                RPC_LOG_WARN("[server] [stream] [fail]",
+                             "code={} error={}",
+                             static_cast<int>(stream_err.code()),
+                             stream_err.message());
+            }
         }
 
         fd_guard.release();

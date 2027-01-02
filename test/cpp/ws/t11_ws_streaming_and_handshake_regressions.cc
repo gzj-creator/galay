@@ -610,7 +610,7 @@ void test_p1_ws_streaming_timeout_resume_manual_fragments_and_short_write_upgrad
             "HTTP/1.1 101 Switching Protocols\r\n"
             "Upgrade: websocket\r\n"
             "Connection: Upgrade\r\n"
-            "Sec-WebSocket-Accept: " + WsUpgrade::generate_accept_key(moved_ssl_machine.m_state.m_ws_key) +
+            "Sec-WebSocket-Accept: " + WsUpgrade::generate_accept_key(moved_ssl_machine.m_ws_key) +
             "\r\n\r\n";
         check(recv_act.read_length >= ssl_resp.size(), "SSL session ring write window too small");
         std::memcpy(recv_act.read_buffer, ssl_resp.data(), ssl_resp.size());
@@ -1024,6 +1024,258 @@ void test_round4_batch2_ws_regressions()
     }
 }
 
+void test_ws_upgrade_boundaries_url_validation_and_exception_safety()
+{
+    // 1. WS-BUG-02: Oversized upgrade response header without \r\n\r\n exceeds ring_buffer.capacity()
+    {
+        AsyncTcpSocket dummy_sock(GHandle::invalid());
+        WsSession session(
+            dummy_sock,
+            *WsUrl::parse("ws://127.0.0.1:8080/chat"),
+            WsWriterSetting::by_client(),
+            256,
+            WsReaderSetting{});
+        auto upgrader = session.upgrade();
+        galay::websocket::detail::WsSessionTcpUpgradeFlow<AsyncTcpSocket> flow(&upgrader);
+        auto send_act = flow.advance();
+        flow.on_write(send_act.iovecs[0].iov_len);
+
+        bool got_too_large = false;
+        for (int round = 0; round < 16; ++round) {
+            auto act = flow.advance();
+            if (act.signal == MachineSignal::kComplete) {
+                check(act.result.has_value() && !act.result->has_value() &&
+                          act.result->error().code() == kWsProtocolError &&
+                          act.result->error().message().find("Upgrade response too large") != std::string::npos,
+                      "WS-BUG-02 oversized header must fail with kWsProtocolError");
+                got_too_large = true;
+                break;
+            }
+            check(act.signal == MachineSignal::kWaitReadv && act.iov_count >= 1,
+                  "WS-BUG-02 expected readv while feeding oversized header");
+            const std::string chunk = (round == 0)
+                ? "HTTP/1.1 101 Switching Protocols\r\nX-Pad: " + std::string(64, 'a') + "\r\n"
+                : "X-More: " + std::string(64, 'b') + "\r\n";
+            const size_t n = std::min(chunk.size(), act.iovecs[0].iov_len);
+            std::memcpy(act.iovecs[0].iov_base, chunk.data(), n);
+            flow.on_read(n);
+        }
+        check(got_too_large, "WS-BUG-02 oversized upgrade header failed to trigger size cap");
+    }
+
+    // 2. WS-BUG-02: Non-101 response fails immediately after \r\n\r\n
+    for (std::string_view resp : {
+             std::string_view("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n"),
+             std::string_view("HTTP/1.1 403 Forbidden\r\nContent-Length: 104857600\r\n\r\n")}) {
+        AsyncTcpSocket dummy_sock(GHandle::invalid());
+        WsSession session(
+            dummy_sock,
+            *WsUrl::parse("ws://127.0.0.1:8080/chat"),
+            WsWriterSetting::by_client(),
+            1024,
+            WsReaderSetting{});
+        auto upgrader = session.upgrade();
+        galay::websocket::detail::WsSessionTcpUpgradeFlow<AsyncTcpSocket> flow(&upgrader);
+        auto send_act = flow.advance();
+        flow.on_write(send_act.iovecs[0].iov_len);
+
+        auto read_act = flow.advance();
+        check(read_act.signal == MachineSignal::kWaitReadv && read_act.iovecs[0].iov_len >= resp.size(),
+              "WS-BUG-02 expected readv for non-101 test");
+        std::memcpy(read_act.iovecs[0].iov_base, resp.data(), resp.size());
+        flow.on_read(resp.size());
+
+        auto done_act = flow.advance();
+        check(done_act.signal == MachineSignal::kComplete &&
+                  done_act.result.has_value() && !done_act.result->has_value() &&
+                  done_act.result->error().code() == kWsUpgradeFailed &&
+                  (done_act.result->error().message().find("401") != std::string::npos ||
+                   done_act.result->error().message().find("403") != std::string::npos),
+              "WS-BUG-02 non-101 response must fail immediately with kWsUpgradeFailed + status code");
+    }
+
+    // 3. WS-BUG-02: 101 response with Content-Length or Transfer-Encoding must be rejected
+    for (std::string_view bad_hdr : {
+             std::string_view("Content-Length: 0\r\n"),
+             std::string_view("Transfer-Encoding: chunked\r\n")}) {
+        AsyncTcpSocket dummy_sock(GHandle::invalid());
+        WsSession session(
+            dummy_sock,
+            *WsUrl::parse("ws://127.0.0.1:8080/chat"),
+            WsWriterSetting::by_client(),
+            1024,
+            WsReaderSetting{});
+        auto upgrader = session.upgrade();
+        galay::websocket::detail::WsSessionTcpUpgradeFlow<AsyncTcpSocket> flow(&upgrader);
+        auto send_act = flow.advance();
+        flow.on_write(send_act.iovecs[0].iov_len);
+
+        const std::string resp =
+            "HTTP/1.1 101 Switching Protocols\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            "Sec-WebSocket-Accept: " + WsUpgrade::generate_accept_key(flow.m_ws_key) + "\r\n" +
+            std::string(bad_hdr) + "\r\n";
+        auto read_act = flow.advance();
+        std::memcpy(read_act.iovecs[0].iov_base, resp.data(), resp.size());
+        flow.on_read(resp.size());
+
+        auto done_act = flow.advance();
+        check(done_act.signal == MachineSignal::kComplete &&
+                  done_act.result.has_value() && !done_act.result->has_value() &&
+                  done_act.result->error().code() == kWsUpgradeFailed,
+              "WS-BUG-02 101 with Content-Length/Transfer-Encoding must fail with kWsUpgradeFailed");
+    }
+
+    // 4. WS-BUG-02: Valid 101 + piggybacked server WebSocket frame preserved in ring buffer
+    {
+        AsyncTcpSocket dummy_sock(GHandle::invalid());
+        WsSession session(
+            dummy_sock,
+            *WsUrl::parse("ws://127.0.0.1:8080/chat"),
+            WsWriterSetting::by_client(),
+            1024,
+            WsReaderSetting{});
+        auto upgrader = session.upgrade();
+        galay::websocket::detail::WsSessionTcpUpgradeFlow<AsyncTcpSocket> flow(&upgrader);
+        auto send_act = flow.advance();
+        flow.on_write(send_act.iovecs[0].iov_len);
+
+        const std::string ws_wire =
+            WsFrameParser::to_bytes(WsFrameParser::create_text_frame("piggybacked-hello"), false);
+        const std::string resp =
+            "HTTP/1.1 101 Switching Protocols\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            "Sec-WebSocket-Accept: " + WsUpgrade::generate_accept_key(flow.m_ws_key) + "\r\n\r\n" +
+            ws_wire;
+        auto read_act = flow.advance();
+        std::memcpy(read_act.iovecs[0].iov_base, resp.data(), resp.size());
+        flow.on_read(resp.size());
+
+        auto done_act = flow.advance();
+        check(done_act.signal == MachineSignal::kComplete &&
+                  done_act.result.has_value() && done_act.result->has_value() &&
+                  **done_act.result && session.is_upgraded(),
+              "WS-BUG-02 valid 101 + piggybacked frame must complete upgrade");
+
+        std::string msg;
+        WsOpcode op = WsOpcode::Close;
+        auto progress = std::make_shared<galay::websocket::detail::WsFragmentProgress>();
+        galay::websocket::detail::WsMessageReadState msg_state(
+            session.m_ring_buffer, WsReaderSetting{}, msg, op, false, true, progress);
+        check(msg_state.parse_from_buffer(), "WS-BUG-02 piggybacked frame must be readable from ring");
+        auto msg_res = msg_state.take_result();
+        check(msg_res.has_value() && *msg_res && op == WsOpcode::Text && msg == "piggybacked-hello",
+              "WS-BUG-02 piggybacked frame payload mismatch");
+    }
+
+    // 5. WS-BUG-02: TCP & SSL upgrade 0-byte send -> kWsSendError, 0-byte recv -> kWsConnectionClosed
+    {
+        AsyncTcpSocket dummy_sock(GHandle::invalid());
+        WsSession session(dummy_sock, *WsUrl::parse("ws://127.0.0.1:8080/ws"), WsWriterSetting::by_client());
+        auto upgrader = session.upgrade();
+        {
+            galay::websocket::detail::WsSessionTcpUpgradeFlow<AsyncTcpSocket> flow(&upgrader);
+            (void)flow.advance();
+            flow.on_write(size_t{0});
+            auto done = flow.advance();
+            check(done.signal == MachineSignal::kComplete && !done.result->has_value() &&
+                      done.result->error().code() == kWsSendError,
+                  "TCP upgrade 0-byte write must return kWsSendError");
+        }
+        {
+            galay::websocket::detail::WsSessionTcpUpgradeFlow<AsyncTcpSocket> flow(&upgrader);
+            auto send_act = flow.advance();
+            flow.on_write(send_act.iovecs[0].iov_len);
+            (void)flow.advance();
+            flow.on_read(size_t{0});
+            auto done = flow.advance();
+            check(done.signal == MachineSignal::kComplete && !done.result->has_value() &&
+                      done.result->error().code() == kWsConnectionClosed,
+                  "TCP upgrade 0-byte read must return kWsConnectionClosed");
+        }
+    }
+#ifdef GALAY_SSL_FEATURE_ENABLED
+    {
+        galay::ssl::SslSocket dummy_ssl(nullptr);
+        WssSession session(dummy_ssl, *WsUrl::parse("wss://127.0.0.1:8443/ws"), WsWriterSetting::by_client());
+        auto upgrader = session.upgrade();
+        {
+            galay::websocket::detail::WsSessionSslUpgradeMachine<galay::ssl::SslSocket> flow(&upgrader);
+            (void)flow.advance();
+            flow.on_send(size_t{0});
+            auto done = flow.advance();
+            check(done.signal == galay::ssl::SslMachineSignal::kComplete && !done.result->has_value() &&
+                      done.result->error().code() == kWsSendError,
+                  "SSL upgrade 0-byte send must return kWsSendError");
+        }
+        {
+            galay::websocket::detail::WsSessionSslUpgradeMachine<galay::ssl::SslSocket> flow(&upgrader);
+            auto send_act = flow.advance();
+            flow.on_send(send_act.write_length);
+            (void)flow.advance();
+            flow.on_recv(size_t{0});
+            auto done = flow.advance();
+            check(done.signal == galay::ssl::SslMachineSignal::kComplete && !done.result->has_value() &&
+                      done.result->error().code() == kWsConnectionClosed,
+                  "SSL upgrade 0-byte recv must return kWsConnectionClosed");
+        }
+    }
+#endif
+
+    // 6. WS-BUG-07: Strict WsUrl::parse RFC 6455 §3 validation
+    {
+        check(!WsUrl::parse(std::string("ws://example.com/\x80", 18)).has_value(),
+              "WsUrl::parse must reject >=0x80 non-ASCII bytes");
+        check(!WsUrl::parse("ws://user@example.com/ws").has_value(),
+              "WsUrl::parse must reject userinfo@");
+        check(!WsUrl::parse("ws://user@[::1]:8080/ws").has_value(),
+              "WsUrl::parse must reject userinfo@[::1]");
+        check(!WsUrl::parse("ws://[deadbeef]/ws").has_value(),
+              "WsUrl::parse must reject invalid IPv6 [deadbeef]");
+        check(!WsUrl::parse("ws://[:::::::]/ws").has_value(),
+              "WsUrl::parse must reject invalid IPv6 [:::::::]");
+        check(!WsUrl::parse("ws://[1:2:3]/ws").has_value(),
+              "WsUrl::parse must reject invalid IPv6 [1:2:3]");
+        check(!WsUrl::parse("ws://bad[host/ws").has_value(),
+              "WsUrl::parse must reject stray '[' in host");
+        check(!WsUrl::parse("ws://bad]host/ws").has_value(),
+              "WsUrl::parse must reject stray ']' in host");
+
+        check(WsUrl::parse("ws://127.0.0.1:8080/ws").has_value(),
+              "WsUrl::parse must accept valid IPv4");
+        check(WsUrl::parse("wss://sub.example-host.com/path").has_value(),
+              "WsUrl::parse must accept valid domain");
+        auto v6_loop = WsUrl::parse("ws://[::1]/ws");
+        check(v6_loop.has_value() && v6_loop->host == "::1" && v6_loop->port == 80,
+              "WsUrl::parse must accept [::1]");
+        auto v6_doc = WsUrl::parse("wss://[2001:db8::1]:9443/stream");
+        check(v6_doc.has_value() && v6_doc->host == "2001:db8::1" && v6_doc->port == 9443,
+              "WsUrl::parse must accept [2001:db8::1]");
+    }
+
+    // 7. WS-BUG-06: Module boundary try/catch digests visitor exceptions without escaping
+    {
+        WsRingBuffer ring(1024);
+        const std::string wire = encode_masked(WsOpcode::Text, "boom", true);
+        check(ring.try_write_batch(wire.data(), wire.size()) == wire.size(), "write failed");
+        WsReaderSetting setting;
+        auto throwing_visitor = [](const WsFrameView&) {
+            throw std::runtime_error("visitor-exploded");
+        };
+        using StateT = galay::websocket::detail::WsFramesReadState<
+            decltype(throwing_visitor), RingBufferBackendStrategy::Vector>;
+        galay::websocket::detail::WsRingBufferTcpReadMachine<StateT> machine(
+            StateT(ring, setting, true, throwing_visitor, nullptr));
+        auto act = machine.advance();
+        check(act.signal == MachineSignal::kComplete &&
+                  act.result.has_value() && !act.result->has_value() &&
+                  act.result->error().code() == kWsUnknownError,
+              "WS-BUG-06 throwing get_frames visitor must be caught and converted to WsError");
+    }
+}
+
 } // namespace
 
 int main()
@@ -1033,6 +1285,7 @@ int main()
     test_handshake_url_wss_defaults_and_zero_task_timed_send();
     test_p1_ws_streaming_timeout_resume_manual_fragments_and_short_write_upgrade();
     test_round4_batch2_ws_regressions();
+    test_ws_upgrade_boundaries_url_validation_and_exception_safety();
     std::cout << "T11-WsStreamingAndHandshakeRegressions PASS\n";
     return 0;
 }

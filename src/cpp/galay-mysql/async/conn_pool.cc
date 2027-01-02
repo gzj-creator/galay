@@ -42,12 +42,42 @@ AsyncMysqlClient& MysqlPoolLease::operator*() const noexcept { return *m_client;
 AsyncMysqlClient* MysqlPoolLease::operator->() const noexcept { return m_client; }
 MysqlPoolLease::operator bool() const noexcept { return m_client != nullptr; }
 
+namespace
+{
+
+void safe_release_pool_client(detail::MysqlPoolSharedState& state,
+                              AsyncMysqlClient* client) noexcept
+{
+    if (client == nullptr) {
+        return;
+    }
+    const auto* cur_sched = galay::kernel::detail::current_scheduler();
+    const auto* owner_sched =
+        client->scheduler() != nullptr ? client->scheduler() : state.scheduler();
+    const bool can_poison_on_owner =
+        cur_sched != nullptr &&
+        cur_sched->type() == galay::kernel::kIOScheduler &&
+        (owner_sched == nullptr ||
+         cur_sched == static_cast<const galay::kernel::Scheduler*>(owner_sched)) &&
+        !client->has_in_flight_io() &&
+        !detail::MysqlSlotPoolPolicy::is_reusable_idle(*client);
+    try {
+        state.release(client);
+    } catch (...) {
+        if (can_poison_on_owner) {
+            client->set_closed(true);
+        }
+    }
+}
+
+} // namespace
+
 void MysqlPoolLease::release() noexcept
 {
     auto state = std::move(m_pool_state);
     auto* client = std::exchange(m_client, nullptr);
     if (state != nullptr && client != nullptr) {
-        state->release(client);
+        safe_release_pool_client(*state, client);
     }
 }
 
@@ -68,14 +98,18 @@ MysqlConnectionPool::MysqlConnectionPool(galay::kernel::IOScheduler* scheduler,
 MysqlConnectionPool::~MysqlConnectionPool()
 {
     if (m_state != nullptr) {
-        m_state->shutdown();
+        try {
+            m_state->shutdown();
+        } catch (...) {
+            // Destructor must not propagate exceptions
+        }
     }
 }
 
 void MysqlConnectionPool::release(AsyncMysqlClient* client)
 {
-    if (m_state != nullptr) {
-        m_state->release(client);
+    if (m_state != nullptr && client != nullptr) {
+        safe_release_pool_client(*m_state, client);
     }
 }
 

@@ -19,10 +19,15 @@
 #include <chrono>
 #include <concepts>
 #include <expected>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <optional>
+#include <sstream>
+#include <stdexcept>
 #include <string>
 #include <sys/socket.h>
+#include <thread>
 #include <unistd.h>
 #include <utility>
 #include <vector>
@@ -160,6 +165,11 @@ void test_bind_failure_propagation(test::TestResultWriter& writer)
 }
 
 #ifdef USE_KQUEUE
+Task<bool> check_scheduler_timers_empty(IOScheduler* owner)
+{
+    co_return SchedulerTestAccess::timers_empty(*owner);
+}
+
 template <typename Server>
 bool check_idle_listener_stop(Server& server)
 {
@@ -169,9 +179,8 @@ bool check_idle_listener_stop(Server& server)
         }
         // 单个 IO 线程上排在 accept_loop 之后执行，检查空闲监听没有注册轮询定时器。
         auto& runtime = server.runtime();
-        const auto idle = runtime.block_on_io([](IOScheduler* owner) -> Task<bool> {
-            co_return SchedulerTestAccess::timers_empty(*owner);
-        }(runtime.get_io_scheduler(0)));
+        const auto idle = runtime.block_on_io(
+            check_scheduler_timers_empty(runtime.get_io_scheduler(0)));
         const bool requested = server.request_stop();
         const bool repeated = server.request_stop();
         server.stop();
@@ -219,6 +228,11 @@ bool recv_all_bytes(int fd, char* data, size_t len)
         got += static_cast<size_t>(n);
     }
     return true;
+}
+
+Task<bool> request_server_stop_on_io(RpcServer* owner)
+{
+    co_return owner->request_stop();
 }
 
 void test_stop_wakes_idle_connections(test::TestResultWriter& writer)
@@ -276,9 +290,7 @@ void test_stop_wakes_idle_connections(test::TestResultWriter& writer)
         }
 
         const auto stop_begin = std::chrono::steady_clock::now();
-        auto requested = server.runtime().block_on_io([](RpcServer& owner) -> Task<bool> {
-            co_return owner.request_stop();
-        }(server));
+        auto requested = server.runtime().block_on_io(request_server_stop_on_io(&server));
         const bool repeated = server.request_stop();
         server.stop();
         const auto stop_elapsed = std::chrono::steady_clock::now() - stop_begin;
@@ -388,6 +400,23 @@ public:
     }
 };
 
+Task<void> run_hold_stream_client(uint16_t target_port)
+{
+    RpcClient client;
+    if ((co_await client.connect("127.0.0.1", target_port)).has_value()) {
+        if (auto s = client.create_stream(1, "HoldStreamSvc", "hold"); s.has_value()) {
+            RpcStream stream = std::move(*s);
+            if ((co_await stream.send_init()).has_value()) {
+                StreamMessage msg;
+                (void)co_await stream.read(msg);
+                (void)co_await stream.read(msg);
+            }
+        }
+    }
+    (void)co_await client.close();
+    co_return;
+}
+
 void test_stream_server_start_rejects_while_draining(test::TestResultWriter& writer)
 {
     RpcStreamServer server = RpcStreamServerBuilder()
@@ -410,21 +439,7 @@ void test_stream_server_start_rejects_while_draining(test::TestResultWriter& wri
         return;
     }
     const uint16_t port = server.bound_port();
-    auto cli_join = cli_rt.spawn_io([](uint16_t target_port) -> Task<void> {
-        RpcClient client;
-        if ((co_await client.connect("127.0.0.1", target_port)).has_value()) {
-            if (auto s = client.create_stream(1, "HoldStreamSvc", "hold"); s.has_value()) {
-                RpcStream stream = std::move(*s);
-                if ((co_await stream.send_init()).has_value()) {
-                    StreamMessage msg;
-                    (void)co_await stream.read(msg);
-                    (void)co_await stream.read(msg);
-                }
-            }
-        }
-        (void)co_await client.close();
-        co_return;
-    }(port));
+    auto cli_join = cli_rt.spawn_io(run_hold_stream_client(port));
     if (!cli_join.has_value()) {
         cli_rt.stop();
         server.stop();
@@ -470,6 +485,25 @@ public:
     }
 };
 
+Task<bool> run_null_interceptor_ping(uint16_t port)
+{
+    RpcClient client;
+    auto conn = co_await client.connect("127.0.0.1", port);
+    if (!conn.has_value() || !conn->has_value()) {
+        co_return false;
+    }
+    auto resp = co_await client.call("NullInterceptorSvc", "ping", "");
+    auto cl = co_await client.close();
+    if (!cl.has_value() || !cl->has_value()) {
+        co_return false;
+    }
+    if (!resp.has_value() || !resp->has_value() || !resp->value().has_value()) {
+        co_return false;
+    }
+    const auto& p = resp->value()->payload();
+    co_return resp->value()->is_ok() && std::string(p.begin(), p.end()) == "pong";
+}
+
 void test_null_interceptor_request_handling(test::TestResultWriter& writer)
 {
     RpcServer server = RpcServerBuilder()
@@ -487,29 +521,271 @@ void test_null_interceptor_request_handling(test::TestResultWriter& writer)
     }
 
     Runtime rt = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
-    auto call_ok = rt.block_on_io([port = server.bound_port()]() -> Task<bool> {
-        RpcClient client;
-        auto conn = co_await client.connect("127.0.0.1", port);
-        if (!conn.has_value() || !conn->has_value()) {
-            co_return false;
-        }
-        auto resp = co_await client.call("NullInterceptorSvc", "ping", "");
-        auto cl = co_await client.close();
-        if (!cl.has_value() || !cl->has_value()) {
-            co_return false;
-        }
-        if (!resp.has_value() || !resp->has_value() || !resp->value().has_value()) {
-            co_return false;
-        }
-        const auto& p = resp->value()->payload();
-        co_return resp->value()->is_ok() && std::string(p.begin(), p.end()) == "pong";
-    }());
+    auto call_ok = rt.block_on_io(run_null_interceptor_ping(server.bound_port()));
     rt.stop();
     server.stop();
 
     writer.write_test_case(
         "RpcServer with empty interceptor handles unary request",
         call_ok.has_value() && *call_ok);
+}
+
+class FailingStreamService final : public RpcService {
+public:
+    FailingStreamService()
+        : RpcService("FailStreamSvc")
+    {
+        register_stream_method("boom", &FailingStreamService::boom);
+    }
+
+    Task<void> boom(RpcStream&)
+    {
+        throw std::runtime_error("stream-handler-boom");
+        co_return;
+    }
+};
+
+Task<bool> run_failing_stream_client(uint16_t target_port)
+{
+    RpcClient client;
+    auto conn = co_await client.connect("127.0.0.1", target_port);
+    if (!conn.has_value() || !conn->has_value()) {
+        co_return false;
+    }
+    auto s = client.create_stream(1, "FailStreamSvc", "boom");
+    if (!s.has_value()) {
+        (void)co_await client.close();
+        co_return false;
+    }
+    RpcStream stream = std::move(*s);
+    auto init_sent = co_await stream.send_init();
+    if (!init_sent.has_value()) {
+        (void)co_await client.close();
+        co_return false;
+    }
+    StreamMessage ack_msg;
+    auto ack_res = co_await stream.read(ack_msg);
+    if (!ack_res.has_value() || ack_msg.message_type() != RpcMessageType::STREAM_INIT_ACK) {
+        (void)co_await client.close();
+        co_return false;
+    }
+    StreamMessage after_fail;
+    auto close_res = co_await stream.read(after_fail);
+    const bool observed_close = !close_res.has_value();
+    (void)co_await client.close();
+    co_return observed_close;
+}
+
+void test_stream_handler_failure_surface(test::TestResultWriter& writer)
+{
+    {
+        RpcServer server = RpcServerBuilder()
+                               .host("127.0.0.1")
+                               .port(0)
+                               .io_scheduler_count(1)
+                               .parallel_scheduler_count(0)
+                               .build();
+        FailingStreamService svc;
+        bool ok = server.register_service(svc).has_value() && server.start().has_value();
+        if (ok) {
+            Runtime rt = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
+            ok = rt.start().has_value();
+            if (ok) {
+                auto cli_ok = rt.block_on_io(run_failing_stream_client(server.bound_port()));
+                rt.stop();
+                const auto recorded = server.last_error();
+                ok = cli_ok.has_value() && *cli_ok &&
+                     recorded.has_value() &&
+                     recorded->code() == RpcErrorCode::kInternalError;
+            }
+        }
+        server.stop();
+        writer.write_test_case(
+            "RpcServer records kInternalError and closes connection on stream handler failure",
+            ok && !server.is_running() && server.bound_port() == 0);
+    }
+
+    {
+        RpcStreamServer server = RpcStreamServerBuilder()
+                                     .host("127.0.0.1")
+                                     .port(0)
+                                     .io_scheduler_count(1)
+                                     .parallel_scheduler_count(0)
+                                     .build();
+        FailingStreamService svc;
+        bool ok = server.register_service(svc).has_value() && server.start().has_value();
+        if (ok) {
+            Runtime rt = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
+            ok = rt.start().has_value();
+            if (ok) {
+                auto cli_ok = rt.block_on_io(run_failing_stream_client(server.bound_port()));
+                rt.stop();
+                const auto recorded = server.last_error();
+                ok = cli_ok.has_value() && *cli_ok &&
+                     recorded.has_value() &&
+                     recorded->code() == RpcErrorCode::kInternalError;
+            }
+        }
+        server.stop();
+        writer.write_test_case(
+            "RpcStreamServer records kInternalError and closes connection on stream handler failure",
+            ok && !server.is_running() && server.bound_port() == 0);
+    }
+}
+
+class LargePayloadUnaryService final : public RpcService {
+public:
+    LargePayloadUnaryService()
+        : RpcService("BurstFlushSvc")
+        , m_payload(64 * 1024, 'R')
+    {
+        register_method("large", &LargePayloadUnaryService::large);
+    }
+
+    Task<void> large(RpcContext& ctx)
+    {
+        ctx.response().payload(m_payload.data(), m_payload.size());
+        co_return;
+    }
+
+private:
+    std::string m_payload;
+};
+
+void test_pipeline_flush_error_surface(test::TestResultWriter& writer)
+{
+    RpcServer server = RpcServerBuilder()
+                           .host("127.0.0.1")
+                           .port(0)
+                           .io_scheduler_count(1)
+                           .parallel_scheduler_count(0)
+                           .build();
+    LargePayloadUnaryService svc;
+    bool ok = server.register_service(svc).has_value() && server.start().has_value();
+
+    if (ok) {
+        const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) {
+            ok = false;
+        } else {
+            const int rcvbuf = 4096;
+            (void)::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+            const timeval timeout{2, 0};
+            (void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+
+            sockaddr_in peer{};
+            peer.sin_family = AF_INET;
+            peer.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            peer.sin_port = htons(server.bound_port());
+
+            std::vector<char> burst_wire;
+            for (uint32_t i = 1; i <= 24; ++i) {
+                RpcRequest req;
+                req.request_id(i);
+                req.service_name(std::string_view("BurstFlushSvc"));
+                req.method_name(std::string_view("large"));
+                if (!req.append_serialized(burst_wire).has_value()) {
+                    ok = false;
+                    break;
+                }
+            }
+
+            ok = ok &&
+                 ::connect(fd, reinterpret_cast<const sockaddr*>(&peer), sizeof(peer)) == 0 &&
+                 send_all_bytes(fd, burst_wire.data(), burst_wire.size());
+
+            // Force TCP RST without reading server responses so buffered pipeline flush fails cleanly.
+            const linger rst_linger{1, 0};
+            (void)::setsockopt(fd, SOL_SOCKET, SO_LINGER, &rst_linger, sizeof(rst_linger));
+            (void)::close(fd);
+        }
+
+        if (ok) {
+            for (int i = 0; i < 400 && !server.last_error().has_value(); ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            const auto recorded = server.last_error();
+            ok = recorded.has_value();
+        }
+    }
+
+    const auto stop_begin = std::chrono::steady_clock::now();
+    server.stop();
+    const auto stop_elapsed = std::chrono::steady_clock::now() - stop_begin;
+
+    writer.write_test_case(
+        "RpcServer pipeline flush error records last_error and drains cleanly on peer RST",
+        ok && !server.is_running() && server.bound_port() == 0 &&
+            stop_elapsed < std::chrono::seconds(2));
+}
+
+void test_server_flush_and_stream_result_contract(test::TestResultWriter& writer)
+{
+    const auto repo_root =
+        std::filesystem::path(__FILE__).parent_path().parent_path().parent_path().parent_path();
+    const auto server_header = repo_root / "src/cpp/galay-rpc/kernel/rpc_server.h";
+    std::ifstream input(server_header);
+    if (!input.is_open()) {
+        writer.write_test_case(
+            "RpcServer checks all flush_pipeline_writes and handle_stream_connection results",
+            false);
+        return;
+    }
+
+    std::ostringstream buffer;
+    buffer << input.rdbuf();
+    const std::string content = buffer.str();
+
+    size_t checked_flush_calls = 0;
+    size_t bare_flush_calls = 0;
+    size_t checked_stream_calls = 0;
+    size_t bare_stream_calls = 0;
+    size_t flush_failure_handler_calls = 0;
+
+    std::istringstream lines(content);
+    std::string line;
+    while (std::getline(lines, line)) {
+        const size_t first = line.find_first_not_of(" \t\r\n");
+        if (first == std::string::npos) {
+            continue;
+        }
+        const std::string trimmed = line.substr(first);
+        if (trimmed.find("co_await flush_pipeline_writes(&state)") != std::string::npos) {
+            if (trimmed.rfind("co_await flush_pipeline_writes(&state)", 0) == 0) {
+                ++bare_flush_calls;
+            } else {
+                ++checked_flush_calls;
+            }
+        }
+        if (trimmed.find("co_await handle_stream_connection(conn)") != std::string::npos) {
+            if (trimmed.rfind("co_await handle_stream_connection(conn)", 0) == 0) {
+                ++bare_stream_calls;
+            } else {
+                ++checked_stream_calls;
+            }
+        }
+        if (trimmed.find("handle_pipeline_flush_failure(state,") != std::string::npos) {
+            ++flush_failure_handler_calls;
+        }
+    }
+
+    const bool has_helper_def =
+        content.find("void handle_pipeline_flush_failure(") != std::string::npos;
+    const bool has_flush_log =
+        content.find("[server] [send] [flush-task-fail]") != std::string::npos;
+    const bool has_stream_log =
+        content.find("[server] [stream] [fail]") != std::string::npos;
+
+    writer.write_test_case(
+        "RpcServer checks all flush_pipeline_writes and handle_stream_connection results",
+        has_helper_def &&
+            has_flush_log &&
+            has_stream_log &&
+            bare_flush_calls == 0 &&
+            bare_stream_calls == 0 &&
+            checked_flush_calls >= 6 &&
+            checked_stream_calls >= 1 &&
+            flush_failure_handler_calls >= 6);
 }
 
 } // namespace
@@ -527,6 +803,9 @@ int main()
     test_stream_server_stop_wakes_idle_connections(writer);
     test_stream_server_start_rejects_while_draining(writer);
     test_null_interceptor_request_handling(writer);
+    test_stream_handler_failure_surface(writer);
+    test_pipeline_flush_error_surface(writer);
+    test_server_flush_and_stream_result_contract(writer);
     writer.write_summary();
     return writer.failed() == 0 ? 0 : 1;
 }

@@ -50,10 +50,15 @@ inline uint64_t current_thread_timer_tag() noexcept {
 class TimerSharedBlockPool
 {
 public:
-    TimerSharedBlockPool()
+    TimerSharedBlockPool() noexcept
     {
         // release_block() 是不抛异常路径，一次性预留有界空闲列表，避免释放时扩容。
-        m_free.reserve(GALAY_KERNEL_TIMEOUT_TIMER_POOL_MAX_CACHED);
+        // 若首次初始化遇到 OOM，保持 capacity() == 0，release_block() 自动回退到 ::operator delete。
+        try {
+            m_free.reserve(GALAY_KERNEL_TIMEOUT_TIMER_POOL_MAX_CACHED);
+        } catch (const std::bad_alloc&) {
+        } catch (...) {
+        }
     }
 
     TimerSharedBlockPool(const TimerSharedBlockPool&) = delete;
@@ -494,8 +499,11 @@ public:
      * @return 无返回值
      */
     void handle_timeout() override {
-        if(!cancelled() && !done()) {
-            m_callback();
+        if (!cancelled() && !done() && m_callback) {
+            try {
+                m_callback();
+            } catch (...) {
+            }
         }
         Timer::handle_timeout();
     }

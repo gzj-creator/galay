@@ -19,6 +19,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <cerrno>
+#include <new>
 
 #if defined(USE_IOURING) || defined(USE_EPOLL)
 #include <sys/inotify.h>
@@ -60,7 +61,7 @@ static uint32_t to_inotify_mask(FileWatchEvent events)
 #ifdef USE_KQUEUE
 void AsyncFileWatcher::sync_vnode_controller() noexcept
 {
-    m_vnode_state.ready_events = &m_ready_events;
+    m_vnode_state.ready_events = m_ready_events ? &(*m_ready_events) : nullptr;
     m_vnode_state.watch_events = &m_watch_events;
     m_vnode_state.watch_paths = &m_watches;
     if (m_controller) {
@@ -73,12 +74,20 @@ void AsyncFileWatcher::sync_vnode_controller() noexcept
  * @brief 构造 AsyncFileWatcher；在 Linux 上初始化 inotify，在 macOS 上延迟初始化
  */
 AsyncFileWatcher::AsyncFileWatcher()
-    : m_controller(std::make_unique<IOController>(GHandle::invalid()))
-    , m_watch_fd(-1)
+    : m_watch_fd(-1)
 {
+    try {
+        m_controller = std::make_unique<IOController>(GHandle::invalid());
+        m_ready_events.emplace();
+    } catch (const std::bad_alloc&) {
+        m_ready_events.reset();
+        m_controller.reset();
+    }
 #if defined(USE_IOURING) || defined(USE_EPOLL)
-    m_controller->m_handle.fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-    m_watch_fd = m_controller->m_handle.fd;
+    if (m_controller) {
+        m_controller->m_handle.fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+        m_watch_fd = m_controller->m_handle.fd;
+    }
 #else
     sync_vnode_controller();
 #endif
@@ -212,7 +221,15 @@ std::expected<int, IOError> AsyncFileWatcher::add_watch(const std::string& path,
         return std::unexpected(IOError(kOpenFailed, errno));
     }
 
-    m_watches[wd] = path;
+    const bool existed = (m_watches.find(wd) != m_watches.end());
+    try {
+        m_watches.insert_or_assign(wd, path);
+    } catch (const std::bad_alloc&) {
+        if (!existed) {
+            (void)inotify_rm_watch(m_controller->m_handle.fd, wd);
+        }
+        return std::unexpected(IOError(kOpenFailed, ENOMEM));
+    }
     return wd;
 #else
     // macOS: 打开文件获取 fd，用于 kqueue EVFILT_VNODE（附带 O_CLOEXEC 防止跨 exec 泄漏）
@@ -221,8 +238,14 @@ std::expected<int, IOError> AsyncFileWatcher::add_watch(const std::string& path,
         return std::unexpected(IOError(kOpenFailed, errno));
     }
 
-    m_watches[fd] = path;
-    m_watch_events[fd] = events;
+    try {
+        m_watches.emplace(fd, path);
+        m_watch_events.emplace(fd, events);
+    } catch (const std::bad_alloc&) {
+        m_watches.erase(fd);
+        (void)::close(fd);
+        return std::unexpected(IOError(kOpenFailed, ENOMEM));
+    }
 
     // 设置第一个监控的 fd 作为主锚点 watch_fd
     if (m_controller->m_handle.fd < 0) {
@@ -339,12 +362,14 @@ FileWatchAwaitable AsyncFileWatcher::watch()
                               m_buffer,
                               BUFFER_SIZE,
                               primary_events,
-                              &m_ready_events,
+                              m_ready_events ? &(*m_ready_events) : nullptr,
                               &m_watch_events,
                               &m_watches);
 #else
     return FileWatchAwaitable(m_controller.get(),
-                              m_buffer, BUFFER_SIZE, &m_ready_events);
+                              m_buffer,
+                              BUFFER_SIZE,
+                              m_ready_events ? &(*m_ready_events) : nullptr);
 #endif
 }
 

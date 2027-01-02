@@ -3,14 +3,45 @@
  * @brief HttpRouter 单元测试
  */
 
-#include <iostream>
+#include <atomic>
 #include <cassert>
+#include <cstdlib>
 #include <filesystem>
+#include <iostream>
+#include <new>
 #include <galay/cpp/galay-http/server/http_router.h>
 #include <galay/cpp/galay-http/protoc/http_request.h>
 #include <galay/cpp/galay-http/protoc/http_response.h>
 
 using namespace galay::http;
+
+namespace {
+std::atomic<bool> g_fail_all_allocs{false};
+} // namespace
+
+void* operator new(std::size_t size)
+{
+    if (g_fail_all_allocs.load(std::memory_order_acquire)) {
+        throw std::bad_alloc();
+    }
+    if (size == 0) {
+        size = 1;
+    }
+    if (void* ptr = std::malloc(size)) {
+        return ptr;
+    }
+    throw std::bad_alloc();
+}
+
+void operator delete(void* ptr) noexcept
+{
+    std::free(ptr);
+}
+
+void operator delete(void* ptr, std::size_t) noexcept
+{
+    std::free(ptr);
+}
 
 namespace {
 
@@ -293,6 +324,59 @@ void test_fallback_proxy_config() {
 
 }
 
+void test_many_path_parameters_and_oom_safety() {
+
+    HttpRouter router;
+    router.add_handler<HttpMethod::GET>(
+        "/:p1/:p2/:p3/:p4/:p5/:p6/:p7/:p8/:p9/:p10", test_handler);
+    router.add_handler<HttpMethod::GET>(
+        "/g/:p1/:p2/:p3/:p4/:p5/:p6/:p7/:p8/:p9/**", test_handler);
+
+    // 1. Normal matching with >8 parameters (overflow path when memory is available)
+    RouteParamsView params_view;
+    auto* entry = router.find_handler_view(
+        HttpMethod::GET, "/v1/v2/v3/v4/v5/v6/v7/v8/v9/v10", params_view);
+    assert(entry != nullptr && entry->handler != nullptr);
+    assert(params_view.size() == 10);
+    assert(params_view.get("p1") == "v1");
+    assert(params_view.get("p8") == "v8");
+    assert(params_view.get("p9") == "v9");
+    assert(params_view.get("p10") == "v10");
+
+    RouteParamsView greedy_params_view;
+    auto* greedy_entry = router.find_handler_view(
+        HttpMethod::GET, "/g/a1/a2/a3/a4/a5/a6/a7/a8/a9/rest/tail", greedy_params_view);
+    assert(greedy_entry != nullptr && greedy_entry->handler != nullptr);
+    assert(greedy_params_view.size() == 9);
+    assert(greedy_params_view.get("p1") == "a1");
+    assert(greedy_params_view.get("p9") == "a9");
+
+    // 2. OOM on overflow allocation must not call std::terminate(); must return nullptr and clear params
+    RouteParamsView oom_params;
+    g_fail_all_allocs.store(true, std::memory_order_release);
+    auto* oom_entry = router.find_handler_view(
+        HttpMethod::GET, "/v1/v2/v3/v4/v5/v6/v7/v8/v9/v10", oom_params);
+    g_fail_all_allocs.store(false, std::memory_order_release);
+    assert(oom_entry == nullptr);
+    assert(oom_params.empty());
+
+    RouteParamsView oom_greedy_params;
+    g_fail_all_allocs.store(true, std::memory_order_release);
+    auto* oom_greedy_entry = router.find_handler_view(
+        HttpMethod::GET, "/g/a1/a2/a3/a4/a5/a6/a7/a8/a9/rest/tail", oom_greedy_params);
+    g_fail_all_allocs.store(false, std::memory_order_release);
+    assert(oom_greedy_entry == nullptr);
+    assert(oom_greedy_params.empty());
+
+    // 3. Matching succeeds again once OOM is disarmed
+    auto* retry_entry = router.find_handler_view(
+        HttpMethod::GET, "/v1/v2/v3/v4/v5/v6/v7/v8/v9/v10", oom_params);
+    assert(retry_entry != nullptr && retry_entry->handler != nullptr);
+    assert(oom_params.size() == 10);
+    assert(oom_params.get("p10") == "v10");
+
+}
+
 int main() {
 
     try {
@@ -306,6 +390,7 @@ int main() {
         test_proxy_mounting();
         test_try_files_mounting();
         test_fallback_proxy_config();
+        test_many_path_parameters_and_oom_safety();
 
         return 0;
     } catch (const std::exception& e) {

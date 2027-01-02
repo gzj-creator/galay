@@ -111,7 +111,10 @@ public:
 
 private:
     using ToolHeaderAnnotations = std::unordered_map<std::string, std::vector<HeaderAnnotation>>;
+    struct RequestLease;
 
+    ConnectAwaitable connect_with_lease(RequestLease lease);
+    CloseAwaitable close_with_lease(RequestLease lease);
     kernel::Task<void> request(std::string method,
                                std::optional<std::string> target_name,
                                std::optional<std::string> raw_arguments,

@@ -4,7 +4,10 @@
  */
 
 #include "result_writer.h"
+#include <galay/cpp/galay-rpc/kernel/rpc_conn.h>
 #include <galay/cpp/galay-rpc/kernel/rpc_stream.h>
+#include <limits>
+#include <span>
 #include <galay/cpp/galay-rpc/protoc/rpc_message.h>
 #include <galay/cpp/galay-rpc/protoc/rpc_codec.h>
 #include <iostream>
@@ -396,6 +399,49 @@ void test_stream_message_ctor_owns_payload(test::TestResultWriter& writer) {
         message.payload_str() == payload);
 }
 
+void test_try_parse_max_message_size_overflow(test::TestResultWriter& writer) {
+    RpcRequest req(910, "OverflowSvc", "echo");
+    req.payload("hello", 5);
+    auto req_wire = req.serialize();
+    iovec req_iov{req_wire.data(), req_wire.size()};
+    std::span<const iovec> req_span(&req_iov, 1);
+
+    RpcRequest parsed_req_max;
+    auto r_max = galay::rpc::detail::try_parse_request_message(
+        req_span, req_wire.size(), std::numeric_limits<size_t>::max(), parsed_req_max);
+    RpcRequest parsed_req_max_minus_1;
+    auto r_max_m1 = galay::rpc::detail::try_parse_request_message(
+        req_span, req_wire.size(), std::numeric_limits<size_t>::max() - 1, parsed_req_max_minus_1);
+    RpcRequest parsed_req_small;
+    auto r_small = galay::rpc::detail::try_parse_request_message(
+        req_span, req_wire.size(), (req_wire.size() - RPC_HEADER_SIZE) - 1, parsed_req_small);
+
+    RpcResponse resp(910, RpcErrorCode::kOk);
+    resp.payload("world", 5);
+    auto resp_wire = resp.serialize();
+    iovec resp_iov{resp_wire.data(), resp_wire.size()};
+    std::span<const iovec> resp_span(&resp_iov, 1);
+
+    RpcResponse parsed_resp_max;
+    auto p_max = galay::rpc::detail::try_parse_response_message(
+        resp_span, resp_wire.size(), std::numeric_limits<size_t>::max(), parsed_resp_max);
+    RpcResponse parsed_resp_max_minus_1;
+    auto p_max_m1 = galay::rpc::detail::try_parse_response_message(
+        resp_span, resp_wire.size(), std::numeric_limits<size_t>::max() - 1, parsed_resp_max_minus_1);
+    RpcResponse parsed_resp_small;
+    auto p_small = galay::rpc::detail::try_parse_response_message(
+        resp_span, resp_wire.size(), (resp_wire.size() - RPC_HEADER_SIZE) - 1, parsed_resp_small);
+
+    const bool ok =
+        r_max.has_value() && *r_max == req_wire.size() &&
+        r_max_m1.has_value() && *r_max_m1 == req_wire.size() &&
+        !r_small.has_value() && r_small.error().code() == RpcErrorCode::kInvalidRequest &&
+        p_max.has_value() && *p_max == resp_wire.size() &&
+        p_max_m1.has_value() && *p_max_m1 == resp_wire.size() &&
+        !p_small.has_value() && p_small.error().code() == RpcErrorCode::kInvalidResponse;
+    writer.write_test_case("try_parse request/response max_message_size near SIZE_MAX", ok);
+}
+
 int main() {
     test::TestResultWriter writer("t1_proto.result");
 
@@ -423,6 +469,7 @@ int main() {
     test_rpc_request_rejects_truncated_metadata(writer);
     test_rpc_response_borrowed_payload_serialize(writer);
     test_stream_message_ctor_owns_payload(writer);
+    test_try_parse_max_message_size_overflow(writer);
 
     writer.write_summary();
 

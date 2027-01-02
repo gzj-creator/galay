@@ -1,11 +1,16 @@
 #include "ws_frame.h"
+#include "../../galay-http/common/iovec_utils.h"
 #include "../common/macro.hpp"
 
 #include "../utils/ws_helper.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
+#include <exception>
 #include <limits>
+#include <new>
+#include <stdexcept>
 
 #if defined(GALAY_WS_SIMD_X86)
     #include <immintrin.h>
@@ -214,6 +219,122 @@ constexpr bool is_valid_ws_wire_close_code(uint16_t code) noexcept
             code != 1005 &&
             code != 1006) ||
            (code >= 3000 && code <= 4999);
+}
+
+size_t serialize_ws_frame_header_bytes(char dst[14],
+                                       WsOpcode opcode,
+                                       bool fin,
+                                       bool rsv1,
+                                       bool rsv2,
+                                       bool rsv3,
+                                       uint64_t payload_len,
+                                       bool use_mask,
+                                       uint8_t masking_key[4]) noexcept
+{
+    size_t pos = 0;
+    uint8_t byte1 = 0;
+    if (fin) byte1 |= 0x80;
+    if (rsv1) byte1 |= 0x40;
+    if (rsv2) byte1 |= 0x20;
+    if (rsv3) byte1 |= 0x10;
+    byte1 |= static_cast<uint8_t>(opcode) & 0x0F;
+    dst[pos++] = static_cast<char>(byte1);
+
+    uint8_t byte2 = use_mask ? 0x80 : 0;
+    if (payload_len < 126) {
+        byte2 |= static_cast<uint8_t>(payload_len);
+        dst[pos++] = static_cast<char>(byte2);
+    } else if (payload_len <= 0xFFFF) {
+        byte2 |= 126;
+        dst[pos++] = static_cast<char>(byte2);
+        dst[pos++] = static_cast<char>((payload_len >> 8) & 0xFF);
+        dst[pos++] = static_cast<char>(payload_len & 0xFF);
+    } else {
+        byte2 |= 127;
+        dst[pos++] = static_cast<char>(byte2);
+        for (int i = 7; i >= 0; --i) {
+            dst[pos++] = static_cast<char>((payload_len >> (i * 8)) & 0xFF);
+        }
+    }
+
+    if (use_mask) {
+        fill_ws_random_bytes(masking_key, 4);
+        std::memcpy(dst + pos, masking_key, 4);
+        pos += 4;
+    }
+    return pos;
+}
+
+void encode_raw_frame_into(std::string& out,
+                           WsOpcode opcode,
+                           bool fin,
+                           bool rsv1,
+                           bool rsv2,
+                           bool rsv3,
+                           const char* payload_ptr,
+                           size_t payload_size,
+                           bool use_mask)
+{
+    const uint64_t payload_len = static_cast<uint64_t>(payload_size);
+    char hdr_buf[14];
+    uint8_t masking_key[4] = {0, 0, 0, 0};
+    const size_t header_len = serialize_ws_frame_header_bytes(
+        hdr_buf, opcode, fin, rsv1, rsv2, rsv3, payload_len, use_mask, masking_key);
+
+    if (payload_size == 0) {
+        out.resize_and_overwrite(header_len, [&](char* buf, size_t n) noexcept -> size_t {
+            std::memcpy(buf, hdr_buf, n);
+            return n;
+        });
+        return;
+    }
+
+    if (payload_size > std::numeric_limits<size_t>::max() - header_len) {
+        throw std::length_error("WebSocket encoded frame exceeds maximum size");
+    }
+    const size_t total_len = header_len + payload_size;
+    const auto out_begin = reinterpret_cast<std::uintptr_t>(out.data());
+    const auto out_end = out_begin + out.capacity() + 1;
+    const auto pay_begin = reinterpret_cast<std::uintptr_t>(payload_ptr);
+
+    if (pay_begin >= out_begin && pay_begin < out_end) {
+        const size_t offset = static_cast<size_t>(pay_begin - out_begin);
+        if (offset <= out.capacity() && payload_size <= out.capacity() - offset) {
+            const size_t needed_extent = std::max(total_len, offset + payload_size);
+            if (needed_extent <= out.capacity()) {
+                out.resize_and_overwrite(needed_extent, [&](char* buf, size_t) noexcept -> size_t {
+                    std::memmove(buf + header_len, buf + offset, payload_size);
+                    std::memcpy(buf, hdr_buf, header_len);
+                    if (use_mask) {
+                        WsFrameParser::apply_mask_bytes(buf + header_len, payload_size, masking_key);
+                    }
+                    return total_len;
+                });
+                return;
+            }
+        }
+
+        std::string fresh;
+        fresh.resize_and_overwrite(total_len, [&](char* buf, size_t n) noexcept -> size_t {
+            std::memcpy(buf, hdr_buf, header_len);
+            std::memcpy(buf + header_len, payload_ptr, payload_size);
+            if (use_mask) {
+                WsFrameParser::apply_mask_bytes(buf + header_len, payload_size, masking_key);
+            }
+            return n;
+        });
+        out = std::move(fresh);
+        return;
+    }
+
+    out.resize_and_overwrite(total_len, [&](char* buf, size_t n) noexcept -> size_t {
+        std::memcpy(buf, hdr_buf, header_len);
+        std::memcpy(buf + header_len, payload_ptr, payload_size);
+        if (use_mask) {
+            WsFrameParser::apply_mask_bytes(buf + header_len, payload_size, masking_key);
+        }
+        return n;
+    });
 }
 
 } // namespace
@@ -469,56 +590,70 @@ WsFrameParser::from_io_vec(const std::vector<iovec>& iovecs, WsFrame& frame, boo
 std::expected<size_t, WsError>
 WsFrameParser::from_io_vec(const struct iovec* iovecs, size_t iovec_count, WsFrame& frame, bool is_server)
 {
-    size_t header_bytes = 0;
-    if (auto header_res = parse_header_from_io_vec(
-            iovecs, iovec_count, frame.header, header_bytes, is_server);
-        !header_res) {
-        return std::unexpected(std::move(header_res.error()));
-    }
-
-    const size_t total_length = get_total_length(iovecs, iovec_count);
-    const size_t payload_size = static_cast<size_t>(frame.header.payload_length);
-    if (total_length < header_bytes || total_length - header_bytes < payload_size) {
-        return std::unexpected(WsError(kWsIncomplete));
-    }
-
-    IovecCursor cursor(iovecs, iovec_count, total_length);
-    if (!cursor.skip_bytes(header_bytes)) {
-        return std::unexpected(WsError(kWsIncomplete));
-    }
-
-    frame.payload.clear();
-    if (payload_size > 0) {
-        bool read_ok = false;
-        frame.payload.resize_and_overwrite(payload_size, [&](char* dst, size_t n) noexcept -> size_t {
-            read_ok = cursor.read_bytes(dst, n);
-            return read_ok ? n : 0;
-        });
-        if (!read_ok) {
-            return std::unexpected(WsError(kWsInvalidFrame));
+    try {
+        size_t header_bytes = 0;
+        if (auto header_res = parse_header_from_io_vec(
+                iovecs, iovec_count, frame.header, header_bytes, is_server);
+            !header_res) {
+            return std::unexpected(std::move(header_res.error()));
         }
-    }
 
-    if (frame.header.mask) {
-        apply_mask(frame.payload, frame.header.masking_key);
-    }
-
-    if (frame.header.opcode == WsOpcode::Close) {
-        if (auto valid = validate_close_payload(frame.payload); !valid) {
-            return std::unexpected(std::move(valid.error()));
+        const size_t total_length = get_total_length(iovecs, iovec_count);
+        const size_t payload_size = static_cast<size_t>(frame.header.payload_length);
+        if (total_length < header_bytes || total_length - header_bytes < payload_size) {
+            return std::unexpected(WsError(kWsIncomplete));
         }
-    }
 
-    // 验证文本帧的UTF-8编码（FIN=0 时利用增量 DFA 立即拒绝非法序列，允许合法截断尾字节）
-    if (frame.header.opcode == WsOpcode::Text) {
-        WsUtf8Validator utf8_validator;
-        if (!utf8_validator.feed(frame.payload.data(), frame.payload.size()) ||
-            (frame.header.fin && !utf8_validator.accepted())) {
-            return std::unexpected(WsError(kWsInvalidUtf8));
+        IovecCursor cursor(iovecs, iovec_count, total_length);
+        if (!cursor.skip_bytes(header_bytes)) {
+            return std::unexpected(WsError(kWsIncomplete));
         }
-    }
 
-    return cursor.consumed();
+        frame.payload.clear();
+        if (payload_size > 0) {
+            bool read_ok = false;
+            frame.payload.resize_and_overwrite(payload_size, [&](char* dst, size_t n) noexcept -> size_t {
+                read_ok = cursor.read_bytes(dst, n);
+                return read_ok ? n : 0;
+            });
+            if (!read_ok) {
+                return std::unexpected(WsError(kWsInvalidFrame));
+            }
+        }
+
+        if (frame.header.mask) {
+            apply_mask(frame.payload, frame.header.masking_key);
+        }
+
+        if (frame.header.opcode == WsOpcode::Close) {
+            if (auto valid = validate_close_payload(frame.payload); !valid) {
+                return std::unexpected(std::move(valid.error()));
+            }
+        }
+
+        // 验证文本帧的UTF-8编码（FIN=0 时利用增量 DFA 立即拒绝非法序列，允许合法截断尾字节）
+        if (frame.header.opcode == WsOpcode::Text) {
+            WsUtf8Validator utf8_validator;
+            if (!utf8_validator.feed(frame.payload.data(), frame.payload.size()) ||
+                (frame.header.fin && !utf8_validator.accepted())) {
+                return std::unexpected(WsError(kWsInvalidUtf8));
+            }
+        }
+
+        return cursor.consumed();
+    } catch (const std::length_error& e) {
+        frame.payload.clear();
+        return std::unexpected(WsError(kWsMessageTooLarge, e.what()));
+    } catch (const std::bad_alloc&) {
+        frame.payload.clear();
+        return std::unexpected(WsError(kWsConnectionError, "Out of memory while parsing WebSocket frame"));
+    } catch (const std::exception& e) {
+        frame.payload.clear();
+        return std::unexpected(WsError(kWsUnknownError, e.what()));
+    } catch (...) {
+        frame.payload.clear();
+        return std::unexpected(WsError(kWsUnknownError, "Unexpected error while parsing WebSocket frame"));
+    }
 }
 
 std::string WsFrameParser::to_bytes(const WsFrame& frame, bool use_mask)
@@ -530,22 +665,15 @@ std::string WsFrameParser::to_bytes(const WsFrame& frame, bool use_mask)
 
 void WsFrameParser::encode_into(std::string& out, const WsFrame& frame, bool use_mask)
 {
-    const uint64_t payload_len = frame.payload.size();
-    const size_t header_len = ws_frame_header_length(payload_len, use_mask);
-    uint8_t masking_key[4] = {0, 0, 0, 0};
-
-    out.clear();
-    out.reserve(header_len + static_cast<size_t>(payload_len));
-    append_ws_frame_header(out, frame, payload_len, use_mask, masking_key);
-    if (payload_len == 0) {
-        return;
-    }
-
-    const size_t payload_offset = out.size();
-    out.append(frame.payload.data(), frame.payload.size());
-    if (use_mask) {
-        WsFrameParser::apply_mask_bytes(out.data() + payload_offset, static_cast<size_t>(payload_len), masking_key);
-    }
+    encode_raw_frame_into(out,
+                          frame.header.opcode,
+                          frame.header.fin,
+                          frame.header.rsv1,
+                          frame.header.rsv2,
+                          frame.header.rsv3,
+                          frame.payload.data(),
+                          frame.payload.size(),
+                          use_mask);
 }
 
 void WsFrameParser::encode_message_into(std::string& out,
@@ -554,22 +682,7 @@ void WsFrameParser::encode_message_into(std::string& out,
                                       bool fin,
                                       bool use_mask)
 {
-    const uint64_t payload_len = payload.size();
-    const size_t header_len = ws_frame_header_length(payload_len, use_mask);
-    uint8_t masking_key[4] = {0, 0, 0, 0};
-
-    out.clear();
-    out.reserve(header_len + static_cast<size_t>(payload_len));
-    append_ws_frame_header(out, opcode, fin, false, false, false, payload_len, use_mask, masking_key);
-    if (payload_len == 0) {
-        return;
-    }
-
-    const size_t payload_offset = out.size();
-    out.append(payload.data(), payload.size());
-    if (use_mask) {
-        WsFrameParser::apply_mask_bytes(out.data() + payload_offset, static_cast<size_t>(payload_len), masking_key);
-    }
+    encode_raw_frame_into(out, opcode, fin, false, false, false, payload.data(), payload.size(), use_mask);
 }
 
 void WsFrameParser::encode_message_into(std::string& out,
@@ -580,54 +693,60 @@ void WsFrameParser::encode_message_into(std::string& out,
 {
     const size_t payload_size = payload.size();
     const uint64_t payload_len = static_cast<uint64_t>(payload_size);
-    const size_t header_len = ws_frame_header_length(payload_len, use_mask);
+    char hdr_buf[14];
     uint8_t masking_key[4] = {0, 0, 0, 0};
+    const size_t header_len = serialize_ws_frame_header_bytes(
+        hdr_buf, opcode, fin, false, false, false, payload_len, use_mask, masking_key);
 
     if (payload_size == 0) {
-        out.clear();
-        out.reserve(header_len);
-        append_ws_frame_header(out, opcode, fin, false, false, false, 0, use_mask, masking_key);
+        out.resize_and_overwrite(header_len, [&](char* buf, size_t n) noexcept -> size_t {
+            std::memcpy(buf, hdr_buf, n);
+            return n;
+        });
         return;
     }
 
+    if (payload_size > std::numeric_limits<size_t>::max() - header_len) {
+        throw std::length_error("WebSocket encoded frame exceeds maximum size");
+    }
     const size_t total_len = header_len + payload_size;
     if (&out != &payload && out.capacity() >= total_len) {
-        out.clear();
-        append_ws_frame_header(out, opcode, fin, false, false, false, payload_len, use_mask, masking_key);
-        const size_t payload_offset = out.size();
-        out.append(payload.data(), payload_size);
-        if (use_mask) {
-            WsFrameParser::apply_mask_bytes(out.data() + payload_offset, payload_size, masking_key);
-        }
+        out.resize_and_overwrite(total_len, [&](char* buf, size_t n) noexcept -> size_t {
+            std::memcpy(buf, hdr_buf, header_len);
+            std::memcpy(buf + header_len, payload.data(), payload_size);
+            if (use_mask) {
+                WsFrameParser::apply_mask_bytes(buf + header_len, payload_size, masking_key);
+            }
+            return n;
+        });
         return;
     }
 
     if (payload.capacity() >= total_len) {
-        std::string header;
-        header.reserve(header_len);
-        append_ws_frame_header(header, opcode, fin, false, false, false, payload_len, use_mask, masking_key);
-
         if (&out != &payload) {
             out.clear();
             out.swap(payload);
         }
-        out.resize(header.size() + payload_size);
-        std::memmove(out.data() + header.size(), out.data(), payload_size);
-        std::memcpy(out.data(), header.data(), header.size());
-        if (use_mask) {
-            WsFrameParser::apply_mask_bytes(out.data() + header.size(), payload_size, masking_key);
-        }
+        out.resize_and_overwrite(total_len, [&](char* buf, size_t n) noexcept -> size_t {
+            std::memmove(buf + header_len, buf, payload_size);
+            std::memcpy(buf, hdr_buf, header_len);
+            if (use_mask) {
+                WsFrameParser::apply_mask_bytes(buf + header_len, payload_size, masking_key);
+            }
+            return n;
+        });
         return;
     }
 
     std::string fresh;
-    fresh.reserve(total_len);
-    append_ws_frame_header(fresh, opcode, fin, false, false, false, payload_len, use_mask, masking_key);
-    const size_t payload_offset = fresh.size();
-    fresh.append(payload.data(), payload_size);
-    if (use_mask) {
-        WsFrameParser::apply_mask_bytes(fresh.data() + payload_offset, payload_size, masking_key);
-    }
+    fresh.resize_and_overwrite(total_len, [&](char* buf, size_t n) noexcept -> size_t {
+        std::memcpy(buf, hdr_buf, header_len);
+        std::memcpy(buf + header_len, payload.data(), payload_size);
+        if (use_mask) {
+            WsFrameParser::apply_mask_bytes(buf + header_len, payload_size, masking_key);
+        }
+        return n;
+    });
     out = std::move(fresh);
 }
 
@@ -689,21 +808,7 @@ bool WsFrameParser::is_valid_utf8(const std::string& data)
 
 size_t WsFrameParser::get_total_length(const struct iovec* iovecs, size_t iovec_count)
 {
-    if (iovecs == nullptr || iovec_count == 0) {
-        return 0;
-    }
-    if (iovec_count == 1) {
-        return iovecs[0].iov_len;
-    }
-    if (iovec_count == 2) {
-        return iovecs[0].iov_len + iovecs[1].iov_len;
-    }
-
-    size_t total = 0;
-    for (size_t i = 0; i < iovec_count; ++i) {
-        total += iovecs[i].iov_len;
-    }
-    return total;
+    return galay::kernel::IoVecBytes::sum(iovecs, iovec_count);
 }
 
 } // namespace galay::websocket

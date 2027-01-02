@@ -2,6 +2,7 @@
 #include "../base/etcd_slot_pool.h"
 
 #include <algorithm>
+#include <exception>
 #include <thread>
 #include <utility>
 
@@ -116,8 +117,14 @@ std::vector<size_t> EtcdClusterState::collect_due_probes(std::chrono::system_clo
             continue;
         }
 
-        const auto throttle_anchor = snapshot.last_probe_time.value_or(
-            snapshot.last_failure_time.value_or(std::chrono::system_clock::time_point{}));
+        auto throttle_anchor = std::chrono::system_clock::time_point{};
+        if (snapshot.last_probe_time.has_value() && snapshot.last_failure_time.has_value()) {
+            throttle_anchor = std::max(*snapshot.last_probe_time, *snapshot.last_failure_time);
+        } else if (snapshot.last_probe_time.has_value()) {
+            throttle_anchor = *snapshot.last_probe_time;
+        } else if (snapshot.last_failure_time.has_value()) {
+            throttle_anchor = *snapshot.last_failure_time;
+        }
         if (throttle_anchor + m_production.health_interval > now) {
             continue;
         }
@@ -408,19 +415,23 @@ void EtcdClusterClient::probe_due_endpoints()
         return;
     }
 
-    const std::vector<size_t> due = m_state->collect_due_probes();
-    for (size_t ep_idx : due) {
-        auto* slot = m_state->try_dequeue_exact_endpoint(ep_idx);
-        if (slot == nullptr) {
-            continue;
+    try {
+        const std::vector<size_t> due = m_state->collect_due_probes();
+        for (size_t ep_idx : due) {
+            auto* slot = m_state->try_dequeue_exact_endpoint(ep_idx);
+            if (slot == nullptr) {
+                continue;
+            }
+            EtcdClientLease probe_lease(m_state, slot);
+            if (probe_lease->connected()) {
+                // 强制关闭池内可能残留的陈旧连接，确保探测执行真实 TCP 建连验证。
+                [[maybe_unused]] auto close_res = probe_lease->close();
+            }
+            auto connected = probe_lease->connect();
+            m_state->record_probe_result(ep_idx, connected);
         }
-        EtcdClientLease probe_lease(m_state, slot);
-        if (probe_lease->connected()) {
-            // 强制关闭池内可能残留的陈旧连接，确保探测执行真实 TCP 建连验证。
-            [[maybe_unused]] auto close_res = probe_lease->close();
-        }
-        auto connected = probe_lease->connect();
-        m_state->record_probe_result(ep_idx, connected);
+    } catch (...) {
+        // 探测路径异常不向调用方逃逸。
     }
 }
 
@@ -428,21 +439,31 @@ EtcdClientAcquireResult EtcdClusterClient::acquire_for_attempt(
     std::optional<EtcdRetryDecision> retry,
     size_t& endpoint_index)
 {
-    if (m_state == nullptr) {
-        return std::unexpected(
-            EtcdError(EtcdErrorType::kInternal, "sync client pool is moved from"));
+    try {
+        if (m_state == nullptr) {
+            return std::unexpected(
+                EtcdError(EtcdErrorType::kInternal, "sync client pool is moved from"));
+        }
+        auto slot_res = m_state->acquire_slot(
+            true,
+            retry,
+            endpoint_index,
+            "sync client pool queue failed",
+            "no idle sync EtcdClient");
+        if (!slot_res.has_value()) {
+            return std::unexpected(slot_res.error());
+        }
+        endpoint_index = (*slot_res)->endpoint_index;
+        return EtcdClientLease(m_state, *slot_res);
+    } catch (const std::exception& ex) {
+        try {
+            return std::unexpected(EtcdError(EtcdErrorType::kInternal, ex.what()));
+        } catch (...) {
+            return std::unexpected(EtcdError(EtcdErrorType::kInternal));
+        }
+    } catch (...) {
+        return std::unexpected(EtcdError(EtcdErrorType::kInternal));
     }
-    auto slot_res = m_state->acquire_slot(
-        true,
-        retry,
-        endpoint_index,
-        "sync client pool queue failed",
-        "no idle sync EtcdClient");
-    if (!slot_res.has_value()) {
-        return std::unexpected(slot_res.error());
-    }
-    endpoint_index = (*slot_res)->endpoint_index;
-    return EtcdClientLease(m_state, *slot_res);
 }
 
 void EtcdClusterClient::record_attempt_success(size_t endpoint_index)
@@ -466,64 +487,84 @@ EtcdRetryDecision EtcdClusterClient::record_attempt_failure(
 
 EtcdClientAcquireResult EtcdClusterClient::try_acquire()
 {
-    if (m_state == nullptr) {
-        return std::unexpected(
-            EtcdError(EtcdErrorType::kInternal, "sync client pool is moved from"));
+    try {
+        if (m_state == nullptr) {
+            return std::unexpected(
+                EtcdError(EtcdErrorType::kInternal, "sync client pool is moved from"));
+        }
+        auto slot_res = m_state->acquire_slot(
+            false,
+            std::nullopt,
+            0,
+            "sync client pool queue failed",
+            "no idle sync EtcdClient");
+        if (!slot_res.has_value()) {
+            return std::unexpected(slot_res.error());
+        }
+        return EtcdClientLease(m_state, *slot_res);
+    } catch (const std::exception& ex) {
+        try {
+            return std::unexpected(EtcdError(EtcdErrorType::kInternal, ex.what()));
+        } catch (...) {
+            return std::unexpected(EtcdError(EtcdErrorType::kInternal));
+        }
+    } catch (...) {
+        return std::unexpected(EtcdError(EtcdErrorType::kInternal));
     }
-    auto slot_res = m_state->acquire_slot(
-        false,
-        std::nullopt,
-        0,
-        "sync client pool queue failed",
-        "no idle sync EtcdClient");
-    if (!slot_res.has_value()) {
-        return std::unexpected(slot_res.error());
-    }
-    return EtcdClientLease(m_state, *slot_res);
 }
 
 EtcdClientAcquireResult EtcdClusterClient::acquire_connected()
 {
-    if (has_unhealthy_endpoints()) {
-        probe_due_endpoints();
+    try {
+        if (has_unhealthy_endpoints()) {
+            probe_due_endpoints();
+        }
+        const size_t attempts = max_retry_attempts();
+        std::optional<EtcdRetryDecision> retry;
+        size_t endpoint_index = 0;
+        EtcdError last_error(EtcdErrorType::kConnection, "connect failed");
+
+        for (size_t attempt = 0; attempt < attempts; ++attempt) {
+            auto lease_res = acquire_for_attempt(retry, endpoint_index);
+            if (!lease_res.has_value()) {
+                return std::unexpected(lease_res.error());
+            }
+            auto lease = std::move(*lease_res);
+            if (lease->connected()) {
+                record_attempt_success(endpoint_index);
+                return lease;
+            }
+
+            auto connected = lease->connect();
+            if (connected.has_value()) {
+                record_attempt_success(endpoint_index);
+                return lease;
+            }
+
+            last_error = connected.error();
+            const bool unhealthy = is_endpoint_unhealthy_error(last_error);
+            retry = record_attempt_failure(
+                endpoint_index, last_error, unhealthy, attempt);
+            lease.release();
+            if (retry == EtcdRetryDecision::FailFast) {
+                return std::unexpected(last_error);
+            }
+            const auto backoff = retry_backoff_for_attempt(attempt);
+            if (backoff.count() > 0) {
+                std::this_thread::sleep_for(backoff);
+            }
+        }
+
+        return std::unexpected(last_error);
+    } catch (const std::exception& ex) {
+        try {
+            return std::unexpected(EtcdError(EtcdErrorType::kInternal, ex.what()));
+        } catch (...) {
+            return std::unexpected(EtcdError(EtcdErrorType::kInternal));
+        }
+    } catch (...) {
+        return std::unexpected(EtcdError(EtcdErrorType::kInternal));
     }
-    const size_t attempts = max_retry_attempts();
-    std::optional<EtcdRetryDecision> retry;
-    size_t endpoint_index = 0;
-    EtcdError last_error(EtcdErrorType::kConnection, "connect failed");
-
-    for (size_t attempt = 0; attempt < attempts; ++attempt) {
-        auto lease_res = acquire_for_attempt(retry, endpoint_index);
-        if (!lease_res.has_value()) {
-            return std::unexpected(lease_res.error());
-        }
-        auto lease = std::move(*lease_res);
-        if (lease->connected()) {
-            record_attempt_success(endpoint_index);
-            return lease;
-        }
-
-        auto connected = lease->connect();
-        if (connected.has_value()) {
-            record_attempt_success(endpoint_index);
-            return lease;
-        }
-
-        last_error = connected.error();
-        const bool unhealthy = is_endpoint_unhealthy_error(last_error);
-        retry = record_attempt_failure(
-            endpoint_index, last_error, unhealthy, attempt);
-        lease.release();
-        if (retry == EtcdRetryDecision::FailFast) {
-            return std::unexpected(last_error);
-        }
-        const auto backoff = retry_backoff_for_attempt(attempt);
-        if (backoff.count() > 0) {
-            std::this_thread::sleep_for(backoff);
-        }
-    }
-
-    return std::unexpected(last_error);
 }
 
 EtcdBoolResult EtcdClusterClient::put(const std::string& key,

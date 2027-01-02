@@ -9,8 +9,10 @@
 #include <chrono>
 #include <cstring>
 #include <iostream>
+#include <cstdlib>
 #include <memory>
 #include <netinet/in.h>
+#include <new>
 #include <string>
 #include <sys/socket.h>
 #include <thread>
@@ -23,6 +25,36 @@ using namespace galay::http;
 using namespace galay::http::plugin;
 using namespace galay::kernel;
 using namespace std::chrono_literals;
+
+namespace {
+thread_local int g_tls_fail_alloc_countdown = 0;
+} // namespace
+
+void* operator new(std::size_t size)
+{
+    if (g_tls_fail_alloc_countdown > 0) {
+        if (--g_tls_fail_alloc_countdown == 0) {
+            throw std::bad_alloc();
+        }
+    }
+    if (size == 0) {
+        size = 1;
+    }
+    if (void* ptr = std::malloc(size)) {
+        return ptr;
+    }
+    throw std::bad_alloc();
+}
+
+void operator delete(void* ptr) noexcept
+{
+    std::free(ptr);
+}
+
+void operator delete(void* ptr, std::size_t) noexcept
+{
+    std::free(ptr);
+}
 
 namespace {
 
@@ -263,8 +295,8 @@ ScenarioResult run_scenario(std::unique_ptr<AcceptPlugin<AsyncTcpSocket>> plugin
         fail("blacklist plugin should register before start");
     }
 
-    server.start([&state](HttpConn conn) -> Task<void> {
-        co_await respond_ok(std::move(conn), &state);
+    server.start([&state](HttpConn conn) {
+        return respond_ok(std::move(conn), &state);
     });
 
     ScenarioResult result;
@@ -306,8 +338,8 @@ ScenarioResult run_concurrent_scenario(std::unique_ptr<AcceptPlugin<AsyncTcpSock
         fail("blacklist plugin should register before concurrent scenario");
     }
 
-    server.start([&state](HttpConn conn) -> Task<void> {
-        co_await respond_ok(std::move(conn), &state);
+    server.start([&state](HttpConn conn) {
+        return respond_ok(std::move(conn), &state);
     });
 
     ScenarioResult result;
@@ -657,8 +689,8 @@ void test_excluded_ip_bypasses_blacklist_but_continues_plugin_chain()
         fail("excluded-ip blacklist and downstream plugins should register before start");
     }
 
-    server.start([&state](HttpConn conn) -> Task<void> {
-        co_await respond_ok(std::move(conn), &state);
+    server.start([&state](HttpConn conn) {
+        return respond_ok(std::move(conn), &state);
     });
 
     std::string first_response = send_raw_http_best_effort(port);
@@ -710,8 +742,8 @@ void test_blacklist_stops_downstream_accept_plugin_and_handler()
         fail("blacklist and downstream accept plugins should register before start");
     }
 
-    server.start([&state](HttpConn conn) -> Task<void> {
-        co_await respond_ok(std::move(conn), &state);
+    server.start([&state](HttpConn conn) {
+        return respond_ok(std::move(conn), &state);
     });
 
     std::string first_response = send_raw_http_best_effort(port);
@@ -805,6 +837,72 @@ void test_sharded_multi_ip_and_heterogeneous_capacity_no_thrash()
     BlackList<AsyncTcpSocket>::clear_conn_info();
 }
 
+Task<bool> run_blacklist_handle_with_oom(
+    BlackList<AsyncTcpSocket>* plugin,
+    Runtime* runtime,
+    AsyncTcpSocket* socket,
+    Host host,
+    int fail_on_nth_alloc)
+{
+    auto task = plugin->handle(*runtime, *socket, host);
+    g_tls_fail_alloc_countdown = fail_on_nth_alloc;
+    const auto allowed = co_await std::move(task);
+    g_tls_fail_alloc_countdown = 0;
+    co_return allowed.value_or(false);
+}
+
+void test_handle_oom_unlocks_shard_and_closes_socket()
+{
+    BlackList<AsyncTcpSocket>::clear_conn_info();
+
+    BlackListConfig config;
+    BlackListConfig::IntervalBlockPolicy policy;
+    policy.max_attempts_per_interval = 2;
+    policy.interval = 30s;
+    policy.block_duration = 30s;
+    config.policy = policy;
+    config.auto_close(true);
+
+    BlackList<AsyncTcpSocket> plugin(config);
+    auto runtime = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
+    if (!runtime.start()) {
+        fail("HTTP-R2-001: OOM blacklist runtime start failed");
+    }
+
+    const Host target_host(IPType::IPV4, "203.0.113.77", 4567);
+
+    int raw_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (raw_fd < 0) {
+        runtime.stop();
+        fail("HTTP-R2-001: socket creation failed");
+    }
+    AsyncTcpSocket oom_socket(GHandle{raw_fd});
+    (void)oom_socket.option().handle_non_block();
+
+    // Fail the 2nd allocation inside shard.storage.get_or_create_conn_info()
+    // (1st = m_lru.push_front, 2nd = m_conn_info.emplace) so both LRU rollback and shard unlock are exercised.
+    const auto oom_result = runtime.block_on_io(
+        run_blacklist_handle_with_oom(&plugin, &runtime, &oom_socket, target_host, 2));
+    if (!oom_result || *oom_result) {
+        runtime.stop();
+        fail("HTTP-R2-001: BlackList::handle() must return false on storage OOM without escaping");
+    }
+    if (oom_socket.handle() != GHandle::invalid()) {
+        runtime.stop();
+        fail("HTTP-R2-001: BlackList::handle() must close blocked socket when close_blocked_socket is true");
+    }
+
+    // Subsequent call on the same shard must acquire shard.mutex immediately and return true.
+    AsyncTcpSocket ok_socket(IPType::IPV4);
+    const auto retry_result = runtime.block_on_io(plugin.handle(runtime, ok_socket, target_host));
+    runtime.stop();
+    if (!retry_result || !*retry_result) {
+        fail("HTTP-R2-001: shard mutex must be released on OOM so subsequent handle() succeeds");
+    }
+
+    BlackList<AsyncTcpSocket>::clear_conn_info();
+}
+
 } // namespace
 
 int main()
@@ -823,6 +921,7 @@ int main()
     test_excluded_ip_bypasses_blacklist_but_continues_plugin_chain();
     test_blacklist_stops_downstream_accept_plugin_and_handler();
     test_sharded_multi_ip_and_heterogeneous_capacity_no_thrash();
+    test_handle_oom_unlocks_shard_and_closes_socket();
 
     std::cout << "T83-BlackList PASS\n";
     return 0;

@@ -12,10 +12,14 @@
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 #include <atomic>
+#include <algorithm>
+#include <cstring>
+#include <vector>
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <unistd.h>
 
@@ -104,6 +108,7 @@ public:
         register_method("echo_meta", &TlsEchoService::echo_meta);
         register_method("slow", &TlsEchoService::slow);
         register_method("hold_drain", &TlsEchoService::hold_drain);
+        register_method("fail_throw", &TlsEchoService::fail_throw);
     }
 
     std::atomic<bool> drain_entered{false};
@@ -141,6 +146,11 @@ public:
         }
         const std::string reply = "tls:held";
         ctx.response().payload(reply.data(), reply.size());
+        co_return;
+    }
+
+    galay::kernel::Task<void> fail_throw(galay::rpc::RpcContext&) {
+        throw std::runtime_error("tls-handler-boom");
         co_return;
     }
 };
@@ -350,6 +360,223 @@ galay::kernel::Task<bool> run_tls_client(uint16_t port, std::string ca_path) {
     co_return true;
 }
 
+galay::kernel::Task<void> run_close_notify_peer(galay::async::AsyncTcpSocket accept_sock,
+                                                galay::ssl::SslContext* ctx_ptr,
+                                                std::atomic<bool>* notify_out,
+                                                std::atomic<bool>* done_out) {
+    galay::kernel::Host peer_host;
+    auto acc = co_await accept_sock.accept(&peer_host);
+    if (acc.has_value()) {
+        galay::ssl::SslSocket ssl_peer(ctx_ptr, *acc);
+        if (ssl_peer.is_valid() && ssl_peer.option().handle_non_block().has_value()) {
+            if ((co_await ssl_peer.handshake()).has_value()) {
+                char buf[16]{};
+                auto r = co_await ssl_peer.recv(buf, sizeof(buf));
+                if (r.has_value() && *r == 0 &&
+                    (SSL_get_shutdown(ssl_peer.engine()->native()) & SSL_RECEIVED_SHUTDOWN) != 0) {
+                    notify_out->store(true, std::memory_order_release);
+                }
+                auto sd = co_await ssl_peer.shutdown();
+                if (!sd.has_value()) {
+                    notify_out->store(false, std::memory_order_release);
+                }
+            }
+        }
+        auto peer_cl = co_await ssl_peer.close();
+        if (!peer_cl.has_value()) {
+            notify_out->store(false, std::memory_order_release);
+        }
+    }
+    auto l_cl = co_await accept_sock.close();
+    if (!l_cl.has_value()) {
+        notify_out->store(false, std::memory_order_release);
+    }
+    done_out->store(true, std::memory_order_release);
+    co_return;
+}
+
+galay::kernel::Task<void> run_hold_drain_tls_client(uint16_t target_port, std::string ca) {
+    galay::rpc::RpcTlsConfig tls_cfg;
+    tls_cfg.enabled = true;
+    tls_cfg.ca_path = std::move(ca);
+    tls_cfg.verify_peer = true;
+    galay::rpc::RpcTlsClient cli(tls_cfg);
+    if (auto c = co_await cli.connect("127.0.0.1", target_port); c && *c) {
+        [[maybe_unused]] auto r = co_await cli.call("TlsEcho", "hold_drain", "x");
+    }
+    [[maybe_unused]] auto cl = co_await cli.close();
+    co_return;
+}
+
+// RPC-005 mock AsyncByteStream that delivers a 16-byte header claiming 16MB body and then EOF.
+struct TruncatedOversizedStream {
+    struct ReadyIo {
+        std::expected<size_t, galay::kernel::IOError> result;
+        bool await_ready() const noexcept { return true; }
+        void await_suspend(std::coroutine_handle<>) const noexcept {}
+        std::expected<size_t, galay::kernel::IOError> await_resume() noexcept { return result; }
+    };
+    struct ReadyClose {
+        bool await_ready() const noexcept { return true; }
+        void await_suspend(std::coroutine_handle<>) const noexcept {}
+        std::expected<void, galay::kernel::IOError> await_resume() noexcept { return {}; }
+    };
+
+    std::vector<char> bytes;
+    size_t offset = 0;
+
+    ReadyIo recv(char* dst, size_t len) noexcept {
+        if (offset >= bytes.size()) {
+            return ReadyIo{size_t{0}};
+        }
+        const size_t take = std::min(len, bytes.size() - offset);
+        std::memcpy(dst, bytes.data() + offset, take);
+        offset += take;
+        return ReadyIo{take};
+    }
+
+    ReadyIo send(const char*, size_t len) noexcept { return ReadyIo{len}; }
+    ReadyClose close() noexcept { return ReadyClose{}; }
+};
+
+galay::kernel::Task<bool> verify_tls_progressive_alloc_and_metadata_lifetime(uint16_t port,
+                                                                             std::string ca_path) {
+    // RPC-005(1): 16-byte header claiming 16MB body followed by immediate EOF must cap body_out capacity <= 64KB.
+    {
+        TruncatedOversizedStream mock_stream;
+        mock_stream.bytes.resize(galay::rpc::RPC_HEADER_SIZE);
+        galay::rpc::RpcHeader hdr;
+        hdr.m_type = static_cast<uint8_t>(galay::rpc::RpcMessageType::RESPONSE);
+        hdr.m_request_id = 77;
+        hdr.m_body_length = galay::rpc::RPC_MAX_BODY_SIZE;
+        hdr.serialize(mock_stream.bytes.data());
+
+        std::vector<char> body_out;
+        auto frame_res = co_await galay::rpc::tls_detail::read_rpc_frame(
+            mock_stream, body_out, galay::rpc::RpcMessageType::RESPONSE);
+        if (!frame_res.has_value() || frame_res->has_value() ||
+            frame_res->error().code() != galay::rpc::RpcErrorCode::kConnectionClosed ||
+            body_out.capacity() > galay::rpc::tls_detail::kInitialBodyChunk) {
+            std::cerr << "RPC-005 progressive read_rpc_frame check failed\n";
+            co_return false;
+        }
+
+        std::vector<char> oversized_buf(128 * 1024, 'z');
+        galay::rpc::tls_detail::shrink_buffer_if_oversized(oversized_buf);
+        if (oversized_buf.capacity() > galay::rpc::tls_detail::kMaxRetainedBufferCapacity) {
+            std::cerr << "RPC-005 shrink_buffer_if_oversized did not release capacity\n";
+            co_return false;
+        }
+    }
+
+    galay::rpc::RpcTlsConfig client_tls;
+    client_tls.enabled = true;
+    client_tls.ca_path = std::move(ca_path);
+    client_tls.verify_peer = true;
+    galay::rpc::RpcTlsClient client(client_tls);
+    if (auto conn = co_await client.connect("127.0.0.1", port); !conn || !*conn) {
+        co_return false;
+    }
+
+    // RPC-005(2): >64KB TLS roundtrip followed by normal small frame call.
+    const std::string big_payload(128 * 1024, 'T');
+    auto big_resp = co_await client.call("TlsEcho", "echo", big_payload);
+    if (!big_resp || !*big_resp || !(*big_resp)->is_ok()) {
+        co_await cleanup_tls_client(client);
+        co_return false;
+    }
+    const std::string big_reply((*big_resp)->payload().data(), (*big_resp)->payload().size());
+    if (big_reply != "tls:" + big_payload) {
+        co_await cleanup_tls_client(client);
+        co_return false;
+    }
+    auto small_resp = co_await client.call("TlsEcho", "echo", "small-after-big");
+    if (!small_resp || !*small_resp || !(*small_resp)->is_ok() ||
+        std::string((*small_resp)->payload().data(), (*small_resp)->payload().size()) != "tls:small-after-big") {
+        co_await cleanup_tls_client(client);
+        co_return false;
+    }
+
+    // RPC-002: Queue a call behind a slow call, destroy the caller's RpcCallOptions while queued
+    // on m_io_mutex, and verify the server still receives the copied metadata without UAF.
+    auto rt = galay::kernel::RuntimeHandle::current();
+    if (!rt.has_value()) {
+        co_await cleanup_tls_client(client);
+        co_return false;
+    }
+    auto slow_join = rt->spawn_io(client.call("TlsEcho", "slow", "hold-lock"));
+    if (!slow_join.has_value()) {
+        co_await cleanup_tls_client(client);
+        co_return false;
+    }
+    co_await galay::kernel::sleep(std::chrono::milliseconds(15));
+
+    std::optional<galay::rpc::RpcCallOptions> ephemeral_opts;
+    ephemeral_opts.emplace();
+    if (!ephemeral_opts->metadata().insert("x-trace-id", "ephemeral-99").has_value()) {
+        (void)co_await *slow_join;
+        co_await cleanup_tls_client(client);
+        co_return false;
+    }
+    auto queued_join = rt->spawn_io(client.call("TlsEcho", "echo_meta", "queued", *ephemeral_opts));
+    if (!queued_join.has_value()) {
+        (void)co_await *slow_join;
+        co_await cleanup_tls_client(client);
+        co_return false;
+    }
+    // Let queued call start, copy metadata, and park on m_io_mutex while slow call still holds lock.
+    co_await galay::kernel::sleep(std::chrono::milliseconds(15));
+    ephemeral_opts.reset();
+
+    auto slow_res = co_await *slow_join;
+    auto queued_res = co_await *queued_join;
+    co_await cleanup_tls_client(client);
+    if (!slow_res || !*slow_res || !(*slow_res)->is_ok() ||
+        !queued_res || !*queued_res || !(*queued_res)->is_ok()) {
+        co_return false;
+    }
+    const std::string queued_reply((*queued_res)->payload().data(), (*queued_res)->payload().size());
+    co_return queued_reply == "meta:ephemeral-99:queued";
+}
+
+// RPC-R2-002 regression: handler coroutine failure must set kInternalError and record last_error.
+galay::kernel::Task<bool> verify_tls_handler_failure_surface(uint16_t port,
+                                                             std::string ca_path,
+                                                             const galay::rpc::RpcTlsServer* server) {
+    galay::rpc::RpcTlsConfig client_tls;
+    client_tls.enabled = true;
+    client_tls.ca_path = std::move(ca_path);
+    client_tls.verify_peer = true;
+    galay::rpc::RpcTlsClient client(client_tls);
+    if (auto conn = co_await client.connect("127.0.0.1", port); !conn || !*conn) {
+        co_return false;
+    }
+
+    auto fail_resp = co_await client.call("TlsEcho", "fail_throw", "boom");
+    if (!fail_resp || !*fail_resp ||
+        (*fail_resp)->error_code() != galay::rpc::RpcErrorCode::kInternalError) {
+        std::cerr << "TLS failing handler did not return kInternalError\n";
+        co_await cleanup_tls_client(client);
+        co_return false;
+    }
+
+    const auto recorded = server->last_error();
+    if (!recorded.has_value() || recorded->code() != galay::rpc::RpcErrorCode::kInternalError) {
+        std::cerr << "RpcTlsServer::last_error() did not record kInternalError on handler failure\n";
+        co_await cleanup_tls_client(client);
+        co_return false;
+    }
+
+    auto echo_resp = co_await client.call("TlsEcho", "echo", "after-fail");
+    co_await cleanup_tls_client(client);
+    if (!echo_resp || !*echo_resp || !(*echo_resp)->is_ok()) {
+        std::cerr << "TLS echo after handler failure failed\n";
+        co_return false;
+    }
+    const std::string reply((*echo_resp)->payload().data(), (*echo_resp)->payload().size());
+    co_return reply == "tls:after-fail";
+}
+
 galay::kernel::Task<bool> verify_graceful_close_sends_close_notify(std::string cert_path,
                                                                    std::string key_path) {
     galay::ssl::SslContext srv_ctx(galay::ssl::SslMethod::TLS_Server);
@@ -386,40 +613,8 @@ galay::kernel::Task<bool> verify_graceful_close_sends_close_notify(std::string c
 
     std::atomic<bool> peer_done{false};
     std::atomic<bool> received_close_notify{false};
-    auto peer_task = rt->spawn_io([](galay::async::AsyncTcpSocket accept_sock,
-                                     galay::ssl::SslContext* ctx_ptr,
-                                     std::atomic<bool>* notify_out,
-                                     std::atomic<bool>* done_out) -> galay::kernel::Task<void> {
-        galay::kernel::Host peer_host;
-        auto acc = co_await accept_sock.accept(&peer_host);
-        if (acc.has_value()) {
-            galay::ssl::SslSocket ssl_peer(ctx_ptr, *acc);
-            if (ssl_peer.is_valid() && ssl_peer.option().handle_non_block().has_value()) {
-                if ((co_await ssl_peer.handshake()).has_value()) {
-                    char buf[16]{};
-                    auto r = co_await ssl_peer.recv(buf, sizeof(buf));
-                    if (r.has_value() && *r == 0 &&
-                        (SSL_get_shutdown(ssl_peer.engine()->native()) & SSL_RECEIVED_SHUTDOWN) != 0) {
-                        notify_out->store(true, std::memory_order_release);
-                    }
-                    auto sd = co_await ssl_peer.shutdown();
-                    if (!sd.has_value()) {
-                        notify_out->store(false, std::memory_order_release);
-                    }
-                }
-            }
-            auto peer_cl = co_await ssl_peer.close();
-            if (!peer_cl.has_value()) {
-                notify_out->store(false, std::memory_order_release);
-            }
-        }
-        auto l_cl = co_await accept_sock.close();
-        if (!l_cl.has_value()) {
-            notify_out->store(false, std::memory_order_release);
-        }
-        done_out->store(true, std::memory_order_release);
-        co_return;
-    }(std::move(listener), &srv_ctx, &received_close_notify, &peer_done));
+    auto peer_task = rt->spawn_io(
+        run_close_notify_peer(std::move(listener), &srv_ctx, &received_close_notify, &peer_done));
 
     if (!peer_task.has_value()) {
         co_return false;
@@ -443,6 +638,216 @@ galay::kernel::Task<bool> verify_graceful_close_sends_close_notify(std::string c
     }
     co_return peer_done.load(std::memory_order_acquire) &&
               received_close_notify.load(std::memory_order_acquire);
+}
+
+// RPC-R3-002 regression: local TLS peer that reads a heartbeat frame and holds pong until released.
+galay::kernel::Task<void> run_hold_heartbeat_peer(galay::async::AsyncTcpSocket accept_sock,
+                                                  galay::ssl::SslContext* ctx_ptr,
+                                                  std::atomic<bool>* hb_received,
+                                                  std::atomic<bool>* release_peer,
+                                                  std::atomic<bool>* done_out) {
+    galay::kernel::Host peer_host;
+    auto acc = co_await accept_sock.accept(&peer_host);
+    if (acc.has_value()) {
+        galay::ssl::SslSocket ssl_peer(ctx_ptr, *acc);
+        if (ssl_peer.is_valid() && ssl_peer.option().handle_non_block().has_value()) {
+            if ((co_await ssl_peer.handshake()).has_value()) {
+                std::vector<char> body;
+                auto req = co_await galay::rpc::tls_detail::read_rpc_frame(
+                    ssl_peer, body, galay::rpc::RpcMessageType::HEARTBEAT);
+                if (req.has_value() && req->has_value()) {
+                    hb_received->store(true, std::memory_order_release);
+                }
+                for (int i = 0; i < 400 && !release_peer->load(std::memory_order_acquire); ++i) {
+                    co_await galay::kernel::sleep(std::chrono::milliseconds(5));
+                }
+            }
+        }
+        (void)co_await ssl_peer.close();
+    }
+    (void)co_await accept_sock.close();
+    done_out->store(true, std::memory_order_release);
+    co_return;
+}
+
+galay::kernel::Task<void> cancel_after_heartbeat_received(std::atomic<bool>* hb_received,
+                                                          galay::rpc::RpcCancellationSource* cancel_src,
+                                                          std::atomic<bool>* stop_flag) {
+    for (int i = 0; i < 400 && !stop_flag->load(std::memory_order_acquire); ++i) {
+        if (hb_received->load(std::memory_order_acquire)) {
+            cancel_src->cancel();
+            co_return;
+        }
+        co_await galay::kernel::sleep(std::chrono::milliseconds(2));
+    }
+    co_return;
+}
+
+galay::kernel::Task<bool> verify_tls_heartbeat_cancel_deterministic(std::string cert_path,
+                                                                    std::string key_path) {
+    galay::ssl::SslContext srv_ctx(galay::ssl::SslMethod::TLS_Server);
+    if (!srv_ctx.is_valid() ||
+        !srv_ctx.load_certificate(cert_path).has_value() ||
+        !srv_ctx.load_private_key(key_path).has_value()) {
+        co_return false;
+    }
+    srv_ctx.set_verify_mode(galay::ssl::SslVerifyMode::None);
+
+    auto listener_res = galay::async::AsyncTcpSocket::create(galay::kernel::IPType::IPV4);
+    if (!listener_res.has_value()) {
+        co_return false;
+    }
+    auto listener = std::move(*listener_res);
+    if (!listener.option().handle_reuse_addr().has_value() ||
+        !listener.option().handle_non_block().has_value() ||
+        !listener.bind(galay::kernel::Host(galay::kernel::IPType::IPV4, "127.0.0.1", 0)).has_value() ||
+        !listener.listen(8).has_value()) {
+        (void)co_await listener.close();
+        co_return false;
+    }
+    auto bound = listener.local_addr();
+    auto rt = galay::kernel::RuntimeHandle::current();
+    if (!bound.has_value() || !rt.has_value()) {
+        (void)co_await listener.close();
+        co_return false;
+    }
+
+    std::atomic<bool> hb_received{false};
+    std::atomic<bool> release_peer{false};
+    std::atomic<bool> peer_done{false};
+    auto peer_task = rt->spawn_io(
+        run_hold_heartbeat_peer(std::move(listener), &srv_ctx, &hb_received, &release_peer, &peer_done));
+    if (!peer_task.has_value()) {
+        co_return false;
+    }
+
+    galay::rpc::RpcTlsConfig cli_cfg;
+    cli_cfg.enabled = true;
+    cli_cfg.ca_path = cert_path;
+    cli_cfg.verify_peer = true;
+    galay::rpc::RpcTlsClient cli(cli_cfg);
+
+    auto conn = co_await cli.connect("127.0.0.1", bound->port());
+    if (!conn.has_value() || !conn->has_value()) {
+        release_peer.store(true, std::memory_order_release);
+        for (int i = 0; i < 200 && !peer_done.load(std::memory_order_acquire); ++i) {
+            co_await galay::kernel::sleep(std::chrono::milliseconds(5));
+        }
+        co_return false;
+    }
+
+    galay::rpc::RpcCancellationSource cancel_src;
+    galay::rpc::RpcCallOptions opts;
+    opts.cancellation_token(cancel_src.token());
+    std::atomic<bool> stop_canceller{false};
+    auto cancel_task = rt->spawn_io(
+        cancel_after_heartbeat_received(&hb_received, &cancel_src, &stop_canceller));
+    if (!cancel_task.has_value()) {
+        release_peer.store(true, std::memory_order_release);
+        co_await cleanup_tls_client(cli);
+        for (int i = 0; i < 200 && !peer_done.load(std::memory_order_acquire); ++i) {
+            co_await galay::kernel::sleep(std::chrono::milliseconds(5));
+        }
+        co_return false;
+    }
+
+    auto hb_res = co_await cli.send_heartbeat(opts);
+    stop_canceller.store(true, std::memory_order_release);
+    (void)co_await *cancel_task;
+    release_peer.store(true, std::memory_order_release);
+
+    const bool cancelled_ok =
+        hb_res.has_value() &&
+        !hb_res->has_value() &&
+        hb_res->error().code() == galay::rpc::RpcErrorCode::kCancelled &&
+        !cli.is_connected();
+
+    auto after_hb = co_await cli.send_heartbeat();
+    const bool closed_after =
+        after_hb.has_value() &&
+        !after_hb->has_value() &&
+        after_hb->error().code() == galay::rpc::RpcErrorCode::kConnectionClosed;
+
+    co_await cleanup_tls_client(cli);
+    for (int i = 0; i < 200 && !peer_done.load(std::memory_order_acquire); ++i) {
+        co_await galay::kernel::sleep(std::chrono::milliseconds(5));
+    }
+    co_return cancelled_ok && closed_after && peer_done.load(std::memory_order_acquire);
+}
+
+galay::kernel::Task<void> cancel_source_after_delay(galay::rpc::RpcCancellationSource* cancel_src,
+                                                    std::atomic<bool>* stop_flag,
+                                                    int delay_us) {
+    if (delay_us > 0) {
+        co_await galay::kernel::sleep(std::chrono::microseconds(delay_us));
+    }
+    if (!stop_flag->load(std::memory_order_acquire)) {
+        cancel_src->cancel();
+    }
+    co_return;
+}
+
+galay::kernel::Task<bool> verify_tls_heartbeat_cancel_race(uint16_t port, std::string ca_path) {
+    auto rt = galay::kernel::RuntimeHandle::current();
+    if (!rt.has_value()) {
+        co_return false;
+    }
+
+    galay::rpc::RpcTlsConfig cli_cfg;
+    cli_cfg.enabled = true;
+    cli_cfg.ca_path = std::move(ca_path);
+    cli_cfg.verify_peer = true;
+    galay::rpc::RpcTlsClient cli(cli_cfg);
+
+    for (int iter = 0; iter < 20; ++iter) {
+        if (!cli.is_connected()) {
+            auto conn = co_await cli.connect("127.0.0.1", port);
+            if (!conn.has_value() || !conn->has_value()) {
+                co_await cleanup_tls_client(cli);
+                co_return false;
+            }
+        }
+
+        galay::rpc::RpcCancellationSource cancel_src;
+        galay::rpc::RpcCallOptions opts;
+        opts.cancellation_token(cancel_src.token());
+        std::atomic<bool> stop_flag{false};
+        const int delay_us = ((iter % 5) + 1) * 20;
+        auto cancel_task = rt->spawn_io(
+            cancel_source_after_delay(&cancel_src, &stop_flag, delay_us));
+        if (!cancel_task.has_value()) {
+            co_await cleanup_tls_client(cli);
+            co_return false;
+        }
+
+        auto hb_res = co_await cli.send_heartbeat(opts);
+        stop_flag.store(true, std::memory_order_release);
+        (void)co_await *cancel_task;
+
+        if (!hb_res.has_value()) {
+            co_await cleanup_tls_client(cli);
+            co_return false;
+        }
+        if (hb_res->has_value()) {
+            // Invariant: send_heartbeat must NEVER return Ok if cancellation aborted the connection.
+            if (!cli.is_connected()) {
+                std::cerr << "TLS send_heartbeat returned Ok while client was disconnected by cancel\n";
+                co_await cleanup_tls_client(cli);
+                co_return false;
+            }
+        } else {
+            if (hb_res->error().code() != galay::rpc::RpcErrorCode::kCancelled) {
+                std::cerr << "TLS send_heartbeat cancel race returned unexpected error/state: code="
+                          << static_cast<int>(hb_res->error().code())
+                          << " connected=" << cli.is_connected() << "\n";
+                co_await cleanup_tls_client(cli);
+                co_return false;
+            }
+        }
+    }
+
+    co_await cleanup_tls_client(cli);
+    co_return true;
 }
 
 } // namespace
@@ -505,6 +910,28 @@ int main()
         return 1;
     }
 
+    auto reg_join = client_rt.spawn_io(
+        verify_tls_progressive_alloc_and_metadata_lifetime(port, files.cert_path.string()));
+    assert(reg_join.has_value());
+    auto reg_ok = reg_join->join();
+    if (!reg_ok.has_value() || !*reg_ok) {
+        client_rt.stop();
+        server.stop();
+        std::cerr << "RPC TLS RPC-002/RPC-005 regression check FAILED\n";
+        return 1;
+    }
+
+    auto handler_fail_join = client_rt.spawn_io(
+        verify_tls_handler_failure_surface(port, files.cert_path.string(), &server));
+    assert(handler_fail_join.has_value());
+    auto handler_fail_ok = handler_fail_join->join();
+    if (!handler_fail_ok.has_value() || !*handler_fail_ok) {
+        client_rt.stop();
+        server.stop();
+        std::cerr << "RPC TLS handler failure surface check FAILED\n";
+        return 1;
+    }
+
     auto close_notify_join = client_rt.spawn_io(
         verify_graceful_close_sends_close_notify(files.cert_path.string(), files.key_path.string()));
     assert(close_notify_join.has_value());
@@ -513,6 +940,28 @@ int main()
         client_rt.stop();
         server.stop();
         std::cerr << "RpcTlsClient::close() did not deliver TLS close_notify\n";
+        return 1;
+    }
+
+    auto hb_cancel_det_join = client_rt.spawn_io(
+        verify_tls_heartbeat_cancel_deterministic(files.cert_path.string(), files.key_path.string()));
+    assert(hb_cancel_det_join.has_value());
+    auto hb_cancel_det_ok = hb_cancel_det_join->join();
+    if (!hb_cancel_det_ok.has_value() || !*hb_cancel_det_ok) {
+        client_rt.stop();
+        server.stop();
+        std::cerr << "RPC TLS deterministic heartbeat cancellation regression FAILED\n";
+        return 1;
+    }
+
+    auto hb_cancel_race_join = client_rt.spawn_io(
+        verify_tls_heartbeat_cancel_race(port, files.cert_path.string()));
+    assert(hb_cancel_race_join.has_value());
+    auto hb_cancel_race_ok = hb_cancel_race_join->join();
+    if (!hb_cancel_race_ok.has_value() || !*hb_cancel_race_ok) {
+        client_rt.stop();
+        server.stop();
+        std::cerr << "RPC TLS heartbeat cancel-vs-pong race regression FAILED\n";
         return 1;
     }
 
@@ -571,18 +1020,7 @@ int main()
     echo_service.drain_release.store(false, std::memory_order_release);
 
     auto hold_client_join = client_rt.spawn_io(
-        [](uint16_t target_port, std::string ca) -> galay::kernel::Task<void> {
-            galay::rpc::RpcTlsConfig tls_cfg;
-            tls_cfg.enabled = true;
-            tls_cfg.ca_path = std::move(ca);
-            tls_cfg.verify_peer = true;
-            galay::rpc::RpcTlsClient cli(tls_cfg);
-            if (auto c = co_await cli.connect("127.0.0.1", target_port); c && *c) {
-                [[maybe_unused]] auto r = co_await cli.call("TlsEcho", "hold_drain", "x");
-            }
-            [[maybe_unused]] auto cl = co_await cli.close();
-            co_return;
-        }(restarted_port, files.cert_path.string()));
+        run_hold_drain_tls_client(restarted_port, files.cert_path.string()));
     assert(hold_client_join.has_value());
 
     echo_service.drain_entered.wait(false, std::memory_order_acquire);

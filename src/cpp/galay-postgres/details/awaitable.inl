@@ -1,11 +1,14 @@
 #ifndef GALAY_POSTGRES_DETAILS_AWAITABLE_INL
 #define GALAY_POSTGRES_DETAILS_AWAITABLE_INL
 
+#include "wire_frame_utils.h"
+
 #include <algorithm>
 #include <arpa/inet.h>
 #include <array>
 #include <cctype>
 #include <cstring>
+#include <limits>
 #include <utility>
 
 #if defined(GALAY_SSL_FEATURE_ENABLED)
@@ -38,23 +41,13 @@ namespace detail
 
 inline PostgresError protocol_error(std::string_view message)
 {
-    return PostgresError(PostgresErrorType::kProtocol, std::string(message));
+    return wire::make_protocol_error(message);
 }
 
 inline PostgresError server_error(protocol::ErrorFields fields,
                                   PostgresErrorType type = PostgresErrorType::kServer)
 {
-    std::string message = std::move(fields.message);
-    if (!fields.detail.empty()) {
-        message += "; detail: " + fields.detail;
-    }
-    if (!fields.hint.empty()) {
-        message += "; hint: " + fields.hint;
-    }
-    return PostgresError(type,
-                         std::move(fields.sql_state),
-                         std::move(fields.severity),
-                         std::move(message));
+    return wire::make_server_error(std::move(fields), type);
 }
 
 inline PostgresError map_io_error(const galay::kernel::IOError& error,
@@ -120,12 +113,19 @@ inline bool is_syntactically_valid_host(std::string_view host) noexcept
         return ::inet_pton(AF_INET6, buf, &addr6) == 1;
     }
 
+    const bool has_trailing_dot = (host.back() == '.');
+    const std::string_view effective =
+        has_trailing_dot ? host.substr(0, host.size() - 1) : host;
+    if (effective.empty()) {
+        return false;
+    }
+
     bool all_digits_or_dots = true;
     size_t label_len = 0;
-    for (size_t i = 0; i < host.size(); ++i) {
-        const unsigned char c = static_cast<unsigned char>(host[i]);
+    for (size_t i = 0; i < effective.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(effective[i]);
         if (c == '.') {
-            if (label_len == 0 || host[i - 1] == '-') {
+            if (label_len == 0 || effective[i - 1] == '-') {
                 return false;
             }
             label_len = 0;
@@ -134,7 +134,8 @@ inline bool is_syntactically_valid_host(std::string_view host) noexcept
         const bool is_digit = (c >= '0' && c <= '9');
         const bool is_alpha = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
         const bool is_hyphen = (c == '-');
-        if (!is_digit && !is_alpha && !is_hyphen) {
+        const bool is_underscore = (c == '_');
+        if (!is_digit && !is_alpha && !is_hyphen && !is_underscore) {
             return false;
         }
         if (is_hyphen && label_len == 0) {
@@ -148,12 +149,15 @@ inline bool is_syntactically_valid_host(std::string_view host) noexcept
             return false;
         }
     }
-    if (label_len == 0 || host.back() == '-') {
+    if (label_len == 0 || effective.back() == '-') {
         return false;
     }
     if (all_digits_or_dots) {
+        if (has_trailing_dot) {
+            return false;
+        }
         char buf[galay::kernel::DnsResolveAwaitable::kMaxHostBytes + 1]{};
-        std::memcpy(buf, host.data(), host.size());
+        std::memcpy(buf, effective.data(), effective.size());
         in_addr addr4{};
         return ::inet_pton(AF_INET, buf, &addr4) == 1;
     }
@@ -356,164 +360,22 @@ inline void append_fields(std::vector<PostgresField>& output,
 void consume_message(AsyncPostgresClient& client,
                      const protocol::MessageView& message) noexcept
 {
-    if (message.consumed != 0) {
-        client.ring_buffer().consume(message.consumed);
-    } else if (client.m_large_frame_expected != 0) {
-        client.m_large_frame_buf.clear();
-        client.m_large_frame_expected = 0;
-        if (client.m_large_frame_buf.capacity() > 1024 * 1024) {
-            client.m_large_frame_buf.shrink_to_fit();
-        }
-    }
+    wire::consume_wire_message(client.ring_buffer(),
+                               client.parse_scratch(),
+                               client.m_large_frame_buf,
+                               client.m_large_frame_expected,
+                               message);
 }
 
 std::expected<std::optional<protocol::MessageView>, PostgresError>
 peek_message(AsyncPostgresClient& client, std::string& scratch)
 {
-    auto drain_ring_into_large_frame = [&client]() {
-        if (client.m_large_frame_expected == 0 ||
-            client.m_large_frame_buf.size() >= client.m_large_frame_expected) {
-            return;
-        }
-        std::array<struct iovec, 2> iovecs{};
-        const size_t count = client.ring_buffer().get_read_iovecs(iovecs);
-        if (count == 0) {
-            return;
-        }
-        size_t remaining = client.m_large_frame_expected - client.m_large_frame_buf.size();
-        size_t avail_to_take = 0;
-        for (size_t i = 0; i < count && avail_to_take < remaining; ++i) {
-            avail_to_take += std::min(iovecs[i].iov_len, remaining - avail_to_take);
-        }
-        if (avail_to_take > 0) {
-            const size_t needed = client.m_large_frame_buf.size() + avail_to_take;
-            if (needed > client.m_large_frame_buf.capacity()) {
-                const size_t doubled = client.m_large_frame_buf.capacity() > (client.m_large_frame_expected / 2)
-                    ? client.m_large_frame_expected
-                    : std::max<size_t>(1ULL << 20, client.m_large_frame_buf.capacity() * 2);
-                client.m_large_frame_buf.reserve(
-                    std::min(client.m_large_frame_expected, std::max(needed, doubled)));
-            }
-        }
-        size_t consumed = 0;
-        for (size_t i = 0; i < count && remaining > 0; ++i) {
-            const size_t take = std::min(iovecs[i].iov_len, remaining);
-            client.m_large_frame_buf.append(static_cast<const char*>(iovecs[i].iov_base), take);
-            consumed += take;
-            remaining -= take;
-        }
-        if (consumed > 0) {
-            client.ring_buffer().consume(consumed);
-        }
-    };
-
-    if (client.m_large_frame_expected != 0) {
-        drain_ring_into_large_frame();
-        if (client.m_large_frame_buf.size() < client.m_large_frame_expected) {
-            return std::optional<protocol::MessageView>{};
-        }
-        const uint32_t payload_len = static_cast<uint32_t>(
-            client.m_large_frame_expected - protocol::kMessageHeaderSize);
-        return std::optional<protocol::MessageView>(protocol::MessageView{
-            .payload = client.m_large_frame_buf.data() + protocol::kMessageHeaderSize,
-            .consumed = 0,
-            .payload_len = payload_len,
-            .type = client.m_large_frame_buf[0],
-        });
-    }
-
-    std::array<struct iovec, 2> iovecs{};
-    const size_t count = client.ring_buffer().get_read_iovecs(iovecs);
-    if (count == 0) {
-        return std::optional<protocol::MessageView>{};
-    }
-
-    const size_t first_len = iovecs[0].iov_len;
-    const size_t second_len = count > 1 ? iovecs[1].iov_len : 0;
-    const size_t total_readable = first_len + second_len;
-    if (total_readable < protocol::kMessageHeaderSize) {
-        return std::optional<protocol::MessageView>{};
-    }
-
-    const char* first_ptr = static_cast<const char*>(iovecs[0].iov_base);
-    std::expected<protocol::MessageHeader, protocol::ParseError> header =
-        std::unexpected(protocol::ParseError::kIncomplete);
-    if (first_len >= protocol::kMessageHeaderSize) {
-        header = client.parser().parse_header(first_ptr, first_len);
-    } else {
-        char hdr_buf[protocol::kMessageHeaderSize];
-        std::memcpy(hdr_buf, first_ptr, first_len);
-        std::memcpy(hdr_buf + first_len,
-                    iovecs[1].iov_base,
-                    protocol::kMessageHeaderSize - first_len);
-        header = client.parser().parse_header(hdr_buf, sizeof(hdr_buf));
-    }
-    if (!header) {
-        return std::unexpected(protocol_error("Malformed PostgreSQL message frame"));
-    }
-
-    const uint32_t payload_len =
-        header->length - static_cast<uint32_t>(protocol::kLengthFieldSize);
-    const size_t max_packet = client.effective_max_packet_size();
-    if (static_cast<size_t>(payload_len) > max_packet) {
-        return std::unexpected(PostgresError(
-            PostgresErrorType::kBufferOverflow,
-            "PostgreSQL message payload exceeds max_packet_size"));
-    }
-
-    const size_t total_length = 1 + static_cast<size_t>(header->length);
-    if (total_length > client.ring_buffer().capacity()) {
-        client.m_large_frame_expected = total_length;
-        client.m_large_frame_buf.clear();
-        client.m_large_frame_buf.reserve(std::min<size_t>(total_length, 1ULL << 20));
-        drain_ring_into_large_frame();
-        if (client.m_large_frame_buf.size() < total_length) {
-            return std::optional<protocol::MessageView>{};
-        }
-        return std::optional<protocol::MessageView>(protocol::MessageView{
-            .payload = client.m_large_frame_buf.data() + protocol::kMessageHeaderSize,
-            .consumed = 0,
-            .payload_len = payload_len,
-            .type = client.m_large_frame_buf[0],
-        });
-    }
-
-    if (total_readable < total_length) {
-        return std::optional<protocol::MessageView>{};
-    }
-
-    if (first_len >= total_length) {
-        return std::optional<protocol::MessageView>(protocol::MessageView{
-            .payload = first_ptr + protocol::kMessageHeaderSize,
-            .consumed = total_length,
-            .payload_len = payload_len,
-            .type = header->type,
-        });
-    }
-    if (first_len < protocol::kMessageHeaderSize) {
-        const size_t second_offset = protocol::kMessageHeaderSize - first_len;
-        return std::optional<protocol::MessageView>(protocol::MessageView{
-            .payload = static_cast<const char*>(iovecs[1].iov_base) + second_offset,
-            .consumed = total_length,
-            .payload_len = payload_len,
-            .type = header->type,
-        });
-    }
-
-    const size_t first_payload_bytes = first_len - protocol::kMessageHeaderSize;
-    scratch.clear();
-    scratch.reserve(payload_len);
-    if (first_payload_bytes > 0) {
-        scratch.append(first_ptr + protocol::kMessageHeaderSize, first_payload_bytes);
-    }
-    scratch.append(static_cast<const char*>(iovecs[1].iov_base),
-                   static_cast<size_t>(payload_len) - first_payload_bytes);
-    return std::optional<protocol::MessageView>(protocol::MessageView{
-        .payload = scratch.data(),
-        .consumed = total_length,
-        .payload_len = payload_len,
-        .type = header->type,
-    });
+    return wire::peek_wire_message(client.ring_buffer(),
+                                   client.parser(),
+                                   client.effective_max_packet_size(),
+                                   scratch,
+                                   client.m_large_frame_buf,
+                                   client.m_large_frame_expected);
 }
 
 std::expected<void, PostgresError>
@@ -548,6 +410,40 @@ consume_common_message(AsyncPostgresClient& client,
 }
 
 std::expected<void, PostgresError>
+drain_buffered_async_messages(AsyncPostgresClient& client)
+{
+    while (client.ring_buffer().readable() != 0 || client.has_pending_large_frame()) {
+        auto message_result = peek_message(client, client.parse_scratch());
+        if (!message_result) {
+            return std::unexpected(std::move(message_result.error()));
+        }
+        if (!message_result->has_value()) {
+            return {};
+        }
+        const protocol::MessageView message = **message_result;
+        switch (message.type) {
+        case protocol::kMsgParameterStatus:
+        case protocol::kMsgBackendKeyData:
+        case protocol::kMsgNotificationResponse:
+            if (auto common = consume_common_message(client, message); !common) {
+                return std::unexpected(std::move(common.error()));
+            }
+            break;
+        case protocol::kMsgNoticeResponse:
+            if (!client.parser().parse_error_response(message.payload, message.payload_len)) {
+                return std::unexpected(protocol_error("Malformed NoticeResponse"));
+            }
+            break;
+        default:
+            return std::unexpected(protocol_error(
+                "Unexpected unread PostgreSQL message after ReadyForQuery"));
+        }
+        consume_message(client, message);
+    }
+    return {};
+}
+
+std::expected<void, PostgresError>
 apply_data_row(AsyncPostgresClient& client,
                const protocol::MessageView& message,
                PostgresResultSet& result_set,
@@ -561,7 +457,18 @@ apply_data_row(AsyncPostgresClient& client,
                         row_view.size() != result_set.field_count())) {
             return std::unexpected(protocol_error("Malformed DataRow"));
         }
-        (*row_view_callback)(std::span<const std::optional<std::string_view>>(row_view));
+        try {
+            (*row_view_callback)(std::span<const std::optional<std::string_view>>(row_view));
+        } catch (...) {
+            client.set_closed(true);
+            try {
+                return std::unexpected(PostgresError(
+                    PostgresErrorType::kInternal,
+                    "PostgreSQL row view callback threw an exception"));
+            } catch (...) {
+                return std::unexpected(PostgresError(PostgresErrorType::kInternal));
+            }
+        }
         return {};
     }
     auto parsed = client.parser().parse_data_row_into_result(
@@ -690,16 +597,30 @@ parse_single_result_stream(AsyncPostgresClient& client,
                 return std::unexpected(protocol_error(
                     "Unexpected PostgreSQL execute response message"));
             }
+            if (message.payload_len != 0) {
+                return std::unexpected(protocol_error("Malformed EmptyQueryResponse"));
+            }
             if (command_completed) {
                 result_set.clear_for_next_result();
             }
             command_completed = true;
             break;
         case protocol::kMsgNoData:
+            if (!is_extended) {
+                return std::unexpected(protocol_error(
+                    "Unexpected PostgreSQL simple-query response message"));
+            }
+            if (!client.parser().parse_no_data(message.payload, message.payload_len)) {
+                return std::unexpected(protocol_error("Malformed NoData"));
+            }
+            break;
         case protocol::kMsgPortalSuspended:
             if (!is_extended) {
                 return std::unexpected(protocol_error(
                     "Unexpected PostgreSQL simple-query response message"));
+            }
+            if (!client.parser().parse_portal_suspended(message.payload, message.payload_len)) {
+                return std::unexpected(protocol_error("Malformed PortalSuspended"));
             }
             break;
         case protocol::kMsgNoticeResponse:
@@ -725,6 +646,9 @@ parse_single_result_stream(AsyncPostgresClient& client,
         case protocol::kMsgReadyForQuery:
             if (auto r = consume_ready_for_query(client, message); !r) {
                 return std::unexpected(std::move(r.error()));
+            }
+            if (auto drained = drain_buffered_async_messages(client); !drained) {
+                return std::unexpected(std::move(drained.error()));
             }
             mark_done();
             if (pending_error.has_value()) {
@@ -822,6 +746,12 @@ advance_command_machine(StateT& state,
     }
     if (state.phase == send_phase) {
         if (!state.outbound_ready) {
+            if (state.client->is_slow_connect_in_flight()) {
+                set_err_fn(PostgresError(
+                    PostgresErrorType::kInternal,
+                    galay::kernel::IOError(galay::kernel::kNotReady, 0).message()));
+                return Action::complete(std::move(*state.result));
+            }
             if (state.client->is_closed()) {
                 set_err_fn(PostgresError(PostgresErrorType::kConnectionClosed,
                                          "PostgreSQL connection is closed"));
@@ -829,10 +759,18 @@ advance_command_machine(StateT& state,
             }
             if (state.client->ring_buffer().readable() != 0 ||
                 state.client->has_pending_large_frame()) {
-                state.client->set_closed(true);
-                set_err_fn(PostgresError(PostgresErrorType::kProtocol,
-                                         "Unread PostgreSQL bytes remain on connection before command"));
-                return Action::complete(std::move(*state.result));
+                if (auto drained = drain_buffered_async_messages(*state.client); !drained) {
+                    state.client->set_closed(true);
+                    set_err_fn(std::move(drained.error()));
+                    return Action::complete(std::move(*state.result));
+                }
+                if (state.client->ring_buffer().readable() != 0 ||
+                    state.client->has_pending_large_frame()) {
+                    state.client->set_closed(true);
+                    set_err_fn(PostgresError(PostgresErrorType::kProtocol,
+                                             "Unread PostgreSQL bytes remain on connection before command"));
+                    return Action::complete(std::move(*state.result));
+                }
             }
             if constexpr (requires { state.is_commit; state.was_failed_tx; }) {
                 if (state.is_commit) {
@@ -934,7 +872,11 @@ void set_machine_io_error(StateT& state,
     if (invalidates_connection(error)) {
         state.client->set_closed(true);
     }
-    set_err_fn(map_io_error(error, fallback));
+    try {
+        set_err_fn(map_io_error(error, fallback));
+    } catch (...) {
+        set_err_fn(PostgresError(PostgresErrorType::kInternal));
+    }
 }
 
 template<typename StateT, typename SetErrFn>
@@ -960,6 +902,29 @@ PostgresConnectAwaitable::PostgresConnectAwaitable(
                         : std::chrono::milliseconds(-1))
 {
     SharedState init_state(client, std::move(config));
+    if (init_state.phase != Phase::Invalid && !client.has_in_flight_io()) {
+        try {
+            client.clear_tls();
+            client.set_closed(true);
+            if (client.m_ring_buffer.capacity() < protocol::kMessageHeaderSize) {
+                const size_t target_size = client.m_config.buffer_size == 0
+                    ? size_t{16384}
+                    : std::max(client.m_config.buffer_size, protocol::kMessageHeaderSize);
+                client.m_ring_buffer = PostgresRingBuffer(target_size);
+            }
+            client.ensure_socket_for_ip_type(
+                init_state.host_resolved
+                    ? (init_state.host.is_ipv6()
+                           ? galay::kernel::IPType::IPV6
+                           : galay::kernel::IPType::IPV4)
+                    : client.m_socket_ip_type,
+                false);
+        } catch (...) {
+            init_state.outgoing.clear();
+            init_state.result = std::unexpected(PostgresError(PostgresErrorType::kInternal));
+            init_state.phase = Phase::Invalid;
+        }
+    }
     if (init_state.host_resolved || init_state.phase == Phase::Invalid ||
         client.has_in_flight_io()) {
         m_inner.emplace(galay::kernel::AwaitableBuilder<Result>::from_state_machine(
@@ -969,6 +934,18 @@ PostgresConnectAwaitable::PostgresConnectAwaitable(
     } else {
         m_pending_state.emplace(std::move(init_state));
     }
+}
+
+PostgresConnectAwaitable::PostgresConnectAwaitable(
+    AsyncPostgresClient& client,
+    PostgresErrorType error_type,
+    ErrorTag)
+    : m_cfg_timeout(std::chrono::milliseconds(-1))
+{
+    m_inner.emplace(galay::kernel::AwaitableBuilder<Result>::from_state_machine(
+                        client.socket().controller(),
+                        Machine(SharedState(client, error_type, ErrorTag{})))
+                        .build());
 }
 
 PostgresConnectAwaitable::PostgresConnectAwaitable(
@@ -1034,9 +1011,16 @@ PostgresConnectAwaitable::~PostgresConnectAwaitable() noexcept
     cancel_slow_bridge();
 }
 
+void PostgresConnectAwaitable::release_slow_target_client() noexcept
+{
+    if (auto* target = std::exchange(m_slow_target_client, nullptr); target != nullptr) {
+        target->m_slow_connect_in_flight.store(false, std::memory_order_release);
+    }
+}
+
 void PostgresConnectAwaitable::cancel_slow_bridge() noexcept
 {
-    m_slow_target_client = nullptr;
+    release_slow_target_client();
     SlowDnsBridge::cancel(m_slow_bridge);
 }
 
@@ -1082,9 +1066,13 @@ PostgresConnectAwaitable::await_resume()
         return m_inner->await_resume();
     }
     if (m_slow_bridge != nullptr) {
+        AsyncPostgresClient* target = std::exchange(m_slow_target_client, nullptr);
+        if (target != nullptr) {
+            target->m_slow_connect_in_flight.store(false, std::memory_order_release);
+        }
         return SlowDnsBridge::consume_on_resume(
             m_slow_bridge,
-            m_slow_target_client,
+            target,
             Result(std::unexpected(
                 PostgresError(PostgresErrorType::kConnection, "Async DNS connect incomplete"))));
     }
@@ -1157,39 +1145,118 @@ PostgresConnectAwaitable::SharedState::SharedState(
     : client(&client_in)
     , config(std::move(config_in))
 {
-    if (!detail::is_syntactically_valid_host(config.host) ||
-        config.username.empty() ||
-        config.port == 0) {
-        result = std::unexpected(PostgresError(
-            PostgresErrorType::kInvalidParam,
-            "PostgreSQL async connect requires a valid host, username, and port"));
-        phase = Phase::Invalid;
-        return;
-    }
-    outgoing = client->encoder().encode_startup_message(config);
-    if (outgoing.empty()) {
-        result = std::unexpected(PostgresError(PostgresErrorType::kInvalidParam,
-                                               "Invalid PostgreSQL startup parameters"));
-        phase = Phase::Invalid;
-        return;
-    }
-    if (config.ssl_mode != PostgresSslMode::kDisable) {
-        outgoing = client->encoder().encode_ssl_request();
-    }
-
-    std::expected<galay::kernel::Host, galay::kernel::IOError> fast_host{
-        std::unexpected(galay::kernel::IOError(galay::kernel::kNotReady, 0))};
-    if (galay::kernel::detail::try_resolve_host_fast(
-            config.host, config.port, galay::kernel::IPType::AUTO, fast_host)) {
-        if (!fast_host || !fast_host->valid()) {
+    try {
+        if (!detail::is_syntactically_valid_host(config.host) ||
+            config.username.empty() ||
+            config.port == 0) {
             result = std::unexpected(PostgresError(
                 PostgresErrorType::kInvalidParam,
-                "Invalid PostgreSQL host address: " + config.host));
+                "PostgreSQL async connect requires a valid host, username, and port"));
             phase = Phase::Invalid;
             return;
         }
-        host = *fast_host;
-        host_resolved = true;
+        outgoing = client->encoder().encode_startup_message(config);
+        if (outgoing.empty()) {
+            result = std::unexpected(PostgresError(PostgresErrorType::kInvalidParam,
+                                                   "Invalid PostgreSQL startup parameters"));
+            phase = Phase::Invalid;
+            return;
+        }
+        if (config.ssl_mode != PostgresSslMode::kDisable) {
+            outgoing = client->encoder().encode_ssl_request();
+            if (outgoing.empty()) {
+                result = std::unexpected(PostgresError(
+                    PostgresErrorType::kInternal,
+                    "Failed to encode PostgreSQL SSLRequest"));
+                phase = Phase::Invalid;
+                return;
+            }
+        }
+
+        std::expected<galay::kernel::Host, galay::kernel::IOError> fast_host{
+            std::unexpected(galay::kernel::IOError(galay::kernel::kNotReady, 0))};
+        if (galay::kernel::detail::try_resolve_host_fast(
+                config.host, config.port, galay::kernel::IPType::AUTO, fast_host)) {
+            if (!fast_host || !fast_host->valid()) {
+                result = std::unexpected(PostgresError(
+                    PostgresErrorType::kInvalidParam,
+                    "Invalid PostgreSQL host address: " + config.host));
+                phase = Phase::Invalid;
+                return;
+            }
+            host = *fast_host;
+            host_resolved = true;
+        }
+    } catch (...) {
+        outgoing.clear();
+        result = std::unexpected(PostgresError(PostgresErrorType::kInternal));
+        phase = Phase::Invalid;
+    }
+}
+
+PostgresConnectAwaitable::SharedState::SharedState(
+    AsyncPostgresClient& client_in,
+    PostgresErrorType error_type,
+    ErrorTag) noexcept
+    : client(&client_in)
+    , result(std::unexpected(PostgresError(error_type)))
+    , phase(Phase::Invalid)
+{
+}
+
+PostgresConnectAwaitable::SharedState::SharedState(SharedState&& other) noexcept
+    : client(std::exchange(other.client, nullptr))
+    , config(std::move(other.config))
+    , host(std::move(other.host))
+    , scram(std::move(other.scram))
+    , outgoing(std::move(other.outgoing))
+    , client_nonce(std::move(other.client_nonce))
+    , read_iovecs(other.read_iovecs)
+    , result(std::move(other.result))
+    , sent(other.sent)
+    , read_iov_count(other.read_iov_count)
+    , phase(other.phase)
+    , auth_stage(other.auth_stage)
+    , ssl_reply_byte(other.ssl_reply_byte)
+    , host_resolved(other.host_resolved)
+    , started(std::exchange(other.started, false))
+    , authentication_ok(other.authentication_ok)
+    , server_signature_verified(other.server_signature_verified)
+{
+}
+
+PostgresConnectAwaitable::SharedState&
+PostgresConnectAwaitable::SharedState::operator=(SharedState&& other) noexcept
+{
+    if (this != &other) {
+        if (client != nullptr && started && phase != Phase::Done) {
+            client->set_closed(true);
+        }
+        client = std::exchange(other.client, nullptr);
+        config = std::move(other.config);
+        host = std::move(other.host);
+        scram = std::move(other.scram);
+        outgoing = std::move(other.outgoing);
+        client_nonce = std::move(other.client_nonce);
+        read_iovecs = other.read_iovecs;
+        result = std::move(other.result);
+        sent = other.sent;
+        read_iov_count = other.read_iov_count;
+        phase = other.phase;
+        auth_stage = other.auth_stage;
+        ssl_reply_byte = other.ssl_reply_byte;
+        host_resolved = other.host_resolved;
+        started = std::exchange(other.started, false);
+        authentication_ok = other.authentication_ok;
+        server_signature_verified = other.server_signature_verified;
+    }
+    return *this;
+}
+
+PostgresConnectAwaitable::SharedState::~SharedState() noexcept
+{
+    if (client != nullptr && started && phase != Phase::Done) {
+        client->set_closed(true);
     }
 }
 
@@ -1209,13 +1276,22 @@ void PostgresConnectAwaitable::Machine::set_io_error(
     const galay::kernel::IOError& error,
     PostgresErrorType fallback) noexcept
 {
-    PostgresError mapped = detail::map_io_error(error, fallback);
-    if (detail::invalidates_connection(error)) {
-        set_error(std::move(mapped));
-        return;
+    try {
+        PostgresError mapped = detail::map_io_error(error, fallback);
+        if (detail::invalidates_connection(error)) {
+            set_error(std::move(mapped));
+            return;
+        }
+        m_state.result = std::unexpected(std::move(mapped));
+        m_state.phase = Phase::Invalid;
+    } catch (...) {
+        if (detail::invalidates_connection(error)) {
+            set_error(PostgresError(PostgresErrorType::kInternal));
+            return;
+        }
+        m_state.result = std::unexpected(PostgresError(PostgresErrorType::kInternal));
+        m_state.phase = Phase::Invalid;
     }
-    m_state.result = std::unexpected(std::move(mapped));
-    m_state.phase = Phase::Invalid;
 }
 
 void PostgresConnectAwaitable::Machine::complete_success() noexcept
@@ -1404,6 +1480,9 @@ PostgresConnectAwaitable::Machine::parse_from_ring_buffer()
                     PostgresErrorType::kAuth,
                     "Authentication did not complete before ReadyForQuery"));
             }
+            if (auto drained = detail::drain_buffered_async_messages(*m_state.client); !drained) {
+                return std::unexpected(std::move(drained.error()));
+            }
             m_state.phase = Phase::StartupComplete;
             return true;
         }
@@ -1415,6 +1494,7 @@ galay::kernel::MachineAction<PostgresConnectAwaitable::Result>
 PostgresConnectAwaitable::Machine::advance()
 {
     using Action = galay::kernel::MachineAction<result_type>;
+    try {
     if (m_state.result.has_value()) {
         return Action::complete(std::move(*m_state.result));
     }
@@ -1428,7 +1508,21 @@ PostgresConnectAwaitable::Machine::advance()
                                 "PostgreSQL connect machine entered invalid state"));
         return Action::complete(std::move(*m_state.result));
     case Phase::Connect: {
+        if (m_state.client->m_slow_connect_in_flight.load(std::memory_order_acquire)) {
+            m_state.result = std::unexpected(PostgresError(
+                PostgresErrorType::kInternal,
+                galay::kernel::IOError(galay::kernel::kNotReady, 0).message()));
+            m_state.phase = Phase::Invalid;
+            return Action::complete(std::move(*m_state.result));
+        }
+        m_state.started = true;
         m_state.client->clear_tls();
+        if (m_state.client->ring_buffer().capacity() < protocol::kMessageHeaderSize) {
+            const size_t cap = m_state.client->m_config.buffer_size == 0
+                ? size_t{16384}
+                : std::max(m_state.client->m_config.buffer_size, protocol::kMessageHeaderSize);
+            m_state.client->ring_buffer() = PostgresRingBuffer(cap);
+        }
         m_state.client->ring_buffer().clear();
         m_state.client->m_large_frame_buf.clear();
         m_state.client->m_large_frame_expected = 0;
@@ -1502,6 +1596,11 @@ PostgresConnectAwaitable::Machine::advance()
             return Action::complete(std::move(*m_state.result));
         }
         std::string startup = m_state.client->encoder().encode_startup_message(m_state.config);
+        if (startup.empty()) {
+            set_error(PostgresError(PostgresErrorType::kInternal,
+                                    "Failed to encode PostgreSQL startup message"));
+            return Action::complete(std::move(*m_state.result));
+        }
         if (auto enc = detail::encrypt_outbound(*m_state.client, startup); !enc) {
             set_error(std::move(enc.error()));
             return Action::complete(std::move(*m_state.result));
@@ -1551,26 +1650,35 @@ PostgresConnectAwaitable::Machine::advance()
     set_error(PostgresError(PostgresErrorType::kInternal,
                             "Unknown PostgreSQL connect machine state"));
     return Action::complete(std::move(*m_state.result));
+    } catch (...) {
+        set_error(PostgresError(PostgresErrorType::kInternal));
+        return Action::complete(std::move(*m_state.result));
+    }
 }
 
 void PostgresConnectAwaitable::Machine::on_connect(
     std::expected<void, galay::kernel::IOError> result)
 {
-    if (m_state.result.has_value()) {
-        return;
+    try {
+        if (m_state.result.has_value()) {
+            return;
+        }
+        if (!result) {
+            set_io_error(result.error(), PostgresErrorType::kConnection);
+            return;
+        }
+        m_state.phase = (m_state.config.ssl_mode != PostgresSslMode::kDisable)
+            ? Phase::SslRequestWrite
+            : Phase::StartupWrite;
+    } catch (...) {
+        set_error(PostgresError(PostgresErrorType::kInternal));
     }
-    if (!result) {
-        set_io_error(result.error(), PostgresErrorType::kConnection);
-        return;
-    }
-    m_state.phase = (m_state.config.ssl_mode != PostgresSslMode::kDisable)
-        ? Phase::SslRequestWrite
-        : Phase::StartupWrite;
 }
 
 void PostgresConnectAwaitable::Machine::on_read(
     std::expected<size_t, galay::kernel::IOError> result)
 {
+    try {
     if (m_state.result.has_value()) {
         return;
     }
@@ -1592,6 +1700,11 @@ void PostgresConnectAwaitable::Machine::on_read(
         if (!*ssl_reply) {
             if (m_state.config.ssl_mode == PostgresSslMode::kPrefer) {
                 m_state.outgoing = m_state.client->encoder().encode_startup_message(m_state.config);
+                if (m_state.outgoing.empty()) {
+                    set_error(PostgresError(PostgresErrorType::kInternal,
+                                            "Failed to encode PostgreSQL startup message"));
+                    return;
+                }
                 m_state.sent = 0;
                 m_state.phase = Phase::StartupWrite;
                 return;
@@ -1625,15 +1738,22 @@ void PostgresConnectAwaitable::Machine::on_read(
     if (auto consumed = detail::consume_read_bytes(*m_state.client, *result); !consumed) {
         set_error(std::move(consumed.error()));
     }
+    } catch (...) {
+        set_error(PostgresError(PostgresErrorType::kInternal));
+    }
 }
 
 void PostgresConnectAwaitable::Machine::on_write(
     std::expected<size_t, galay::kernel::IOError> result)
 {
-    detail::handle_command_write(
-        std::move(result), m_state, "PostgreSQL startup send returned zero bytes",
-        [this](const galay::kernel::IOError& err, PostgresErrorType fb) { set_io_error(err, fb); },
-        [this](PostgresError err) { set_error(std::move(err)); });
+    try {
+        detail::handle_command_write(
+            std::move(result), m_state, "PostgreSQL startup send returned zero bytes",
+            [this](const galay::kernel::IOError& err, PostgresErrorType fb) { set_io_error(err, fb); },
+            [this](PostgresError err) { set_error(std::move(err)); });
+    } catch (...) {
+        set_error(PostgresError(PostgresErrorType::kInternal));
+    }
 }
 
 // ======================== PostgresQueryAwaitable ========================
@@ -1651,6 +1771,18 @@ PostgresQueryAwaitable::PostgresQueryAwaitable(
 {
 }
 
+PostgresQueryAwaitable::PostgresQueryAwaitable(
+    AsyncPostgresClient& client,
+    PostgresErrorType error_type,
+    ErrorTag)
+    : m_inner(galay::kernel::AwaitableBuilder<Result>::from_state_machine(
+                  client.socket().controller(),
+                  Machine(SharedState(client, error_type, ErrorTag{})))
+                  .build())
+    , m_cfg_timeout(std::chrono::milliseconds(-1))
+{
+}
+
 bool PostgresQueryAwaitable::is_invalid() const
 {
     return m_inner.machine().is_invalid();
@@ -1665,22 +1797,88 @@ PostgresQueryAwaitable::SharedState::SharedState(
     , row_view_callback(std::move(row_view_callback_in))
     , is_commit(is_commit_cmd)
 {
-    if (client_in.is_closed()) {
-        result = std::unexpected(PostgresError(PostgresErrorType::kConnectionClosed,
-                                               "PostgreSQL connection is closed"));
-        phase = Phase::Invalid;
-        return;
-    }
-    if (!client_in.encoder().encode_query_into(encoded_cmd, sql) ||
-        encoded_cmd.size() - protocol::kMessageHeaderSize > client_in.effective_max_packet_size()) {
+    try {
+        if (client_in.is_closed()) {
+            result = std::unexpected(PostgresError(PostgresErrorType::kConnectionClosed,
+                                                   "PostgreSQL connection is closed"));
+            phase = Phase::Invalid;
+            return;
+        }
+        if (!client_in.encoder().encode_query_into(encoded_cmd, sql) ||
+            encoded_cmd.size() - protocol::kMessageHeaderSize > client_in.effective_max_packet_size()) {
+            encoded_cmd.clear();
+            result = std::unexpected(PostgresError(PostgresErrorType::kInvalidParam,
+                                                   "Invalid PostgreSQL query"));
+            phase = Phase::Invalid;
+            return;
+        }
+        if (!row_view_callback && client_in.async_config().result_row_reserve_hint != 0) {
+            result_set.reserve_rows(client_in.async_config().result_row_reserve_hint);
+        }
+    } catch (...) {
         encoded_cmd.clear();
-        result = std::unexpected(PostgresError(PostgresErrorType::kInvalidParam,
-                                               "Invalid PostgreSQL query"));
+        result = std::unexpected(PostgresError(PostgresErrorType::kInternal));
         phase = Phase::Invalid;
-        return;
     }
-    if (!row_view_callback && client_in.async_config().result_row_reserve_hint != 0) {
-        result_set.reserve_rows(client_in.async_config().result_row_reserve_hint);
+}
+
+PostgresQueryAwaitable::SharedState::SharedState(
+    AsyncPostgresClient& client_in,
+    PostgresErrorType error_type,
+    ErrorTag) noexcept
+    : client(&client_in)
+    , result(std::unexpected(PostgresError(error_type)))
+    , phase(Phase::Invalid)
+{
+}
+
+PostgresQueryAwaitable::SharedState::SharedState(SharedState&& other) noexcept
+    : client(std::exchange(other.client, nullptr))
+    , encoded_cmd(std::move(other.encoded_cmd))
+    , result_set(std::move(other.result_set))
+    , row_view_callback(std::move(other.row_view_callback))
+    , pending_error(std::move(other.pending_error))
+    , read_iovecs(other.read_iovecs)
+    , result(std::move(other.result))
+    , sent(other.sent)
+    , read_iov_count(other.read_iov_count)
+    , phase(other.phase)
+    , outbound_ready(std::exchange(other.outbound_ready, false))
+    , command_completed(other.command_completed)
+    , is_commit(other.is_commit)
+    , was_failed_tx(other.was_failed_tx)
+{
+}
+
+PostgresQueryAwaitable::SharedState&
+PostgresQueryAwaitable::SharedState::operator=(SharedState&& other) noexcept
+{
+    if (this != &other) {
+        if (client != nullptr && outbound_ready && phase != Phase::Done) {
+            client->set_closed(true);
+        }
+        client = std::exchange(other.client, nullptr);
+        encoded_cmd = std::move(other.encoded_cmd);
+        result_set = std::move(other.result_set);
+        row_view_callback = std::move(other.row_view_callback);
+        pending_error = std::move(other.pending_error);
+        read_iovecs = other.read_iovecs;
+        result = std::move(other.result);
+        sent = other.sent;
+        read_iov_count = other.read_iov_count;
+        phase = other.phase;
+        outbound_ready = std::exchange(other.outbound_ready, false);
+        command_completed = other.command_completed;
+        is_commit = other.is_commit;
+        was_failed_tx = other.was_failed_tx;
+    }
+    return *this;
+}
+
+PostgresQueryAwaitable::SharedState::~SharedState() noexcept
+{
+    if (client != nullptr && outbound_ready && phase != Phase::Done) {
+        client->set_closed(true);
     }
 }
 
@@ -1718,37 +1916,53 @@ PostgresQueryAwaitable::Machine::parse_from_ring_buffer()
 galay::kernel::MachineAction<PostgresQueryAwaitable::Result>
 PostgresQueryAwaitable::Machine::advance()
 {
-    return detail::advance_command_machine<result_type>(
-        m_state, m_state.encoded_cmd, m_has_io_scheduler,
-        Phase::Invalid, Phase::SendCommand, Phase::Receiving, Phase::Done,
-        "PostgreSQL query machine entered invalid state",
-        "Unknown PostgreSQL query machine state",
-        [this] { return parse_from_ring_buffer(); },
-        [this] { return prepare_read_window(); },
-        [this](PostgresError err) { set_error(std::move(err)); },
-        [this] {
-            if (!m_state.result.has_value()) {
-                m_state.result = std::optional<PostgresResultSet>(std::move(m_state.result_set));
-            }
-        });
+    try {
+        return detail::advance_command_machine<result_type>(
+            m_state, m_state.encoded_cmd, m_has_io_scheduler,
+            Phase::Invalid, Phase::SendCommand, Phase::Receiving, Phase::Done,
+            "PostgreSQL query machine entered invalid state",
+            "Unknown PostgreSQL query machine state",
+            [this] { return parse_from_ring_buffer(); },
+            [this] { return prepare_read_window(); },
+            [this](PostgresError err) { set_error(std::move(err)); },
+            [this] {
+                if (!m_state.result.has_value()) {
+                    m_state.result = std::optional<PostgresResultSet>(std::move(m_state.result_set));
+                }
+            });
+    } catch (...) {
+        m_state.client->set_closed(true);
+        set_error(PostgresError(PostgresErrorType::kInternal));
+        return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
+    }
 }
 
 void PostgresQueryAwaitable::Machine::on_read(
     std::expected<size_t, galay::kernel::IOError> result)
 {
-    detail::handle_command_read(
-        std::move(result), m_state, "Connection closed during PostgreSQL query",
-        [this](const galay::kernel::IOError& err, PostgresErrorType fb) { set_io_error(err, fb); },
-        [this](PostgresError err) { set_error(std::move(err)); });
+    try {
+        detail::handle_command_read(
+            std::move(result), m_state, "Connection closed during PostgreSQL query",
+            [this](const galay::kernel::IOError& err, PostgresErrorType fb) { set_io_error(err, fb); },
+            [this](PostgresError err) { set_error(std::move(err)); });
+    } catch (...) {
+        m_state.client->set_closed(true);
+        set_error(PostgresError(PostgresErrorType::kInternal));
+    }
 }
 
 void PostgresQueryAwaitable::Machine::on_write(
     std::expected<size_t, galay::kernel::IOError> result)
 {
-    detail::handle_command_write(
-        std::move(result), m_state, "PostgreSQL query send returned zero bytes",
-        [this](const galay::kernel::IOError& err, PostgresErrorType fb) { set_io_error(err, fb); },
-        [this](PostgresError err) { set_error(std::move(err)); });
+    try {
+        detail::handle_command_write(
+            std::move(result), m_state, "PostgreSQL query send returned zero bytes",
+            [this](const galay::kernel::IOError& err, PostgresErrorType fb) { set_io_error(err, fb); },
+            [this](PostgresError err) { set_error(std::move(err)); });
+    } catch (...) {
+        m_state.client->set_closed(true);
+        set_error(PostgresError(PostgresErrorType::kInternal));
+    }
 }
 
 // ======================== PostgresPrepareAwaitable ========================
@@ -1779,6 +1993,18 @@ PostgresPrepareAwaitable::PostgresPrepareAwaitable(
 {
 }
 
+PostgresPrepareAwaitable::PostgresPrepareAwaitable(
+    AsyncPostgresClient& client,
+    PostgresErrorType error_type,
+    ErrorTag)
+    : m_inner(galay::kernel::AwaitableBuilder<Result>::from_state_machine(
+                  client.socket().controller(),
+                  Machine(SharedState(client, error_type, ErrorTag{})))
+                  .build())
+    , m_cfg_timeout(std::chrono::milliseconds(-1))
+{
+}
+
 bool PostgresPrepareAwaitable::is_invalid() const
 {
     return m_inner.machine().is_invalid();
@@ -1791,24 +2017,82 @@ PostgresPrepareAwaitable::SharedState::SharedState(
     std::span<const uint32_t> parameter_types)
     : client(&client_in)
 {
-    prepare_result.statement_name.assign(name);
-    if (client->is_closed()) {
-        result = std::unexpected(PostgresError(PostgresErrorType::kConnectionClosed,
-                                               "PostgreSQL connection is closed"));
-        phase = Phase::Invalid;
-        return;
-    }
+    try {
+        prepare_result.statement_name.assign(name);
+        if (client->is_closed()) {
+            result = std::unexpected(PostgresError(PostgresErrorType::kConnectionClosed,
+                                                   "PostgreSQL connection is closed"));
+            phase = Phase::Invalid;
+            return;
+        }
 
-    encoded_cmd.reserve(protocol::kMessageHeaderSize * 3 + name.size() * 2 + sql.size() +
-                        parameter_types.size() * 4 + 8);
-    if (!client->encoder().encode_parse_into(encoded_cmd, name, sql, parameter_types) ||
-        !client->encoder().encode_describe_statement_into(encoded_cmd, name) ||
-        !client->encoder().encode_sync_into(encoded_cmd)) {
+        encoded_cmd.reserve(protocol::kMessageHeaderSize * 3 + name.size() * 2 + sql.size() +
+                            parameter_types.size() * 4 + 8);
+        if (!client->encoder().encode_parse_into(encoded_cmd, name, sql, parameter_types) ||
+            !client->encoder().encode_describe_statement_into(encoded_cmd, name) ||
+            !client->encoder().encode_sync_into(encoded_cmd)) {
+            encoded_cmd.clear();
+            result = std::unexpected(PostgresError(PostgresErrorType::kInvalidParam,
+                                                   "Invalid PostgreSQL prepared statement"));
+            phase = Phase::Invalid;
+            return;
+        }
+    } catch (...) {
         encoded_cmd.clear();
-        result = std::unexpected(PostgresError(PostgresErrorType::kInvalidParam,
-                                               "Invalid PostgreSQL prepared statement"));
+        result = std::unexpected(PostgresError(PostgresErrorType::kInternal));
         phase = Phase::Invalid;
-        return;
+    }
+}
+
+PostgresPrepareAwaitable::SharedState::SharedState(
+    AsyncPostgresClient& client_in,
+    PostgresErrorType error_type,
+    ErrorTag) noexcept
+    : client(&client_in)
+    , result(std::unexpected(PostgresError(error_type)))
+    , phase(Phase::Invalid)
+{
+}
+
+PostgresPrepareAwaitable::SharedState::SharedState(SharedState&& other) noexcept
+    : client(std::exchange(other.client, nullptr))
+    , encoded_cmd(std::move(other.encoded_cmd))
+    , prepare_result(std::move(other.prepare_result))
+    , pending_error(std::move(other.pending_error))
+    , read_iovecs(other.read_iovecs)
+    , result(std::move(other.result))
+    , sent(other.sent)
+    , read_iov_count(other.read_iov_count)
+    , phase(other.phase)
+    , outbound_ready(std::exchange(other.outbound_ready, false))
+{
+}
+
+PostgresPrepareAwaitable::SharedState&
+PostgresPrepareAwaitable::SharedState::operator=(SharedState&& other) noexcept
+{
+    if (this != &other) {
+        if (client != nullptr && outbound_ready && phase != Phase::Done) {
+            client->set_closed(true);
+        }
+        client = std::exchange(other.client, nullptr);
+        encoded_cmd = std::move(other.encoded_cmd);
+        prepare_result = std::move(other.prepare_result);
+        pending_error = std::move(other.pending_error);
+        read_iovecs = other.read_iovecs;
+        result = std::move(other.result);
+        sent = other.sent;
+        read_iov_count = other.read_iov_count;
+        phase = other.phase;
+        outbound_ready = std::exchange(other.outbound_ready, false);
+    }
+    return *this;
+}
+
+PostgresPrepareAwaitable::SharedState::~SharedState() noexcept
+{
+    if (client != nullptr && outbound_ready && phase != Phase::Done) {
+        client->set_closed(true);
     }
 }
 
@@ -1871,6 +2155,10 @@ PostgresPrepareAwaitable::Machine::parse_from_ring_buffer()
             break;
         }
         case protocol::kMsgNoData:
+            if (!m_state.client->parser().parse_no_data(message.payload, message.payload_len)) {
+                return std::unexpected(detail::protocol_error("Malformed NoData"));
+            }
+            break;
         case protocol::kMsgNoticeResponse:
             break;
         case protocol::kMsgParameterStatus:
@@ -1890,6 +2178,9 @@ PostgresPrepareAwaitable::Machine::parse_from_ring_buffer()
         case protocol::kMsgReadyForQuery:
             if (auto r = detail::consume_ready_for_query(*m_state.client, message); !r) {
                 return std::unexpected(std::move(r.error()));
+            }
+            if (auto drained = detail::drain_buffered_async_messages(*m_state.client); !drained) {
+                return std::unexpected(std::move(drained.error()));
             }
             m_state.phase = Phase::Done;
             if (m_state.pending_error.has_value()) {
@@ -1912,33 +2203,49 @@ PostgresPrepareAwaitable::Machine::parse_from_ring_buffer()
 galay::kernel::MachineAction<PostgresPrepareAwaitable::Result>
 PostgresPrepareAwaitable::Machine::advance()
 {
-    return detail::advance_command_machine<result_type>(
-        m_state, m_state.encoded_cmd, m_has_io_scheduler,
-        Phase::Invalid, Phase::SendCommand, Phase::Receiving, Phase::Done,
-        "PostgreSQL prepare machine entered invalid state",
-        "Unknown PostgreSQL prepare machine state",
-        [this] { return parse_from_ring_buffer(); },
-        [this] { return prepare_read_window(); },
-        [this](PostgresError err) { set_error(std::move(err)); },
-        [] {});
+    try {
+        return detail::advance_command_machine<result_type>(
+            m_state, m_state.encoded_cmd, m_has_io_scheduler,
+            Phase::Invalid, Phase::SendCommand, Phase::Receiving, Phase::Done,
+            "PostgreSQL prepare machine entered invalid state",
+            "Unknown PostgreSQL prepare machine state",
+            [this] { return parse_from_ring_buffer(); },
+            [this] { return prepare_read_window(); },
+            [this](PostgresError err) { set_error(std::move(err)); },
+            [] {});
+    } catch (...) {
+        m_state.client->set_closed(true);
+        set_error(PostgresError(PostgresErrorType::kInternal));
+        return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
+    }
 }
 
 void PostgresPrepareAwaitable::Machine::on_read(
     std::expected<size_t, galay::kernel::IOError> result)
 {
-    detail::handle_command_read(
-        std::move(result), m_state, "Connection closed during PostgreSQL prepare",
-        [this](const galay::kernel::IOError& err, PostgresErrorType fb) { set_io_error(err, fb); },
-        [this](PostgresError err) { set_error(std::move(err)); });
+    try {
+        detail::handle_command_read(
+            std::move(result), m_state, "Connection closed during PostgreSQL prepare",
+            [this](const galay::kernel::IOError& err, PostgresErrorType fb) { set_io_error(err, fb); },
+            [this](PostgresError err) { set_error(std::move(err)); });
+    } catch (...) {
+        m_state.client->set_closed(true);
+        set_error(PostgresError(PostgresErrorType::kInternal));
+    }
 }
 
 void PostgresPrepareAwaitable::Machine::on_write(
     std::expected<size_t, galay::kernel::IOError> result)
 {
-    detail::handle_command_write(
-        std::move(result), m_state, "PostgreSQL prepare send returned zero bytes",
-        [this](const galay::kernel::IOError& err, PostgresErrorType fb) { set_io_error(err, fb); },
-        [this](PostgresError err) { set_error(std::move(err)); });
+    try {
+        detail::handle_command_write(
+            std::move(result), m_state, "PostgreSQL prepare send returned zero bytes",
+            [this](const galay::kernel::IOError& err, PostgresErrorType fb) { set_io_error(err, fb); },
+            [this](PostgresError err) { set_error(std::move(err)); });
+    } catch (...) {
+        m_state.client->set_closed(true);
+        set_error(PostgresError(PostgresErrorType::kInternal));
+    }
 }
 
 // ======================== PostgresExecuteAwaitable ========================
@@ -1956,6 +2263,18 @@ PostgresExecuteAwaitable::PostgresExecuteAwaitable(
 {
 }
 
+PostgresExecuteAwaitable::PostgresExecuteAwaitable(
+    AsyncPostgresClient& client,
+    PostgresErrorType error_type,
+    ErrorTag)
+    : m_inner(galay::kernel::AwaitableBuilder<Result>::from_state_machine(
+                  client.socket().controller(),
+                  Machine(SharedState(client, error_type, ErrorTag{})))
+                  .build())
+    , m_cfg_timeout(std::chrono::milliseconds(-1))
+{
+}
+
 bool PostgresExecuteAwaitable::is_invalid() const
 {
     return m_inner.machine().is_invalid();
@@ -1967,30 +2286,94 @@ PostgresExecuteAwaitable::SharedState::SharedState(
     std::span<const std::optional<std::string_view>> params,
     PostgresRowViewCallback row_view_callback_in)
     : client(&client_in)
-    , statement_name(name)
     , row_view_callback(std::move(row_view_callback_in))
 {
-    if (client->is_closed()) {
-        result = std::unexpected(PostgresError(PostgresErrorType::kConnectionClosed,
-                                               "PostgreSQL connection is closed"));
-        phase = Phase::Invalid;
-        return;
-    }
+    try {
+        statement_name.assign(name);
+        if (client->is_closed()) {
+            result = std::unexpected(PostgresError(PostgresErrorType::kConnectionClosed,
+                                                   "PostgreSQL connection is closed"));
+            phase = Phase::Invalid;
+            return;
+        }
 
-    if (auto cached_fields = client->find_prepared_fields_shared(name); cached_fields != nullptr) {
-        encoded_cmd = client->encoder().encode_bind_execute_sync(name, params);
-        result_set.set_shared_fields(std::move(cached_fields));
-    } else {
-        encoded_cmd = client->encoder().encode_bind_describe_execute_sync(name, params);
-    }
-    if (encoded_cmd.empty()) {
-        result = std::unexpected(PostgresError(PostgresErrorType::kInvalidParam,
-                                               "Invalid PostgreSQL prepared execution"));
+        if (auto cached_fields = client->find_prepared_fields_shared(name); cached_fields != nullptr) {
+            encoded_cmd = client->encoder().encode_bind_execute_sync(name, params);
+            result_set.set_shared_fields(std::move(cached_fields));
+        } else {
+            encoded_cmd = client->encoder().encode_bind_describe_execute_sync(name, params);
+        }
+        if (encoded_cmd.empty()) {
+            result = std::unexpected(PostgresError(PostgresErrorType::kInvalidParam,
+                                                   "Invalid PostgreSQL prepared execution"));
+            phase = Phase::Invalid;
+            return;
+        }
+        if (!row_view_callback && client->async_config().result_row_reserve_hint != 0) {
+            result_set.reserve_rows(client->async_config().result_row_reserve_hint);
+        }
+    } catch (...) {
+        encoded_cmd.clear();
+        result = std::unexpected(PostgresError(PostgresErrorType::kInternal));
         phase = Phase::Invalid;
-        return;
     }
-    if (!row_view_callback && client->async_config().result_row_reserve_hint != 0) {
-        result_set.reserve_rows(client->async_config().result_row_reserve_hint);
+}
+
+PostgresExecuteAwaitable::SharedState::SharedState(
+    AsyncPostgresClient& client_in,
+    PostgresErrorType error_type,
+    ErrorTag) noexcept
+    : client(&client_in)
+    , result(std::unexpected(PostgresError(error_type)))
+    , phase(Phase::Invalid)
+{
+}
+
+PostgresExecuteAwaitable::SharedState::SharedState(SharedState&& other) noexcept
+    : client(std::exchange(other.client, nullptr))
+    , statement_name(std::move(other.statement_name))
+    , encoded_cmd(std::move(other.encoded_cmd))
+    , result_set(std::move(other.result_set))
+    , row_view_callback(std::move(other.row_view_callback))
+    , pending_error(std::move(other.pending_error))
+    , read_iovecs(other.read_iovecs)
+    , result(std::move(other.result))
+    , sent(other.sent)
+    , read_iov_count(other.read_iov_count)
+    , phase(other.phase)
+    , outbound_ready(std::exchange(other.outbound_ready, false))
+    , command_completed(other.command_completed)
+{
+}
+
+PostgresExecuteAwaitable::SharedState&
+PostgresExecuteAwaitable::SharedState::operator=(SharedState&& other) noexcept
+{
+    if (this != &other) {
+        if (client != nullptr && outbound_ready && phase != Phase::Done) {
+            client->set_closed(true);
+        }
+        client = std::exchange(other.client, nullptr);
+        statement_name = std::move(other.statement_name);
+        encoded_cmd = std::move(other.encoded_cmd);
+        result_set = std::move(other.result_set);
+        row_view_callback = std::move(other.row_view_callback);
+        pending_error = std::move(other.pending_error);
+        read_iovecs = other.read_iovecs;
+        result = std::move(other.result);
+        sent = other.sent;
+        read_iov_count = other.read_iov_count;
+        phase = other.phase;
+        outbound_ready = std::exchange(other.outbound_ready, false);
+        command_completed = other.command_completed;
+    }
+    return *this;
+}
+
+PostgresExecuteAwaitable::SharedState::~SharedState() noexcept
+{
+    if (client != nullptr && outbound_ready && phase != Phase::Done) {
+        client->set_closed(true);
     }
 }
 
@@ -2028,33 +2411,49 @@ PostgresExecuteAwaitable::Machine::parse_from_ring_buffer()
 galay::kernel::MachineAction<PostgresExecuteAwaitable::Result>
 PostgresExecuteAwaitable::Machine::advance()
 {
-    return detail::advance_command_machine<result_type>(
-        m_state, m_state.encoded_cmd, m_has_io_scheduler,
-        Phase::Invalid, Phase::SendCommand, Phase::Receiving, Phase::Done,
-        "PostgreSQL execute machine entered invalid state",
-        "Unknown PostgreSQL execute machine state",
-        [this] { return parse_from_ring_buffer(); },
-        [this] { return prepare_read_window(); },
-        [this](PostgresError err) { set_error(std::move(err)); },
-        [] {});
+    try {
+        return detail::advance_command_machine<result_type>(
+            m_state, m_state.encoded_cmd, m_has_io_scheduler,
+            Phase::Invalid, Phase::SendCommand, Phase::Receiving, Phase::Done,
+            "PostgreSQL execute machine entered invalid state",
+            "Unknown PostgreSQL execute machine state",
+            [this] { return parse_from_ring_buffer(); },
+            [this] { return prepare_read_window(); },
+            [this](PostgresError err) { set_error(std::move(err)); },
+            [] {});
+    } catch (...) {
+        m_state.client->set_closed(true);
+        set_error(PostgresError(PostgresErrorType::kInternal));
+        return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
+    }
 }
 
 void PostgresExecuteAwaitable::Machine::on_read(
     std::expected<size_t, galay::kernel::IOError> result)
 {
-    detail::handle_command_read(
-        std::move(result), m_state, "Connection closed during PostgreSQL execute",
-        [this](const galay::kernel::IOError& err, PostgresErrorType fb) { set_io_error(err, fb); },
-        [this](PostgresError err) { set_error(std::move(err)); });
+    try {
+        detail::handle_command_read(
+            std::move(result), m_state, "Connection closed during PostgreSQL execute",
+            [this](const galay::kernel::IOError& err, PostgresErrorType fb) { set_io_error(err, fb); },
+            [this](PostgresError err) { set_error(std::move(err)); });
+    } catch (...) {
+        m_state.client->set_closed(true);
+        set_error(PostgresError(PostgresErrorType::kInternal));
+    }
 }
 
 void PostgresExecuteAwaitable::Machine::on_write(
     std::expected<size_t, galay::kernel::IOError> result)
 {
-    detail::handle_command_write(
-        std::move(result), m_state, "PostgreSQL execute send returned zero bytes",
-        [this](const galay::kernel::IOError& err, PostgresErrorType fb) { set_io_error(err, fb); },
-        [this](PostgresError err) { set_error(std::move(err)); });
+    try {
+        detail::handle_command_write(
+            std::move(result), m_state, "PostgreSQL execute send returned zero bytes",
+            [this](const galay::kernel::IOError& err, PostgresErrorType fb) { set_io_error(err, fb); },
+            [this](PostgresError err) { set_error(std::move(err)); });
+    } catch (...) {
+        m_state.client->set_closed(true);
+        set_error(PostgresError(PostgresErrorType::kInternal));
+    }
 }
 
 // ======================== PostgresPipelineAwaitable ========================
@@ -2082,6 +2481,18 @@ PostgresPipelineAwaitable::PostgresPipelineAwaitable(
 {
 }
 
+PostgresPipelineAwaitable::PostgresPipelineAwaitable(
+    AsyncPostgresClient& client,
+    PostgresErrorType error_type,
+    ErrorTag)
+    : m_inner(galay::kernel::AwaitableBuilder<Result>::from_state_machine(
+                  client.socket().controller(),
+                  Machine(SharedState(client, error_type, ErrorTag{})))
+                  .build())
+    , m_cfg_timeout(std::chrono::milliseconds(-1))
+{
+}
+
 bool PostgresPipelineAwaitable::is_invalid() const
 {
     return m_inner.machine().is_invalid();
@@ -2092,55 +2503,61 @@ PostgresPipelineAwaitable::SharedState::SharedState(
     std::span<const protocol::PostgresCommandView> commands)
     : client(&client_in)
 {
-    if (commands.empty()) {
-        phase = Phase::Done;
-        result = std::optional<std::vector<PostgresResultSet>>(std::vector<PostgresResultSet>{});
-        return;
-    }
-    if (client->is_closed()) {
-        phase = Phase::Invalid;
-        result = std::unexpected(PostgresError(PostgresErrorType::kConnectionClosed,
-                                               "PostgreSQL connection is closed"));
-        return;
-    }
-    const size_t max_packet = client->effective_max_packet_size();
-    size_t bytes = 0;
-    protocol::detail::BatchBoundary boundary;
-    for (const auto& command : commands) {
-        if (command.encoded.empty() ||
-            command.encoded.size() > max_packet + protocol::kMessageHeaderSize ||
-            !boundary.accept(command.kind)) {
-            phase = Phase::Invalid;
-            result = std::unexpected(PostgresError(PostgresErrorType::kInvalidParam,
-                                                   "Pipeline contains an invalid command"));
+    try {
+        if (commands.empty()) {
+            phase = Phase::Done;
+            result = std::optional<std::vector<PostgresResultSet>>(std::vector<PostgresResultSet>{});
             return;
         }
-        bytes += command.encoded.size();
-        if (!boundary.needs_sync) {
-            ++expected_ready;
+        if (client->is_closed()) {
+            phase = Phase::Invalid;
+            result = std::unexpected(PostgresError(PostgresErrorType::kConnectionClosed,
+                                                   "PostgreSQL connection is closed"));
+            return;
         }
-        if (command.kind == protocol::PostgresCommandKind::Parse ||
-            command.kind == protocol::PostgresCommandKind::Close) {
-            invalidates_prepared_cache = true;
+        const size_t max_packet = client->effective_max_packet_size();
+        size_t bytes = 0;
+        protocol::detail::BatchBoundary boundary;
+        for (const auto& command : commands) {
+            auto validated = wire::validate_batch_command_view(command, max_packet);
+            if (!validated ||
+                !boundary.accept(validated->effective_kind) ||
+                command.encoded.size() > std::numeric_limits<size_t>::max() - bytes) {
+                phase = Phase::Invalid;
+                result = std::unexpected(PostgresError(PostgresErrorType::kInvalidParam,
+                                                       "Pipeline contains an invalid command"));
+                return;
+            }
+            bytes += command.encoded.size();
+            if (!boundary.needs_sync) {
+                ++expected_ready;
+            }
+            if (validated->invalidates_prepared_cache) {
+                invalidates_prepared_cache = true;
+            }
         }
-    }
-    if (boundary.needs_sync) {
+        if (boundary.needs_sync) {
+            phase = Phase::Invalid;
+            result = std::unexpected(PostgresError(
+                PostgresErrorType::kInvalidParam,
+                "PostgreSQL pipeline must terminate with a Query or Sync boundary"));
+            return;
+        }
+        if (invalidates_prepared_cache) {
+            client->clear_prepared_fields();
+        }
+        encoded_commands.reserve(bytes);
+        for (const auto& command : commands) {
+            encoded_commands.append(command.encoded);
+        }
+        results.reserve(expected_ready);
+        if (client->async_config().result_row_reserve_hint != 0) {
+            current_result.reserve_rows(client->async_config().result_row_reserve_hint);
+        }
+    } catch (...) {
+        encoded_commands.clear();
+        result = std::unexpected(PostgresError(PostgresErrorType::kInternal));
         phase = Phase::Invalid;
-        result = std::unexpected(PostgresError(
-            PostgresErrorType::kInvalidParam,
-            "PostgreSQL pipeline must terminate with a Query or Sync boundary"));
-        return;
-    }
-    if (invalidates_prepared_cache) {
-        client->clear_prepared_fields();
-    }
-    encoded_commands.reserve(bytes);
-    for (const auto& command : commands) {
-        encoded_commands.append(command.encoded);
-    }
-    results.reserve(expected_ready);
-    if (client->async_config().result_row_reserve_hint != 0) {
-        current_result.reserve_rows(client->async_config().result_row_reserve_hint);
     }
 }
 
@@ -2151,32 +2568,100 @@ PostgresPipelineAwaitable::SharedState::SharedState(
     : client(&client_in)
     , invalidates_prepared_cache(batch.invalidates_prepared_cache)
 {
-    if (empty_batch_allowed && batch.encoded.empty() && batch.expected_ready == 0) {
-        phase = Phase::Done;
-        result = std::optional<std::vector<PostgresResultSet>>(std::vector<PostgresResultSet>{});
-        return;
-    }
-    if (client->is_closed()) {
+    try {
+        if (empty_batch_allowed && batch.encoded.empty() && batch.expected_ready == 0) {
+            phase = Phase::Done;
+            result = std::optional<std::vector<PostgresResultSet>>(std::vector<PostgresResultSet>{});
+            return;
+        }
+        if (client->is_closed()) {
+            phase = Phase::Invalid;
+            result = std::unexpected(PostgresError(PostgresErrorType::kConnectionClosed,
+                                                   "PostgreSQL connection is closed"));
+            return;
+        }
+        if (batch.encoded.empty() || batch.expected_ready == 0) {
+            phase = Phase::Invalid;
+            result = std::unexpected(PostgresError(
+                PostgresErrorType::kInvalidParam,
+                "Invalid PostgreSQL pipeline batch"));
+            return;
+        }
+        if (invalidates_prepared_cache) {
+            client->clear_prepared_fields();
+        }
+        encoded_commands = std::move(batch.encoded);
+        expected_ready = batch.expected_ready;
+        results.reserve(expected_ready);
+        if (client->async_config().result_row_reserve_hint != 0) {
+            current_result.reserve_rows(client->async_config().result_row_reserve_hint);
+        }
+    } catch (...) {
+        encoded_commands.clear();
+        result = std::unexpected(PostgresError(PostgresErrorType::kInternal));
         phase = Phase::Invalid;
-        result = std::unexpected(PostgresError(PostgresErrorType::kConnectionClosed,
-                                               "PostgreSQL connection is closed"));
-        return;
     }
-    if (batch.encoded.empty() || batch.expected_ready == 0) {
-        phase = Phase::Invalid;
-        result = std::unexpected(PostgresError(
-            PostgresErrorType::kInvalidParam,
-            "Invalid PostgreSQL pipeline batch"));
-        return;
+}
+
+PostgresPipelineAwaitable::SharedState::SharedState(
+    AsyncPostgresClient& client_in,
+    PostgresErrorType error_type,
+    ErrorTag) noexcept
+    : client(&client_in)
+    , result(std::unexpected(PostgresError(error_type)))
+    , phase(Phase::Invalid)
+{
+}
+
+PostgresPipelineAwaitable::SharedState::SharedState(SharedState&& other) noexcept
+    : client(std::exchange(other.client, nullptr))
+    , encoded_commands(std::move(other.encoded_commands))
+    , results(std::move(other.results))
+    , current_result(std::move(other.current_result))
+    , first_error(std::move(other.first_error))
+    , read_iovecs(other.read_iovecs)
+    , result(std::move(other.result))
+    , expected_ready(other.expected_ready)
+    , completed_ready(other.completed_ready)
+    , sent(other.sent)
+    , read_iov_count(other.read_iov_count)
+    , phase(other.phase)
+    , outbound_ready(std::exchange(other.outbound_ready, false))
+    , command_completed(other.command_completed)
+    , invalidates_prepared_cache(other.invalidates_prepared_cache)
+{
+}
+
+PostgresPipelineAwaitable::SharedState&
+PostgresPipelineAwaitable::SharedState::operator=(SharedState&& other) noexcept
+{
+    if (this != &other) {
+        if (client != nullptr && outbound_ready && phase != Phase::Done) {
+            client->set_closed(true);
+        }
+        client = std::exchange(other.client, nullptr);
+        encoded_commands = std::move(other.encoded_commands);
+        results = std::move(other.results);
+        current_result = std::move(other.current_result);
+        first_error = std::move(other.first_error);
+        read_iovecs = other.read_iovecs;
+        result = std::move(other.result);
+        expected_ready = other.expected_ready;
+        completed_ready = other.completed_ready;
+        sent = other.sent;
+        read_iov_count = other.read_iov_count;
+        phase = other.phase;
+        outbound_ready = std::exchange(other.outbound_ready, false);
+        command_completed = other.command_completed;
+        invalidates_prepared_cache = other.invalidates_prepared_cache;
     }
-    if (invalidates_prepared_cache) {
-        client->clear_prepared_fields();
-    }
-    encoded_commands = std::move(batch.encoded);
-    expected_ready = batch.expected_ready;
-    results.reserve(expected_ready);
-    if (client->async_config().result_row_reserve_hint != 0) {
-        current_result.reserve_rows(client->async_config().result_row_reserve_hint);
+    return *this;
+}
+
+PostgresPipelineAwaitable::SharedState::~SharedState() noexcept
+{
+    if (client != nullptr && outbound_ready && phase != Phase::Done) {
+        client->set_closed(true);
     }
 }
 
@@ -2254,8 +2739,20 @@ PostgresPipelineAwaitable::Machine::parse_from_ring_buffer()
             m_state.command_completed = true;
             break;
         case protocol::kMsgParseComplete:
+            if (!m_state.client->parser().parse_parse_complete(message.payload, message.payload_len)) {
+                return std::unexpected(detail::protocol_error("Malformed ParseComplete"));
+            }
+            if (m_state.invalidates_prepared_cache) {
+                m_state.client->clear_prepared_fields();
+            }
+            break;
         case protocol::kMsgCloseComplete:
-            m_state.client->clear_prepared_fields();
+            if (!m_state.client->parser().parse_close_complete(message.payload, message.payload_len)) {
+                return std::unexpected(detail::protocol_error("Malformed CloseComplete"));
+            }
+            if (m_state.invalidates_prepared_cache) {
+                m_state.client->clear_prepared_fields();
+            }
             break;
         case protocol::kMsgParameterDescription: {
             if (!m_state.client->parser().parse_parameter_description(
@@ -2265,11 +2762,26 @@ PostgresPipelineAwaitable::Machine::parse_from_ring_buffer()
             break;
         }
         case protocol::kMsgBindComplete:
+            if (!m_state.client->parser().parse_bind_complete(message.payload, message.payload_len)) {
+                return std::unexpected(detail::protocol_error("Malformed BindComplete"));
+            }
+            break;
         case protocol::kMsgNoData:
+            if (!m_state.client->parser().parse_no_data(message.payload, message.payload_len)) {
+                return std::unexpected(detail::protocol_error("Malformed NoData"));
+            }
+            break;
         case protocol::kMsgPortalSuspended:
+            if (!m_state.client->parser().parse_portal_suspended(message.payload, message.payload_len)) {
+                return std::unexpected(detail::protocol_error("Malformed PortalSuspended"));
+            }
+            break;
         case protocol::kMsgNoticeResponse:
             break;
         case protocol::kMsgEmptyQueryResponse:
+            if (message.payload_len != 0) {
+                return std::unexpected(detail::protocol_error("Malformed EmptyQueryResponse"));
+            }
             if (m_state.command_completed) {
                 m_state.current_result.clear_for_next_result();
             }
@@ -2297,6 +2809,9 @@ PostgresPipelineAwaitable::Machine::parse_from_ring_buffer()
             m_state.command_completed = false;
             m_state.results.push_back(std::move(m_state.current_result));
             if (++m_state.completed_ready >= m_state.expected_ready) {
+                if (auto drained = detail::drain_buffered_async_messages(*m_state.client); !drained) {
+                    return std::unexpected(std::move(drained.error()));
+                }
                 m_state.phase = Phase::Done;
                 if (m_state.first_error.has_value()) {
                     m_state.result = std::unexpected(std::move(*m_state.first_error));
@@ -2324,33 +2839,49 @@ PostgresPipelineAwaitable::Machine::parse_from_ring_buffer()
 galay::kernel::MachineAction<PostgresPipelineAwaitable::Result>
 PostgresPipelineAwaitable::Machine::advance()
 {
-    return detail::advance_command_machine<result_type>(
-        m_state, m_state.encoded_commands, m_has_io_scheduler,
-        Phase::Invalid, Phase::SendCommands, Phase::Receiving, Phase::Done,
-        "PostgreSQL pipeline machine entered invalid state",
-        "Unknown PostgreSQL pipeline machine state",
-        [this] { return parse_from_ring_buffer(); },
-        [this] { return prepare_read_window(); },
-        [this](PostgresError err) { set_error(std::move(err)); },
-        [] {});
+    try {
+        return detail::advance_command_machine<result_type>(
+            m_state, m_state.encoded_commands, m_has_io_scheduler,
+            Phase::Invalid, Phase::SendCommands, Phase::Receiving, Phase::Done,
+            "PostgreSQL pipeline machine entered invalid state",
+            "Unknown PostgreSQL pipeline machine state",
+            [this] { return parse_from_ring_buffer(); },
+            [this] { return prepare_read_window(); },
+            [this](PostgresError err) { set_error(std::move(err)); },
+            [] {});
+    } catch (...) {
+        m_state.client->set_closed(true);
+        set_error(PostgresError(PostgresErrorType::kInternal));
+        return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
+    }
 }
 
 void PostgresPipelineAwaitable::Machine::on_read(
     std::expected<size_t, galay::kernel::IOError> result)
 {
-    detail::handle_command_read(
-        std::move(result), m_state, "Connection closed during PostgreSQL pipeline",
-        [this](const galay::kernel::IOError& err, PostgresErrorType fb) { set_io_error(err, fb); },
-        [this](PostgresError err) { set_error(std::move(err)); });
+    try {
+        detail::handle_command_read(
+            std::move(result), m_state, "Connection closed during PostgreSQL pipeline",
+            [this](const galay::kernel::IOError& err, PostgresErrorType fb) { set_io_error(err, fb); },
+            [this](PostgresError err) { set_error(std::move(err)); });
+    } catch (...) {
+        m_state.client->set_closed(true);
+        set_error(PostgresError(PostgresErrorType::kInternal));
+    }
 }
 
 void PostgresPipelineAwaitable::Machine::on_write(
     std::expected<size_t, galay::kernel::IOError> result)
 {
-    detail::handle_command_write(
-        std::move(result), m_state, "PostgreSQL pipeline send returned zero bytes",
-        [this](const galay::kernel::IOError& err, PostgresErrorType fb) { set_io_error(err, fb); },
-        [this](PostgresError err) { set_error(std::move(err)); });
+    try {
+        detail::handle_command_write(
+            std::move(result), m_state, "PostgreSQL pipeline send returned zero bytes",
+            [this](const galay::kernel::IOError& err, PostgresErrorType fb) { set_io_error(err, fb); },
+            [this](PostgresError err) { set_error(std::move(err)); });
+    } catch (...) {
+        m_state.client->set_closed(true);
+        set_error(PostgresError(PostgresErrorType::kInternal));
+    }
 }
 
 } // namespace galay::postgres::details

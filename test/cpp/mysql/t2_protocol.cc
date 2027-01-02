@@ -17,6 +17,7 @@
 #include <galay/cpp/galay-kernel/core/runtime.h>
 #include <galay/cpp/galay-mysql/async/client.h>
 #include <galay/cpp/galay-mysql/async/conn_pool.h>
+#include <galay/cpp/galay-mysql/sync/mysql_client.h>
 #include <galay/cpp/galay-mysql/protoc/builder.h>
 #include <galay/cpp/galay-mysql/protoc/mysql_protocol.h>
 #include <galay/cpp/galay-mysql/protoc/mysql_packet.h>
@@ -779,6 +780,39 @@ void test_async_with_transaction_commit_and_rollback()
     std::cout << "  PASSED" << std::endl;
 }
 
+#if defined(GALAY_SSL_FEATURE_ENABLED)
+galay::kernel::Task<bool> run_async_tls_upgrade_check(
+    galay::kernel::IOScheduler* sched, uint16_t target_port, std::string ca_file)
+{
+    galay::mysql::AsyncMysqlClient client(sched);
+    auto cfg = galay::mysql::MysqlConfig::create("127.0.0.1", target_port, "root", "pw", "");
+    cfg.ssl_mode = galay::mysql::MysqlSslMode::kVerifyIdentity;
+    cfg.ssl_ca_path = std::move(ca_file);
+    cfg.ssl_server_name = "localhost";
+
+    auto conn = co_await client.connect(cfg);
+    if (!conn || !conn->has_value() || !client.is_tls_active()) {
+        std::cerr << "mysql TLS connect failed: "
+                  << (!conn ? conn.error().message()
+                            : (!conn->has_value() ? std::string("empty optional")
+                                                  : std::string("tls not active")))
+                  << "\n";
+        if (auto cl = co_await client.close(); !cl && !client.is_closed()) {
+            co_return false;
+        }
+        co_return false;
+    }
+    auto ping = co_await client.ping();
+    const bool ping_ok = ping && ping->has_value();
+    if (!ping_ok) {
+        std::cerr << "mysql TLS ping failed: "
+                  << (!ping ? ping.error().message() : std::string("empty optional")) << "\n";
+    }
+    auto cl = co_await client.close();
+    co_return ping_ok && (cl.has_value() || client.is_closed());
+}
+#endif
+
 void test_ssl_request_codec_and_async_tls_upgrade()
 {
     std::cout << "Testing MySQL SSLRequest codec & async TLS upgrade..." << std::endl;
@@ -998,35 +1032,7 @@ void test_ssl_request_codec_and_async_tls_upgrade()
     require(runtime.start().has_value(), "mysql TLS runtime start failed");
     auto* scheduler = runtime.get_io_scheduler(0);
     auto join = runtime.spawn_io(
-        [](galay::kernel::IOScheduler* sched, uint16_t target_port, std::string ca_file)
-            -> galay::kernel::Task<bool> {
-            galay::mysql::AsyncMysqlClient client(sched);
-            auto cfg = galay::mysql::MysqlConfig::create("127.0.0.1", target_port, "root", "pw", "");
-            cfg.ssl_mode = galay::mysql::MysqlSslMode::kVerifyIdentity;
-            cfg.ssl_ca_path = std::move(ca_file);
-            cfg.ssl_server_name = "localhost";
-
-            auto conn = co_await client.connect(cfg);
-            if (!conn || !conn->has_value() || !client.is_tls_active()) {
-                std::cerr << "mysql TLS connect failed: "
-                          << (!conn ? conn.error().message()
-                                    : (!conn->has_value() ? std::string("empty optional")
-                                                          : std::string("tls not active")))
-                          << "\n";
-                if (auto cl = co_await client.close(); !cl && !client.is_closed()) {
-                    co_return false;
-                }
-                co_return false;
-            }
-            auto ping = co_await client.ping();
-            const bool ping_ok = ping && ping->has_value();
-            if (!ping_ok) {
-                std::cerr << "mysql TLS ping failed: "
-                          << (!ping ? ping.error().message() : std::string("empty optional")) << "\n";
-            }
-            auto cl = co_await client.close();
-            co_return ping_ok && (cl.has_value() || client.is_closed());
-        }(scheduler, port, ca_path.string()));
+        run_async_tls_upgrade_check(scheduler, port, ca_path.string()));
 
     bool client_ok = false;
     if (join) {
@@ -1041,6 +1047,55 @@ void test_ssl_request_codec_and_async_tls_upgrade()
 #endif
     std::cout << "  PASSED" << std::endl;
 }
+
+#if defined(GALAY_SSL_FEATURE_ENABLED)
+galay::kernel::Task<bool> run_tls_injection_and_large_result_check(
+    galay::kernel::IOScheduler* sched, uint16_t target_port, std::string ca_file)
+{
+    galay::mysql::AsyncMysqlClient injected_client(sched);
+    auto cfg = galay::mysql::MysqlConfig::create("127.0.0.1", target_port, "root", "pw", "");
+    cfg.ssl_mode = galay::mysql::MysqlSslMode::kVerifyIdentity;
+    cfg.ssl_ca_path = ca_file;
+
+    auto bad_conn = co_await injected_client.connect(cfg);
+    if (bad_conn.has_value() ||
+        bad_conn.error().type() != galay::mysql::MysqlErrorType::kProtocol ||
+        !injected_client.is_closed()) {
+        if (auto cl = co_await injected_client.close(); !cl && !injected_client.is_closed()) {
+            co_return false;
+        }
+        co_return false;
+    }
+    if (auto cl = co_await injected_client.close(); !cl && !injected_client.is_closed()) {
+        co_return false;
+    }
+
+    // IP-SAN 127.0.0.1 kVerifyIdentity (empty ssl_server_name) + >16 KB TLS result set
+    galay::mysql::AsyncMysqlClient large_client(sched);
+    auto conn = co_await large_client.connect(cfg);
+    if (!conn || !conn->has_value() || !large_client.is_tls_active()) {
+        if (auto cl = co_await large_client.close(); !cl && !large_client.is_closed()) {
+            co_return false;
+        }
+        co_return false;
+    }
+    auto qr = co_await large_client.query("SELECT big_blob");
+    if (!qr || !qr->has_value() || qr->value().row_count() != 40 ||
+        qr->value().row(39).get_string(0) != std::string(1000, static_cast<char>('a' + (39 % 26)))) {
+        if (auto cl = co_await large_client.close(); !cl && !large_client.is_closed()) {
+            co_return false;
+        }
+        co_return false;
+    }
+    auto after_eof = co_await large_client.ping();
+    const bool peer_close_detected =
+        !after_eof.has_value() &&
+        after_eof.error().type() == galay::mysql::MysqlErrorType::kConnectionClosed &&
+        large_client.is_closed();
+    auto cl = co_await large_client.close();
+    co_return peer_close_detected && (cl.has_value() || large_client.is_closed());
+}
+#endif
 
 void test_tls_large_result_and_plaintext_injection()
 {
@@ -1294,51 +1349,7 @@ void test_tls_large_result_and_plaintext_injection()
     require(runtime.start().has_value(), "mysql TLS large runtime start failed");
     auto* scheduler = runtime.get_io_scheduler(0);
     auto join = runtime.spawn_io(
-        [](galay::kernel::IOScheduler* sched, uint16_t target_port, std::string ca_file)
-            -> galay::kernel::Task<bool> {
-            galay::mysql::AsyncMysqlClient injected_client(sched);
-            auto cfg = galay::mysql::MysqlConfig::create("127.0.0.1", target_port, "root", "pw", "");
-            cfg.ssl_mode = galay::mysql::MysqlSslMode::kVerifyIdentity;
-            cfg.ssl_ca_path = ca_file;
-
-            auto bad_conn = co_await injected_client.connect(cfg);
-            if (bad_conn.has_value() ||
-                bad_conn.error().type() != galay::mysql::MysqlErrorType::kProtocol ||
-                !injected_client.is_closed()) {
-                if (auto cl = co_await injected_client.close(); !cl && !injected_client.is_closed()) {
-                    co_return false;
-                }
-                co_return false;
-            }
-            if (auto cl = co_await injected_client.close(); !cl && !injected_client.is_closed()) {
-                co_return false;
-            }
-
-            // IP-SAN 127.0.0.1 kVerifyIdentity (empty ssl_server_name) + >16 KB TLS result set
-            galay::mysql::AsyncMysqlClient large_client(sched);
-            auto conn = co_await large_client.connect(cfg);
-            if (!conn || !conn->has_value() || !large_client.is_tls_active()) {
-                if (auto cl = co_await large_client.close(); !cl && !large_client.is_closed()) {
-                    co_return false;
-                }
-                co_return false;
-            }
-            auto qr = co_await large_client.query("SELECT big_blob");
-            if (!qr || !qr->has_value() || qr->value().row_count() != 40 ||
-                qr->value().row(39).get_string(0) != std::string(1000, static_cast<char>('a' + (39 % 26)))) {
-                if (auto cl = co_await large_client.close(); !cl && !large_client.is_closed()) {
-                    co_return false;
-                }
-                co_return false;
-            }
-            auto after_eof = co_await large_client.ping();
-            const bool peer_close_detected =
-                !after_eof.has_value() &&
-                after_eof.error().type() == galay::mysql::MysqlErrorType::kConnectionClosed &&
-                large_client.is_closed();
-            auto cl = co_await large_client.close();
-            co_return peer_close_detected && (cl.has_value() || large_client.is_closed());
-        }(scheduler, port, ca_path.string()));
+        run_tls_injection_and_large_result_check(scheduler, port, ca_path.string()));
 
     bool client_ok = false;
     if (join) {
@@ -2286,6 +2297,59 @@ void test_pipeline_mid_error_protocol_bounds_wrap_and_reconnect()
     std::cout << "  PASSED" << std::endl;
 }
 
+#if defined(GALAY_SSL_FEATURE_ENABLED)
+galay::kernel::Task<bool> run_tls_direct_reconnect_check(
+    galay::kernel::IOScheduler* sched, uint16_t target_port, std::string ca_file)
+{
+    galay::mysql::AsyncMysqlClient client(sched);
+
+    auto tls_cfg = galay::mysql::MysqlConfig::create("127.0.0.1", target_port, "root", "pw", "");
+    tls_cfg.ssl_mode = galay::mysql::MysqlSslMode::kVerifyIdentity;
+    tls_cfg.ssl_ca_path = ca_file;
+    tls_cfg.ssl_server_name = "localhost";
+
+    auto plain_cfg = galay::mysql::MysqlConfig::create("127.0.0.1", target_port, "root", "pw", "");
+    plain_cfg.ssl_mode = galay::mysql::MysqlSslMode::kDisable;
+
+    // 1) Initial TLS connect -> peer disconnects during ping
+    auto conn1 = co_await client.connect(tls_cfg);
+    if (!conn1 || !conn1->has_value() || !client.is_tls_active() || client.is_closed()) {
+        co_return false;
+    }
+    auto drop1 = co_await client.ping();
+    if (drop1.has_value()) {
+        co_return false;
+    }
+
+    // 2) Direct TLS-to-TLS reconnect WITHOUT calling close()
+    auto conn2 = co_await client.connect(tls_cfg);
+    if (!conn2 || !conn2->has_value() || !client.is_tls_active() || client.is_closed()) {
+        co_return false;
+    }
+    auto ping2 = co_await client.ping();
+    if (!ping2 || !ping2->has_value() || client.is_closed()) {
+        co_return false;
+    }
+    auto drop2 = co_await client.ping();
+    if (drop2.has_value()) {
+        co_return false;
+    }
+
+    // 3) Direct TLS-to-plaintext reconnect WITHOUT calling close()
+    auto conn3 = co_await client.connect(plain_cfg);
+    if (!conn3 || !conn3->has_value() || client.is_tls_active() || client.is_closed()) {
+        co_return false;
+    }
+    auto ping3 = co_await client.ping();
+    if (!ping3 || !ping3->has_value() || client.is_closed()) {
+        co_return false;
+    }
+
+    auto cl = co_await client.close();
+    co_return cl.has_value() || client.is_closed();
+}
+#endif
+
 void test_tls_disconnect_direct_reconnect_without_close()
 {
     std::cout << "Testing MySQL TLS disconnect direct reconnect without close() (TLS->TLS & TLS->plain)..." << std::endl;
@@ -2606,55 +2670,7 @@ void test_tls_disconnect_direct_reconnect_without_close()
     require(runtime.start().has_value(), "mysql R4-03 runtime start failed");
     auto* scheduler = runtime.get_io_scheduler(0);
     auto join = runtime.spawn_io(
-        [](galay::kernel::IOScheduler* sched, uint16_t target_port, std::string ca_file)
-            -> galay::kernel::Task<bool> {
-            galay::mysql::AsyncMysqlClient client(sched);
-
-            auto tls_cfg = galay::mysql::MysqlConfig::create("127.0.0.1", target_port, "root", "pw", "");
-            tls_cfg.ssl_mode = galay::mysql::MysqlSslMode::kVerifyIdentity;
-            tls_cfg.ssl_ca_path = ca_file;
-            tls_cfg.ssl_server_name = "localhost";
-
-            auto plain_cfg = galay::mysql::MysqlConfig::create("127.0.0.1", target_port, "root", "pw", "");
-            plain_cfg.ssl_mode = galay::mysql::MysqlSslMode::kDisable;
-
-            // 1) Initial TLS connect -> peer disconnects during ping
-            auto conn1 = co_await client.connect(tls_cfg);
-            if (!conn1 || !conn1->has_value() || !client.is_tls_active() || client.is_closed()) {
-                co_return false;
-            }
-            auto drop1 = co_await client.ping();
-            if (drop1.has_value()) {
-                co_return false;
-            }
-
-            // 2) Direct TLS-to-TLS reconnect WITHOUT calling close()
-            auto conn2 = co_await client.connect(tls_cfg);
-            if (!conn2 || !conn2->has_value() || !client.is_tls_active() || client.is_closed()) {
-                co_return false;
-            }
-            auto ping2 = co_await client.ping();
-            if (!ping2 || !ping2->has_value() || client.is_closed()) {
-                co_return false;
-            }
-            auto drop2 = co_await client.ping();
-            if (drop2.has_value()) {
-                co_return false;
-            }
-
-            // 3) Direct TLS-to-plaintext reconnect WITHOUT calling close()
-            auto conn3 = co_await client.connect(plain_cfg);
-            if (!conn3 || !conn3->has_value() || client.is_tls_active() || client.is_closed()) {
-                co_return false;
-            }
-            auto ping3 = co_await client.ping();
-            if (!ping3 || !ping3->has_value() || client.is_closed()) {
-                co_return false;
-            }
-
-            auto cl = co_await client.close();
-            co_return cl.has_value() || client.is_closed();
-        }(scheduler, port, ca_path.string()));
+        run_tls_direct_reconnect_check(scheduler, port, ca_path.string()));
 
     bool client_ok = false;
     if (join) {
@@ -2667,6 +2683,271 @@ void test_tls_disconnect_direct_reconnect_without_close()
 
     require(client_ok && server_ok, "mysql R4-03 TLS disconnect direct reconnect failed");
 #endif
+    std::cout << "  PASSED" << std::endl;
+}
+
+void test_mysql_08_strict_protocol_parsing()
+{
+    std::cout << "Testing MYSQL-08 strict protocol packet & row parsing..." << std::endl;
+    MysqlParser parser;
+
+    // 1) parse_stmt_prepare_ok header and reserved byte checks
+    {
+        auto empty = parser.parse_stmt_prepare_ok("", 0);
+        require(!empty && empty.error() == ParseError::kIncomplete, "prepare_ok empty");
+
+        std::string bad_hdr(12, '\0');
+        bad_hdr[0] = static_cast<char>(0x01);
+        auto r_hdr = parser.parse_stmt_prepare_ok(bad_hdr.data(), bad_hdr.size());
+        require(!r_hdr && r_hdr.error() == ParseError::kInvalidType, "prepare_ok non-0x00 header");
+
+        std::string short_ok(11, '\0');
+        auto r_short = parser.parse_stmt_prepare_ok(short_ok.data(), short_ok.size());
+        require(!r_short && r_short.error() == ParseError::kIncomplete, "prepare_ok len < 12");
+
+        std::string bad_res(12, '\0');
+        bad_res[9] = static_cast<char>(0x01);
+        auto r_res = parser.parse_stmt_prepare_ok(bad_res.data(), bad_res.size());
+        require(!r_res && r_res.error() == ParseError::kInvalidFormat, "prepare_ok non-zero reserved byte");
+
+        std::string good_ok(12, '\0');
+        good_ok[1] = 7; // stmt_id = 7
+        auto r_good = parser.parse_stmt_prepare_ok(good_ok.data(), good_ok.size());
+        require(r_good.has_value() && r_good->statement_id == 7, "prepare_ok valid");
+    }
+
+    // 2) parse_ok / parse_err / parse_eof strict header and length checks
+    {
+        const std::string bad_ok = std::string("\x01\x00\x00\x02\x00\x00\x00", 7);
+        auto r1 = parser.parse_ok(bad_ok.data(), bad_ok.size(), CLIENT_PROTOCOL_41 | CLIENT_DEPRECATE_EOF);
+        require(!r1 && r1.error() == ParseError::kInvalidType, "parse_ok bad header");
+
+        const std::string fe_ok = std::string("\xFE\x00\x00\x02\x00\x00\x00", 7);
+        auto r2 = parser.parse_ok(fe_ok.data(), fe_ok.size(), CLIENT_PROTOCOL_41);
+        require(!r2 && r2.error() == ParseError::kInvalidType, "parse_ok rejects 0xFE without CLIENT_DEPRECATE_EOF");
+        auto r3 = parser.parse_ok(fe_ok.data(), fe_ok.size(), CLIENT_PROTOCOL_41 | CLIENT_DEPRECATE_EOF);
+        require(r3.has_value(), "parse_ok accepts 0xFE with CLIENT_DEPRECATE_EOF");
+
+        const std::string bad_err = std::string("\x00\x15\x04", 3);
+        auto e1 = parser.parse_err(bad_err.data(), bad_err.size(), CLIENT_PROTOCOL_41);
+        require(!e1 && e1.error() == ParseError::kInvalidType, "parse_err non-0xFF header");
+
+        const std::string short_err = std::string("\xFF\x15", 2);
+        auto e2 = parser.parse_err(short_err.data(), short_err.size(), CLIENT_PROTOCOL_41);
+        require(!e2 && e2.error() == ParseError::kIncomplete, "parse_err len < 3");
+
+        const std::string eof1(1, static_cast<char>(0xFE));
+        require(parser.parse_eof(eof1.data(), eof1.size()).has_value(), "parse_eof len 1");
+        for (size_t bad_len : {size_t{2}, size_t{3}, size_t{4}}) {
+            std::string s(bad_len, '\0');
+            s[0] = static_cast<char>(0xFE);
+            auto re = parser.parse_eof(s.data(), s.size());
+            require(!re && re.error() == ParseError::kIncomplete, "parse_eof len 2..4 incomplete");
+        }
+        const std::string eof5 = std::string("\xFE\x00\x00\x02\x00", 5);
+        require(parser.parse_eof(eof5.data(), eof5.size()).has_value(), "parse_eof len 5");
+        const std::string eof6 = std::string("\xFE\x00\x00\x02\x00\x99", 6);
+        auto re6 = parser.parse_eof(eof6.data(), eof6.size());
+        require(!re6 && re6.error() == ParseError::kInvalidFormat, "parse_eof len > 5 invalid format");
+    }
+
+    // 3) Text row trailing garbage rejection + arena rollback
+    {
+        const std::string bad_row = std::string("\x02hiX", 4);
+        auto tr = parser.parse_text_row(bad_row.data(), bad_row.size(), 1);
+        require(!tr && tr.error() == ParseError::kInvalidFormat, "parse_text_row rejects trailing bytes");
+
+        std::vector<std::optional<std::string_view>> views;
+        auto tv = parser.parse_text_row_view_into(bad_row.data(), bad_row.size(), 1, views);
+        require(tv == ParseError::kInvalidFormat && views.empty(),
+                "parse_text_row_view_into rejects trailing bytes and clears output");
+
+        galay::mysql::MysqlResultSet rs;
+        auto t_res = parser.parse_text_row_into_result(bad_row.data(), bad_row.size(), 1, rs);
+        require(t_res == ParseError::kInvalidFormat && rs.row_count() == 0,
+                "parse_text_row_into_result rejects trailing bytes and rolls back arena");
+    }
+
+    // 4) Traditional row-phase 0xFE >= 9 bytes lenenc text row when CLIENT_DEPRECATE_EOF is disabled
+    {
+        int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        require(listen_fd >= 0, "legacy EOF mock socket");
+        int one = 1;
+        ::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        require(::bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0, "bind");
+        socklen_t alen = sizeof(addr);
+        require(::getsockname(listen_fd, reinterpret_cast<sockaddr*>(&addr), &alen) == 0, "getsockname");
+        const uint16_t port = ntohs(addr.sin_port);
+        require(::listen(listen_fd, 4) == 0, "listen");
+
+        std::thread srv([listen_fd]() {
+            int fd = ::accept(listen_fd, nullptr, nullptr);
+            if (fd < 0) return;
+            auto send_all_raw = [fd](std::string_view data) {
+                size_t sent = 0;
+                while (sent < data.size()) {
+                    ssize_t n = ::send(fd, data.data() + sent, data.size() - sent, 0);
+                    if (n <= 0) break;
+                    sent += static_cast<size_t>(n);
+                }
+            };
+            auto read_one_pkt = [fd]() -> bool {
+                char hdr[4];
+                size_t got = 0;
+                while (got < 4) {
+                    ssize_t n = ::recv(fd, hdr + got, 4 - got, 0);
+                    if (n <= 0) return false;
+                    got += static_cast<size_t>(n);
+                }
+                const uint32_t plen = read_uint24(hdr);
+                std::string body(plen, '\0');
+                got = 0;
+                while (got < plen) {
+                    ssize_t n = ::recv(fd, body.data() + got, plen - got, 0);
+                    if (n <= 0) return false;
+                    got += static_cast<size_t>(n);
+                }
+                return true;
+            };
+
+            // Handshake WITHOUT CLIENT_DEPRECATE_EOF
+            std::string hs;
+            hs.push_back(10);
+            hs.append("5.7.0-legacy\0", 13);
+            hs.append("\x01\x00\x00\x00", 4);
+            hs.append("12345678\0", 9);
+            const uint16_t cap_lo = 0x0200U | 0x2000U | 0x8000U;
+            hs.push_back(static_cast<char>(cap_lo & 0xFF));
+            hs.push_back(static_cast<char>((cap_lo >> 8) & 0xFF));
+            hs.push_back(33);
+            hs.append("\x02\x00", 2);
+            const uint16_t cap_hi = 0x0008U; // PLUGIN_AUTH only, NO DEPRECATE_EOF
+            hs.push_back(static_cast<char>(cap_hi & 0xFF));
+            hs.push_back(static_cast<char>((cap_hi >> 8) & 0xFF));
+            hs.push_back(21);
+            hs.append(10, '\0');
+            hs.append("901234567890\0", 13);
+            hs.append("mysql_native_password\0", 22);
+            send_all_raw(wrap_mysql_payload(hs, 0));
+
+            if (read_one_pkt()) {
+                // Auth OK
+                send_all_raw(wrap_mysql_payload(std::string("\x00\x00\x00\x02\x00\x00\x00", 7), 2));
+                if (read_one_pkt()) {
+                    uint8_t seq = 1;
+                    // 1 column
+                    send_all_raw(wrap_mysql_payload(std::string(1, '\x01'), seq++));
+                    // column def
+                    std::string col;
+                    write_len_enc_string(col, "def");
+                    write_len_enc_string(col, "");
+                    write_len_enc_string(col, "");
+                    write_len_enc_string(col, "");
+                    write_len_enc_string(col, "c");
+                    write_len_enc_string(col, "c");
+                    col.push_back(0x0C);
+                    col.append("\x21\x00\xFF\xFF\x00\x00", 6);
+                    col.push_back(static_cast<char>(galay::mysql::MysqlFieldType::VAR_STRING));
+                    col.append("\x00\x00\x00\x00\x00", 5);
+                    send_all_raw(wrap_mysql_payload(col, seq++));
+                    // column EOF (5 bytes)
+                    send_all_raw(wrap_mysql_payload(std::string("\xFE\x00\x00\x02\x00", 5), seq++));
+                    // text row starting with 0xFE (8-byte lenenc length = 10, total len = 19 >= 9)
+                    std::string row;
+                    row.push_back(static_cast<char>(0xFE));
+                    write_uint64(row, 10);
+                    row.append(10, 'a');
+                    send_all_raw(wrap_mysql_payload(row, seq++));
+                    // row EOF (5 bytes)
+                    send_all_raw(wrap_mysql_payload(std::string("\xFE\x00\x00\x02\x00", 5), seq++));
+                }
+            }
+            ::close(fd);
+        });
+
+        galay::mysql::MysqlClient cli;
+        auto conn = cli.connect("127.0.0.1", port, "root", "", "");
+        require(conn.has_value(), "legacy EOF sync connect failed");
+        auto q = cli.query("SELECT c");
+        require(q.has_value() && q->row_count() == 1 && q->row(0).get_string(0) == std::string(10, 'a'),
+                "legacy EOF 0xFE >= 9 byte row must be parsed as data row");
+        cli.close();
+        srv.join();
+        ::close(listen_fd);
+    }
+
+    std::cout << "  PASSED" << std::endl;
+}
+
+void test_mysql_09_stmt_execute_and_reserve_rows_bounds()
+{
+    std::cout << "Testing MYSQL-09 stmt_execute & reserve_rows bounds..." << std::endl;
+
+    // 1) Small max_packet_size rejects huge string param cleanly without giant allocation
+    {
+        MysqlEncoder enc;
+        enc.set_max_packet_size(64);
+        std::string huge(2 * 1024 * 1024, 'x');
+        std::array<std::optional<std::string_view>, 1> params{std::string_view(huge)};
+        auto pkt = enc.encode_stmt_execute(1, params, {}, 0);
+        require(pkt.empty(), "oversized stmt_execute string must return empty");
+    }
+
+    // 2) Valid 20-char LONGLONG text encoded as 8-byte binary uint64 is NOT falsely rejected
+    {
+        MysqlEncoder enc;
+        enc.set_max_packet_size(24); // 10 header + 1 bitmap + 1 flag + 2 type + 8 binary = 22 <= 24
+        std::array<std::optional<std::string_view>, 1> params{std::string_view("18446744073709551615")};
+        std::array<uint8_t, 1> types{static_cast<uint8_t>(galay::mysql::MysqlFieldType::LONGLONG)};
+        auto pkt = enc.encode_stmt_execute(1, params, types, 0);
+        require(!pkt.empty() && pkt.size() == MYSQL_PACKET_HEADER_SIZE + 22,
+                "valid 20-digit LONGLONG must encode to 22-byte payload");
+    }
+
+    // 3) MysqlResultSet::reserve_rows overflow protection
+    {
+        galay::mysql::MysqlResultSet rs;
+        rs.add_field(galay::mysql::MysqlField("a", galay::mysql::MysqlFieldType::VAR_STRING, 0, 0, 0));
+        rs.add_field(galay::mysql::MysqlField("b", galay::mysql::MysqlFieldType::VAR_STRING, 0, 0, 0));
+        rs.reserve_rows(std::numeric_limits<size_t>::max());
+        rs.reserve_rows(std::numeric_limits<size_t>::max() / 2U + 1U);
+        require(rs.row_count() == 0, "reserve_rows overflow must be safely ignored");
+    }
+
+    std::cout << "  PASSED" << std::endl;
+}
+
+void test_read_null_term_string_bounds()
+{
+    std::cout << "Testing MYSQL-R2-02 read_null_term_string bounds..." << std::endl;
+
+    size_t consumed = 99;
+    auto null_zero = read_null_term_string(nullptr, 0, consumed);
+    require(!null_zero.has_value() && null_zero.error() == ParseError::kIncomplete && consumed == 99,
+            "read_null_term_string(nullptr, 0) must return kIncomplete without modifying consumed");
+
+    auto null_non_zero = read_null_term_string(nullptr, 16, consumed);
+    require(!null_non_zero.has_value() && null_non_zero.error() == ParseError::kIncomplete && consumed == 99,
+            "read_null_term_string(nullptr, 16) must return kIncomplete without modifying consumed");
+
+    auto empty_zero = read_null_term_string("", 0, consumed);
+    require(!empty_zero.has_value() && empty_zero.error() == ParseError::kIncomplete && consumed == 99,
+            "read_null_term_string(\"\", 0) must return kIncomplete without modifying consumed");
+
+    const char with_nul[] = {'a', 'b', 'c', '\0', 't', 'a', 'i', 'l'};
+    auto valid = read_null_term_string(with_nul, sizeof(with_nul), consumed);
+    require(valid.has_value() && *valid == "abc" && consumed == 4,
+            "read_null_term_string valid NUL-terminated string mismatch");
+
+    consumed = 77;
+    auto no_nul = read_null_term_string("abc", 3, consumed);
+    require(!no_nul.has_value() && no_nul.error() == ParseError::kIncomplete && consumed == 77,
+            "read_null_term_string without NUL must return kIncomplete without modifying consumed");
+
     std::cout << "  PASSED" << std::endl;
 }
 
@@ -2698,6 +2979,9 @@ int main()
     test_ssl_bio_session_and_tls_key_update_and_conflict();
     test_pipeline_mid_error_protocol_bounds_wrap_and_reconnect();
     test_tls_disconnect_direct_reconnect_without_close();
+    test_mysql_08_strict_protocol_parsing();
+    test_mysql_09_stmt_execute_and_reserve_rows_bounds();
+    test_read_null_term_string_bounds();
 
     std::cout << "\nAll protocol tests PASSED!" << std::endl;
     return 0;

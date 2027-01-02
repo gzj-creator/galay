@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cstring>
 #include <iostream>
+#include <pthread.h>
 #include <string>
 
 #include <sstream>
@@ -481,6 +482,93 @@ int main() {
                    !conn_pzero.m_write_mutex->is_locked() &&
                    poisoned_writer.is_write_poisoned(),
                    "0-byte TCP write after partial frame progress must poison write stream")) {
+            return 1;
+        }
+    }
+
+    // WS-BUG-04: Flat while-loop WsEchoCore must handle 8,000 consecutive Pong control frames
+    // inside a single batch on a small (128 KiB) pthread stack without stack overflow.
+    {
+        struct StackTestResult {
+            bool ok = false;
+        } stack_result;
+
+        auto thread_entry = [](void* arg) -> void* {
+            auto* out = static_cast<StackTestResult*>(arg);
+            constexpr size_t kPongCount = 8000;
+            const std::string pong_frame = encode_masked_frame(WsOpcode::Pong, "");
+            const std::string text_payload = "after-8000-pongs";
+            const std::string text_frame = encode_masked_frame(WsOpcode::Text, text_payload);
+            const std::string close_frame = encode_masked_frame(WsOpcode::Close, "");
+
+            std::string batch;
+            batch.reserve(kPongCount * pong_frame.size() + text_frame.size() + close_frame.size());
+            for (size_t i = 0; i < kPongCount; ++i) {
+                batch.append(pong_frame);
+            }
+            batch.append(text_frame);
+            batch.append(close_frame);
+
+            WsRingBuffer ring(batch.size() + 1024);
+            if (ring.try_write_batch(batch.data(), batch.size()) != batch.size()) {
+                return nullptr;
+            }
+
+            AsyncTcpSocket sock;
+            WsConn conn(std::move(sock), std::move(ring), true);
+            galay::websocket::detail::WsEchoLoopMachine<AsyncTcpSocket> loop(
+                &conn, WsReaderSetting(), WsWriterSetting::by_server());
+
+            const auto expected_text =
+                WsFrameParser::to_bytes(WsFrameParser::create_text_frame(text_payload), false);
+            const auto expected_close =
+                WsFrameParser::to_bytes(WsFrameParser::create_close_frame(WsCloseCode::Normal), false);
+
+            const auto act_text = loop.advance();
+            if (act_text.signal != MachineSignal::kWaitWritev ||
+                flatten_iovecs(act_text.iovecs, act_text.iov_count) != expected_text) {
+                return nullptr;
+            }
+            loop.on_write(std::expected<size_t, galay::kernel::IOError>(expected_text.size()));
+
+            const auto act_close = loop.advance();
+            if (act_close.signal != MachineSignal::kWaitWritev ||
+                flatten_iovecs(act_close.iovecs, act_close.iov_count) != expected_close) {
+                return nullptr;
+            }
+            loop.on_write(std::expected<size_t, galay::kernel::IOError>(expected_close.size()));
+
+            const auto act_done = loop.advance();
+            if (act_done.signal != MachineSignal::kComplete ||
+                !act_done.result.has_value() ||
+                !act_done.result->has_value() ||
+                !act_done.result->value()) {
+                return nullptr;
+            }
+            if (conn.m_echo_counters.composite_advance_calls != 3 ||
+                conn.m_echo_counters.zero_copy_hits != 1) {
+                return nullptr;
+            }
+
+            out->ok = true;
+            return nullptr;
+        };
+
+        pthread_attr_t attr;
+        if (!check(::pthread_attr_init(&attr) == 0, "pthread_attr_init failed")) {
+            return 1;
+        }
+        (void)::pthread_attr_setstacksize(&attr, 128 * 1024);
+        pthread_t tid{};
+        if (!check(::pthread_create(&tid, &attr, thread_entry, &stack_result) == 0,
+                   "pthread_create failed for WS-BUG-04 stack test")) {
+            ::pthread_attr_destroy(&attr);
+            return 1;
+        }
+        ::pthread_join(tid, nullptr);
+        ::pthread_attr_destroy(&attr);
+        if (!check(stack_result.ok,
+                   "WS-BUG-04: 8,000 consecutive Pong frames failed on 128KiB stack")) {
             return 1;
         }
     }

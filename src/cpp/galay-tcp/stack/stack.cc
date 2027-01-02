@@ -36,8 +36,8 @@ TcpStack::TcpStack(const TcpConfig& config, uint64_t now_ms)
       m_flow_map(static_cast<size_t>(config.max_connections) * 2u, config.isn_secret),
       m_challenge_window_ms(now_ms) {
     m_events.reserve(64);
-    m_rx_dirty_slots.reserve(64);
-    m_due.reserve(64);
+    m_rx_dirty_slots.reserve(m_pool.capacity());
+    m_due.reserve(m_pool.capacity());
 }
 
 std::expected<TcpStack, TcpErrorCode> TcpStack::create(const TcpConfig& config, uint64_t now_ms) {
@@ -54,7 +54,11 @@ std::expected<TcpStack, TcpErrorCode> TcpStack::create(const TcpConfig& config, 
         (config.keepalive_idle_ms && (!config.keepalive_interval_ms || !config.keepalive_probes))) {
         return std::unexpected(TcpErrorCode::kInvalidConfig);
     }
-    return TcpStack{config, now_ms};
+    try {
+        return TcpStack{config, now_ms};
+    } catch (...) {
+        return std::unexpected(TcpErrorCode::kCapacity);
+    }
 }
 
 std::expected<void, TcpErrorCode> TcpStack::listen(TcpListener listener) {
@@ -64,7 +68,11 @@ std::expected<void, TcpErrorCode> TcpStack::listen(TcpListener listener) {
     if (m_flow_map.any_local_port(listener.port) || find_listener(listener.port) != nullptr) {
         return std::unexpected(TcpErrorCode::kAddressInUse);
     }
-    m_listeners.push_back(ListenerState{listener.port, listener.backlog, 0});
+    try {
+        m_listeners.push_back(ListenerState{listener.port, listener.backlog, 0});
+    } catch (...) {
+        return std::unexpected(TcpErrorCode::kCapacity);
+    }
     return {};
 }
 
@@ -143,33 +151,37 @@ TcpStack::connect(net::Ipv4Address remote, uint16_t remote_port, uint16_t local_
         (remote == m_config.address && remote_port == local_port)) {
         return std::unexpected(TcpErrorCode::kInvalidAddress);
     }
-    const TcpFlow flow{m_config.address, remote, local_port, remote_port};
-    std::optional<uint32_t> tw_prev_end;
-    if (!port_available(remote, remote_port, local_port)) {
-        if (!port_reusable_time_wait(remote, remote_port, local_port)) {
-            return std::unexpected(TcpErrorCode::kAddressInUse);
-        }
-        if (const auto tw_slot = m_flow_map.find(flow)) {
-            if (auto* tw_conn = m_pool.at_slot(*tw_slot)) {
-                tw_prev_end = tw_conn->send_next;
-                remove(*tw_conn);
+    try {
+        const TcpFlow flow{m_config.address, remote, local_port, remote_port};
+        std::optional<uint32_t> tw_prev_end;
+        if (!port_available(remote, remote_port, local_port)) {
+            if (!port_reusable_time_wait(remote, remote_port, local_port)) {
+                return std::unexpected(TcpErrorCode::kAddressInUse);
+            }
+            if (const auto tw_slot = m_flow_map.find(flow)) {
+                if (auto* tw_conn = m_pool.at_slot(*tw_slot)) {
+                    tw_prev_end = tw_conn->send_next;
+                    remove(*tw_conn);
+                }
             }
         }
-    }
-    if (m_pool.size() - m_time_wait >= m_config.max_connections) {
+        if (m_pool.size() - m_time_wait >= m_config.max_connections) {
+            return std::unexpected(TcpErrorCode::kCapacity);
+        }
+        auto* connection = add_connection(flow);
+        if (!connection) {
+            return std::unexpected(TcpErrorCode::kCapacity);
+        }
+        if (tw_prev_end && !seq_before(*tw_prev_end, connection->send_next)) {
+            connection->send_unacknowledged = connection->send_next = *tw_prev_end + 65536u + 1u;
+        }
+        connection->pending_syn = true;
+        enqueue_tx_ready(*connection);
+        refresh_timer(*connection);
+        return connection->id;
+    } catch (...) {
         return std::unexpected(TcpErrorCode::kCapacity);
     }
-    auto* connection = add_connection(flow);
-    if (!connection) {
-        return std::unexpected(TcpErrorCode::kCapacity);
-    }
-    if (tw_prev_end && !seq_before(*tw_prev_end, connection->send_next)) {
-        connection->send_unacknowledged = connection->send_next = *tw_prev_end + 65536u + 1u;
-    }
-    connection->pending_syn = true;
-    enqueue_tx_ready(*connection);
-    refresh_timer(*connection);
-    return connection->id;
 }
 
 TcpStack::Control* TcpStack::find(ConnectionId id) noexcept {
@@ -258,9 +270,10 @@ uint32_t TcpStack::pop_tx_ready() noexcept {
     return slot;
 }
 
-void TcpStack::mark_rx_dirty(Control& connection) {
+void TcpStack::mark_rx_dirty(Control& connection) noexcept {
     if (!connection.in_rx_dirty_list) {
         connection.in_rx_dirty_list = true;
+        connection.rx_dirty_index = static_cast<uint32_t>(m_rx_dirty_slots.size());
         m_rx_dirty_slots.push_back(connection.id.slot);
     }
 }
@@ -323,11 +336,31 @@ void TcpStack::remove(Control& connection, TcpErrorCode error) {
         connection.in_tx_queue = false;
         connection.tx_next = kInvalidSlot;
     }
+    if (connection.in_rx_dirty_list) {
+        const uint32_t dirty_idx = connection.rx_dirty_index;
+        if (dirty_idx < m_rx_dirty_slots.size() && m_rx_dirty_slots[dirty_idx] == slot) {
+            const uint32_t moved_slot = m_rx_dirty_slots.back();
+            m_rx_dirty_slots[dirty_idx] = moved_slot;
+            m_rx_dirty_slots.pop_back();
+            if (moved_slot != slot) {
+                if (auto* moved_conn = m_pool.at_slot(moved_slot)) {
+                    moved_conn->rx_dirty_index = dirty_idx;
+                }
+            }
+        }
+        connection.in_rx_dirty_list = false;
+        connection.rx_dirty_index = kInvalidSlot;
+    }
     m_timers.cancel(connection.timer);
-    if (m_flow_map.erase(flow)) {
+    const bool was_mapped = m_flow_map.erase(flow);
+    struct SlotReleaseGuard {
+        detail::SlabPool<Control>& pool;
+        uint32_t slot_index;
+        ~SlotReleaseGuard() { pool.release(slot_index); }
+    } release_guard{m_pool, slot};
+    if (was_mapped) {
         event(connection, error == TcpErrorCode::kNone ? TcpEventType::kClosed : TcpEventType::kError, {}, error);
     }
-    m_pool.release(slot);
 }
 
 void TcpStack::schedule_ack(Control& connection) noexcept {
@@ -350,7 +383,7 @@ bool TcpStack::allow_challenge_ack() noexcept {
     return true;
 }
 
-void TcpStack::queue_stateless_reset(const TcpSegment& input) {
+void TcpStack::queue_stateless_reset(const TcpSegment& input) noexcept {
     if (input.flags.rst) {
         return;
     }
@@ -362,7 +395,7 @@ void TcpStack::queue_stateless_reset(const TcpSegment& input) {
     });
 }
 
-void TcpStack::queue_syn_cookie_reply(const TcpSegment& syn) {
+void TcpStack::queue_syn_cookie_reply(const TcpSegment& syn) noexcept {
     const uint16_t local_mss = static_cast<uint16_t>(m_config.mtu - 40);
     const uint16_t peer_mss = syn.maximum_segment_size.value_or(536);
     const uint16_t eff_mss = std::min(local_mss, std::max<uint16_t>(peer_mss, 536));
@@ -880,12 +913,16 @@ std::expected<size_t, TcpErrorCode> TcpStack::send(ConnectionId id, const TcpPay
     if (!accepted) {
         return std::unexpected(TcpErrorCode::kWouldBlock);
     }
-    if (bytes.is_scattered()) {
-        connection->pending.push_back(TcpPayload::copy_spans(bytes.scatter_spans(), accepted));
-    } else if (bytes.owns_bytes()) {
-        connection->pending.push_back(bytes.slice(0, accepted));
-    } else {
-        connection->pending.push_back(TcpPayload::copy(bytes.bytes().first(accepted)));
+    try {
+        if (bytes.is_scattered()) {
+            connection->pending.push_back(TcpPayload::copy_spans(bytes.scatter_spans(), accepted));
+        } else if (bytes.owns_bytes()) {
+            connection->pending.push_back(bytes.slice(0, accepted));
+        } else {
+            connection->pending.push_back(TcpPayload::copy(bytes.bytes().first(accepted)));
+        }
+    } catch (...) {
+        return std::unexpected(TcpErrorCode::kCapacity);
     }
     connection->send_buffered += static_cast<uint32_t>(accepted);
     schedule_tx_work(*connection);
@@ -954,13 +991,17 @@ std::expected<void, TcpErrorCode> TcpStack::reset(ConnectionId id) {
     if (connection->state == TcpState::kTimeWait) {
         return std::unexpected(TcpErrorCode::kInvalidState);
     }
-    if (connection->state != TcpState::kSynSent) {
-        auto rst = build_segment(*connection, connection->send_next, {.rst = true}, {});
-        rst.connection = {};
-        m_stateless_tx.emplace_back(std::move(rst));
+    try {
+        if (connection->state != TcpState::kSynSent) {
+            auto rst = build_segment(*connection, connection->send_next, {.rst = true}, {});
+            rst.connection = {};
+            m_stateless_tx.emplace_back(std::move(rst));
+        }
+        remove(*connection, TcpErrorCode::kReset);
+        return {};
+    } catch (...) {
+        return std::unexpected(TcpErrorCode::kCapacity);
     }
-    remove(*connection, TcpErrorCode::kReset);
-    return {};
 }
 
 void TcpStack::schedule_tx_work(Control& connection) noexcept {
@@ -1010,7 +1051,7 @@ bool TcpStack::prepare_next_new_segment(Control& connection, uint32_t max_bytes,
     }
     const uint32_t mss = std::min<uint32_t>(connection.send_mss, m_config.mtu - (connection.timestamps ? 52 : 40));
     const uint32_t max_seg =
-        (m_config.max_tso_size > mss && mss >= 536u) ? std::min(m_config.max_tso_size, 65535u - 60u) : mss;
+        (m_config.max_tso_size > mss && mss >= 536u) ? std::min(m_config.max_tso_size, 65535u - 80u) : mss;
     const uint32_t unsent = connection.send_buffered - (connection.send_next - connection.send_unacknowledged);
     const uint32_t size = std::min({max_seg, max_bytes, unsent});
     if (size == 0) {

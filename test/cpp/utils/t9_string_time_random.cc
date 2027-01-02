@@ -136,6 +136,13 @@ void test_string() {
     assert(StringUtils::parse<int>("999999999999999999999", -7) == -7);
     assert(StringUtils::parse<double>("nan", -1.0) != -1.0);
     assert(StringUtils::parse<double>("1.5x", -1.0) == -1.0);
+    assert(StringUtils::parse<float>("1.25", -1.0f) == 1.25f);
+    assert(StringUtils::parse<float>("1e100", -1.0f) == -1.0f);
+    assert(StringUtils::parse<float>("-1e100", -1.0f) == -1.0f);
+    assert(StringUtils::parse<double>("2.5", -1.0) == 2.5);
+    assert(StringUtils::parse<double>("1e400", -1.0) == -1.0);
+    assert(StringUtils::parse<double>("-1e400", -1.0) == -1.0);
+    assert(StringUtils::parse<long double>("3.5", -1.0L) == 3.5L);
 
     std::cout << "String tests passed!" << std::endl;
 }

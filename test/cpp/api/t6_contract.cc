@@ -171,6 +171,14 @@ Task<ApiResult<fixture::DriftOutput>> handler(ApiContext&, NoInput) {
     co_return fixture::DriftOutput{fixture::DynamicChild{7}};
 }
 
+Task<ApiResult<std::optional<fixture::Mode>>> enum_handler(ApiContext&, NoInput) {
+    co_return std::optional<fixture::Mode>{fixture::Mode::active};
+}
+
+Task<ApiResult<NoContent>> nested_handler(ApiContext&, fixture::NestedInput) {
+    co_return NoContent{};
+}
+
 void check_response(const std::string& response, int expected, std::string_view envelope) {
     const auto status = response.find(' ');
     require(status != std::string::npos, "status line");
@@ -246,13 +254,9 @@ int main() {
         "/drift", handler, Operation{.id = "drift"});
     require(added.has_value(), "register drift route");
     require(builder.add_api<HttpMethod::GET, NoInput, std::optional<fixture::Mode>>(
-        "/enum", [](ApiContext&, NoInput) -> Task<ApiResult<std::optional<fixture::Mode>>> {
-            co_return std::optional<fixture::Mode>{fixture::Mode::active};
-        }, Operation{.id = "enumDrift"}).has_value(), "register enum route");
+        "/enum", enum_handler, Operation{.id = "enumDrift"}).has_value(), "register enum route");
     require(builder.add_api<HttpMethod::POST, fixture::NestedInput, NoContent>(
-        "/nested", [](ApiContext&, fixture::NestedInput) -> Task<ApiResult<NoContent>> {
-            co_return NoContent{};
-        }, Operation{.id = "nestedDrift"}).has_value(), "register nested input route");
+        "/nested", nested_handler, Operation{.id = "nestedDrift"}).has_value(), "register nested input route");
     auto api = builder.prepare();
     require(api.has_value(), "build drift route");
 
